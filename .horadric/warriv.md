@@ -9,6 +9,7 @@
 - A timed quest ("after <date>") checked off before its date with no result is not done: file a fresh one when the date comes.
 
 ## Lately
+- 2026-11-14 Woken for the exit1-eu env backup delete quest: irreversible, no yes yet. Wrote the ask line and a note, left it with the human.
 - 2026-11-14 Woken for Webhook SSRF quest: committed 191355b, session waits on review agent, then deploy + both VPS rebuilds. Noted, left it.
 - 2026-11-14 Woken for Runner resync herd quest: code and tests written uncommitted, session waits on a review agent. Noted, left it.
 - 2026-11-14 Woken a fourth time for Runner port 3100 quest: step 1 live, code for 2 to 4 written, session waits on a review agent before deploying. Noted, left it.
@@ -72,4 +73,5 @@
 - 2026-10-10 Woken for "Deploy JSON assertions": not blocked, its session waits on its own background deploy:changed. Noted that "Deploy list-endpoint include=uptime (57abb82)" is likely covered by the same deploy.
 
 ## Open
+- exit1-eu env backups delete (13 files) + weekly Coolify .env prune: waits on the human's yes/no.
 - WhatsApp go-live: waits on the human for Meta setup + approved templates, then token + phone number ID. Resume the quest when they come. Once live: file a quest to email the Belgian and Japanese users a WhatsApp how-to (human's wish), and later compare WhatsApp vs SMS usage.
