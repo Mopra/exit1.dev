@@ -1236,7 +1236,10 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
               title={headerTitle}
               actions={refreshActions}
             />
-            <div className="flex-1 overflow-auto p-2 sm:p-4 md:p-6">
+            {/* No overflow class here: the parent is the scroller. A nested
+                scroll container with nothing to scroll traps touch scrolling
+                in Firefox on Android. */}
+            <div className="flex-1 p-2 sm:p-4 md:p-6">
               <div className={layoutConfig.wrapperClassName}>
                 {showIncidents && <ActiveIncidents incidents={pageIncidents} checkNames={incidentCheckNames} />}
                 {overallBanner}

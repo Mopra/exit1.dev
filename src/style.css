@@ -855,11 +855,14 @@ main[class*="overflow-y-auto"] {
     overflow-x: hidden !important;
   }
   
-  /* Ensure scrollable containers have proper touch behavior */
+  /* Ensure scrollable containers have proper touch behavior.
+     No overscroll-behavior: contain here. Firefox applies it to a scroll
+     container that has nothing to scroll, so a nested overflow-auto wrapper
+     swallowed the swipe and the page behind it never moved. The real
+     scrollers (main, above) set it themselves. */
   [class*="overflow-y-auto"],
   [class*="overflow-auto"] {
     -webkit-overflow-scrolling: touch !important;
-    overscroll-behavior: contain;
     touch-action: pan-y;
     width: 100%;
     max-width: 100%;
