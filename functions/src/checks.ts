@@ -45,6 +45,8 @@ import {
   withFirestoreRetry,
   retryWithBackoff,
   getUserCheckStats,
+  findDuplicateCheckId,
+  urlHashSet,
   initializeUserCheckStats,
   refreshRateLimitWindows,
   type CheckType,
@@ -2660,7 +2662,7 @@ export const addCheck = onCall({
     const urlHash = hashCanonicalUrl(canonicalUrl);
     
     // Check hash index first (O(1) lookup)
-    const existingCheckId = stats.urlHashes?.[urlHash];
+    const existingCheckId = await findDuplicateCheckId(uid, stats, urlHash);
     if (existingCheckId) {
       const typeLabel =
         resolvedType === 'rest_endpoint'
@@ -2809,7 +2811,7 @@ export const addCheck = onCall({
       lastMinuteWindowStart: stats.lastMinuteWindowStart,
       lastHourWindowStart: stats.lastHourWindowStart,
       lastDayWindowStart: stats.lastDayWindowStart,
-      [`urlHashes.${urlHash}`]: docRef.id,
+      ...urlHashSet(urlHash, docRef.id),
     }, { merge: true });
 
     // Optional: run the check inline so the caller gets an immediate live
@@ -3022,7 +3024,7 @@ export const bulkAddChecks = onCall({
         const canonicalUrl = getCanonicalUrlKey(url);
         const urlHash = hashCanonicalUrl(canonicalUrl);
 
-        if (stats.urlHashes?.[urlHash] || urlHashUpdates[urlHash]) {
+        if (urlHashUpdates[urlHash] || await findDuplicateCheckId(uid, stats, urlHash)) {
           results.push({ url, name, success: false, error: "A check already exists for this URL" });
           continue;
         }
@@ -3159,11 +3161,6 @@ export const bulkAddChecks = onCall({
 
     // Update user stats once for the entire batch
     if (addedCount > 0) {
-      const hashEntries: Record<string, string> = {};
-      for (const [hash, id] of Object.entries(urlHashUpdates)) {
-        hashEntries[`urlHashes.${hash}`] = id;
-      }
-
       await firestore.collection("user_check_stats").doc(uid).set({
         checkCount: stats.checkCount + addedCount,
         maxOrderIndex: currentOrderIndex,
@@ -3174,7 +3171,7 @@ export const bulkAddChecks = onCall({
         lastMinuteWindowStart: stats.lastMinuteWindowStart,
         lastHourWindowStart: stats.lastHourWindowStart,
         lastDayWindowStart: stats.lastDayWindowStart,
-        ...hashEntries,
+        urlHashes: urlHashUpdates,
       }, { merge: true });
     }
 
@@ -3391,7 +3388,7 @@ export const updateCheck = onCall({
       stats = await initializeUserCheckStats(uid);
     }
     
-    const existingCheckId = stats.urlHashes?.[newUrlHash];
+    const existingCheckId = await findDuplicateCheckId(uid, stats, newUrlHash);
     if (existingCheckId && existingCheckId !== id) {
       const typeLabel =
         targetType === 'rest_endpoint'
@@ -3507,13 +3504,11 @@ export const updateCheck = onCall({
     // Update URL hash index if URL changed
     if (urlChanged) {
       const { FieldValue } = await import("firebase-admin/firestore");
-      const hashUpdate: Record<string, unknown> = {
-        [`urlHashes.${newUrlHash}`]: id,
-      };
+      const urlHashes: Record<string, unknown> = { [newUrlHash]: id };
       if (oldUrlHash) {
-        hashUpdate[`urlHashes.${oldUrlHash}`] = FieldValue.delete();
+        urlHashes[oldUrlHash] = FieldValue.delete();
       }
-      await firestore.collection("user_check_stats").doc(uid).set(hashUpdate, { merge: true });
+      await firestore.collection("user_check_stats").doc(uid).set({ urlHashes }, { merge: true });
     }
     
     return { success: true };
@@ -3581,7 +3576,7 @@ export const deleteWebsite = onCall({
     checkCount: FV.increment(-1),
   };
   if (urlHashToDelete) {
-    statsUpdate[`urlHashes.${urlHashToDelete}`] = FV.delete();
+    statsUpdate.urlHashes = { [urlHashToDelete]: FV.delete() };
   }
   await firestore.collection("user_check_stats").doc(uid).set(statsUpdate, { merge: true });
   

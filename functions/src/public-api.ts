@@ -28,6 +28,8 @@ import {
   ORDER_INDEX_GAP,
   withFirestoreRetry,
   getUserCheckStats,
+  findDuplicateCheckId,
+  urlHashSet,
   initializeUserCheckStats,
   refreshRateLimitWindows,
   notifySettingsEdit,
@@ -1148,7 +1150,7 @@ async function handleCreateCheck(
     return;
   }
   const urlHash = hashCanonicalUrl(canonicalUrl);
-  if (stats.urlHashes?.[urlHash]) {
+  if (await findDuplicateCheckId(userId, stats, urlHash)) {
     res.status(409).json({ error: 'A check already exists for this URL' });
     return;
   }
@@ -1242,7 +1244,7 @@ async function handleCreateCheck(
     lastMinuteWindowStart: stats.lastMinuteWindowStart,
     lastHourWindowStart: stats.lastHourWindowStart,
     lastDayWindowStart: stats.lastDayWindowStart,
-    [`urlHashes.${urlHash}`]: docRef.id,
+    ...urlHashSet(urlHash, docRef.id),
   }, { merge: true });
 
   await checksModule().notifyCheckEdit(docRef.id, 'added');
@@ -1436,7 +1438,7 @@ async function handleUpdateCheck(
   if (!stats) {
     stats = await initializeUserCheckStats(userId);
   }
-  const existingCheckId = stats.urlHashes?.[newUrlHash];
+  const existingCheckId = await findDuplicateCheckId(userId, stats, newUrlHash);
   if (existingCheckId && existingCheckId !== checkId) {
     res.status(409).json({ error: 'A check already exists for this URL' });
     return;
@@ -1516,13 +1518,11 @@ async function handleUpdateCheck(
 
   // Update URL hash index if URL changed
   if (urlChanged) {
-    const hashUpdate: Record<string, unknown> = {
-      [`urlHashes.${newUrlHash}`]: checkId,
-    };
+    const urlHashes: Record<string, unknown> = { [newUrlHash]: checkId };
     if (oldUrlHash) {
-      hashUpdate[`urlHashes.${oldUrlHash}`] = FieldValue.delete();
+      urlHashes[oldUrlHash] = FieldValue.delete();
     }
-    await firestore.collection("user_check_stats").doc(userId).set(hashUpdate, { merge: true });
+    await firestore.collection("user_check_stats").doc(userId).set({ urlHashes }, { merge: true });
   }
 
   res.json({ data: { success: true } });
@@ -1566,7 +1566,7 @@ async function handleDeleteCheck(
     checkCount: FieldValue.increment(-1),
   };
   if (urlHashToDelete) {
-    statsUpdate[`urlHashes.${urlHashToDelete}`] = FieldValue.delete();
+    statsUpdate.urlHashes = { [urlHashToDelete]: FieldValue.delete() };
   }
   await firestore.collection("user_check_stats").doc(userId).set(statsUpdate, { merge: true });
 

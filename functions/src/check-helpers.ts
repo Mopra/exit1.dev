@@ -3,6 +3,7 @@
  * Used by both callable functions (checks.ts) and public API (public-api.ts).
  */
 import * as crypto from "crypto";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import { firestore } from "./init";
 
 // Sparse orderIndex gap - consistent with client-side for reduced Firestore writes
@@ -128,10 +129,67 @@ export interface UserCheckStats {
   urlHashes?: Record<string, string>;
 }
 
+// Older writes used set({ [`urlHashes.${hash}`]: id }, { merge: true }). set()
+// does not read dots as paths, so those landed as literal top-level fields
+// named "urlHashes.<hash>" and never reached the urlHashes map. Deletes had the
+// same flaw, so the map kept hashes of deleted checks and blocked re-adding
+// them. Always write the index through these two helpers.
+const LEGACY_URL_HASH_PREFIX = "urlHashes.";
+
+export const urlHashSet = (hash: string, checkId: string) => ({ urlHashes: { [hash]: checkId } });
+
+export const urlHashDelete = (hash: string) => ({ urlHashes: { [hash]: FieldValue.delete() } });
+
+const buildUrlHashIndex = async (uid: string): Promise<Record<string, string>> => {
+  const snap = await firestore.collection("checks").where("userId", "==", uid).select("url").get();
+  const urlHashes: Record<string, string> = {};
+  snap.docs.forEach((doc) => {
+    const url = doc.data().url;
+    const canonical = typeof url === "string" ? getCanonicalUrlKeySafe(url) : null;
+    if (canonical) urlHashes[hashCanonicalUrl(canonical)] = doc.id;
+  });
+  return urlHashes;
+};
+
 export const getUserCheckStats = async (uid: string): Promise<UserCheckStats | null> => {
-  const doc = await firestore.collection("user_check_stats").doc(uid).get();
+  const ref = firestore.collection("user_check_stats").doc(uid);
+  const doc = await ref.get();
   if (!doc.exists) return null;
-  return doc.data() as UserCheckStats;
+  const data = doc.data() as UserCheckStats & Record<string, unknown>;
+
+  // One-time repair of a doc written by the old dotted-key writes: rebuild the
+  // map from the user's checks and drop the literal fields.
+  const legacyKeys = Object.keys(data).filter((k) => k.startsWith(LEGACY_URL_HASH_PREFIX));
+  if (legacyKeys.length > 0) {
+    const urlHashes = await buildUrlHashIndex(uid);
+    const moreFields: unknown[] = [];
+    for (const key of legacyKeys) {
+      moreFields.push(new FieldPath(key), FieldValue.delete());
+      delete data[key];
+    }
+    await ref.update(new FieldPath("urlHashes"), urlHashes, ...moreFields);
+    data.urlHashes = urlHashes;
+  }
+  return data as UserCheckStats;
+};
+
+/**
+ * The id of the user's check that already uses this URL hash, or null.
+ * A hit is confirmed against the check doc (one read, only on a hit); a hash
+ * left behind by a deleted check is removed from the index and ignored.
+ */
+export const findDuplicateCheckId = async (
+  uid: string,
+  stats: UserCheckStats,
+  hash: string,
+): Promise<string | null> => {
+  const checkId = stats.urlHashes?.[hash];
+  if (!checkId) return null;
+  const snap = await firestore.collection("checks").doc(checkId).get();
+  if (snap.exists && snap.data()?.userId === uid) return checkId;
+  await firestore.collection("user_check_stats").doc(uid).set(urlHashDelete(hash), { merge: true });
+  if (stats.urlHashes) delete stats.urlHashes[hash];
+  return null;
 };
 
 export const initializeUserCheckStats = async (uid: string): Promise<UserCheckStats> => {
