@@ -10,7 +10,7 @@ const ROUTE_DOCS: Array<{ pattern: string; path: string; label: string }> = [
   { pattern: "/webhooks", path: "/integrations/webhooks", label: "Webhook docs" },
   { pattern: "/integrations", path: "/integrations", label: "Integrations docs" },
   { pattern: "/emails", path: "/alerting/email-alerts", label: "Email alerts docs" },
-  { pattern: "/sms", path: "/alerting/sms-alerts", label: "SMS alerts docs" },
+  { pattern: "/sms", path: "/alerting/sms-alerts", label: "SMS & WhatsApp docs" },
   { pattern: "/logs", path: "/analytics/logs", label: "Logs docs" },
   { pattern: "/reports", path: "/analytics/reports", label: "Reports docs" },
   { pattern: "/sla", path: "/analytics/sla-reports", label: "SLA reports docs" },

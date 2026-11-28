@@ -113,7 +113,7 @@ const getNavData = (isAdmin: boolean, smsAlerts: boolean) => ({
     // boolean, which showed Nano users a nav item they could not use.
     ...(smsAlerts || isAdmin ? [
       {
-        title: "SMS",
+        title: "SMS & WhatsApp",
         url: "/sms",
         icon: MessageSquareIcon,
       },
