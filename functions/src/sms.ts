@@ -32,9 +32,11 @@ const normalizePhone = (raw: string): string => {
   if (!/^\+\d{8,15}$/.test(normalized)) {
     throw new HttpsError('invalid-argument', 'Phone number must be in E.164 format (e.g., +15551234567)');
   }
-  if (!isSmsDestinationAllowed(normalized)) {
-    throw new HttpsError('invalid-argument', `SMS alerts are only available for numbers in ${SMS_ALLOWED_REGIONS_LABEL}.`);
-  }
+  // A number in a country we do not text is stored anyway. Refusing it here
+  // also refused the WhatsApp number saved in the same call, which locked
+  // people with an old Belgian or Japanese number out of switching. The send
+  // path skips such numbers (getSmsRecipients) and the SMS page offers to move
+  // them to WhatsApp.
   return normalized;
 };
 
@@ -263,6 +265,12 @@ export const saveSmsSettings = onCall({
     events: events,
     updatedAt: now,
   };
+  // The old single `recipient` field is the fallback readers use when the
+  // list is empty. Left in place, a number the user just removed or moved to
+  // WhatsApp came straight back from it.
+  if (Array.isArray(recipients)) {
+    setData.recipient = FieldValue.delete();
+  }
   const docSnap = await docRef.get();
   if (whatsappNumbers !== undefined) {
     setData.whatsappRecipients = whatsappNumbers;

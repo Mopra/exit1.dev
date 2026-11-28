@@ -8,9 +8,11 @@
 // sender name, so Belgium (+32) and Japan (+81) are out; the Danish number
 // that used to cover them was released on 2026-10-22 ($15/month).
 //
-// Pure module: used by the save callable (reject) and by the alert paths that
-// run on the VPS (skip), so a number saved before this rule existed goes quiet
-// instead of being billed.
+// Pure module: used by the alert paths that run on the VPS and by the test
+// send (skip), so a number outside these countries goes quiet instead of being
+// billed. Saving such a number is allowed: the SMS page flags it and offers to
+// move it to WhatsApp. src/lib/notification-shared.ts mirrors this list for
+// that page, so change both.
 
 // The EU member states except Belgium, plus the UK, Norway, Iceland,
 // Liechtenstein and Switzerland.

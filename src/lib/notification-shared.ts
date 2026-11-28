@@ -53,6 +53,54 @@ export function whatsappNumberError(raw: string): string | null {
 }
 
 // ---------------------------------------------------------------------------
+// SMS destinations
+// ---------------------------------------------------------------------------
+
+// Client-side mirror of functions/src/sms-countries.ts, so the SMS page can
+// flag a number we do not text and offer WhatsApp for it. Change both together.
+const SMS_ALLOWED_PREFIXES = [
+  '+30', '+31', '+33', '+34', '+36', '+39', '+40', '+41', '+43',
+  '+44', '+45', '+46', '+47', '+48', '+49',
+  '+351', '+352', '+353', '+354', '+356', '+357', '+358', '+359',
+  '+370', '+371', '+372', '+385', '+386', '+420', '+421', '+423',
+];
+const SMS_NANP_BLOCKED_AREA_CODES = new Set([
+  '242', '246', '264', '268', '284', '345', '441', '473', '649', '658',
+  '664', '721', '758', '767', '784', '809', '829', '849', '868', '869', '876',
+]);
+
+const compactPhone = (raw: string): string => raw.trim().replace(/[\s()-]/g, '');
+
+/**
+ * True for a complete phone number in a country we do not send SMS to. False
+ * while the number is still being typed, so the hint does not flicker.
+ */
+export function isSmsUnsupportedNumber(raw: string): boolean {
+  const p = compactPhone(raw);
+  if (!/^\+\d{8,15}$/.test(p)) return false;
+  // +1 is only judged once all ten digits are there, or every US number
+  // would be flagged while it is typed.
+  if (p.startsWith('+1')) {
+    return /^\+1\d{10}$/.test(p) && SMS_NANP_BLOCKED_AREA_CODES.has(p.slice(2, 5));
+  }
+  return !SMS_ALLOWED_PREFIXES.some((prefix) => p.startsWith(prefix));
+}
+
+// Country codes where people often keep the 0 they dial at home (+81 070...).
+// National numbers there never start with 0, so dropping it is safe. Italy
+// (+39) is left out on purpose: its landlines keep the 0.
+const TRUNK_ZERO_COUNTRY_CODES = ['27', '32', '44', '49', '55', '61', '64', '81', '91'];
+
+/** The same number in the form WhatsApp expects: no spaces, no stray 0. */
+export function toWhatsappNumber(raw: string): string {
+  const p = compactPhone(raw);
+  for (const cc of TRUNK_ZERO_COUNTRY_CODES) {
+    if (p.startsWith(`+${cc}0`)) return `+${cc}${p.slice(cc.length + 2)}`;
+  }
+  return p;
+}
+
+// ---------------------------------------------------------------------------
 // Delivery gate
 // ---------------------------------------------------------------------------
 
@@ -115,9 +163,12 @@ export function willDeliver(
   // be gated on `!perCheck`, which disagreed with the server and showed the
   // "nobody will be told" banner to users who were covered via a folder address.
   const folderEntry = resolvePerFolderEntry(settings, check.folder);
-  const globalRecipients = usable(settings.recipients).length
+  // A phone number in a country we do not text is saved but never sent to, so
+  // it must not count as coverage. Email addresses pass this filter untouched.
+  const globalRecipients = (usable(settings.recipients).length
     ? usable(settings.recipients)
-    : usable(settings.recipient ? [settings.recipient] : []);
+    : usable(settings.recipient ? [settings.recipient] : [])
+  ).filter((r) => !isSmsUnsupportedNumber(r));
   const recipientCount =
     globalRecipients.length
     + usable(perCheck?.recipients).length

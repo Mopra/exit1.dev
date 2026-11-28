@@ -40,7 +40,8 @@ import { useLocalStorage } from '../hooks/useLocalStorage';
 import { usePlan } from '@/hooks/usePlan';
 import { useAdmin } from '@/hooks/useAdmin';
 import type { Website } from '../types';
-import { ALL_NOTIFICATION_EVENTS, SMS_DEFAULT_NOTIFICATION_EVENTS, whatsappNumberError } from '../lib/notification-shared';
+import { toast } from 'sonner';
+import { ALL_NOTIFICATION_EVENTS, SMS_DEFAULT_NOTIFICATION_EVENTS, whatsappNumberError, isSmsUnsupportedNumber, toWhatsappNumber } from '../lib/notification-shared';
 import { useNotificationSettings } from '../hooks/useNotificationSettings';
 
 // Firebase callable references at module scope to avoid recreating on every render
@@ -253,6 +254,24 @@ export default function Sms() {
     setNewWhatsappError(null);
   }, [newWhatsapp, whatsappRecipients, setWhatsappRecipients]);
 
+  // One click from an SMS number we can not text to the same number on
+  // WhatsApp. The button carries the consent Meta requires, so the opt-in is
+  // set with it and the autosave stores everything in one go.
+  const { recipients: smsRecipients, setRecipients: setSmsRecipients, setWhatsappOptIn } = n;
+  const moveToWhatsapp = useCallback((phone: string) => {
+    const target = toWhatsappNumber(phone);
+    if (whatsappNumberError(target)) return;
+    setSmsRecipients(smsRecipients.filter((p) => p !== phone));
+    if (!whatsappRecipients.includes(target)) {
+      setWhatsappRecipients([...whatsappRecipients, target]);
+    }
+    setWhatsappOptIn(true);
+    toast.success('Moved to WhatsApp', {
+      description: 'Press "Send test WhatsApp" to see a message arrive.',
+      duration: 6000,
+    });
+  }, [smsRecipients, setSmsRecipients, whatsappRecipients, setWhatsappRecipients, setWhatsappOptIn]);
+
   const handleSelect = useCallback((checkId: string, selected: boolean) => {
     n.setSelectedChecks((prev) => {
       const next = new Set(prev);
@@ -265,8 +284,8 @@ export default function Sms() {
   return (
     <PageContainer>
       <PageHeader
-        title="SMS Alerts"
-        description="Configure SMS notifications for your checks"
+        title={whatsappAvailable ? 'SMS & WhatsApp Alerts' : 'SMS Alerts'}
+        description={whatsappAvailable ? 'Get a text or a WhatsApp message when a check needs you' : 'Configure SMS notifications for your checks'}
         icon={MessageSquare}
       />
 
@@ -321,29 +340,59 @@ export default function Sms() {
                   {/* Phone Numbers */}
                   <div className="space-y-2">
                     <Label className="text-xs">Phone Numbers</Label>
-                    {n.recipients.map((phone, index) => (
-                      <div key={index} className="flex items-center gap-2 max-w-md">
-                        <Input
-                          type="tel"
-                          value={phone}
-                          onChange={(e) => {
-                            const updated = [...n.recipients];
-                            updated[index] = e.target.value;
-                            n.setRecipients(updated);
-                          }}
-                          className="flex-1 h-9"
-                        />
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => n.setRecipients(n.recipients.filter((_, i) => i !== index))}
-                          className="h-9 w-9 p-0 text-muted-foreground hover:text-destructive"
-                        >
-                          <X className="h-4 w-4" />
-                        </Button>
-                      </div>
-                    ))}
+                    {n.recipients.map((phone, index) => {
+                      const unsupported = isSmsUnsupportedNumber(phone);
+                      const canMove = unsupported && whatsappAvailable && !whatsappNumberError(toWhatsappNumber(phone));
+                      return (
+                        <div key={index} className="space-y-2 max-w-md">
+                          <div className="flex items-center gap-2">
+                            <Input
+                              type="tel"
+                              value={phone}
+                              onChange={(e) => {
+                                const updated = [...n.recipients];
+                                updated[index] = e.target.value;
+                                n.setRecipients(updated);
+                              }}
+                              className="flex-1 h-9"
+                            />
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => n.setRecipients(n.recipients.filter((_, i) => i !== index))}
+                              className="h-9 w-9 p-0 text-muted-foreground hover:text-destructive"
+                            >
+                              <X className="h-4 w-4" />
+                            </Button>
+                          </div>
+                          {unsupported && (
+                            <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 space-y-2">
+                              <p className="text-xs text-foreground leading-relaxed">
+                                {canMove
+                                  ? 'Texts do not reach this number. Move it to WhatsApp and you get the same alerts there.'
+                                  : 'Texts do not reach this number. Use email, Pushover, Slack or Discord for it instead.'}
+                              </p>
+                              {canMove && (
+                                <>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    onClick={() => moveToWhatsapp(phone)}
+                                    className="h-8 text-xs cursor-pointer"
+                                  >
+                                    Move to WhatsApp
+                                  </Button>
+                                  <p className="text-[11px] text-muted-foreground leading-relaxed">
+                                    By moving it you agree to receive exit1 alerts on WhatsApp at your WhatsApp numbers.
+                                  </p>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                     <div className="flex items-center gap-2 max-w-md">
                       <Input
                         type="tel"
@@ -376,7 +425,9 @@ export default function Sms() {
                       </Button>
                     </div>
                     <p className="text-xs text-muted-foreground max-w-md">
-                      SMS works for numbers in the US, Canada, the UK and the EU (except Belgium). Elsewhere, use email, Pushover, Slack or Discord.
+                      {whatsappAvailable
+                        ? 'SMS works for numbers in the US, Canada, the UK and the EU (except Belgium). For any other country, add the number under WhatsApp below.'
+                        : 'SMS works for numbers in the US, Canada, the UK and the EU (except Belgium). Elsewhere, use email, Pushover, Slack or Discord.'}
                     </p>
                     <p className="text-[11px] text-muted-foreground/70 max-w-md leading-relaxed">
                       By adding your phone number, you agree to receive automated SMS text messages from Exit1.dev (Pradsgaard Labs) with website monitoring alerts for the checks you configure (e.g., site down, site up, SSL errors). Consent is not a condition of purchase. Message frequency varies based on your alert configuration. Msg &amp; data rates may apply. Reply HELP for help or STOP to opt out at any time. Your phone number will never be shared with third parties for marketing. See our{' '}
