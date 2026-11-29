@@ -1365,7 +1365,7 @@ const CheckTable: React.FC<CheckTableProps> = ({
                     variant="empty"
                     icon={Globe}
                     title="No checks configured yet"
-                    description="Start monitoring your websites and API endpoints to get real-time status updates and alerts when they go down."
+                    description="Add a website or API to monitor, then turn on alerts on the Emails page so you hear the moment it goes down."
                     prominent
                     action={onAddFirstCheck ? {
                       label: "Add Your First Check",
@@ -1665,7 +1665,7 @@ const CheckTable: React.FC<CheckTableProps> = ({
             variant="empty"
             icon={Globe}
             title="No checks configured yet"
-            description="Start monitoring your websites and API endpoints to get real-time status updates and alerts when they go down."
+            description="Add a website or API to monitor, then turn on alerts on the Emails page so you hear the moment it goes down."
             prominent
             action={onAddFirstCheck ? {
               label: "Add Your First Check",

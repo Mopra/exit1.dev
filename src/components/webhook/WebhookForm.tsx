@@ -944,15 +944,15 @@ export default function WebhookForm({
                                 </SelectTrigger>
                               </FormControl>
                               <SelectContent>
-                                <SelectItem value="-2">Lowest — no notification, badge only</SelectItem>
-                                <SelectItem value="-1">Low — quiet, no sound</SelectItem>
-                                <SelectItem value="0">Normal — default device behavior</SelectItem>
-                                <SelectItem value="1">High — always alerts, bypasses quiet hours</SelectItem>
-                                <SelectItem value="2">Emergency — repeats until acknowledged</SelectItem>
+                                <SelectItem value="-2">Lowest: no notification, badge only</SelectItem>
+                                <SelectItem value="-1">Low: quiet, no sound</SelectItem>
+                                <SelectItem value="0">Normal: default device behavior</SelectItem>
+                                <SelectItem value="1">High: always alerts, bypasses quiet hours</SelectItem>
+                                <SelectItem value="2">Emergency: repeats until acknowledged</SelectItem>
                               </SelectContent>
                             </Select>
                             <FormDescription className="text-xs">
-                              Critical events (down, errors, SSL/domain expired, DNS failed) are always sent at least at <strong>High</strong> so you don&apos;t sleep through outages. Non-critical events (recoveries, warnings) follow your default but are capped at <strong>High</strong> — so picking Emergency only pages you for outages, not recoveries. A check&apos;s <strong>severity</strong> (P1–P5, in its settings) overrides this default: P1 outages page at Emergency until acknowledged, P4–P5 stay quiet.
+                              Critical events (down, errors, SSL/domain expired, DNS failed) are always sent at least at <strong>High</strong> so you don&apos;t sleep through outages. Warnings follow your default but are capped at <strong>High</strong>, and recoveries are capped at <strong>Normal</strong>, so picking Emergency only pages you for outages, not recoveries. A check&apos;s <strong>severity</strong> (P1 to P5, in its settings) overrides this default: P1 outages page at Emergency until acknowledged, P4 and P5 stay quiet.
                             </FormDescription>
                             <FormMessage />
                           </FormItem>

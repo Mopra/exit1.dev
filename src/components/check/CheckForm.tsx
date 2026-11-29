@@ -1213,7 +1213,7 @@ export default function CheckForm({
                             <TooltipContent side="bottom" className="text-xs">
                               {value === 'website' && 'Monitor website availability'}
                               {value === 'rest_endpoint' && 'Monitor REST APIs'}
-                              {value === 'llm' && 'Monitor an LLM API — send a canary prompt and assert the model & reply'}
+                              {value === 'llm' && 'Monitor an LLM API: send a test prompt and check the model and reply'}
                               {value === 'redirect' && 'Monitor HTTP redirects'}
                               {value === 'tcp' && 'Check TCP port reachability'}
                               {value === 'udp' && 'Check UDP port reachability'}
@@ -1221,7 +1221,7 @@ export default function CheckForm({
                               {value === 'websocket' && 'Check WebSocket handshake'}
                               {value === 'dns' && 'Monitor DNS record changes'}
                               {value === 'heartbeat' && 'Monitor cron jobs and scheduled tasks via ping'}
-                              {value === 'domain' && 'Track only domain registration expiry — no uptime probing'}
+                              {value === 'domain' && 'Track only domain registration expiry, with no uptime checks'}
                             </TooltipContent>
                           </Tooltip>
                         ))}
@@ -1681,7 +1681,7 @@ export default function CheckForm({
                                     <Info className="h-3 w-3 text-muted-foreground cursor-help" />
                                   </TooltipTrigger>
                                   <TooltipContent side="top" className="max-w-[260px]">
-                                    <p className="text-xs">Alerts use each integration's own priority setting, with outages always sent at least at High. Switch off to pick a P1–P5 severity for this check instead.</p>
+                                    <p className="text-xs">Alerts use each integration's own priority setting, with outages always sent at least at High. Switch off to pick a P1 to P5 severity for this check instead.</p>
                                   </TooltipContent>
                                 </Tooltip>
                               </FormLabel>
@@ -1968,7 +1968,7 @@ export default function CheckForm({
                         <p className="text-xs text-muted-foreground">
                           Fills the URL, auth header, a canary prompt, and a model-match assertion.
                           Replace <span className="font-mono">YOUR_API_KEY</span> in the headers below.
-                          The key is stored with the check — use a scoped, low-limit key.
+                          The key is stored with the check, so use a scoped, low-limit key.
                         </p>
                       </div>
                     )}

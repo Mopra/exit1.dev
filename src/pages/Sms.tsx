@@ -293,7 +293,7 @@ export default function Sms() {
         requiredTier="pro"
         currentTier={isAdmin ? "pro" : tier}
         title="Upgrade to Pro"
-        description="SMS alerts are available on the Pro plan. Upgrade to enable SMS notifications for your checks."
+        description={whatsappAvailable ? 'SMS and WhatsApp alerts are available on the Pro plan. Upgrade to get a text or a WhatsApp message when a check goes down.' : 'SMS alerts are available on the Pro plan. Upgrade to get a text when a check goes down.'}
         ctaLabel="Upgrade to Pro"
         className="p-6"
       >

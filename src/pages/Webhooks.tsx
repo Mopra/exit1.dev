@@ -394,11 +394,11 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
     </ul>
   ) : (
     <ul className="list-disc pl-4 space-y-2 text-slate-100/80">
-      <li>Each integration calls the third-party service&apos;s API directly — no endpoint to host on your end.</li>
+      <li>Each integration calls the third-party service&apos;s API directly, so there is no endpoint to host on your end.</li>
       <li>PagerDuty and Opsgenie auto-resolve incidents when a check recovers (using dedup keys / aliases) so you don&apos;t need to manually close alerts.</li>
       <li>Pushover maps each check&apos;s severity to priority: P1 outages page at Emergency (repeating until acknowledged), P2 outages alert at High so they bypass quiet hours, and P4/P5 stay quiet. Warnings (like an expiring certificate) and recoveries never go above Normal, so only real outages can wake you.</li>
       {TELEGRAM_ENABLED && <li>Telegram sends free alerts in a Telegram chat or group through the exit1 bot. Connect links the chat for you, no token to paste.</li>}
-      <li>The Test button sends a real notification to the connected service — useful to verify credentials before relying on it.</li>
+      <li>The Test button sends a real notification to the connected service. Use it to confirm your credentials work before you rely on it.</li>
       <li>Failed deliveries retry with exponential backoff; permanent failures (bad credentials) disable the integration and email you.</li>
     </ul>
   );

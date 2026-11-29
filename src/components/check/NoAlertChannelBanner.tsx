@@ -33,8 +33,8 @@ export const NoAlertChannelBanner = memo(function NoAlertChannelBanner({
       <AlertDescription className="text-sm text-foreground flex items-center gap-3 flex-wrap">
         <span>
           <span className="font-medium">No one will be told when {verb === 'goes' ? 'it' : 'they'} {verb} down.</span>{' '}
-          {subject} {checkCount === 1 ? 'is' : 'are'} running, but you have no email, SMS or
-          webhook set up.
+          {subject} {checkCount === 1 ? 'is' : 'are'} running, but no email, SMS, WhatsApp or
+          webhook alert is on for {checkCount === 1 ? 'it' : 'them'}.
         </span>
         <Button asChild size="sm" className="cursor-pointer w-fit shrink-0 gap-1.5">
           <Link to="/emails">

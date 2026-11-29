@@ -22,13 +22,13 @@ interface Suppression {
 const pauseLabel = (s: Suppression): string => {
   if (s.permanent) {
     return s.lastBounceKind === 'complaint'
-      ? 'Marked our email as spam — paused until you resume it.'
-      : 'Hard-bounced (address may not exist) — paused until you resume it.';
+      ? 'Marked our email as spam. Paused until you resume it.'
+      : 'Hard-bounced (address may not exist). Paused until you resume it.';
   }
   if (s.suppressedUntil) {
-    return `Bounced (address may be mistyped) — paused until ${new Date(s.suppressedUntil).toLocaleString()}.`;
+    return `Bounced (address may be mistyped). Paused until ${new Date(s.suppressedUntil).toLocaleString()}.`;
   }
-  return 'Bounced (address may be mistyped) — temporarily paused.';
+  return 'Bounced (address may be mistyped). Temporarily paused.';
 };
 
 /**
