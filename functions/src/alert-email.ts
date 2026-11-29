@@ -22,7 +22,12 @@ import {
   acquireEmailThrottleSlot,
   acquireUserEmailBudget,
   acquireUserEmailMonthlyBudget,
+  emailMonthlyBudgetWindowCache,
 } from './alert-throttle';
+import {
+  emailCapWarningDedupKey,
+  shouldWarnEmailCap,
+} from './email-cap-warning-policy';
 import { isEmailSuppressedCached } from './email-suppression';
 import { sendTransactionalEmail } from './email-send';
 import { formatDowntime } from './down-reminder';
@@ -163,6 +168,15 @@ export const deliverEmailAlert = async ({
       CONFIG.getEmailMonthlyBudgetMaxPerWindowForTier(emailTier)
     ).catch(() => {});
     return 'throttled';
+  }
+
+  // 80% heads-up: real alerts only, fire-and-forget, deduped per window.
+  if (share >= 1) {
+    const cap = CONFIG.getEmailMonthlyBudgetMaxPerWindowForTier(emailTier);
+    const used = emailMonthlyBudgetWindowCache.get(website.userId)?.count;
+    if (typeof used === 'number' && shouldWarnEmailCap(used, cap)) {
+      sendLimitWarningEmail(website.userId, emailTier, cap, used).catch(() => {});
+    }
   }
 
   const trackerKey = getEmailTrackerKey(website.userId, website.id, eventType);
@@ -759,6 +773,96 @@ export const sendLimitReachedEmail = async (
     logger.info(`Sent ${channel} limit-reached email to ${userEmail} for user ${userId} (tier=${tier}, limit=${monthlyLimit})`);
   } catch (error) {
     logger.error(`Failed to send ${channel} limit-reached email for user ${userId}:`, error);
+  }
+};
+
+/**
+ * One heads-up when an account has used 80% of its monthly email cap. Sent via
+ * Day3 (transactional seam), at most once per account per 30-day window.
+ * Dedupe: in-memory set, then a Firestore doc keyed per window. Never throws.
+ */
+export const sendLimitWarningEmail = async (
+  userId: string,
+  tier: 'free' | 'indie' | 'nano' | 'pro',
+  monthlyLimit: number,
+  used: number
+): Promise<void> => {
+  const now = Date.now();
+  const windowStart = getThrottleWindowStart(now, CONFIG.EMAIL_USER_MONTHLY_BUDGET_WINDOW_MS);
+  const dedupKey = emailCapWarningDedupKey(userId, windowStart);
+  if (limitNotifiedThisWindow.has(dedupKey)) return;
+
+  try {
+    const db = getFirestore();
+    const docRef = db.collection('limitNotifications').doc(dedupKey);
+    const snap = await docRef.get();
+    if (snap.exists) {
+      limitNotifiedThisWindow.add(dedupKey);
+      return;
+    }
+
+    const clerkSecretKey = CLERK_SECRET_KEY_PROD.value();
+    if (!clerkSecretKey) {
+      logger.warn('Cannot send email-cap warning: Clerk secret key not found');
+      return;
+    }
+    const clerkClient = createClerkClient({ secretKey: clerkSecretKey });
+    let user;
+    try {
+      user = await clerkClient.users.getUser(userId);
+    } catch (clerkError: unknown) {
+      const err = clerkError as { status?: number; errors?: Array<{ code?: string }> };
+      if (err?.status === 404 || err?.errors?.[0]?.code === 'resource_not_found') return;
+      throw clerkError;
+    }
+    const userEmail = user.primaryEmailAddress?.emailAddress || user.emailAddresses[0]?.emailAddress;
+    if (!userEmail) return;
+
+    const baseUrl = process.env.FRONTEND_URL || 'https://app.exit1.dev';
+    const nextTier = CONFIG.nextTierWithMore(tier, 'emailMonthly');
+    const billingUrl = nextTier
+      ? `${baseUrl}/billing?tab=plans&plan=${nextTier.tier}`
+      : `${baseUrl}/billing?tab=plans`;
+    const resetWindowMs = CONFIG.EMAIL_USER_MONTHLY_BUDGET_WINDOW_MS;
+    const resetDate = new Date(windowStart + resetWindowMs).toLocaleDateString('en-US', {
+      timeZone: 'UTC',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+    });
+    const upgradeCta = nextTier
+      ? `<p style="margin:12px 0;color:#94a3b8">The <strong style="color:#e2e8f0">${nextTier.name} plan</strong> includes up to <strong style="color:#e2e8f0">${nextTier.max.toLocaleString()} emails</strong> per month.</p>
+         <div style="text-align:center"><a href="${billingUrl}" style="display:inline-block;padding:12px 24px;background:#0ea5e9;color:#fff;text-decoration:none;border-radius:12px;font-weight:500">Upgrade to ${nextTier.name}</a></div>`
+      : '';
+
+    const html = `
+      <div style="font-family:Inter,ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;line-height:1.6;padding:16px;background:#0b1220;color:#e2e8f0">
+        <div style="max-width:560px;margin:0 auto;background:rgba(2,6,23,0.6);border:1px solid rgba(148,163,184,0.15);border-radius:12px;padding:20px">
+          <h2 style="margin:0 0 8px 0">You have used 80% of your monthly emails</h2>
+          <p style="margin:0 0 12px 0;color:#e2e8f0">${used.toLocaleString()} of ${monthlyLimit.toLocaleString()} alert emails are used in this 30-day period. Once the limit is hit, new email alerts pause until it resets on ${resetDate} (UTC). Your monitors keep running.</p>
+          ${upgradeCta}
+        </div>
+      </div>
+    `;
+
+    await sendTransactionalEmail({
+      to: userEmail,
+      subject: 'You have used 80% of your monthly alert emails',
+      html,
+      category: 'account',
+      meta: { userId, channel: 'email_warn80', tier },
+    });
+
+    await docRef.set({
+      userId,
+      channel: 'email_warn80',
+      sentAt: now,
+      expireAt: Timestamp.fromMillis(windowStart + resetWindowMs + 24 * 60 * 60 * 1000),
+    });
+    limitNotifiedThisWindow.add(dedupKey);
+    logger.info(`Sent email-cap 80% warning to user ${userId} (tier=${tier}, used=${used}, limit=${monthlyLimit})`);
+  } catch (error) {
+    logger.error(`Failed to send email-cap warning for user ${userId}:`, error);
   }
 };
 

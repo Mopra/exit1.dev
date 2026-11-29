@@ -883,7 +883,10 @@ export default function Billing() {
                       billingPeriod={billingPeriod}
                       subscribedPeriod={subscribedPeriod}
                       clerkPlans={clerkPlans}
-                      hasEverPaid={hasEverPaid}
+                      // A reverse-trial user is charged at once when they pick
+                      // Nano; Clerk grants no second trial. Treat as "has paid"
+                      // so the cards drop the "Start 7-day trial" wording.
+                      hasEverPaid={hasEverPaid || onReverseTrial}
                       selectedPlanKey={selectedPlanKey}
                       onRequestAction={setPlanAction}
                     />
