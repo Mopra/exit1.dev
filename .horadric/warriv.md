@@ -9,6 +9,7 @@
 - A timed quest ("after <date>") checked off before its date with no result is not done: file a fresh one when the date comes.
 
 ## Lately
+- 2026-11-29 Woken a second time for First-alert copy pass: SMS save fix committed (af4dd9e, fb17175), docs and in-app agents still running. Noted, left it.
 - 2026-11-29 Woken for First-alert copy pass quest: session waits on its three agents (docs, SMS save bug, in-app copy). Noted, left it.
 - 2026-11-14 Woken for the exit1-eu env backup delete quest: irreversible, no yes yet. Wrote the ask line and a note, left it with the human.
 - 2026-11-14 Woken for Webhook SSRF quest: committed 191355b, session waits on review agent, then deploy + both VPS rebuilds. Noted, left it.
