@@ -303,14 +303,25 @@ export function useNotificationSettings(options: UseNotificationSettingsOptions)
     const curWhatsapp = withWhatsapp ? whatsappRecipientsRef.current : [];
     const curWhatsappOptIn = whatsappOptInRef.current;
 
-    if (!hasAccess || !userId || curRecipients.length + curWhatsapp.length === 0) return;
+    if (!hasAccess || !userId) return;
+    if (curRecipients.length + curWhatsapp.length === 0) {
+      // An empty list is only saved as a deliberate removal: the settings doc
+      // has loaded (lastSavedRef is seeded from it) and it still holds numbers.
+      // Before the first snapshot, or with nothing stored, an empty save could
+      // only wipe data. Email stays non-empty: an empty email list reloads as
+      // the account address, so clearing it cannot stick.
+      const last = lastSavedRef.current;
+      const hadRecipients = last !== null &&
+        last.recipients.length + (withWhatsapp ? last.whatsappRecipients.length : 0) > 0;
+      if (settingsCollection !== 'smsSettings' || !isInitializedRef.current || !hadRecipients) return;
+    }
     // The backend rejects WhatsApp numbers without consent or outside E.164. The
     // page shows why inline, so hold the save instead of toasting a failure.
     if (curWhatsapp.length > 0 && (!curWhatsappOptIn || curWhatsapp.some((p) => whatsappNumberError(p)))) {
       return;
     }
     if (isSavingRef.current) {
-      // A save is already in flight — queue one more run so edits made
+      // A save is already in flight. Queue one more run so edits made
       // meanwhile aren't silently dropped.
       saveQueuedRef.current = true;
       return;
@@ -372,7 +383,7 @@ export function useNotificationSettings(options: UseNotificationSettingsOptions)
         saveAgainRef.current?.();
       }
     }
-  }, [hasAccess, userId, DEFAULT_EVENTS]);
+  }, [hasAccess, userId, DEFAULT_EVENTS, settingsCollection]);
 
   saveAgainRef.current = () => { void handleSaveSettings(false, false); };
 
@@ -517,8 +528,9 @@ export function useNotificationSettings(options: UseNotificationSettingsOptions)
   // -----------------------------------------------------------------------
 
   useEffect(() => {
+    // Empty lists are allowed through: handleSaveSettings decides whether an
+    // empty save is a real removal or would wipe data.
     if (!isInitialized || !hasAccess || !userId) return;
-    if (debouncedRecipients.length + (whatsappAvailable ? debouncedWhatsappRecipients.length : 0) === 0) return;
     handleSaveSettings(false, false);
   }, [debouncedRecipients, debouncedWhatsappRecipients, debouncedWhatsappOptIn, whatsappAvailable, debouncedCheckFilterMode, debouncedDefaultEvents, debouncedEmailFormat, isInitialized, hasAccess, userId, handleSaveSettings]);
 
