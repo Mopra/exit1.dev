@@ -9,6 +9,7 @@
 - A timed quest ("after <date>") checked off before its date with no result is not done: file a fresh one when the date comes.
 
 ## Lately
+- 2026-11-29 Woken a fourth time for First-alert copy pass: session paused (usage limits, never asked by Morten). Wrote the ask line (yes/no keep drafts + SMS-fix commits) and a note with Pushover High assumption. Left with the human.
 - 2026-11-29 Woken a third time for First-alert copy pass: in-app copy done uncommitted, session waits on docs agent (docs repo has uncommitted edits). Noted, left it.
 - 2026-11-29 Woken a second time for First-alert copy pass: SMS save fix committed (af4dd9e, fb17175), docs and in-app agents still running. Noted, left it.
 - 2026-11-29 Woken for First-alert copy pass quest: session waits on its three agents (docs, SMS save bug, in-app copy). Noted, left it.
@@ -76,5 +77,6 @@
 - 2026-10-10 Woken for "Deploy JSON assertions": not blocked, its session waits on its own background deploy:changed. Noted that "Deploy list-endpoint include=uptime (57abb82)" is likely covered by the same deploy.
 
 ## Open
+- First-alert copy pass: waits on the human's yes/no to keep drafts (docs 28 files, app 8 files) and ship the SMS-fix commits af4dd9e + fb17175.
 - exit1-eu env backups delete (13 files) + weekly Coolify .env prune: waits on the human's yes/no.
 - WhatsApp go-live: waits on the human for Meta setup + approved templates, then token + phone number ID. Resume the quest when they come. Once live: file a quest to email the Belgian and Japanese users a WhatsApp how-to (human's wish), and later compare WhatsApp vs SMS usage.
