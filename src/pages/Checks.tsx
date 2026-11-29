@@ -1,4 +1,5 @@
 import React, { useState, useCallback, useMemo, useEffect, Suspense } from 'react';
+import { trackCheckCreated } from '@/lib/analytics';
 import { lazyWithRetry as lazy } from '../utils/lazyWithRetry';
 import { useAuth } from '@clerk/clerk-react';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -485,6 +486,7 @@ const Checks: React.FC = () => {
       } else {
         const fn = httpsCallable(functions, "addCheck");
         await fn(checkData);
+        trackCheckCreated({ source: 'checks', check_type: data.type ?? 'website' });
       }
 
       // Show success toast

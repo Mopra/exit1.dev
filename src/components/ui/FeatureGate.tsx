@@ -1,6 +1,7 @@
 import React from "react";
 import { billingPlansHref } from "@/lib/billing-links";
-import { Link } from "react-router-dom";
+import { trackUpgradeCtaClick } from "@/lib/analytics";
+import { Link, useLocation } from "react-router-dom";
 import { Sparkles } from "lucide-react";
 
 import { cn } from "@/lib/utils";
@@ -42,6 +43,8 @@ type FeatureGateProps = {
   description?: string;
   ctaHref?: string;
   ctaLabel?: string;
+  /** Analytics label for the CTA click. Defaults to the current route. */
+  source?: string;
   children: React.ReactNode;
   className?: string;
 };
@@ -54,9 +57,11 @@ export function FeatureGate({
   description,
   ctaHref,
   ctaLabel,
+  source,
   children,
   className,
 }: FeatureGateProps) {
+  const { pathname } = useLocation();
   const effectiveRequired: RequiredTier = requiredTier ?? "nano";
   const tierLabel = TIER_LABEL[effectiveRequired];
 
@@ -85,6 +90,7 @@ export function FeatureGate({
     description ??
     `This feature is available on the ${tierLabel} plan. Upgrade to unlock it.`;
   const resolvedCtaLabel = ctaLabel ?? `Upgrade to ${tierLabel}`;
+  const resolvedSource = source ?? `feature_gate:${pathname}`;
 
   return (
     <div className={cn("relative h-full min-h-0 flex items-center justify-center p-6", className)}>
@@ -100,10 +106,20 @@ export function FeatureGate({
         </div>
         <div className="flex flex-wrap items-center justify-center gap-3">
           <Button asChild className="cursor-pointer">
-            <Link to={ctaHref ?? billingPlansHref(effectiveRequired)}>{resolvedCtaLabel}</Link>
+            <Link
+              to={ctaHref ?? billingPlansHref(effectiveRequired)}
+              onClick={() => trackUpgradeCtaClick(resolvedSource, effectiveRequired)}
+            >
+              {resolvedCtaLabel}
+            </Link>
           </Button>
           <Button asChild variant="outline" className="cursor-pointer">
-            <Link to="/billing?tab=plans">See plans</Link>
+            <Link
+              to="/billing?tab=plans"
+              onClick={() => trackUpgradeCtaClick(resolvedSource, "none")}
+            >
+              See plans
+            </Link>
           </Button>
         </div>
       </div>

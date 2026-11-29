@@ -1,9 +1,10 @@
 import React from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { Rocket, Sparkles, X } from 'lucide-react';
 import { Alert, AlertDescription } from './alert';
 import { Button } from './Button';
 import { billingPlansHref } from '@/lib/billing-links';
+import { trackUpgradeCtaClick } from '@/lib/analytics';
 import type { TierKey } from '@/lib/subscription';
 
 type TargetTier = 'indie' | 'nano' | 'pro';
@@ -27,6 +28,8 @@ interface UpgradeBannerProps {
   targetTier?: TierKey | null;
   ctaLabel?: string;
   ctaHref?: string;
+  /** Analytics label for the CTA click. Defaults to the current route. */
+  source?: string;
 }
 
 export const UpgradeBanner: React.FC<UpgradeBannerProps> = ({
@@ -37,11 +40,15 @@ export const UpgradeBanner: React.FC<UpgradeBannerProps> = ({
   targetTier,
   ctaLabel,
   ctaHref,
+  source,
 }) => {
+  const { pathname } = useLocation();
   const target: TargetTier | null = targetTier && targetTier !== 'free' ? targetTier : null;
   const resolvedCtaLabel =
     ctaLabel ?? (target ? `Upgrade to ${TIER_LABEL[target]}` : 'See plans');
   const resolvedCtaHref = ctaHref ?? billingPlansHref(target);
+  const handleCtaClick = () =>
+    trackUpgradeCtaClick(source ?? `upgrade_banner:${pathname}`, target ?? 'none');
 
   if (variant === 'teaser') {
     return (
@@ -57,7 +64,7 @@ export const UpgradeBanner: React.FC<UpgradeBannerProps> = ({
             </div>
           </div>
           <Button asChild size="sm" className="cursor-pointer w-full sm:w-auto shrink-0">
-            <Link to={resolvedCtaHref}>{resolvedCtaLabel}</Link>
+            <Link to={resolvedCtaHref} onClick={handleCtaClick}>{resolvedCtaLabel}</Link>
           </Button>
         </div>
       </div>
@@ -70,7 +77,7 @@ export const UpgradeBanner: React.FC<UpgradeBannerProps> = ({
       <AlertDescription className={`text-sm text-foreground flex items-center gap-3 flex-wrap ${onDismiss ? 'pr-8' : ''}`}>
         <span>{message}</span>
         <Button asChild size="sm" className="cursor-pointer w-fit shrink-0">
-          <Link to={resolvedCtaHref}>{resolvedCtaLabel}</Link>
+          <Link to={resolvedCtaHref} onClick={handleCtaClick}>{resolvedCtaLabel}</Link>
         </Button>
       </AlertDescription>
       {onDismiss && (
