@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { billingPlansHref } from '@/lib/billing-links';
 import { Gauge, Lock, Mail, Plus } from 'lucide-react';
 import {
   Button,
@@ -136,7 +137,7 @@ function UpgradeCard({ hasReports }: { hasReports: boolean }) {
       </CardHeader>
       <CardContent className="pt-0 pb-4 sm:pb-6 lg:pb-8 px-4 sm:px-6 lg:px-8">
         <Button asChild size="sm" className="cursor-pointer">
-          <Link to="/billing?plan=pro">Upgrade to Pro</Link>
+          <Link to={billingPlansHref('pro')}>Upgrade to Pro</Link>
         </Button>
       </CardContent>
     </Card>

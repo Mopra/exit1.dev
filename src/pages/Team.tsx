@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
+import { billingPlansHref } from '@/lib/billing-links';
 import { toast } from 'sonner';
 import { LogOut, Mail, RefreshCw, Trash2, UserPlus, Users, ArrowRightLeft, Loader2 } from 'lucide-react';
 import {
@@ -384,7 +385,7 @@ const Team: React.FC = () => {
                 </CardHeader>
                 <CardContent className="pt-0 pb-4 sm:pb-6 lg:pb-8 px-4 sm:px-6 lg:px-8">
                   <Button asChild size="sm" className="cursor-pointer">
-                    <Link to="/billing?plan=pro">Upgrade to Pro</Link>
+                    <Link to={billingPlansHref('pro')}>Upgrade to Pro</Link>
                   </Button>
                 </CardContent>
               </Card>

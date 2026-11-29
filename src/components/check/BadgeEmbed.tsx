@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { Sparkles } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { billingPlansHref } from '@/lib/billing-links';
 import { Button } from '../ui';
 import { copyToClipboard } from '../../utils/clipboard';
 import { toast } from 'sonner';
@@ -136,7 +137,7 @@ export function BadgeEmbed({
               <span className="absolute top-[2px] left-[2px] w-[14px] h-[14px] rounded-full bg-white" />
             </button>
           </div>
-          <Link to="/billing?tab=plans" className="flex items-center gap-1 text-[11px] text-tier-pro hover:text-tier-pro/80 transition-colors">
+          <Link to={billingPlansHref('indie')} className="flex items-center gap-1 text-[11px] text-tier-pro hover:text-tier-pro/80 transition-colors">
             <Sparkles className="w-3 h-3" />
             Upgrade to hide branding
           </Link>

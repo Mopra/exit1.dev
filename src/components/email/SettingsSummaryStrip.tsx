@@ -33,6 +33,7 @@ import {
 import type { NotificationUsage } from '../../lib/notification-shared';
 import { usePlan } from '../../hooks/usePlan';
 import { formatEmailBudgetForTier, nextTierWithMore } from '../../lib/subscription';
+import { billingPlansHref } from '@/lib/billing-links';
 
 // ---------------------------------------------------------------------------
 // Props
@@ -311,7 +312,7 @@ const ExpandedPanel = memo(function ExpandedPanel({
                           it, and quoted a budget the backend never honoured. */}
                       {emailUpgrade && (
                         <Button asChild size="sm" variant="outline" className="w-fit cursor-pointer">
-                          <Link to="/billing?tab=plans">
+                          <Link to={billingPlansHref(emailUpgrade.tier)}>
                             Upgrade to {emailUpgrade.name} for{" "}
                             {emailUpgrade.max.toLocaleString()} emails/month
                           </Link>

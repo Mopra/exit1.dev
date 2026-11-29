@@ -60,6 +60,7 @@ import { toast } from 'sonner';
 import type { StatusPage, StatusPageDisplay, StatusPageFont, StatusPageLayout, StatusPageVisibility, Website, CustomLayoutConfig } from '../types';
 import { buildFolderList, normalizeFolder } from '../lib/folder-utils';
 import { getMaxStatusPagesForTier, nextTierWithFlag, nextTierWithMore } from '../lib/subscription';
+import { billingPlansHref } from '@/lib/billing-links';
 
 // Server-side render endpoints (functions/src/status-pages.ts → MAX_CHECKS)
 // silently trim a status page to its first 50 resolved checks to bound the
@@ -700,7 +701,7 @@ const Status: React.FC = () => {
                 {statusPageUpsell}
               </p>
               <Button asChild size="sm" className="cursor-pointer gap-1.5">
-                <Link to="/billing?tab=plans">
+                <Link to={billingPlansHref(nextStatusPageTier?.tier ?? 'nano')}>
                   <Sparkles className="w-3.5 h-3.5" />
                   Upgrade to {nextStatusPageTier?.name ?? 'Nano'}
                 </Link>
@@ -953,7 +954,7 @@ const Status: React.FC = () => {
                           </div>
                         </div>
                         <Button asChild size="sm" className="shrink-0 cursor-pointer gap-1.5">
-                          <Link to="/billing?tab=plans">
+                          <Link to={billingPlansHref(nextStatusPageTier?.tier ?? 'nano')}>
                             <Sparkles className="w-3.5 h-3.5" />
                             Upgrade to {nextStatusPageTier?.name ?? 'Nano'}
                           </Link>
@@ -1284,7 +1285,7 @@ const Status: React.FC = () => {
                           </label>
                           {!statusPageBuilder && (
                             <Button asChild size="sm" className="cursor-pointer shrink-0 h-7 text-xs">
-                              <Link to="/billing?tab=plans">Upgrade</Link>
+                              <Link to={billingPlansHref(builderTier?.tier ?? 'indie')}>Upgrade</Link>
                             </Button>
                           )}
                         </div>
@@ -1372,7 +1373,7 @@ const Status: React.FC = () => {
                         </div>
                         {!statusPageBuilder && (
                           <Button asChild size="sm" className="cursor-pointer h-7 text-xs">
-                            <Link to="/billing?tab=plans">Upgrade</Link>
+                            <Link to={billingPlansHref(builderTier?.tier ?? 'indie')}>Upgrade</Link>
                           </Button>
                         )}
                       </div>
@@ -1551,6 +1552,7 @@ const Status: React.FC = () => {
                       <CustomDomainSection
                         page={statusPages.find((p) => p.id === editingPage.id) ?? editingPage}
                         entitled={customStatusDomain}
+                        upgradeTier={customDomainTier?.tier ?? null}
                         upgradeTierName={customDomainTier?.name ?? null}
                         domainsUsed={customDomainsUsed}
                         canWrite={canWrite}

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { billingPlansHref } from '@/lib/billing-links';
+import type { TierKey } from '../../lib/subscription';
 import { Copy, ExternalLink, Globe, Loader2, RefreshCw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge, Button, ConfirmationModal, Input, Label } from '../ui';
@@ -25,6 +27,8 @@ interface CustomDomainSectionProps {
   /** Account's Pro entitlement (usePlan().customStatusDomain). */
   entitled: boolean;
   /** Name of the cheapest tier with custom domains, for the upgrade copy. */
+  /** Cheapest tier with custom domains, so upgrade links preselect it. */
+  upgradeTier: TierKey | null;
   upgradeTierName: string | null;
   /** Custom domains held by the account across all its pages (every status counts). */
   domainsUsed: number;
@@ -110,7 +114,7 @@ function DnsRecords({ domain }: { domain: StatusPageCustomDomain }) {
   );
 }
 
-export function CustomDomainSection({ page, entitled, upgradeTierName, domainsUsed, canWrite }: CustomDomainSectionProps) {
+export function CustomDomainSection({ page, entitled, upgradeTier, upgradeTierName, domainsUsed, canWrite }: CustomDomainSectionProps) {
   const domain = page.customDomain ?? null;
   const [input, setInput] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -200,7 +204,7 @@ export function CustomDomainSection({ page, entitled, upgradeTierName, domainsUs
       {domain && <StatusPill status={domain.status} />}
       {!domain && !entitled && (
         <Button asChild size="sm" className="cursor-pointer h-7 text-xs">
-          <Link to="/billing?tab=plans">Upgrade</Link>
+          <Link to={billingPlansHref(upgradeTier ?? 'pro')}>Upgrade</Link>
         </Button>
       )}
     </div>
@@ -335,7 +339,7 @@ export function CustomDomainSection({ page, entitled, upgradeTierName, domainsUs
           ? checkButton('Reconnect')
           : (
             <Button asChild size="sm" className="h-8 gap-1.5 text-xs cursor-pointer">
-              <Link to="/billing?tab=plans">Upgrade to {upgradeTierName ?? 'Pro'}</Link>
+              <Link to={billingPlansHref(upgradeTier ?? 'pro')}>Upgrade to {upgradeTierName ?? 'Pro'}</Link>
             </Button>
           ))}
         {removeButton}

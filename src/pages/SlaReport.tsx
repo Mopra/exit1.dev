@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { billingPlansHref } from '@/lib/billing-links';
 import { toast } from 'sonner';
 import { ArrowLeft, Gauge, Loader2, Lock, Pencil, RefreshCw, Send, Trash2 } from 'lucide-react';
 import {
@@ -199,7 +200,7 @@ export default function SlaReport() {
                   </p>
                 </div>
                 <Button asChild size="sm" className="shrink-0 cursor-pointer">
-                  <Link to="/billing?plan=pro">Upgrade to Pro</Link>
+                  <Link to={billingPlansHref('pro')}>Upgrade to Pro</Link>
                 </Button>
               </CardContent>
             </Card>

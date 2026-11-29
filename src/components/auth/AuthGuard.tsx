@@ -23,9 +23,14 @@ const AuthGuard = ({ children, fallbackPath = '/login' }: AuthGuardProps) => {
     );
   }
 
-  // Redirect to login if not signed in
+  // Redirect to login if not signed in. A `plan=` link comes from a pricing
+  // CTA on the website, so that visitor most likely has no account yet: send
+  // them to sign-up instead. Both forms forward `state.from` (path and query)
+  // back here after auth, so the chosen plan and period survive either way.
   if (!isSignedIn) {
-    return <Navigate to={fallbackPath} state={{ from: location }} replace />;
+    const wantsPlan = new URLSearchParams(location.search).has('plan');
+    const target = wantsPlan && fallbackPath === '/login' ? '/sign-up' : fallbackPath;
+    return <Navigate to={target} state={{ from: location }} replace />;
   }
 
   // Render children if authenticated

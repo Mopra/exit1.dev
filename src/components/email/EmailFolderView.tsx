@@ -1,5 +1,6 @@
 import { memo, useState, Fragment } from 'react';
 import { Link } from 'react-router-dom';
+import { billingPlansHref } from '@/lib/billing-links';
 import { Plus, X, Settings2 } from 'lucide-react';
 import {
   Table,
@@ -299,7 +300,7 @@ const EmailFolderView = memo(function EmailFolderView({
                                       </Button>
                                     </div>
                                   ) : (
-                                    <Link to="/billing?tab=plans" className="mt-2 inline-block" title="Upgrade to Pro to add folder recipients">
+                                    <Link to={billingPlansHref('pro')} className="mt-2 inline-block" title="Upgrade to Pro to add folder recipients">
                                       <Badge
                                         variant="outline"
                                         className="text-[10px] px-1.5 py-0 cursor-pointer hover:bg-muted transition-colors text-muted-foreground"

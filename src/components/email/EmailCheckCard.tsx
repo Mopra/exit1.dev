@@ -1,5 +1,6 @@
 import { memo, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { billingPlansHref } from '@/lib/billing-links';
 import { ChevronDown, ChevronUp, Check, Plus, X, FolderOpen } from 'lucide-react';
 import { Badge } from '../ui/Badge';
 import { Input } from '../ui/Input';
@@ -327,7 +328,7 @@ export const EmailCheckCard = memo(function EmailCheckCard({
                     </PopoverContent>
                   </Popover>
                 ) : (
-                  <Link to="/billing?tab=plans" title="Upgrade to Pro to add extra recipients">
+                  <Link to={billingPlansHref('pro')} title="Upgrade to Pro to add extra recipients">
                     <Badge
                       variant="outline"
                       className="text-xs px-2 py-0.5 cursor-pointer hover:bg-muted transition-colors text-muted-foreground"

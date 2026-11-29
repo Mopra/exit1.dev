@@ -4,7 +4,8 @@ import { Lock } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './Select';
 import { Label } from './Label';
 import { Button } from './Button';
-import { cheapestTierForIntervalSeconds } from '../../lib/subscription';
+import { cheapestTierForIntervalSeconds, type TierKey } from '../../lib/subscription';
+import { billingPlansHref } from '../../lib/billing-links';
 
 
 
@@ -62,7 +63,7 @@ const CheckIntervalSelector: React.FC<CheckIntervalSelectorProps> = ({
   minSeconds,
   maxSeconds,
 }) => {
-  const [locked, setLocked] = useState<{ seconds: number; tierName: string } | null>(null);
+  const [locked, setLocked] = useState<{ seconds: number; tierName: string; tier: TierKey | null } | null>(null);
 
   const isLocked = (seconds: number) => minSeconds !== undefined && seconds < minSeconds;
 
@@ -79,7 +80,7 @@ const CheckIntervalSelector: React.FC<CheckIntervalSelectorProps> = ({
             // Do NOT apply it. Radix has already closed the menu, so the hint below
             // explains the gate and the field keeps its previous value.
             const tier = cheapestTierForIntervalSeconds(seconds);
-            setLocked({ seconds, tierName: tier?.name ?? 'a paid plan' });
+            setLocked({ seconds, tierName: tier?.name ?? 'a paid plan', tier: tier?.tier ?? null });
             return;
           }
           setLocked(null);
@@ -126,7 +127,7 @@ const CheckIntervalSelector: React.FC<CheckIntervalSelectorProps> = ({
             variant="link"
             className="h-auto p-0 text-xs font-semibold cursor-pointer"
           >
-            <Link to="/billing?tab=plans">See plans</Link>
+            <Link to={billingPlansHref(locked.tier)}>See plans</Link>
           </Button>
         </div>
       )}

@@ -7,6 +7,8 @@ import { Button } from '@/components/ui/Button';
 import { Progress } from '@/components/ui/progress';
 import { cn } from '@/lib/utils';
 import { getTierVisual } from '@/lib/tier-visual';
+import { billingPlansHref } from '@/lib/billing-links';
+import { nextTierWithMore } from '@/lib/subscription';
 
 export function UsageWidget() {
   const { usage, loading } = useUsage();
@@ -57,6 +59,12 @@ export function UsageWidget() {
   
   // Show more prominent state for free users at limit
   const showLimitAlert = !paid && isEmailAtLimit;
+  // The email budget is a fixed 30-day bucket, not a calendar month, so name
+  // the real reset date rather than "next month".
+  const emailResetLabel = emailMonthly?.windowEnd
+    ? new Date(emailMonthly.windowEnd).toLocaleString(undefined, { month: 'short', day: 'numeric' })
+    : null;
+  const emailUpgradeTier = nextTierWithMore(tier, 'emailsPerMonth')?.tier ?? null;
 
   return (
     <div className="usage-widget fixed bottom-16 right-4 z-20 hidden sm:block">
@@ -133,7 +141,9 @@ export function UsageWidget() {
                   <AlertTriangle className="w-4 h-4 text-destructive shrink-0 mt-0.5" />
                   <div className="text-xs">
                     <p className="font-medium text-destructive">Email limit reached</p>
-                    <p className="text-muted-foreground mt-0.5">You won't receive email alerts until next month.</p>
+                    <p className="text-muted-foreground mt-0.5">{emailResetLabel
+                        ? `You won't receive email alerts until ${emailResetLabel}.`
+                        : "You won't receive email alerts until your limit resets."}</p>
                   </div>
                 </div>
               </div>
@@ -208,7 +218,7 @@ export function UsageWidget() {
             {!paid && (
               <div className="mt-4 pt-3 border-t">
                 <Button asChild size="sm" className="w-full gap-1.5 cursor-pointer h-8 text-xs">
-                  <Link to="/billing?tab=plans">
+                  <Link to={billingPlansHref(emailUpgradeTier)}>
                     <Sparkles className="w-3 h-3" />
                     Upgrade for more email alerts
                   </Link>
