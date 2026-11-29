@@ -226,7 +226,7 @@ export function recommendPlan(answers: {
   const isBusiness = answers.useCases.some((u) => USE_CASES_MEANING_BUSINESS.has(u))
 
   // Teams are the segment that actually buys Pro, and the one that needs what only
-  // Pro has: extra recipients, SMS, all channels.
+  // Pro has: extra recipients, SMS.
   if (isTeam) {
     return {
       recommended: "pro",
