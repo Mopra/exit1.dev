@@ -8,7 +8,9 @@
  */
 import { describeMonitors } from "./trial-invite-email";
 
-export const REVERSE_TRIAL_KEEP_URL = "https://app.exit1.dev/billing";
+// Same deep link as the in-app ReverseTrialBanner: straight to the plan grid
+// with Nano annual preselected, not the Billing overview.
+export const REVERSE_TRIAL_KEEP_URL = "https://app.exit1.dev/billing?tab=plans&plan=nano&period=annual";
 
 export interface ReverseTrialEmail {
   subject: string;

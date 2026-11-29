@@ -242,7 +242,7 @@ test("reminder copy: days left, what they used, keep-it link", () => {
   assert.match(e.text, /domain expiry tracking on 1 monitor\b/);
   assert.doesNotMatch(e.text, /pinned/);
   assert.ok(e.text.includes(REVERSE_TRIAL_KEEP_URL));
-  assert.equal(REVERSE_TRIAL_KEEP_URL, "https://app.exit1.dev/billing");
+  assert.equal(REVERSE_TRIAL_KEEP_URL, "https://app.exit1.dev/billing?tab=plans&plan=nano&period=annual");
 });
 
 test("ended copy: says what changed and that nothing was deleted", () => {

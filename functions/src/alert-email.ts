@@ -674,9 +674,6 @@ export const sendLimitReachedEmail = async (
     }
 
     const baseUrl = process.env.FRONTEND_URL || 'https://app.exit1.dev';
-    // Straight to the plan grid. Plain /billing drops a paying user on the
-    // Overview tab, which has no plan picker.
-    const billingUrl = `${baseUrl}/billing?tab=plans`;
     const channelLabel = channel === 'email' ? 'email' : 'SMS';
 
     const subject = `Your monthly ${channelLabel} notification limit has been reached`;
@@ -685,6 +682,25 @@ export const sendLimitReachedEmail = async (
     // hardcoded to "Nano / 1,000 emails / 20 SMS", which was wrong for Indie
     // users and went stale the moment the budgets moved.
     const nextTier = CONFIG.nextTierWithMore(tier, channel === 'email' ? 'emailMonthly' : 'smsMonthly');
+    // Straight to the plan grid with the upgrade preselected. Plain /billing
+    // drops a paying user on the Overview tab, which has no plan picker.
+    const billingUrl = nextTier
+      ? `${baseUrl}/billing?tab=plans&plan=${nextTier.tier}`
+      : `${baseUrl}/billing?tab=plans`;
+
+    // The budget is a fixed 30-day bucket aligned to the epoch, not a calendar
+    // month or the billing cycle, so name the day it actually resets. Bucket
+    // edges fall on 00:00 UTC.
+    const resetWindowMs = channel === 'sms'
+      ? CONFIG.SMS_USER_MONTHLY_BUDGET_WINDOW_MS
+      : CONFIG.EMAIL_USER_MONTHLY_BUDGET_WINDOW_MS;
+    const resetAt = getThrottleWindowStart(now, resetWindowMs) + resetWindowMs;
+    const resetDate = new Date(resetAt).toLocaleDateString('en-US', {
+      timeZone: 'UTC',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+    });
     const upgradeCta = nextTier
       ? `<div style="margin:16px 0;padding:16px;border-radius:8px;background:rgba(14,165,233,0.08);border:1px solid rgba(14,165,233,0.2)">
             <p style="margin:0 0 8px 0;color:#e2e8f0;font-weight:500">Need more notifications?</p>
@@ -702,14 +718,14 @@ export const sendLimitReachedEmail = async (
           <p style="margin:0 0 12px 0;color:#94a3b8">${formatDateForCheck(new Date())}</p>
 
           <div style="margin:12px 0;padding:12px;border-radius:8px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.2)">
-            <p style="margin:0;color:#e2e8f0">You've used all <strong>${monthlyLimit.toLocaleString()} ${channelLabel.toLowerCase()} notifications</strong> included in your plan this month.</p>
+            <p style="margin:0;color:#e2e8f0">You've used all <strong>${monthlyLimit.toLocaleString()} ${channelLabel.toLowerCase()} notifications</strong> included in your plan for this 30-day period.</p>
           </div>
 
           <div style="margin:16px 0;padding:12px;border-radius:8px;background:rgba(148,163,184,0.06);border:1px solid rgba(148,163,184,0.1)">
             <p style="margin:0 0 8px 0;color:#e2e8f0;font-weight:500">What this means:</p>
             <ul style="margin:0;padding-left:20px;color:#94a3b8">
               <li>Your monitors are still running and tracking uptime as normal</li>
-              <li>New ${channelLabel.toLowerCase()} notifications will be paused until your limit resets next month</li>
+              <li>New ${channelLabel.toLowerCase()} notifications will be paused until your limit resets on ${resetDate}</li>
               ${channel === 'email' && tier === 'free' ? '<li>Webhook notifications (Slack, Discord, etc.) are not affected by this limit</li>' : ''}
               ${channel === 'sms' ? '<li>Email notifications are not affected by this limit</li>' : ''}
             </ul>
@@ -717,7 +733,7 @@ export const sendLimitReachedEmail = async (
 
           ${upgradeCta}
 
-          <p style="margin:16px 0 0 0;color:#94a3b8;font-size:14px">Your ${channelLabel.toLowerCase()} limit will automatically reset at the start of your next billing cycle. You don't need to take any action to resume notifications.</p>
+          <p style="margin:16px 0 0 0;color:#94a3b8;font-size:14px">Your ${channelLabel.toLowerCase()} limit will automatically reset on ${resetDate} (UTC). You don't need to take any action to resume notifications.</p>
         </div>
       </div>
     `;
