@@ -9,6 +9,8 @@
 - A timed quest ("after <date>") checked off before its date with no result is not done: file a fresh one when the date comes.
 
 ## Lately
+- 2026-11-29 Woken for blocked "Server-side GA4 purchase from Clerk webhook": rightly with the human (Google terms + secret). Wrote ask line and note, left it.
+- 2026-11-29 Woken for overlap check on "Mark trial_start and begin_checkout as GA4 Key Events": apart from the server-side purchase quest (code vs GA4 admin setting). Noted, left it.
 - 2026-11-29 Woken for blocked "Funnel decisions for Morten": decided items 1,2,3,5,6,7 myself (the suggested answers), filed an app quest and a website quest, left item 4 (Clerk login) with the human.
 - 2026-11-29 Woken for overlap check on "Funnel decisions for Morten": no real overlap with the reverse-trial quest (done) or the funnel-fixes deploy quest. Left apart, noted. It is an unblocked [ ] quest of human questions, so `quest ask` refused it.
 - 2026-11-29 Woken a fourth time for First-alert copy pass: session paused (usage limits, never asked by Morten). Wrote the ask line (yes/no keep drafts + SMS-fix commits) and a note with Pushover High assumption. Left with the human.
@@ -79,6 +81,7 @@
 - 2026-10-10 Woken for "Deploy JSON assertions": not blocked, its session waits on its own background deploy:changed. Noted that "Deploy list-endpoint include=uptime (57abb82)" is likely covered by the same deploy.
 
 ## Open
+- GA4 purchase webhook (0e95235): waits on the human creating the Measurement Protocol secret, then secrets:set + redeploy clerkWebhook.
 - Funnel decisions item 4: waits on the human logging into dashboard.clerk.com, then a session checks trials and prices. Assumed answers for 1,2,3,5,6,7 are noted on the quest for the human to overrule.
 - First-alert copy pass: waits on the human's yes/no to keep drafts (docs 28 files, app 8 files) and ship the SMS-fix commits af4dd9e + fb17175.
 - exit1-eu env backups delete (13 files) + weekly Coolify .env prune: waits on the human's yes/no.
