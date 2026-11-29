@@ -9,6 +9,7 @@
 - A timed quest ("after <date>") checked off before its date with no result is not done: file a fresh one when the date comes.
 
 ## Lately
+- 2026-11-29 Woken for overlap check on "Funnel decisions for Morten": no real overlap with the reverse-trial quest (done) or the funnel-fixes deploy quest. Left apart, noted. It is an unblocked [ ] quest of human questions, so `quest ask` refused it.
 - 2026-11-29 Woken a fourth time for First-alert copy pass: session paused (usage limits, never asked by Morten). Wrote the ask line (yes/no keep drafts + SMS-fix commits) and a note with Pushover High assumption. Left with the human.
 - 2026-11-29 Woken a third time for First-alert copy pass: in-app copy done uncommitted, session waits on docs agent (docs repo has uncommitted edits). Noted, left it.
 - 2026-11-29 Woken a second time for First-alert copy pass: SMS save fix committed (af4dd9e, fb17175), docs and in-app agents still running. Noted, left it.
