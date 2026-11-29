@@ -56,6 +56,7 @@ import {
   TIER_BUTTON_OUTLINE,
   TIER_BUTTON_PRIMARY,
   TIER_RANK,
+  annualisedPrice,
   findClerkPlan,
   planHasTrial,
   trialNote,
@@ -68,6 +69,7 @@ import {
 import { usePlan, type Tier } from "@/hooks/usePlan"
 import { useOpenPaymentSettings } from "@/hooks/usePaymentSettings"
 import { getActivePaidSubscriptionItem } from "@/lib/subscription"
+import { trackBeginCheckout, trackEvent, trackTrialStart } from "@/lib/analytics"
 import {
   formatEmailBudget,
   formatRetentionForTier,
@@ -122,6 +124,47 @@ type PlanAction =
       planId: string
       period: BillingPeriod
     }
+
+// ---- Checkout analytics ----
+
+/**
+ * Where the visitor came from, for checkout analytics. Upgrade CTAs elsewhere
+ * in the app tag their Billing links with `?src=<surface>`; a visit without one
+ * is credited to Billing itself.
+ */
+function useCheckoutSource(): string {
+  const [params] = useSearchParams()
+  return params.get("src") || "billing"
+}
+
+type CheckoutKind = "trial" | "upgrade" | "downgrade" | "founders" | "switch_period" | "resubscribe"
+
+/**
+ * GA4 handlers for one Billing CheckoutButton: `begin_checkout` as the Clerk
+ * drawer opens, and on completion either `trial_start` (a first paid
+ * subscription, which always carries the trial) or `subscription_change` for
+ * everything else. Neither is booked as revenue: real purchases should be
+ * reported server-side, where the charge is known.
+ */
+function checkoutTracking(
+  entry: PlanMatrixEntry | null,
+  planKey: string,
+  period: BillingPeriod,
+  source: string,
+  kind: CheckoutKind,
+) {
+  const value = entry ? annualisedPrice(entry, period) : 0
+  return {
+    onBegin: () => trackBeginCheckout(planKey, period, value, source),
+    onComplete: () => {
+      if (kind === "trial") {
+        trackTrialStart(planKey, period, source)
+      } else {
+        trackEvent("subscription_change", { kind, plan: planKey, period, source })
+      }
+    },
+  }
+}
 
 // ---- UI helpers ----
 
@@ -293,7 +336,7 @@ export default function Billing() {
     return () => window.clearTimeout(timer)
   }, [activeTab, selectedPlanKey])
 
-  // Clerk plan catalogue — used to resolve plan IDs for CheckoutButton.
+  // Clerk plan catalogue, used to resolve plan IDs for CheckoutButton.
   const { data: clerkPlans } = usePlans()
 
   // Confirmation gate for the plan changes that lose something. See PlanAction.
@@ -901,8 +944,21 @@ function CancelledPlanBanner({
   planPeriod: BillingPeriod
   endsAt: Date | null
 }) {
+  const source = useCheckoutSource()
+  const entry = PLAN_MATRIX.find((e) => e.name === planName) ?? null
+  const tracking = checkoutTracking(
+    entry,
+    entry?.key ?? planName.toLowerCase(),
+    planPeriod,
+    source,
+    "resubscribe",
+  )
   const button = (
-    <Button variant="default" className="cursor-pointer shrink-0">
+    <Button
+      variant="default"
+      className="cursor-pointer shrink-0"
+      onClick={planId ? tracking.onBegin : undefined}
+    >
       Resubscribe
     </Button>
   )
@@ -922,7 +978,11 @@ function CancelledPlanBanner({
         </p>
       </div>
       {planId ? (
-        <CheckoutButton planId={planId} planPeriod={planPeriod}>
+        <CheckoutButton
+          planId={planId}
+          planPeriod={planPeriod}
+          onSubscriptionComplete={tracking.onComplete}
+        >
           {button}
         </CheckoutButton>
       ) : (
@@ -956,6 +1016,11 @@ function PlanActionDialog({
   isFounders: boolean
   onOpenChange: (open: boolean) => void
 }) {
+  const source = useCheckoutSource()
+  const tracking =
+    action && action.kind !== "cancel"
+      ? checkoutTracking(action.entry, action.entry.key, action.period, source, action.kind)
+      : null
   const title =
     action?.kind === "cancel"
       ? isFounders
@@ -1035,11 +1100,18 @@ function PlanActionDialog({
               </Button>
             </SubscriptionDetailsButton>
           ) : action ? (
-            <CheckoutButton planId={action.planId} planPeriod={action.period}>
+            <CheckoutButton
+              planId={action.planId}
+              planPeriod={action.period}
+              onSubscriptionComplete={tracking?.onComplete}
+            >
               <Button
                 variant="default"
                 className="cursor-pointer"
-                onClick={() => onOpenChange(false)}
+                onClick={() => {
+                  tracking?.onBegin()
+                  onOpenChange(false)
+                }}
               >
                 Continue to {action.entry.name}
               </Button>
@@ -1081,14 +1153,14 @@ function PlanMatrix({
 }: PlanMatrixProps) {
   const plansLoaded = Array.isArray(clerkPlans) && clerkPlans.length > 0
 
-  // Founders users see the Founders card in place of the Pro card — they
+  // Founders users see the Founders card in place of the Pro card. They
   // already have Pro entitlements at a grandfathered price, so showing Pro
   // would just be a more expensive version of what they have.
   const cards: React.ReactNode[] = []
 
   const makeCard = (entry: PlanMatrixEntry, highlighted = false) => {
     // The badge and ring mark the tier the user is on, regardless of which
-    // cadence the toggle is showing — it is still their plan. Whether the CTA
+    // cadence the toggle is showing: it is still their plan. Whether the CTA
     // is inert is a separate question, answered in PlanCTA.
     const isCurrent = !isFounders && realTier === entry.tier
     const clerkPlan = findClerkPlan(clerkPlans, entry.clerkSlugs)
@@ -1169,6 +1241,7 @@ function PlanCTA({
 }) {
   const primaryClass = cn("w-full cursor-pointer", TIER_BUTTON_PRIMARY[entry.tier])
   const outlineClass = cn("w-full cursor-pointer", TIER_BUTTON_OUTLINE[entry.tier])
+  const source = useCheckoutSource()
 
   // The Free row is never a checkout target: leaving a paid plan means
   // cancelling, which only Clerk's subscription drawer can do.
@@ -1194,7 +1267,7 @@ function PlanCTA({
   // Without a resolved Clerk plan id there is nothing to check out into.
   // Normally that just means `usePlans` hasn't answered yet. If the catalogue
   // did load and still has no match, the slugs in PLAN_MATRIX have drifted from
-  // the Clerk dashboard — say so instead of sitting on "Loading…" forever.
+  // the Clerk dashboard. Say so instead of sitting on "Loading…" forever.
   if (!clerkPlan?.id) {
     if (!plansLoaded) {
       return (
@@ -1222,9 +1295,14 @@ function PlanCTA({
         </Button>
       )
     }
+    const switchTracking = checkoutTracking(entry, entry.key, billingPeriod, source, "switch_period")
     return (
-      <CheckoutButton planId={clerkPlan.id} planPeriod={billingPeriod}>
-        <Button variant="default" className={primaryClass}>
+      <CheckoutButton
+        planId={clerkPlan.id}
+        planPeriod={billingPeriod}
+        onSubscriptionComplete={switchTracking.onComplete}
+      >
+        <Button variant="default" className={primaryClass} onClick={switchTracking.onBegin}>
           {billingPeriod === "annual" ? "Switch to annual" : "Switch to monthly"}
         </Button>
       </CheckoutButton>
@@ -1280,15 +1358,27 @@ function PlanCTA({
   // Everything left is revenue-positive: a free user subscribing or a paid user
   // moving up. Straight to checkout, no interstitial. Clerk prorates the
   // remainder of the current cycle and shows the credit on the way through.
+  const trialEligible = !isPaidUser && isTrialEligible(realTier, isFounders, hasEverPaid, entry)
   const label = isPaidUser
     ? `Upgrade to ${entry.name}`
-    : isTrialEligible(realTier, isFounders, hasEverPaid, entry)
+    : trialEligible
       ? TRIAL_CTA_LABEL
       : `Get ${entry.name}`
+  const upgradeTracking = checkoutTracking(
+    entry,
+    entry.key,
+    billingPeriod,
+    source,
+    trialEligible ? "trial" : "upgrade",
+  )
 
   return (
-    <CheckoutButton planId={clerkPlan.id} planPeriod={billingPeriod}>
-      <Button variant="default" className={primaryClass}>
+    <CheckoutButton
+      planId={clerkPlan.id}
+      planPeriod={billingPeriod}
+      onSubscriptionComplete={upgradeTracking.onComplete}
+    >
+      <Button variant="default" className={primaryClass} onClick={upgradeTracking.onBegin}>
         {label}
       </Button>
     </CheckoutButton>
