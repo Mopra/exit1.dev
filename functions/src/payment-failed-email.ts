@@ -23,9 +23,16 @@ export interface PaymentAttemptPayload {
     organization_id?: string;
     organization_name?: string;
   } | null;
-  totals?: { grand_total?: { amount_formatted?: string; currency_symbol?: string } } | null;
+  paid_at?: number;
+  totals?: {
+    grand_total?: { amount?: number; currency?: string; amount_formatted?: string; currency_symbol?: string };
+  } | null;
   payment_source?: { card_type?: string; last4?: string } | null;
-  subscription_items?: Array<{ plan?: { name?: string } | null }> | null;
+  subscription_items?: Array<{
+    plan?: { name?: string; slug?: string } | null;
+    plan_period?: string;
+    amount?: { amount?: number } | null;
+  }> | null;
 }
 
 /**

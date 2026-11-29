@@ -11,6 +11,7 @@ import {
   getDay3ApiKey,
   getClerkSecretKey,
   CLERK_WEBHOOK_SECRET,
+  GA4_MP_API_SECRET,
   CLERK_SECRET_KEY_PROD,
   CLERK_SECRET_KEY_DEV,
 } from "./env";
@@ -60,6 +61,7 @@ import { sendDay3Email } from "./day3-email";
 import { TRIAL_INVITE_FROM, TRIAL_INVITE_REPLY_TO } from "./trial-invite-email";
 import { fetchClerkUserFacts } from "./clerk-users";
 import { getActiveSuppressions } from "./email-suppression";
+import { buildPurchaseEvent, payerKey, sendMeasurementProtocol, shouldSendPurchase } from "./ga4-purchase";
 
 // Generic Clerk webhook payload — we handle multiple event types
 interface ClerkWebhookPayload {
@@ -467,8 +469,74 @@ async function sendPaymentFailedEmail(
   return 'sent';
 }
 
+/**
+ * Book the first real charge on a Clerk subscription as a GA4 `purchase` via
+ * the Measurement Protocol (see ga4-purchase.ts). A Firestore marker keyed on
+ * the subscription id makes it once per subscription, across the created and
+ * updated events for one attempt, Clerk redeliveries and later renewals.
+ */
+async function recordGa4Purchase(
+  attempt: PaymentAttemptPayload,
+): Promise<'sent' | 'duplicate' | 'skipped' | 'failed'> {
+  let apiSecret = '';
+  try {
+    apiSecret = GA4_MP_API_SECRET.value().trim();
+  } catch {
+    // Not bound; treat as disabled.
+  }
+  if (!apiSecret || apiSecret === 'unset') return 'skipped';
+
+  const payer = payerKey(attempt) as string;
+  const orgId = attempt.payer?.organization_id;
+  // The payment attempt does not carry the subscription id; ask Clerk for it.
+  let subscriptionId: string | null = null;
+  const secretKey = getClerkSecretKey();
+  if (secretKey) {
+    try {
+      const clerk = createClerkClient({ secretKey });
+      const sub = orgId
+        ? await clerk.billing.getOrganizationBillingSubscription(orgId)
+        : await clerk.billing.getUserBillingSubscription(payer);
+      subscriptionId = typeof sub?.id === 'string' && sub.id ? sub.id : null;
+    } catch (e) {
+      logger.warn('GA4 purchase: subscription lookup failed', {
+        attemptId: attempt.id,
+        error: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+  // Fallback: a payer has one Clerk billing subscription, so the payer id is
+  // an equivalent once-per-subscription key.
+  const transactionId = subscriptionId ?? `payer_${payer}`;
+
+  const marker = firestore.collection('ga4Purchases').doc(transactionId);
+  try {
+    await marker.create({
+      attemptId: attempt.id,
+      payer,
+      subscriptionId,
+      amount: attempt.totals?.grand_total?.amount ?? null,
+      currency: attempt.totals?.grand_total?.currency ?? null,
+      createdAt: Date.now(),
+    });
+  } catch (e) {
+    if ((e as { code?: number })?.code === 6) return 'duplicate'; // ALREADY_EXISTS
+    throw e;
+  }
+
+  try {
+    const sent = await sendMeasurementProtocol(apiSecret, buildPurchaseEvent({ attempt, transactionId }));
+    if (sent.ok) return 'sent';
+    logger.warn('GA4 purchase send failed', { attemptId: attempt.id, status: sent.status });
+  } catch (e) {
+    logger.warn('GA4 purchase send threw', { attemptId: attempt.id, error: e instanceof Error ? e.message : String(e) });
+  }
+  await marker.delete().catch(() => undefined);
+  return 'failed';
+}
+
 export const clerkWebhook = onRequest({
-  secrets: [RESEND_API_KEY, DAY3_API_KEY, CLERK_WEBHOOK_SECRET, CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
+  secrets: [RESEND_API_KEY, DAY3_API_KEY, CLERK_WEBHOOK_SECRET, CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV, GA4_MP_API_SECRET],
   cors: false,
 }, async (req, res) => {
   // Only accept POST requests
@@ -628,6 +696,14 @@ export const clerkWebhook = onRequest({
   // since Clerk's failed-payment template has none.
   if (payload.type.startsWith('paymentAttempt.')) {
     const attempt = payload.data as PaymentAttemptPayload;
+    // A paid charge: the first one per subscription is a GA4 purchase.
+    if (shouldSendPurchase(payload.type, attempt)) {
+      const outcome = await recordGa4Purchase(attempt);
+      logger.info('GA4 purchase', { attemptId: attempt.id, outcome });
+      // A failed send answers 500 so Clerk redelivers; the marker makes that safe.
+      res.status(outcome === 'failed' ? 500 : 200).json({ received: true, processed: outcome === 'sent', outcome });
+      return;
+    }
     if (!shouldSendPaymentFailedEmail(payload.type, attempt)) {
       res.status(200).json({ received: true, processed: false });
       return;

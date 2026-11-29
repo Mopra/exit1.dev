@@ -3,6 +3,10 @@ import { defineSecret } from 'firebase-functions/params';
 export const RESEND_API_KEY = defineSecret('RESEND_API_KEY');
 export const RESEND_FROM = defineSecret('RESEND_FROM');
 export const CLERK_WEBHOOK_SECRET = defineSecret('CLERK_WEBHOOK_SECRET');
+// GA4 Measurement Protocol API secret (GA4 Admin > Data streams > web stream >
+// Measurement Protocol API secrets). Used by clerkWebhook to send the
+// server-side `purchase`. Empty or "unset" disables the send.
+export const GA4_MP_API_SECRET = defineSecret('GA4_MP_API_SECRET');
 // Signing secret for the Resend → resendWebhook endpoint (Svix). Set via
 // `firebase functions:secrets:set RESEND_WEBHOOK_SECRET` after creating the
 // webhook in the Resend dashboard (Webhooks → endpoint → Signing Secret).
