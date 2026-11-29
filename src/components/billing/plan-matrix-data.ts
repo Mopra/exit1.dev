@@ -111,7 +111,6 @@ export const PLAN_MATRIX: PlanMatrixEntry[] = [
       { label: "50 custom-branded status pages" },
       { label: "CSV export" },
       { label: "Log comments" },
-      { label: "All alert channels (Slack/Discord/Teams)" },
       { label: "Extra email recipients (per-check & per-folder)" },
       { label: "Region choice (US / EU / Asia)" },
       { label: "3-year data retention" },
