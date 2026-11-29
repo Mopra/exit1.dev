@@ -52,7 +52,7 @@ For licensing inquiries: connect@exit1.dev
 
 ## Made by Pradsgaard Labs
 
-exit1, Day3 and nvoke are made by Pradsgaard Labs, a small software studio in Denmark.
+exit1, Day3 and nvoke are made by Pradsgaard Labs, the independent lab of Morten Pradsgaard: a place to build, learn and disrupt, especially with AI.
 
 - **exit1** ([exit1.dev](https://exit1.dev), [GitHub](https://github.com/Mopra/exit1.dev)): uptime monitoring for websites, APIs and servers.
 - **Day3** ([day3.app](https://day3.app), [GitHub](https://github.com/Mopra/day3.app)): marketing and transactional email for small SaaS teams, billed by sends.
