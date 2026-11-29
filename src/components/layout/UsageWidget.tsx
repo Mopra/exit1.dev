@@ -62,7 +62,7 @@ export function UsageWidget() {
   // The email budget is a fixed 30-day bucket, not a calendar month, so name
   // the real reset date rather than "next month".
   const emailResetLabel = emailMonthly?.windowEnd
-    ? new Date(emailMonthly.windowEnd).toLocaleString(undefined, { month: 'short', day: 'numeric' })
+    ? new Date(emailMonthly.windowEnd).toLocaleString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' })
     : null;
   const emailUpgradeTier = nextTierWithMore(tier, 'emailsPerMonth')?.tier ?? null;
 
