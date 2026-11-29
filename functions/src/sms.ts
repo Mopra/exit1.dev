@@ -243,7 +243,10 @@ export const saveSmsSettings = onCall({
     }
   }
 
-  if (phoneRecipients.length === 0 && !(whatsappNumbers && whatsappNumbers.length > 0)) {
+  // Explicit empty lists mean the user removed their last number, which must
+  // be saved. Only a call that sends no list at all is rejected.
+  const explicitClear = Array.isArray(recipients) && Array.isArray(whatsappRecipients);
+  if (!explicitClear && phoneRecipients.length === 0 && !(whatsappNumbers && whatsappNumbers.length > 0)) {
     throw new HttpsError('invalid-argument', 'At least one recipient phone number is required');
   }
   if (!Array.isArray(events) || events.length === 0) {
