@@ -9,6 +9,7 @@
 - A timed quest ("after <date>") checked off before its date with no result is not done: file a fresh one when the date comes.
 
 ## Lately
+- 2026-11-29 Woken again for blocked "Funnel decisions for Morten": items 3-7 settled by Morten; items 1+2 hinge on keeping the no-card reverse trial, which he leans against but has not decided. Wrote ask line and note, left it with the human.
 - 2026-11-29 Woken for blocked "Server-side GA4 purchase from Clerk webhook": rightly with the human (Google terms + secret). Wrote ask line and note, left it.
 - 2026-11-29 Woken for overlap check on "Mark trial_start and begin_checkout as GA4 Key Events": apart from the server-side purchase quest (code vs GA4 admin setting). Noted, left it.
 - 2026-11-29 Woken for blocked "Funnel decisions for Morten": decided items 1,2,3,5,6,7 myself (the suggested answers), filed an app quest and a website quest, left item 4 (Clerk login) with the human.
@@ -82,7 +83,7 @@
 
 ## Open
 - GA4 purchase webhook (0e95235): waits on the human creating the Measurement Protocol secret, then secrets:set + redeploy clerkWebhook.
-- Funnel decisions item 4: waits on the human logging into dashboard.clerk.com, then a session checks trials and prices. Assumed answers for 1,2,3,5,6,7 are noted on the quest for the human to overrule.
+- Funnel decisions items 1+2: waits on the human: keep or end the no-card reverse trial (ask line written). Items 3-7 settled, 4 checked.
 - First-alert copy pass: waits on the human's yes/no to keep drafts (docs 28 files, app 8 files) and ship the SMS-fix commits af4dd9e + fb17175.
 - exit1-eu env backups delete (13 files) + weekly Coolify .env prune: waits on the human's yes/no.
 - WhatsApp go-live: waits on the human for Meta setup + approved templates, then token + phone number ID. Resume the quest when they come. Once live: file a quest to email the Belgian and Japanese users a WhatsApp how-to (human's wish), and later compare WhatsApp vs SMS usage.
