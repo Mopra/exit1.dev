@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { sendDay3Email } from "../day3-email";
+import { withDay3FooterHtml, withDay3FooterText } from "../day3-footer";
 
 interface Captured {
   url: string;
@@ -67,7 +68,7 @@ test("posts to /emails with the recipient wrapped in an array", async () => {
   assert.deepEqual(calls[0].body.to, ["ada@example.com"]);
   assert.equal(calls[0].body.from, "Exit1 <alerts@updates.exit1.dev>");
   assert.equal(calls[0].body.subject, "ALERT: site is DOWN");
-  assert.equal(calls[0].body.html, "<p>down</p>");
+  assert.equal(calls[0].body.html, withDay3FooterHtml("<p>down</p>"));
 });
 
 test("omits body fields that were not supplied", async () => {
@@ -83,7 +84,7 @@ test("omits body fields that were not supplied", async () => {
     restore();
   }
 
-  assert.equal(calls[0].body.text, "plain");
+  assert.equal(calls[0].body.text, withDay3FooterText("plain"));
   assert.ok(!("html" in calls[0].body), "an empty html key would ship an empty body");
   assert.ok(!("reply_to" in calls[0].body));
 });

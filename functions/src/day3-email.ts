@@ -11,6 +11,7 @@
 
 import { randomUUID } from "crypto";
 import { day3Request, type Day3RetryProfile } from "./day3-client";
+import { withDay3FooterHtml, withDay3FooterText } from "./day3-footer";
 
 /**
  * Retry timings for a transactional send. The client's defaults were tuned for
@@ -78,8 +79,10 @@ export async function sendDay3Email(
     to: [input.to],
     subject: input.subject,
   };
-  if (input.html) body.html = input.html;
-  if (input.text) body.text = input.text;
+  // Every message Day3 carries gets the quiet "Sent with Day3" line at the
+  // bottom (day3-footer.ts), in both the HTML and the plain-text part.
+  if (input.html) body.html = withDay3FooterHtml(input.html);
+  if (input.text) body.text = withDay3FooterText(input.text);
   // Snake case to match the rest of the v1 surface (`first_name`,
   // `unsubscribed_at`, `default_subscribed`). Day3 drops unknown top-level
   // fields silently rather than rejecting them, so if this name is wrong the
