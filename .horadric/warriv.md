@@ -9,6 +9,7 @@
 - A timed quest ("after <date>") checked off before its date with no result is not done: file a fresh one when the date comes.
 
 ## Lately
+- 2026-11-29 Woken again for blocked "Server-side GA4 purchase from Clerk webhook": nothing new, still the human's (GA4 Measurement Protocol secret). Left it.
 - 2026-11-29 Woken again for blocked "Funnel decisions for Morten": items 3-7 settled by Morten; items 1+2 hinge on keeping the no-card reverse trial, which he leans against but has not decided. Wrote ask line and note, left it with the human.
 - 2026-11-29 Woken for blocked "Server-side GA4 purchase from Clerk webhook": rightly with the human (Google terms + secret). Wrote ask line and note, left it.
 - 2026-11-29 Woken for overlap check on "Mark trial_start and begin_checkout as GA4 Key Events": apart from the server-side purchase quest (code vs GA4 admin setting). Noted, left it.
