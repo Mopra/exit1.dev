@@ -3,7 +3,7 @@
 // signup funnel stitches into one cross-domain session).
 //
 // `window.gtag` is defined synchronously by the inline snippet in <head>, so it
-// exists by the time any React code runs — even while the async gtag.js library
+// exists by the time any React code runs, even while the async gtag.js library
 // is still downloading, calls just queue in `dataLayer`.
 
 type GtagArgs =
@@ -75,25 +75,66 @@ export function trackOnboardingComplete(planChoice: string, hadCheck: boolean, h
 }
 
 // GA4 ecommerce events for the plan picker. `value` is the annualised price so
-// monthly and annual purchases are comparable in one report.
-export function trackBeginCheckout(planKey: string, period: string, value: number): void {
+// monthly and annual plans are comparable in one report. `source` says which
+// surface started the checkout (onboarding, billing, or a CTA's ?src= tag).
+export function trackBeginCheckout(
+  planKey: string,
+  period: string,
+  value: number,
+  source: string = 'onboarding',
+): void {
   trackEvent('begin_checkout', {
     currency: 'USD',
     value,
+    source,
     items: [{ item_id: planKey, item_name: planKey, item_category: 'plan', price: value }],
   });
-  trackEvent('onboarding_plan_selected', { plan: planKey, period });
+  if (source === 'onboarding') {
+    trackEvent('onboarding_plan_selected', { plan: planKey, period });
+  }
 }
 
-export function trackPurchase(planKey: string, period: string, value: number): void {
+// Every paid plan starts with a free trial, so a completed Clerk checkout in
+// the browser is a trial start, not revenue. Booking it as a full-price
+// `purchase` inflated revenue with trials that may never convert. Real
+// purchases (the first successful charge) should be reported server-side from
+// the billing webhook, where the charge and its subscription id are known.
+export function trackTrialStart(planKey: string, period: string, source: string = 'onboarding'): void {
+  trackEvent('trial_start', {
+    plan: planKey,
+    period,
+    source,
+    value: 0,
+    currency: 'USD',
+  });
+}
+
+// Kept for a real, charged purchase. Do not call it for trial checkouts (see
+// trackTrialStart above); real purchases should come from the server.
+export function trackPurchase(
+  planKey: string,
+  period: string,
+  value: number,
+  userId?: string | null,
+): void {
   trackEvent('purchase', {
     currency: 'USD',
     value,
-    // GA4 dedupes `purchase` on transaction_id. Clerk owns the real subscription
-    // id and does not hand it back to the CTA callback, so this is scoped to the
-    // plan and period instead: good enough to stop a double-fire from one
-    // checkout, and it never collides across plans.
-    transaction_id: `onboarding-${planKey}-${period}`,
+    // GA4 dedupes `purchase` on transaction_id, so it must be unique per real
+    // transaction. Clerk does not hand the subscription id back to the CTA
+    // callback, so scope it to the user, plan, period and time instead: a
+    // constant id would have GA4 drop every purchase after the first one.
+    transaction_id: `${userId ?? 'anon'}-${planKey}-${period}-${Date.now()}`,
     items: [{ item_id: planKey, item_name: planKey, item_category: 'plan', price: value }],
   });
+}
+
+/** Clicks on an upgrade CTA (UpgradeBanner, FeatureGate). */
+export function trackUpgradeCtaClick(source: string, targetTier: string): void {
+  trackEvent('upgrade_cta_click', { source, target_tier: targetTier });
+}
+
+/** A check was created successfully. */
+export function trackCheckCreated(params: Record<string, unknown> = {}): void {
+  trackEvent('check_created', params);
 }

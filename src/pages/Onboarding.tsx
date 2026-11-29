@@ -63,11 +63,12 @@ import { getMinCheckIntervalSecondsForTier } from '@/lib/subscription';
 import { cn } from '@/lib/utils';
 import {
   trackBeginCheckout,
+  trackCheckCreated,
   trackOnboardingAlertsEnabled,
   trackOnboardingComplete,
   trackOnboardingSkip,
   trackOnboardingStep,
-  trackPurchase,
+  trackTrialStart,
   trackSignUp,
   type OnboardingStepName,
   type SignUpMethod,
@@ -296,17 +297,21 @@ export default function Onboarding() {
   const { userId } = useAuth();
   const { user } = useUser();
   // `paid`, not `nano`: an Indie subscriber is already paying and must get the
-  // "already subscribed" confirmation, not the plan picker again.
-  const { tier, paid, isLoading } = usePlan();
+  // "already subscribed" confirmation, not the plan picker again. But `paid`
+  // also counts the no-card Nano reverse trial every new account starts on, so
+  // the real test is paid AND not on the reverse trial. Trial users must still
+  // see the picker, or nobody new ever gets offered a plan.
+  const { tier, paid, onReverseTrial, reverseTrial, isLoading } = usePlan();
+  const alreadySubscribed = paid && !onReverseTrial;
   const { data: plans } = usePlans();
   const onboardingStatus = useOnboardingStatus();
 
-  // GA4 `sign_up` conversion — the app end of the marketing→signup funnel.
+  // GA4 `sign_up` conversion: the app end of the marketing→signup funnel.
   useSignUpAnalytics({ userId, user });
 
   // A URL handed off from the marketing site (app.exit1.dev/?website=…), stashed
   // in localStorage by App.tsx. When present we create the check in the
-  // background and skip the manual first-check step entirely — the visitor
+  // background and skip the manual first-check step entirely. The visitor
   // already told us what to monitor on the website, so asking again is friction.
   const [prefilledWebsiteUrl] = useState<string | null>(() => {
     try {
@@ -370,7 +375,7 @@ export default function Onboarding() {
     [hasExistingChecks, hasExistingAlertChannel]
   );
 
-  // Preview mode for manual testing — lets an already-completed user re-view the
+  // Preview mode for manual testing: lets an already-completed user re-view the
   // onboarding flow via `/onboarding?force=1` without Firestore redirecting them.
   const forcePreview = searchParams.get('force') === '1';
 
@@ -505,6 +510,7 @@ export default function Onboarding() {
         setFirstCheckError(addRes.error || 'Failed to add check');
         return;
       }
+      trackCheckCreated({ source: 'onboarding', check_type: 'website' });
 
       setFirstCheckResult({
         id: addRes.data.id,
@@ -523,13 +529,13 @@ export default function Onboarding() {
 
   // Marketing-site handoff: the prefilled URL is already in the input above. As
   // soon as we've confirmed the account is empty, kick the live check off in the
-  // background — the user then spends the survey steps "paying" for the wait, so
+  // background. The user then spends the survey steps "paying" for the wait, so
   // by the time they reach the first-check step (second to last) the result is
   // already on screen instead of spinning. Gated on an empty account so a stale
   // prefill can never duplicate a check the user already has.
   useEffect(() => {
     if (!prefilledWebsiteUrl || prefillHandledRef.current) return;
-    if (hasExistingChecks === null) return; // still probing — wait for the answer
+    if (hasExistingChecks === null) return; // still probing, wait for the answer
     prefillHandledRef.current = true;
     try {
       localStorage.removeItem(PREFILL_WEBSITE_URL_KEY);
@@ -702,9 +708,16 @@ export default function Onboarding() {
   };
 
   const handlePaidCheckoutComplete = (choice: Exclude<PlanKey, 'free'>) => {
-    const entry = findPlanEntry(choice);
-    trackPurchase(choice, billingPeriod, annualisedPrice(entry, billingPeriod));
+    // Every paid plan starts with a trial, so this is a trial start, not revenue.
+    trackTrialStart(choice, billingPeriod, 'onboarding');
     void runSubmitAndFinish(choice, nextDestination);
+  };
+
+  // A genuine subscriber finishing onboarding. Nothing was bought here, so no
+  // checkout event: just record the tier they hold and finish. The button only
+  // renders when `alreadySubscribed`, so `tier` is never 'free'.
+  const handleAlreadySubscribedFinish = () => {
+    void runSubmitAndFinish(tier as Exclude<PlanKey, 'free'>, nextDestination);
   };
 
   const handlePaidFallback = (choice: Exclude<PlanKey, 'free'>) => {
@@ -782,7 +795,7 @@ export default function Onboarding() {
   const awaitingHydration = !forcePreview && !onboardingStatus.hydrated;
 
   // Same form-flash guard, post-hydration: once we know the user is onboarded,
-  // the redirect useEffect is queued but hasn't fired yet — render a spinner
+  // the redirect useEffect is queued but hasn't fired yet, so render a spinner
   // for that one frame instead of step 1's form.
   const awaitingRedirect =
     !forcePreview && onboardingStatus.hydrated && onboardingStatus.completed;
@@ -807,7 +820,7 @@ export default function Onboarding() {
           <div className="text-xl tracking-widest uppercase mb-2">Loading...</div>
           {showStillLoading && (
             <div className="text-sm text-muted-foreground mt-3 normal-case tracking-normal">
-              This is taking longer than usual — hang tight.
+              This is taking longer than usual. Hang tight.
             </div>
           )}
         </div>
@@ -819,7 +832,7 @@ export default function Onboarding() {
   // need the full width. Paid users never
   // reach either layout (they see the short "already subscribed" confirmation), so
   // only widen when we're actually rendering the grid.
-  const isPlanGridVisible = step === STEP_PLAN && !paid;
+  const isPlanGridVisible = step === STEP_PLAN && !alreadySubscribed;
   const planWidthClass = !isPlanGridVisible
     ? 'max-w-2xl'
     : 'max-w-7xl';
@@ -897,7 +910,7 @@ export default function Onboarding() {
                   Add your first check
                 </h1>
                 <p className="text-muted-foreground text-base">
-                  Paste a URL — we'll monitor it and run a live check right now.
+                  Paste a URL. We'll monitor it and run a live check right now.
                 </p>
               </div>
             )}
@@ -1170,7 +1183,7 @@ export default function Onboarding() {
           </div>
         )}
 
-        {step === STEP_PLAN && paid && (
+        {step === STEP_PLAN && alreadySubscribed && (
           <div>
             <div className="text-center mb-8">
               <div className="mx-auto mb-4 flex size-14 items-center justify-center rounded-full bg-primary/10 text-primary">
@@ -1180,7 +1193,7 @@ export default function Onboarding() {
                 You're already subscribed
               </h1>
               <p className="text-muted-foreground text-base max-w-md mx-auto">
-                Thanks for your support. We've got everything we need — let's get you back to your checks.
+                Thanks for your support. We've got everything we need, so let's get you back to your checks.
               </p>
             </div>
 
@@ -1194,11 +1207,7 @@ export default function Onboarding() {
             <div className="flex justify-center">
               <Button
                 size="lg"
-                onClick={() =>
-                  // Record the tier they actually hold. This block only renders
-                  // when `paid`, so `tier` is never 'free'.
-                  handlePaidCheckoutComplete(tier as Exclude<PlanKey, 'free'>)
-                }
+                onClick={handleAlreadySubscribedFinish}
                 disabled={submitting}
                 className="cursor-pointer gap-2 font-semibold disabled:cursor-not-allowed"
               >
@@ -1218,12 +1227,18 @@ export default function Onboarding() {
           </div>
         )}
 
-        {step === STEP_PLAN && !paid && (
+        {step === STEP_PLAN && !alreadySubscribed && (
           <div>
             <div className="text-center mb-6">
               <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-2">
                 Choose your plan
               </h1>
+              {onReverseTrial && reverseTrial.daysLeft > 0 && (
+                <p className="text-sm font-medium text-primary mb-2">
+                  You're on Nano free for {reverseTrial.daysLeft} more{' '}
+                  {reverseTrial.daysLeft === 1 ? 'day' : 'days'}. Pick a plan to keep it.
+                </p>
+              )}
               <p className="text-muted-foreground text-base">
                 {recommendation.reason} You can change this anytime.
               </p>
@@ -1387,7 +1402,7 @@ function StepShell({
   );
 }
 
-// Customer testimonial shown on the Pro card — tuned to match the amber/Pro
+// Customer testimonial shown on the Pro card, tuned to match the amber/Pro
 // tier palette so it reads as part of the card rather than a generic quote.
 function ProTestimonial() {
   return (
@@ -1497,7 +1512,7 @@ function renderOnboardingCta({
           variant="default"
           className={primaryClass}
           disabled={submitting}
-          // Fires as the Clerk checkout drawer opens. Paired with `purchase` in
+          // Fires as the Clerk checkout drawer opens. Paired with `trial_start` in
           // onCheckoutComplete, this is what makes the plan step measurable: the
           // gap between the two is the checkout abandon rate.
           onClick={() => onBeginCheckout(paidKey)}
@@ -1535,13 +1550,13 @@ function renderOnboardingCta({
 //
 // Trigger: first authenticated load of /onboarding. Every post-auth redirect
 // (email + every OAuth provider) funnels through /onboarding, and already-
-// onboarded users are redirected away before this page renders — so this is the
+// onboarded users are redirected away before this page renders, so this is the
 // universal "first load of a new account" signal, not a sign-IN.
 //
 // Fire-once is enforced by two independent guards:
-//  1. a per-user localStorage flag — covers re-render, reload, StrictMode's
+//  1. a per-user localStorage flag: covers re-render, reload, StrictMode's
 //     double-mount, and the OAuth redirect round-trip (all same-browser); and
-//  2. an account-age window — covers the one case the flag can't: a returning,
+//  2. an account-age window, which covers the one case the flag can't: a returning,
 //     not-yet-onboarded user signing IN on a fresh browser would re-render
 //     onboarding with no local flag, but their account is no longer new.
 const GA_SIGNUP_FIRED_PREFIX = 'exit1_ga_signup_fired:';
@@ -1559,7 +1574,7 @@ function markGaSignupFired(userId: string) {
   try {
     localStorage.setItem(`${GA_SIGNUP_FIRED_PREFIX}${userId}`, 'true');
   } catch {
-    // Storage unavailable (private mode / quota) — the account-age window still
+    // Storage unavailable (private mode / quota). The account-age window still
     // bounds re-fires to within the new-account window on this browser.
   }
 }
