@@ -14,6 +14,8 @@ interface FilterBarProps {
   timeRange: TimeRange | string;
   onTimeRangeChange: (range: TimeRange | string) => void;
   timeRangeOptions?: (TimeRange | string)[];
+  /** Ranges past the plan, keyed to the tier name that unlocks them. */
+  lockedTimeRanges?: Record<string, string>;
   disableTimeRangeToggle?: boolean;
   customStartDate?: string;
   customEndDate?: string;
@@ -62,6 +64,7 @@ const FilterBar: React.FC<FilterBarProps> = ({
   timeRange,
   onTimeRangeChange,
   timeRangeOptions,
+  lockedTimeRanges,
   disableTimeRangeToggle = false,
   customStartDate = '',
   customEndDate = '',
@@ -241,6 +244,7 @@ const FilterBar: React.FC<FilterBarProps> = ({
             onChange={onTimeRangeChange}
             variant={variant}
             options={timeRangeOptions}
+            lockedOptions={lockedTimeRanges}
             disabled={disableTimeRangeToggle}
             className={isStacked ? 'w-full justify-between' : ''}
           />
@@ -396,6 +400,7 @@ const FilterBar: React.FC<FilterBarProps> = ({
                 onChange={onTimeRangeChange}
                 variant={variant}
                 options={timeRangeOptions}
+                lockedOptions={lockedTimeRanges}
                 disabled={disableTimeRangeToggle}
               />
               {/* Date Range (calendar or legacy) */}

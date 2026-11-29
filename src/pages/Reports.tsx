@@ -33,7 +33,7 @@ import {
 import * as Recharts from 'recharts';
 import { apiClient } from '../api/client';
 import { usePlan } from '../hooks/usePlan';
-import { formatRetentionForTier, nextTierWithMore } from '../lib/subscription';
+import { cheapestTierForRetentionDays, formatRetentionForTier, nextTierWithMore } from '../lib/subscription';
 
 /** Days each report preset spans; presets past the tier's window are hidden. */
 const REPORT_RANGE_DAYS: Record<string, number> = {
@@ -82,9 +82,20 @@ const Reports: React.FC = () => {
   // v2: default to no selection so we don't accidentally load "All Websites" on first visit
   const [websiteFilter, setWebsiteFilter] = useLocalStorage<string>('reports-website-filter-v2', '');
   const isAllWebsites = websiteFilter === 'all';
-  const allowedTimeRanges = React.useMemo(() => {
+  // Presets past the window stay visible as locked options naming the tier that
+  // unlocks them; picking one shows the upgrade banner instead of applying.
+  const { allowedTimeRanges, lockedTimeRanges } = React.useMemo(() => {
     const all = ['1h', '24h', '7d', '30d', '60d', '90d'] as ('1h' | '24h' | '7d' | '30d' | '60d' | '90d')[];
-    return all.filter((r) => REPORT_RANGE_DAYS[r] <= reportWindowDays);
+    const locked: Record<string, string> = {};
+    for (const r of all) {
+      if (REPORT_RANGE_DAYS[r] <= reportWindowDays) continue;
+      const unlock = cheapestTierForRetentionDays(REPORT_RANGE_DAYS[r]);
+      if (unlock) locked[r] = unlock.name;
+    }
+    return {
+      allowedTimeRanges: all.filter((r) => REPORT_RANGE_DAYS[r] <= reportWindowDays || locked[r]),
+      lockedTimeRanges: locked,
+    };
   }, [reportWindowDays]);
   const [timeRange, setTimeRange] = useLocalStorage<TimeRange>('reports-date-range-v2', '24h');
   const [calendarDateRange, setCalendarDateRange] = React.useState<DateRange | undefined>(undefined);
@@ -695,6 +706,7 @@ const Reports: React.FC = () => {
             setTimeRange(range as TimeRange);
           }}
           timeRangeOptions={allowedTimeRanges}
+          lockedTimeRanges={lockedTimeRanges}
           disableTimeRangeToggle={Boolean(calendarDateRange)}
           dateRange={calendarDateRange}
           onDateRangeChange={setCalendarDateRange}

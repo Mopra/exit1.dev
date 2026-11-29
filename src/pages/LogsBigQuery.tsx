@@ -20,7 +20,7 @@ import { useHorizontalScroll } from '../hooks/useHorizontalScroll';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { useDebounce } from '../hooks/useDebounce';
 import { usePlan } from '../hooks/usePlan';
-import { formatRetentionForTier, nextTierWithMore } from '../lib/subscription';
+import { cheapestTierForRetentionDays, formatRetentionForTier, nextTierWithMore } from '../lib/subscription';
 import { LogDetailsSheet } from '../components/logs/LogDetailsSheet';
 import { ColumnControls, type ColumnConfig } from '../components/logs/ColumnControls';
 import { LogsSkeleton } from '../components/logs/LogsSkeleton';
@@ -447,10 +447,25 @@ const LogsBigQuery: React.FC = () => {
   // The 60-day window is a paid-tier feature, not a Nano-or-better one — every
   // paid tier (Indie included) retains 60 days of history.
   const { tier, pro, retentionDays } = usePlan();
-  const visibleTimeRanges = React.useMemo(
-    () => ALLOWED_TIME_RANGES.filter((r) => RANGE_DAYS[r] <= retentionDays) as string[],
-    [retentionDays],
-  );
+  // Ranges past the plan stay visible as locked options naming the tier that
+  // unlocks them; picking one shows the upgrade banner instead of applying.
+  // Ranges no tier covers are dropped.
+  const { visibleTimeRanges, lockedTimeRanges } = React.useMemo(() => {
+    const visible: string[] = [];
+    const locked: Record<string, string> = {};
+    for (const r of ALLOWED_TIME_RANGES) {
+      if (RANGE_DAYS[r] <= retentionDays) {
+        visible.push(r);
+        continue;
+      }
+      const unlock = cheapestTierForRetentionDays(RANGE_DAYS[r]);
+      if (unlock) {
+        visible.push(r);
+        locked[r] = unlock.name;
+      }
+    }
+    return { visibleTimeRanges: visible, lockedTimeRanges: locked };
+  }, [retentionDays]);
   const nextRetentionTier = React.useMemo(() => nextTierWithMore(tier, 'retentionDays'), [tier]);
   // < 1024px stacks filter bar; < 768px hides column controls; < 500px simplifies status/pagination
   const isUnderLg = useMobile();
@@ -477,6 +492,10 @@ const LogsBigQuery: React.FC = () => {
   
   const [dateRange, setDateRange] = useLocalStorage<TimeRange>('logs-date-range', '1h');
   const [showUpgradeBanner, setShowUpgradeBanner] = useState(false);
+  // The tier that unlocks the locked range just picked. The next tier up is not
+  // always enough (Free picking 1y needs Nano, not Indie).
+  const [lockedRangeTier, setLockedRangeTier] = useState<ReturnType<typeof cheapestTierForRetentionDays>>(null);
+  const upsellRetentionTier = lockedRangeTier ?? nextRetentionTier;
   const [statusFilter, setStatusFilter] = useLocalStorage<'all' | 'online' | 'offline' | 'unknown' | 'disabled'>('logs-status-filter', 'all');
   const [columnVisibility, setColumnVisibility] = useLocalStorage<Record<string, boolean>>('logs-column-visibility', {
     website: true,
@@ -1263,6 +1282,7 @@ const LogsBigQuery: React.FC = () => {
             onTimeRangeChange={(range) => {
               const days = RANGE_DAYS[range as TimeRange];
               if (days !== undefined && days > retentionDays) {
+                setLockedRangeTier(cheapestTierForRetentionDays(days));
                 setShowUpgradeBanner(true);
                 return;
               }
@@ -1270,6 +1290,7 @@ const LogsBigQuery: React.FC = () => {
               setDateRange(range as TimeRange);
             }}
             timeRangeOptions={visibleTimeRanges}
+            lockedTimeRanges={lockedTimeRanges}
             disableTimeRangeToggle={Boolean(customStartDate && customEndDate)}
             customStartDate={customStartDate}
             customEndDate={customEndDate}
@@ -1312,10 +1333,10 @@ const LogsBigQuery: React.FC = () => {
         <div className="px-4 sm:px-6 pt-4">
           <UpgradeBanner
             variant="teaser"
-            targetTier={nextRetentionTier?.tier}
+            targetTier={upsellRetentionTier?.tier}
             message={
-              nextRetentionTier
-                ? `Your plan keeps ${formatRetentionForTier(tier)} of history. Upgrade to ${nextRetentionTier.name} for ${formatRetentionForTier(nextRetentionTier.tier)}.`
+              upsellRetentionTier
+                ? `Your plan keeps ${formatRetentionForTier(tier)} of history. Upgrade to ${upsellRetentionTier.name} for ${formatRetentionForTier(upsellRetentionTier.tier)}.`
                 : `Your plan keeps ${formatRetentionForTier(tier)} of history.`
             }
           />

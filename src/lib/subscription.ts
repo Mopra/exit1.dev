@@ -302,6 +302,20 @@ export function getMinCheckIntervalSecondsForTier(tier: TierKey): number {
 }
 
 /**
+ * Cheapest tier whose history retention covers `days`, or null when none does.
+ * Lets the logs and reports range pickers show longer ranges as locked options
+ * that name the tier unlocking them, the same way the interval picker does.
+ */
+export function cheapestTierForRetentionDays(days: number): { tier: TierKey; name: string } | null {
+  for (const candidate of TIER_LADDER) {
+    if (TIER_LIMITS_MIRROR[candidate].retentionDays >= days) {
+      return { tier: candidate, name: TIER_DISPLAY_NAME[candidate] }
+    }
+  }
+  return null
+}
+
+/**
  * Cheapest tier that permits `seconds`, or null when nothing does.
  *
  * Interval speed is the headline difference between every tier, and the interval
