@@ -38,7 +38,7 @@ import {
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { useAuth, useUser } from '@clerk/clerk-react';
-import { CheckoutButton, usePlans } from '@clerk/clerk-react/experimental';
+import { CheckoutButton, usePaymentAttempts, usePlans } from '@clerk/clerk-react/experimental';
 import { collection, doc, getDoc, getDocs, limit, query, where } from 'firebase/firestore';
 import { db } from '@/firebase';
 import { apiClient } from '@/api/client';
@@ -52,6 +52,7 @@ import {
   findClerkPlan,
   findPlanEntry,
   paidCtaLabel,
+  planHasTrial,
   recommendPlan,
   trialNote,
   type BillingPeriod,
@@ -64,6 +65,7 @@ import { cn } from '@/lib/utils';
 import {
   trackBeginCheckout,
   trackCheckCreated,
+  trackEvent,
   trackOnboardingAlertsEnabled,
   trackOnboardingComplete,
   trackOnboardingSkip,
@@ -304,6 +306,14 @@ export default function Onboarding() {
   const { tier, paid, onReverseTrial, reverseTrial, isLoading } = usePlan();
   const alreadySubscribed = paid && !onReverseTrial;
   const { data: plans } = usePlans();
+  // Same test as Billing's `hasEverPaid`: Clerk grants the trial only to an
+  // account that has never paid, so a churned user who lands here again is
+  // billed at once and must not be counted as a trial start. While the list is
+  // still loading we assume they have paid, so we never over-count trials.
+  const { data: paymentAttempts, isLoading: isPaymentAttemptsLoading } =
+    usePaymentAttempts({ for: 'user', pageSize: 6 });
+  const hasEverPaid =
+    isPaymentAttemptsLoading || (paymentAttempts ?? []).some((p) => Boolean(p.paidAt));
   const onboardingStatus = useOnboardingStatus();
 
   // GA4 `sign_up` conversion: the app end of the marketing→signup funnel.
@@ -708,8 +718,20 @@ export default function Onboarding() {
   };
 
   const handlePaidCheckoutComplete = (choice: Exclude<PlanKey, 'free'>) => {
-    // Every paid plan starts with a trial, so this is a trial start, not revenue.
-    trackTrialStart(choice, billingPeriod, 'onboarding');
+    // A trial start only when Clerk really gave one: the plan has a trial
+    // configured and the account has never paid. Anything else was billed at
+    // once and is a subscription change, as Billing reports it. Neither is
+    // revenue; purchases are reported server-side from the Clerk webhook.
+    if (planHasTrial(choice) && !hasEverPaid) {
+      trackTrialStart(choice, billingPeriod, 'onboarding');
+    } else {
+      trackEvent('subscription_change', {
+        kind: hasEverPaid ? 'resubscribe' : 'upgrade',
+        plan: choice,
+        period: billingPeriod,
+        source: 'onboarding',
+      });
+    }
     void runSubmitAndFinish(choice, nextDestination);
   };
 
