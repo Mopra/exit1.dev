@@ -27,6 +27,7 @@ import EmailFolderView from '../components/email/EmailFolderView';
 import EmailCheckCard from '../components/email/EmailCheckCard';
 import { EmailEmptyState } from '../components/email/EmailEmptyState';
 import { BouncedRecipientsAlert } from '../components/email/BouncedRecipientsAlert';
+import { Day3PromoCard } from '../components/email/Day3PromoCard';
 
 // Firebase callable references at module scope
 const functions = getFunctions();
@@ -429,6 +430,7 @@ export default function Emails() {
           isExpanded={isSetupOpen}
           onExpandedChange={setIsSetupOpen}
         />
+        <Day3PromoCard />
       </div>
 
       <div className="flex-1 p-2 sm:p-4 md:p-6 min-h-0 max-w-full overflow-x-hidden space-y-4">
