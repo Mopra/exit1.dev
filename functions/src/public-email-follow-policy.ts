@@ -12,9 +12,11 @@ export const MAX_CONFIRM_SENDS_PER_EMAIL = 5;
 export const CONFIRM_SEND_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Confirmation emails per window for the whole form. The per-IP limit trusts
- * X-Forwarded-For, which a script can rotate, so this is the real ceiling on
- * what the form can cost in Resend quota and sender reputation.
+ * Confirmation emails per window for the whole form. The per-IP limit keys on
+ * getClientIp (rate-limit.ts), which skips the caller-supplied
+ * X-Forwarded-For entries, but it is per instance and a script can still use
+ * many addresses. So this is the real ceiling on what the form can cost in
+ * mail quota and sender reputation.
  */
 export const MAX_CONFIRM_SENDS_GLOBAL = 1000;
 

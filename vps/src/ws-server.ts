@@ -256,14 +256,19 @@ setInterval(() => {
 }, 5 * 60 * 1000);
 
 function clientIp(req: IncomingMessage): string {
-  // Caddy/Traefik set X-Forwarded-For. Behind those proxies the socket-level
-  // remoteAddress is the proxy itself, so we prefer the first XFF entry.
-  // If somehow neither is present, fall back to the socket address; if even
-  // that's missing we use 'unknown' so the rate-limit bucket still works.
+  // Behind Caddy (US) and Traefik (EU) the socket address is the proxy, so the
+  // caller comes from X-Forwarded-For. Both hostnames point straight at the
+  // box, and the proxy there writes the address it accepted the connection
+  // from as the LAST entry. The first entry is whatever the client sent if a
+  // proxy ever appends instead of replacing, so it must not key a rate limit.
+  // Same rule as proxyClientIp in runner.ts.
+  // With no header at all, fall back to the socket address, then 'unknown' so
+  // the rate-limit bucket still works.
   const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.length > 0) {
-    const first = xff.split(',')[0]?.trim();
-    if (first) return first;
+  const value = Array.isArray(xff) ? xff[xff.length - 1] : xff;
+  if (typeof value === 'string' && value.length > 0) {
+    const last = value.split(',').pop()?.trim();
+    if (last) return last;
   }
   return req.socket.remoteAddress ?? 'unknown';
 }

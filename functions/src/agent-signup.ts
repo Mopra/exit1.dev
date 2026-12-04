@@ -62,9 +62,11 @@ export const AGENT_SIGNUP_CLIENT_ID = "agent-signup";
 const CLAIM_TICKET_TTL_SECONDS = 7 * 24 * 60 * 60;
 const PAUSED_REASON = "Unclaimed agent account: open the claim email to resume";
 
-// The per-IP limit is best effort: X-Forwarded-For can be spoofed. The daily
-// caps below don't depend on the caller's address and are the real bound on
-// how much mail a flood can make exit1 send.
+// The per-IP limit is best effort. getClientIp (rate-limit.ts) no longer takes
+// the caller-supplied X-Forwarded-For entry, but a flood can still come from
+// many addresses, and the counter is per instance. The daily caps below don't
+// depend on the caller's address and are the real bound on how much mail a
+// flood can make exit1 send.
 const MAX_SIGNUPS_PER_IP_PER_HOUR = 3;
 const MAX_SIGNUPS_PER_DAY = 100;
 // Stops one company's inbox being targeted with claim emails.
