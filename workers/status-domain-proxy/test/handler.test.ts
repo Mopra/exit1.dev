@@ -22,6 +22,9 @@ const FIREBASE_SHELL_HEADERS = {
   expires: '0',
   'strict-transport-security': 'max-age=31556926',
   'set-cookie': 'a=b',
+  'x-frame-options': 'DENY',
+  'content-security-policy': "frame-ancestors 'none'",
+  'content-security-policy-report-only': "default-src 'self'",
 };
 
 describe('handle', () => {
@@ -37,6 +40,10 @@ describe('handle', () => {
     expect(res.headers.get('set-cookie')).toBeNull();
     expect(res.headers.get('pragma')).toBeNull();
     expect(res.headers.get('expires')).toBeNull();
+    // The status page stays embeddable on the customer's own domain.
+    expect(res.headers.get('x-frame-options')).toBeNull();
+    expect(res.headers.get('content-security-policy')).toBeNull();
+    expect(res.headers.get('content-security-policy-report-only')).toBeNull();
     expect(res.headers.get('cache-control')).toBe('no-cache');
     expect(res.headers.get('link')).toBe('<https://status.acme.com/>; rel="canonical"');
     expect(res.headers.get('x-content-type-options')).toBe('nosniff');

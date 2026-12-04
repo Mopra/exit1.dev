@@ -5,7 +5,8 @@
  * A plain "starts with / but not //" test is not enough: browsers read a
  * backslash as a forward slash, so `/\evil.tld` resolves to `//evil.tld`, and
  * tabs or newlines inside a URL are dropped before parsing. Both are refused
- * outright, then the value is parsed and its origin compared with ours.
+ * outright, then the value is parsed and its origin compared with ours. The
+ * normalised result is checked again, because it is what the caller navigates to.
  */
 export function safeRedirectPath(raw: string | null | undefined, fallback: string): string {
   if (!raw) return fallback;
@@ -17,7 +18,11 @@ export function safeRedirectPath(raw: string | null | undefined, fallback: strin
     const origin = window.location.origin;
     const url = new URL(raw, origin);
     if (url.origin !== origin) return fallback;
-    return `${url.pathname}${url.search}${url.hash}`;
+    // Parsing removes dot segments, so `/.//evil.tld` passes the origin check
+    // and comes out as `//evil.tld`. What is returned must itself be safe.
+    const path = `${url.pathname}${url.search}${url.hash}`;
+    if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return fallback;
+    return path;
   } catch {
     return fallback;
   }

@@ -15,6 +15,12 @@ const STRIPPED = [
   'set-cookie',
   'pragma',
   'expires',
+  // The app forbids framing and carries a policy written for app.exit1.dev.
+  // A custom domain serves only the public status page, with no session of
+  // ours on that origin, and customers may embed it in their own pages.
+  'x-frame-options',
+  'content-security-policy',
+  'content-security-policy-report-only',
 ];
 
 export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>;

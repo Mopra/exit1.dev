@@ -210,6 +210,12 @@ export default function Authorize() {
   const hasDestructive = request.scopes.some((s) => describeScope(s).emphasis === "destructive");
   // Access leaves this computer: say so, loudly, before the Approve button.
   const remoteRedirect = !isLoopbackHost(request.redirectHost);
+  // A publisher whose domain we verified, sending access back to that same
+  // domain, is not an unknown destination. Anything else remote is warned about.
+  const hostOnly = (h: string) => h.toLowerCase().replace(/:\d+$/, "");
+  const verifiedDestination =
+    !!request.clientHost && hostOnly(request.redirectHost) === hostOnly(request.clientHost);
+  const warnRemote = remoteRedirect && !verifiedDestination;
   // No publishing domain means the app typed its own name into a registration
   // form. Anyone can call theirs "Claude Code", so it is shown as a claim.
   const selfNamed = !request.clientHost;
@@ -287,10 +293,12 @@ export default function Authorize() {
             </Alert>
           )}
 
-          {remoteRedirect && (
+          {warnRemote && (
             <Alert variant="destructive" className="border-destructive/60">
               <AlertTriangle className="h-4 w-4" />
-              <AlertTitle>Unverified app</AlertTitle>
+              <AlertTitle>
+                {request.clientHost ? "Access goes to a different address" : "Unverified app"}
+              </AlertTitle>
               <AlertDescription>
                 <p>
                   If you approve, access to your account will be sent to{" "}

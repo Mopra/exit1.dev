@@ -70,6 +70,14 @@ const MAX_STATUS_PAGE_CHECKS = 50;
 
 type BrandAssetKind = 'logo' | 'favicon';
 
+const BRAND_EXTENSIONS: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/gif': 'gif',
+  'image/x-icon': 'ico',
+  'image/vnd.microsoft.icon': 'ico',
+};
+
 const BRAND_LIMITS = {
   logo: {
     maxInputBytes: 150 * 1024,
@@ -743,7 +751,9 @@ const Status: React.FC = () => {
     if (kind === 'logo') setLogoUploading(true); else setFaviconUploading(true);
     try {
       await validateImageDimensions(file, kind);
-      const extension = file.name.split('.').pop()?.toLowerCase() || 'png';
+      // From the validated content type, not the file name: storage.rules
+      // only takes a short alphanumeric extension, and a name may have none.
+      const extension = BRAND_EXTENSIONS[file.type] ?? 'png';
       const path = [
         'status-branding',
         userId,

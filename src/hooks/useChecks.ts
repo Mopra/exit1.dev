@@ -1,4 +1,5 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
+import { toast } from 'sonner';
 import { db } from '../firebase';
 import {
   updateDoc,
@@ -1132,9 +1133,6 @@ export function useChecks(
 
     const now = Date.now();
 
-    // Store original state for rollback
-    const originalChecks = [...checks];
-
     // Optimistically update local state
     setChecks(prevChecks =>
       prevChecks.map(c =>
@@ -1164,7 +1162,8 @@ export function useChecks(
 
     // Settings go through the updateCheck callable, one call per check, so
     // the interval, region and admin-only public flag are validated server
-    // side. The rules refuse direct client writes to these fields.
+    // side. The rules refuse direct client writes to these fields. updateCheck
+    // requires url and name on every call, so the stored ones are sent along.
     const { domainAlertThresholds, ...checkSettings } = settings;
     const hasCheckSettings = Object.keys(checkSettings).length > 0;
     const applyToCheck = async (check: Website) => {
@@ -1183,34 +1182,53 @@ export function useChecks(
       }
     };
 
-    try {
-      // A few at a time: updateCheck is capped at 10 instances.
-      const queue = [...checksToUpdate];
-      const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
-        for (let next = queue.shift(); next; next = queue.shift()) {
+    // A few at a time: updateCheck is capped at 10 instances. One failed check
+    // does not stop the others, so each result is kept per check.
+    const failures = new Map<string, unknown>();
+    const queue = [...checksToUpdate];
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) {
+        try {
           await applyToCheck(next);
+        } catch (error) {
+          failures.set(next.id, error);
         }
-      });
-      const settled = await Promise.allSettled(workers);
-      const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-      if (failed) throw failed.reason;
-
-      // Remove from optimistic updates and invalidate cache
-      ids.forEach(id => optimisticUpdatesRef.current.delete(id));
-      invalidateCache();
-      log(`Bulk updated settings for ${ids.length} check(s)`);
-    } catch (error: any) {
-      // Revert optimistic update on failure
-      setChecks(originalChecks);
-      ids.forEach(id => optimisticUpdatesRef.current.delete(id));
-
-      if (error.code === 'permission-denied') {
-        log('Permission denied: Cannot update checks. Check user authentication and Firestore rules.');
-      } else {
-        log('Error updating checks: ' + error.message);
       }
-      throw error;
+    });
+    await Promise.all(workers);
+
+    ids.forEach(id => optimisticUpdatesRef.current.delete(id));
+    invalidateCache();
+
+    if (failures.size === 0) {
+      log(`Bulk updated settings for ${ids.length} check(s)`);
+      return;
     }
+
+    // Put back only the checks whose call failed. The rest did change on the
+    // server, so their optimistic values (or a newer snapshot) stay.
+    const originalById = new Map(checksToUpdate.map(c => [c.id, c] as const));
+    setChecks(prevChecks =>
+      prevChecks.map(c => (failures.has(c.id) ? originalById.get(c.id) ?? c : c))
+    );
+
+    const firstError = failures.values().next().value as { code?: string; message?: string } | undefined;
+    const reason = firstError?.message || 'Failed to update check';
+    const succeeded = ids.length - failures.size;
+    log(`Bulk update: ${succeeded} updated, ${failures.size} failed. ${reason}`);
+    // The bulk edit dialog does not show errors itself, so say it here.
+    if (succeeded === 0) {
+      toast.error(`Could not update ${ids.length === 1 ? 'the check' : 'the checks'}`, { description: reason });
+    } else {
+      toast.error(`Updated ${succeeded} of ${ids.length} checks`, {
+        description: `${failures.size} failed: ${reason}`,
+      });
+    }
+    throw new Error(
+      succeeded === 0
+        ? reason
+        : `Updated ${succeeded} of ${ids.length} checks. ${failures.size} failed: ${reason}`
+    );
   }, [userId, checks, log, invalidateCache]);
 
   const bulkMoveToFolder = useCallback(async (ids: string[], folder: string | null): Promise<Array<{ id: string; folder: string | null }>> => {

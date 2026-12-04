@@ -11,8 +11,12 @@ const PublicStatus = lazy(() => import('./pages/PublicStatus'));
 
 const APP_ORIGIN = 'https://app.exit1.dev';
 
+// Backoff between lookup retries. The last value repeats until it works.
+const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
+
 type Resolution =
   | { state: 'loading' }
+  | { state: 'retrying' }
   | { state: 'missing' }
   | { state: 'disabled'; statusPageId: string }
   | { state: 'ready'; statusPageId: string };
@@ -43,29 +47,46 @@ export default function CustomDomainApp({ host }: { host: string }) {
       return;
     }
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
+
     // The server resolves the hostname and hands back only the page id.
     // Visitors cannot query status_pages themselves (see firestore.rules).
-    apiClient.resolveStatusPageHost(host)
-      .then((result) => {
+    // "No page for this host" is an answer. A failed call (rate limit, cold
+    // start, network) is not: it is retried, and never shown as "missing".
+    const resolve = async () => {
+      let failure: unknown = null;
+      try {
+        const result = await apiClient.resolveStatusPageHost(host);
         if (cancelled) return;
-        const statusPageId = result.success ? result.data?.statusPageId : null;
-        if (!statusPageId) {
-          if (!result.success) {
-            console.error('[CustomDomainApp] Failed to resolve status page for host', host, result.error);
+        if (result.success) {
+          const statusPageId = result.data?.statusPageId;
+          if (!statusPageId) {
+            setResolution({ state: 'missing' });
+          } else {
+            setResolution(result.data?.disabled
+              ? { state: 'disabled', statusPageId }
+              : { state: 'ready', statusPageId });
           }
-          setResolution({ state: 'missing' });
           return;
         }
-        setResolution(result.data?.disabled
-          ? { state: 'disabled', statusPageId }
-          : { state: 'ready', statusPageId });
-      })
-      .catch((error) => {
-        console.error('[CustomDomainApp] Failed to resolve status page for host', host, error);
-        if (!cancelled) setResolution({ state: 'missing' });
-      });
+        failure = result.error;
+      } catch (error) {
+        failure = error;
+      }
+      if (cancelled) return;
+      console.error('[CustomDomainApp] Failed to resolve status page for host', host, failure);
+      attempt += 1;
+      // Keep the spinner for the first quick retries, then say what is going on.
+      if (attempt >= 2) setResolution({ state: 'retrying' });
+      const delay = RETRY_DELAYS_MS[Math.min(attempt - 1, RETRY_DELAYS_MS.length - 1)];
+      timer = setTimeout(resolve, delay);
+    };
+    void resolve();
+
     return () => {
       cancelled = true;
+      if (timer) clearTimeout(timer);
     };
   }, [host]);
 
@@ -74,6 +95,9 @@ export default function CustomDomainApp({ host }: { host: string }) {
       <BrowserRouter>
         <ErrorBoundary>
           {resolution.state === 'loading' && <CenteredSpinner />}
+          {resolution.state === 'retrying' && (
+            <Notice title="Could not load this status page. Retrying." />
+          )}
           {resolution.state === 'missing' && (
             <Notice title="No status page is configured for this address" />
           )}
