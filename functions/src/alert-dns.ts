@@ -2,7 +2,8 @@ import * as logger from "firebase-functions/logger";
 import { CheckSeverity, Website, WebhookEvent, DnsChange, EmailSettings } from "./types";
 import { firestore } from "./init";
 import { getEmailRecipientsForCheck, resolvePerFolder } from "./alert-helpers";
-import { deliverEmailAlert, sendDnsChangeEmail } from "./alert-email";
+import { deliverEmailAlert, limitEmailRecipientsToBudget, sendDnsChangeEmail } from "./alert-email";
+import { DISCORD_NO_MENTIONS, escapeSlack, isTelegramChatLinked } from "./alert-webhook";
 import {
   PAGERDUTY_EVENTS_URL,
   buildPagerDutyEnvelope,
@@ -117,10 +118,13 @@ async function dispatchDnsEmail(
       website: check,
       eventType: event,
       send: async () => {
-        // Space sends to stay under Resend's 2 req/sec limit (matches alert.ts).
-        for (let i = 0; i < emailRecipients.length; i++) {
+        // One alert must not mail an unbounded list for one budget unit
+        // (same rule as the status and SSL alerts in alert.ts).
+        const budgeted = await limitEmailRecipientsToBudget(check, emailRecipients);
+        // Space sends to stay under the provider's rate limit (matches alert.ts).
+        for (let i = 0; i < budgeted.length; i++) {
           if (i > 0) await new Promise(resolve => setTimeout(resolve, 600));
-          await sendDnsChangeEmail(emailRecipients[i], check, changes, event, emailFormat);
+          await sendDnsChangeEmail(budgeted[i], check, changes, event, emailFormat);
         }
       },
     });
@@ -179,6 +183,13 @@ async function dispatchDnsWebhooks(
         if (!matchesCheck) continue;
       }
 
+      // Send-time backstop: our bot only messages a chat this account linked
+      // (see isTelegramChatLinked in alert-webhook.ts).
+      if (webhook.webhookType === 'telegram' && !(await isTelegramChatLinked(userId, webhook.url))) {
+        logger.warn(`DNS alert: Telegram chat not linked to the account, skipped webhook ${doc.id}`);
+        continue;
+      }
+
       const formatted = formatDnsWebhookPayload(webhook.webhookType, webhook.url, payload);
       if (!formatted) {
         // Misconfigured (PagerDuty without routing_key, Pushover without token/user, etc.).
@@ -231,7 +242,7 @@ async function dispatchDnsWebhooks(
       }
     }
   } catch (err) {
-    logger.error('Failed to dispatch DNS webhooks', { userId, error: err });
+    logger.error('Failed to dispatch DNS webhooks', { userId, error: err instanceof Error ? err.message : String(err) });
   }
 }
 
@@ -253,10 +264,10 @@ function formatDnsWebhookPayload(
     const credentials = webhookType === 'pushover' ? extractPushoverCredentials(webhookUrl) : null;
     if (webhookType === 'pushover' && !credentials) return null;
     const title = payload.event === 'dns_resolution_failed'
-      ? `DNS resolution failed — ${payload.domain}`
+      ? `DNS resolution failed: ${payload.domain}`
       : payload.event === 'dns_record_missing'
-      ? `DNS records missing — ${payload.domain}`
-      : `DNS records changed — ${payload.domain}`;
+      ? `DNS records missing: ${payload.domain}`
+      : `DNS records changed: ${payload.domain}`;
     let message: string;
     if ('changes' in payload) {
       message = payload.changes.map(c =>
@@ -294,10 +305,10 @@ function formatDnsWebhookPayload(
     if (!routingKey) return null;
     const { action, severity } = mapEventToPagerDuty(payload.event);
     const summary = payload.event === 'dns_resolution_failed'
-      ? `DNS resolution failed — ${payload.domain}`
+      ? `DNS resolution failed: ${payload.domain}`
       : payload.event === 'dns_record_missing'
-      ? `DNS records missing — ${payload.domain}`
-      : `DNS records changed — ${payload.domain}`;
+      ? `DNS records missing: ${payload.domain}`
+      : `DNS records changed: ${payload.domain}`;
     const details: Record<string, unknown> = {
       domain: payload.domain,
       check: payload.checkName,
@@ -329,10 +340,10 @@ function formatDnsWebhookPayload(
   if (webhookType === 'opsgenie') {
     const { priority, isResolve } = mapEventToOpsgenie(payload.event);
     const message = payload.event === 'dns_resolution_failed'
-      ? `DNS resolution failed — ${payload.domain}`
+      ? `DNS resolution failed: ${payload.domain}`
       : payload.event === 'dns_record_missing'
-      ? `DNS records missing — ${payload.domain}`
-      : `DNS records changed — ${payload.domain}`;
+      ? `DNS records missing: ${payload.domain}`
+      : `DNS records changed: ${payload.domain}`;
     let description: string;
     if ('changes' in payload) {
       description = payload.changes.map(c =>
@@ -367,8 +378,8 @@ function formatDnsWebhookPayload(
 function formatPumble(payload: DnsAlertPayload | DnsResolutionFailedPayload): unknown {
   const emoji = payload.event === 'dns_resolution_failed' ? '❌' : '⚠️';
   const title = payload.event === 'dns_resolution_failed'
-    ? `DNS Resolution Failed — ${payload.domain}`
-    : `DNS Records Changed — ${payload.domain}`;
+    ? `DNS Resolution Failed: ${payload.domain}`
+    : `DNS Records Changed: ${payload.domain}`;
 
   let body: string;
   if ('changes' in payload) {
@@ -384,17 +395,19 @@ function formatPumble(payload: DnsAlertPayload | DnsResolutionFailedPayload): un
 
 function formatSlack(payload: DnsAlertPayload | DnsResolutionFailedPayload): unknown {
   const emoji = payload.event === 'dns_resolution_failed' ? ':x:' : ':warning:';
+  // Record values come from DNS (TXT records are free text) and the error
+  // from the resolver, so none of it may reach Slack as markup or a mention.
   const title = payload.event === 'dns_resolution_failed'
-    ? `DNS Resolution Failed — ${payload.domain}`
-    : `DNS Records Changed — ${payload.domain}`;
+    ? `DNS Resolution Failed: ${escapeSlack(payload.domain)}`
+    : `DNS Records Changed: ${escapeSlack(payload.domain)}`;
 
   let body: string;
   if ('changes' in payload) {
     body = payload.changes.map(c =>
-      `*${c.recordType}* (${c.changeType}): \`${c.previousValues.join(', ') || '(none)'}\` → \`${c.newValues.join(', ') || '(none)'}\``
+      `*${escapeSlack(c.recordType)}* (${escapeSlack(c.changeType)}): \`${escapeSlack(c.previousValues.join(', ')) || '(none)'}\` → \`${escapeSlack(c.newValues.join(', ')) || '(none)'}\``
     ).join('\n');
   } else {
-    body = `Error: ${payload.error}`;
+    body = `Error: ${escapeSlack(payload.error)}`;
   }
 
   return {
@@ -407,8 +420,8 @@ function formatSlack(payload: DnsAlertPayload | DnsResolutionFailedPayload): unk
 
 function formatDiscord(payload: DnsAlertPayload | DnsResolutionFailedPayload): unknown {
   const title = payload.event === 'dns_resolution_failed'
-    ? `DNS Resolution Failed — ${payload.domain}`
-    : `DNS Records Changed — ${payload.domain}`;
+    ? `DNS Resolution Failed: ${payload.domain}`
+    : `DNS Records Changed: ${payload.domain}`;
 
   let description: string;
   if ('changes' in payload) {
@@ -420,6 +433,7 @@ function formatDiscord(payload: DnsAlertPayload | DnsResolutionFailedPayload): u
   }
 
   return {
+    allowed_mentions: DISCORD_NO_MENTIONS,
     embeds: [{
       title,
       description,

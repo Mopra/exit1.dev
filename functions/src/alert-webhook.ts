@@ -86,7 +86,7 @@ export const escapeSlack = (value: unknown): string =>
   String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /** Discord: no mention in an alert ever pings anyone (@everyone, roles, users). */
-const DISCORD_NO_MENTIONS = { parse: [] as string[] };
+export const DISCORD_NO_MENTIONS = { parse: [] as string[] };
 
 // ============================================================================
 // TELEGRAM CHAT OWNERSHIP (send-time backstop)
@@ -102,7 +102,7 @@ const DISCORD_NO_MENTIONS = { parse: [] as string[] };
 const TELEGRAM_LINK_CACHE_TTL_MS = 60 * 60 * 1000;
 const telegramLinkCache = new Map<string, { linked: boolean; expiresAt: number }>();
 
-async function isTelegramChatLinked(userId: string, url: string): Promise<boolean> {
+export async function isTelegramChatLinked(userId: string, url: string): Promise<boolean> {
   const chatId = extractTelegramChatId(url);
   if (!chatId) return false;
   const key = `${userId}_${chatId}`;
