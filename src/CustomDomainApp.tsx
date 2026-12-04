@@ -1,13 +1,11 @@
 import { Suspense, useEffect, useState, type ReactNode } from 'react';
 import { BrowserRouter } from 'react-router-dom';
-import { collection, getDocs, limit, query, where } from 'firebase/firestore';
 import { Globe } from 'lucide-react';
-import { db } from './firebase';
+import { apiClient } from './api/client';
 import { Spinner, Toaster, TooltipProvider } from './components/ui';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { devCustomHostPageId } from './lib/app-hosts';
 import { lazyWithRetry as lazy } from './utils/lazyWithRetry';
-import type { StatusPage } from './types';
 
 const PublicStatus = lazy(() => import('./pages/PublicStatus'));
 
@@ -45,26 +43,22 @@ export default function CustomDomainApp({ host }: { host: string }) {
       return;
     }
     let cancelled = false;
-    // One read per page view. The visibility filter is what lets an
-    // anonymous visitor run this query under the status_pages read rule.
-    const q = query(
-      collection(db, 'status_pages'),
-      where('customDomain.hostname', '==', host),
-      where('visibility', '==', 'public'),
-      limit(1),
-    );
-    getDocs(q)
-      .then((snap) => {
+    // The server resolves the hostname and hands back only the page id.
+    // Visitors cannot query status_pages themselves (see firestore.rules).
+    apiClient.resolveStatusPageHost(host)
+      .then((result) => {
         if (cancelled) return;
-        const hit = snap.docs[0];
-        if (!hit) {
+        const statusPageId = result.success ? result.data?.statusPageId : null;
+        if (!statusPageId) {
+          if (!result.success) {
+            console.error('[CustomDomainApp] Failed to resolve status page for host', host, result.error);
+          }
           setResolution({ state: 'missing' });
           return;
         }
-        const page = hit.data() as Partial<StatusPage>;
-        setResolution(page.customDomain?.status === 'disabled'
-          ? { state: 'disabled', statusPageId: hit.id }
-          : { state: 'ready', statusPageId: hit.id });
+        setResolution(result.data?.disabled
+          ? { state: 'disabled', statusPageId }
+          : { state: 'ready', statusPageId });
       })
       .catch((error) => {
         console.error('[CustomDomainApp] Failed to resolve status page for host', host, error);

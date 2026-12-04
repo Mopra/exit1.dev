@@ -8,6 +8,7 @@
 //   claimStatusPageDomain   reserve the hostname (custom_domains/{host}, txn)
 //   checkStatusPageDomain   TXT, CNAME and Cloudflare checks; also Retry/Reconnect
 //   releaseStatusPageDomain Cloudflare delete, both docs cleared
+//   resolveStatusPageHost   public: hostname to its public status page id
 //
 // Lifecycle and the reasons for each step: docs/plans/custom-status-domain.md
 // sections 5 to 7. Pure decisions live in custom-domain-policy.ts.
@@ -21,7 +22,7 @@ import { firestore, getUserEmailFromClerk, getUserTierDetailed, getUserTierLive 
 import { CUSTOM_DOMAINS_ENABLED, TIER_LIMITS } from "./config";
 import { CLERK_SECRET_KEY_DEV, CLERK_SECRET_KEY_PROD, CLOUDFLARE_SAAS_API_TOKEN } from "./env";
 import { resolveAccount, type AccountContext } from "./team-access";
-import { FixedWindowRateLimiter } from "./rate-limit";
+import { FixedWindowRateLimiter, getClientIp } from "./rate-limit";
 import { getCloudflareSaasClient, mapProviderState, type CloudflareSaasClient } from "./cloudflare-saas";
 import {
   CUSTOM_DOMAIN,
@@ -478,6 +479,59 @@ export const checkStatusPageDomain = onCall(CALLABLE_OPTS, async (request) => {
   // else still writes the new status.
   const saved = await persistDomain(before, after, client);
   return { customDomain: buildMirror(saved) };
+});
+
+// ── Public host lookup ──
+
+const HOST_LOOKUP_TTL_MS = 60 * 1000;
+const HOST_LOOKUP_CACHE_MAX = 2000;
+const HOST_LOOKUPS_PER_IP_PER_MINUTE = 60;
+type HostLookup = { statusPageId: string | null; disabled: boolean };
+const hostLookupCache = new Map<string, { value: HostLookup; expiresAt: number }>();
+const hostLookupLimiter = new FixedWindowRateLimiter({ windowMs: 60 * 1000, maxKeys: 5000 });
+
+/**
+ * resolveStatusPageHost({ hostname }) -> { data: { statusPageId: string | null, disabled: boolean } }
+ *
+ * What a visitor on status.acme.com needs to render the page: the id of the
+ * PUBLIC status page that hostname is connected to, and whether the domain is
+ * switched off. No auth, and nothing else from the doc (no owner id, no check
+ * ids). It replaces an anonymous Firestore query on status_pages, which meant
+ * the rules had to let anyone query that collection.
+ *
+ * Cost: one status_pages query (1 document read, or 1 minimum when nothing
+ * matches) per hostname per minute per instance, the rest served from memory.
+ * The old client query cost the same read on every page view, so this is
+ * lower: about 1,440 reads a day per busy hostname at most, and one per page
+ * view for quiet ones, as before.
+ */
+export const resolveStatusPageHost = onCall({ cors: true, maxInstances: 5 }, async (request) => {
+  const ip = getClientIp(request.rawRequest);
+  if (!hostLookupLimiter.consume(`host:${ip}`, HOST_LOOKUPS_PER_IP_PER_MINUTE).allowed) {
+    throw new HttpsError("resource-exhausted", "Too many requests. Try again in a minute.");
+  }
+  const normalized = normalizeHostname(((request.data ?? {}) as Record<string, unknown>).hostname);
+  // A hostname we would never connect cannot have a page: answer without a read.
+  if (!normalized.ok) return { data: { statusPageId: null, disabled: false } };
+  const hostname = normalized.hostname;
+
+  const now = Date.now();
+  const cached = hostLookupCache.get(hostname);
+  if (cached && cached.expiresAt > now) return { data: cached.value };
+
+  const snap = await pages()
+    .where("customDomain.hostname", "==", hostname)
+    .where("visibility", "==", "public")
+    .limit(1)
+    .get();
+  const hit = snap.docs[0];
+  const value: HostLookup = hit
+    ? { statusPageId: hit.id, disabled: (hit.data() as PageData).customDomain?.status === "disabled" }
+    : { statusPageId: null, disabled: false };
+
+  if (hostLookupCache.size >= HOST_LOOKUP_CACHE_MAX) hostLookupCache.clear();
+  hostLookupCache.set(hostname, { value, expiresAt: now + HOST_LOOKUP_TTL_MS });
+  return { data: value };
 });
 
 /**

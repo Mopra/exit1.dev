@@ -375,6 +375,13 @@ export class Exit1ApiClient {
     );
   }
 
+  /** The public status page a custom domain points at. Works signed out. */
+  resolveStatusPageHost(hostname: string) {
+    return this.callUnwrap<{ statusPageId: string | null; disabled: boolean }>(
+      "resolveStatusPageHost", { hostname }, 'Failed to resolve status page', Exit1ApiClient.STATUS_ERRORS,
+    );
+  }
+
   getStatusPageHeartbeat(statusPageId: string) {
     return this.callUnwrap<{ heartbeat: Array<{ checkId: string; days: Array<{ day: number; status: string; totalChecks: number; issueCount: number; onlineChecks?: number; offlineChecks?: number }> }>; days: number; startDate?: number; endDate?: number }>(
       "getStatusPageHeartbeat", { statusPageId }, 'Failed to get status page heartbeat', Exit1ApiClient.STATUS_ERRORS,

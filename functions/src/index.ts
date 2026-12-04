@@ -197,7 +197,7 @@ lazy((): typeof import('./sla-unsubscribe') => require('./sla-unsubscribe'), ['s
 lazy((): typeof import('./status-pages') => require('./status-pages'), ['getStatusPageUptime', 'getStatusPageSnapshot', 'getStatusPageHeartbeat']);
 lazy((): typeof import('./status-page-incidents') => require('./status-page-incidents'), ['manageStatusPageIncident', 'getStatusPageCheckDowntimes']);
 // Custom status page domains (Pro): claim, check, release. Behind CUSTOM_DOMAINS_ENABLED.
-lazy((): typeof import('./custom-domains') => require('./custom-domains'), ['claimStatusPageDomain', 'checkStatusPageDomain', 'releaseStatusPageDomain']);
+lazy((): typeof import('./custom-domains') => require('./custom-domains'), ['claimStatusPageDomain', 'checkStatusPageDomain', 'releaseStatusPageDomain', 'resolveStatusPageHost']);
 
 // Public API
 lazy((): typeof import('./public-api') => require('./public-api'), ['publicApi']);

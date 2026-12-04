@@ -68,11 +68,10 @@ service cloud.firestore {
       // the account.
       allow get: if resource.data.visibility == 'public' ||
         canReadAccount(resource.data.userId);
-      // The account lists its own pages. Anyone else gets one page per query,
-      // which is what the custom-domain host lookup needs, so the collection
-      // cannot be dumped in a single request.
-      allow list: if (resource.data.visibility == 'public' && request.query.limit <= 1) ||
-        canReadAccount(resource.data.userId);
+      // Only the account lists or queries its pages. A visitor on a custom
+      // domain gets the page id from the resolveStatusPageHost callable, so
+      // nobody else can walk this collection.
+      allow list: if canReadAccount(resource.data.userId);
 
       // Create into an account the caller can write to
       allow create: if canWriteAccount(request.resource.data.userId) &&
