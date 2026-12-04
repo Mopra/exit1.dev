@@ -56,7 +56,7 @@ export function renderBadge(
     const labelPath = `M${R},0 H${labelWidth} V${H} H${R} A${R},${R},0,0,1,0,${H - R} V${R} A${R},${R},0,0,1,${R},0Z`;
     const valuePath = `M0,0 H${valueWidth - R} A${R},${R},0,0,1,${valueWidth},${R} V${H - R} A${R},${R},0,0,1,${valueWidth - R},${H} H0Z`;
 
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${H}" role="img" aria-label="${label}: ${value}">
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${H}" role="img" aria-label="${escapeXml(label)}: ${escapeXml(value)}">
   <defs>
     <linearGradient id="lg${u}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${labelColors.top}"/><stop offset="1" stop-color="${labelColors.bottom}"/></linearGradient>
     <linearGradient id="vg${u}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${valueColors.top}"/><stop offset="1" stop-color="${valueColors.bottom}"/></linearGradient>
@@ -90,7 +90,7 @@ export function renderBadge(
   const textCenterX = contentX + iconW + iconGap + brandTextW / 2;
   const footerCenterY = fY + fH / 2;
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${totalH}" role="img" aria-label="${label}: ${value}">
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${totalH}" role="img" aria-label="${escapeXml(label)}: ${escapeXml(value)}">
   <defs>
     <linearGradient id="lg${u}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${labelColors.top}"/><stop offset="1" stop-color="${labelColors.bottom}"/></linearGradient>
     <linearGradient id="vg${u}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${valueColors.top}"/><stop offset="1" stop-color="${valueColors.bottom}"/></linearGradient>
@@ -108,8 +108,18 @@ export function renderBadge(
 </svg>`;
 }
 
-function escapeXml(str: string): string {
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+// Every interpolated string goes through this, attributes included: the label
+// is the customer's check name, and the SVG is served from the app origin.
+export function escapeXml(str: string): string {
+  return String(str)
+    // Control characters are not valid XML 1.0 and would break the document.
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 const COLORS = {
@@ -163,4 +173,22 @@ export function renderBadgeSvg(type: BadgeType, data: BadgeData, branding = true
     case 'uptime': return renderUptimeBadge(data, branding);
     case 'response': return renderResponseBadge(data, branding);
   }
+}
+
+const MAX_BADGE_LABEL_LENGTH = 60;
+
+/**
+ * The text on the left of the badge. A heartbeat check's url is
+ * `heartbeat://<token>`, and the token is the only secret that guards its ping
+ * endpoint, so it must never be printed on a public badge: not as the url
+ * fallback and not as a name that was defaulted to the url.
+ */
+export function badgeLabel(check: { name?: unknown; url?: unknown; type?: unknown }): string {
+  const isSecret = (v: string) => /^heartbeat:\/\//i.test(v.trim());
+  const name = typeof check.name === 'string' ? check.name.trim() : '';
+  if (name && !isSecret(name)) return name.slice(0, MAX_BADGE_LABEL_LENGTH);
+  if (check.type === 'heartbeat') return 'Heartbeat';
+  const url = typeof check.url === 'string' ? check.url.trim() : '';
+  if (url && !isSecret(url)) return url.slice(0, MAX_BADGE_LABEL_LENGTH);
+  return name || url ? 'Heartbeat' : 'unknown';
 }

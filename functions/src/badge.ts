@@ -4,7 +4,7 @@ import { onRequest } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { firestore } from "./init";
 import { FixedWindowRateLimiter, applyRateLimitHeaders, getClientIp } from "./rate-limit";
-import { renderBadgeSvg, type BadgeType, type BadgeData } from "./badge-svg";
+import { renderBadgeSvg, badgeLabel, type BadgeType, type BadgeData } from "./badge-svg";
 import { trackBadgeView } from "./badge-analytics";
 import type { Response } from "express";
 
@@ -50,11 +50,26 @@ function setCache<T>(map: Map<string, CacheEntry<T>>, key: string, value: T): vo
 
 function sendSvg(res: Response, svg: string, maxAge: number): void {
   res.set('Content-Type', 'image/svg+xml');
+  // The badge is served from the app origin and carries a customer-chosen
+  // label. Opened as a page it must not be able to run script or load anything.
+  res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
+  res.set('X-Content-Type-Options', 'nosniff');
   res.set('Cache-Control', `public, max-age=${maxAge}, s-maxage=${maxAge}`);
   res.status(200).send(svg);
 }
 
 const VALID_TYPES = new Set<BadgeType>(['status', 'uptime', 'response']);
+
+/** Cached check doc, or null when the id does not exist. One Firestore read per id per 5 minutes per instance. */
+async function loadCheck(checkId: string): Promise<FirebaseFirestore.DocumentData | null> {
+  let check = getOrExpire(checkCache, checkId);
+  if (check === undefined) {
+    const checkDoc = await firestore.collection('checks').doc(checkId).get();
+    check = checkDoc.exists ? checkDoc.data()! : null;
+    setCache(checkCache, checkId, check);
+  }
+  return check;
+}
 
 export const badge = onRequest({
   cors: true,
@@ -112,24 +127,28 @@ export const badge = onRequest({
     res.set('Content-Type', 'application/javascript; charset=utf-8');
     res.set('Cache-Control', `public, max-age=${CACHE_MAX_AGE}, s-maxage=${CACHE_MAX_AGE}`);
     res.status(200).send(js);
-    // Track embed.js load — userId not available without a Firestore read, use empty string
-    trackBadgeView({
-      checkId, userId: '', badgeType: type, embed: true,
-      referrer: req.headers.referer || req.headers.referrer as string || null,
-      userAgent: req.headers['user-agent'] || null,
-      clientIp,
-    });
+    // Track embed.js loads for checks that exist only. Without this lookup any
+    // made-up id queued a BigQuery row. The lookup is the same cached read the
+    // image request that follows needs anyway.
+    try {
+      const embedCheck = await loadCheck(checkId);
+      if (embedCheck) {
+        trackBadgeView({
+          checkId, userId: embedCheck.userId || '', badgeType: type, embed: true,
+          referrer: req.headers.referer || req.headers.referrer as string || null,
+          userAgent: req.headers['user-agent'] || null,
+          clientIp,
+        });
+      }
+    } catch (err) {
+      logger.warn('Badge: embed analytics lookup failed for', checkId, err);
+    }
     return;
   }
 
   try {
     // Read check from Firestore (with in-memory cache)
-    let check = getOrExpire(checkCache, checkId);
-    if (check === undefined) {
-      const checkDoc = await firestore.collection('checks').doc(checkId).get();
-      check = checkDoc.exists ? checkDoc.data()! : null;
-      setCache(checkCache, checkId, check);
-    }
+    const check = await loadCheck(checkId);
     if (!check) {
       sendSvg(res, renderBadgeSvg('status', { name: 'unknown', status: 'unknown' }), ERROR_CACHE_MAX_AGE);
       return;
@@ -139,7 +158,7 @@ export const badge = onRequest({
     // status/uptime/response value to render. Refuse with the unknown badge so
     // users notice they've embedded the wrong check type.
     if (check.type === 'domain') {
-      sendSvg(res, renderBadgeSvg('status', { name: check.name || 'domain', status: 'unknown' }), ERROR_CACHE_MAX_AGE);
+      sendSvg(res, renderBadgeSvg('status', { name: badgeLabel(check), status: 'unknown' }), ERROR_CACHE_MAX_AGE);
       return;
     }
 
@@ -147,7 +166,7 @@ export const badge = onRequest({
     const branding = wantsBrandingHidden && PAID_TIERS.has(check.userTier) ? false : true;
 
     const badgeData: BadgeData = {
-      name: check.name || check.url || 'unknown',
+      name: badgeLabel(check),
       status: (check.status as BadgeData['status']) || 'unknown',
       detailedStatus: check.detailedStatus,
       maintenanceMode: check.maintenanceMode || false,
