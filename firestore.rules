@@ -31,108 +31,47 @@ service cloud.firestore {
       return signedIn() && (request.auth.uid == ownerId || isTeamEditor(ownerId));
     }
 
-    // True iff the requesting user is flagged admin in their synced users doc.
-    function isAdmin() {
-      return request.auth != null &&
-        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.admin == true;
-    }
-
-    // True iff this write does not change the public-exposure fields. Used to
-    // keep `public` / `publicSlug` writable by admins only — these surface a
-    // check on the public marketing site (exit1.dev/status).
-    function publicFieldsUnchanged() {
-      return (!('public' in request.resource.data) ||
-              request.resource.data.public == resource.data.public) &&
-             (!('publicSlug' in request.resource.data) ||
-              request.resource.data.publicSlug == resource.data.publicSlug);
-    }
-
     // Check collection rules
+    //
+    // Checks are created, configured and deleted only through the callables
+    // (addCheck, updateCheck, deleteWebsite and friends), which validate the
+    // URL and enforce tier limits, intervals, regions and the admin-only
+    // public flags. The runner trusts what is stored on the doc, so a client
+    // that could write it directly could grant itself a paid tier, a faster
+    // interval or a page on exit1.dev/status. The app writes only the two
+    // layout fields below.
     match /checks/{checkId} {
-      // Members read the account's checks; editors also write them.
+      // Members read the account's checks.
       allow read: if canReadAccount(resource.data.userId);
-      allow delete: if canWriteAccount(resource.data.userId);
+      allow create, delete: if false;
 
-      // Create into an account the caller can write to
-      allow create: if canWriteAccount(request.resource.data.userId) &&
-        // Validate required fields
-        request.resource.data.keys().hasAll(['url', 'name', 'userId', 'createdAt', 'updatedAt']) &&
-        // Validate URL format
-        request.resource.data.url is string &&
-        request.resource.data.url.matches('^https?://.+') &&
-        // Validate name
-        request.resource.data.name is string &&
-        request.resource.data.name.size() >= 2 &&
-        request.resource.data.name.size() <= 50 &&
-        // Validate timestamps
-        request.resource.data.createdAt is number &&
-        request.resource.data.updatedAt is number;
-
-      // Update by the owner or an editor, never moving the check to another
-      // account. The public-exposure fields (`public` / `publicSlug`) may only
-      // be changed by admins, since they surface the check on the public
-      // marketing site (exit1.dev/status).
+      // Folder moves and drag-and-drop ordering, by the owner or an editor.
       allow update: if canWriteAccount(resource.data.userId) &&
-        request.resource.data.userId == resource.data.userId &&
-        (publicFieldsUnchanged() || isAdmin());
-
-
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['folder', 'orderIndex', 'updatedAt']) &&
+        (request.resource.data.get('folder', null) == null ||
+          (request.resource.data.folder is string && request.resource.data.folder.size() <= 1000)) &&
+        (request.resource.data.get('orderIndex', null) == null || request.resource.data.orderIndex is number) &&
+        (request.resource.data.get('updatedAt', null) == null || request.resource.data.updatedAt is number);
     }
-    
-    // Webhook collection rules
+
+    // Webhook collection rules. Every write goes through the webhook
+    // callables: they enforce the per-tier cap, the URL checks and the proof
+    // that a Telegram chat belongs to the caller.
     match /webhooks/{webhookId} {
       allow read: if canReadAccount(resource.data.userId);
-      allow delete: if canWriteAccount(resource.data.userId);
-
-      // Create into an account the caller can write to
-      allow create: if canWriteAccount(request.resource.data.userId) &&
-        // Validate required fields
-        request.resource.data.keys().hasAll(['url', 'name', 'userId', 'enabled', 'events', 'createdAt', 'updatedAt']) &&
-        // Validate URL format
-        request.resource.data.url is string &&
-        request.resource.data.url.matches('^https?://.+') &&
-        // Validate name
-        request.resource.data.name is string &&
-        request.resource.data.name.size() >= 2 &&
-        request.resource.data.name.size() <= 100 &&
-        // Validate enabled flag
-        request.resource.data.enabled is bool &&
-        // Validate events array
-        request.resource.data.events is list &&
-        request.resource.data.events.size() > 0 &&
-        request.resource.data.events.size() <= 10 &&
-        // Validate timestamps
-        request.resource.data.createdAt is number &&
-        request.resource.data.updatedAt is number;
-      
-      // Update by the owner or an editor with valid data. This used to accept
-      // any signed-in user, which let anyone rewrite anyone's webhook by id.
-      allow update: if canWriteAccount(resource.data.userId) &&
-        request.resource.data.userId == resource.data.userId &&
-        // Validate URL format
-        request.resource.data.url is string &&
-        request.resource.data.url.matches('^https?://.+') &&
-        // Validate name
-        request.resource.data.name is string &&
-        request.resource.data.name.size() >= 2 &&
-        request.resource.data.name.size() <= 100 &&
-        // Validate enabled flag
-        request.resource.data.enabled is bool &&
-        // Validate events array
-        request.resource.data.events is list &&
-        request.resource.data.events.size() > 0 &&
-        request.resource.data.events.size() <= 10 &&
-        // Validate updated timestamp
-        request.resource.data.updatedAt is number;
-      
-
+      allow write: if false;
     }
 
     // Status pages collection rules
     match /status_pages/{statusPageId} {
-      // Allow public read for public pages, and owner read for private
-      allow read: if resource.data.visibility == 'public' ||
+      // A public page can be fetched by id by anyone; private pages only by
+      // the account.
+      allow get: if resource.data.visibility == 'public' ||
+        canReadAccount(resource.data.userId);
+      // The account lists its own pages. Anyone else gets one page per query,
+      // which is what the custom-domain host lookup needs, so the collection
+      // cannot be dumped in a single request.
+      allow list: if (resource.data.visibility == 'public' && request.query.limit <= 1) ||
         canReadAccount(resource.data.userId);
 
       // Create into an account the caller can write to
@@ -151,8 +90,10 @@ service cloud.firestore {
         request.resource.data.visibility in ['public', 'private'] &&
         // Validate check IDs list
         request.resource.data.checkIds is list &&
+        request.resource.data.checkIds.size() <= 1000 &&
         // Validate optional folder paths list (for dynamic folder inclusion)
-        (!('folderPaths' in request.resource.data.keys()) || request.resource.data.folderPaths is list) &&
+        (!('folderPaths' in request.resource.data.keys()) ||
+          (request.resource.data.folderPaths is list && request.resource.data.folderPaths.size() <= 1000)) &&
         // Validate optional branding fields
         (request.resource.data.branding == null || (
           request.resource.data.branding is map &&
@@ -189,8 +130,10 @@ service cloud.firestore {
         request.resource.data.visibility in ['public', 'private'] &&
         // Validate check IDs list
         request.resource.data.checkIds is list &&
+        request.resource.data.checkIds.size() <= 1000 &&
         // Validate optional folder paths list (for dynamic folder inclusion)
-        (!('folderPaths' in request.resource.data.keys()) || request.resource.data.folderPaths is list) &&
+        (!('folderPaths' in request.resource.data.keys()) ||
+          (request.resource.data.folderPaths is list && request.resource.data.folderPaths.size() <= 1000)) &&
         // Validate optional branding fields
         (request.resource.data.branding == null || (
           request.resource.data.branding is map &&
@@ -240,56 +183,27 @@ service cloud.firestore {
       allow read, write: if false;
     }
     
-    // API Keys collection rules
+    // API keys. The app lists, creates, toggles and deletes keys through the
+    // apiKeys callables only, so nothing here is open to clients: a direct
+    // read would expose the key hash, and a direct write could re-enable a
+    // key the server disabled or widen its scopes.
     match /apiKeys/{apiKeyId} {
-      // Members see the account's keys (prefix and last4 only, never the
-      // secret). Every other change goes through the apiKeys callables.
-      allow read: if canReadAccount(resource.data.userId);
-      allow delete: if request.auth != null && resource.data.userId == request.auth.uid;
-
-      // Allow create if user is authenticated and sets themselves as owner
-      allow create: if request.auth != null && request.resource.data.userId == request.auth.uid &&
-        // Validate required fields
-        request.resource.data.keys().hasAll(['userId', 'hash', 'prefix', 'last4', 'enabled', 'createdAt']) &&
-        // Validate user ID matches authenticated user
-        request.resource.data.userId == request.auth.uid &&
-        // Validate hash is string
-        request.resource.data.hash is string &&
-        // Validate prefix is string
-        request.resource.data.prefix is string &&
-        // Validate last4 is string
-        request.resource.data.last4 is string &&
-        // Validate enabled is boolean
-        request.resource.data.enabled is bool &&
-        // Validate timestamps
-        request.resource.data.createdAt is number;
-      
-      // Owner-only update with valid data. This used to accept any signed-in
-      // user, which let anyone toggle anyone's key by id.
-      allow update: if request.auth != null &&
-        resource.data.userId == request.auth.uid &&
-        request.resource.data.userId == resource.data.userId &&
-        // Validate enabled is boolean if provided
-        (request.resource.data.get('enabled', null) == null || request.resource.data.enabled is bool) &&
-        // Validate lastUsedAt is number if provided
-        (request.resource.data.get('lastUsedAt', null) == null || request.resource.data.lastUsedAt is number);
-      
-
+      allow read, write: if false;
     }
-    
-    // RDAP Cache collection rules (system-managed, no user validation needed)
+
+    // RDAP cache: no longer used. Kept closed.
     match /rdap_cache/{domain} {
-      // Allow read/write by the system (Firebase Functions)
-      allow read, write: if true;
+      allow read, write: if false;
     }
-    
+
     // User migrations collection rules
     // Tracks which Clerk instance (dev/prod) each user belongs to
     match /userMigrations/{email} {
-      // Allow read during sign-up/login to check if user exists in dev instance
-      // This is safe because we're only checking if a record exists, not reading sensitive data
-      allow read: if true;
-      
+      // Sign-in and sign-up look up one email by id. Listing stays closed:
+      // the doc ids are email addresses.
+      allow get: if true;
+      allow list: if false;
+
       // Only backend/admin can write (via Firebase Functions)
       allow write: if false; // Backend functions use admin SDK, bypassing rules
     }
@@ -352,7 +266,7 @@ service cloud.firestore {
         resource.data.userId == request.auth.uid;
     }
 
-    // Email notification settings — one doc per user, keyed by uid.
+    // Email notification settings: one doc per user, keyed by uid.
     // Clients read live via onSnapshot; all writes go through Cloud Functions
     // (validation + tier gating), so writes stay backend-only.
     match /emailSettings/{userId} {
@@ -360,7 +274,7 @@ service cloud.firestore {
       allow write: if false;
     }
 
-    // SMS notification settings — same model as emailSettings.
+    // SMS notification settings: same model as emailSettings.
     match /smsSettings/{userId} {
       allow read: if canReadAccount(userId);
       allow write: if false;
@@ -388,7 +302,7 @@ service cloud.firestore {
         request.resource.data.updatedAt is number;
     }
 
-    // MCP OAuth state — registered clients, pending authorization requests,
+    // MCP OAuth state: registered clients, pending authorization requests,
     // authorization codes and access/refresh token hashes. Read access would
     // leak bearer credentials, so these are backend-only with no exceptions.
     // The consent screen reaches them through callables, never directly.

@@ -7,13 +7,15 @@ service firebase.storage {
       // Allow public read for branding assets (status pages need to display them)
       allow read: if true;
 
-      // Allow authenticated users to upload to their own folder
-      allow write: if request.auth != null
+      // Allow authenticated users to upload to their own folder. Only the
+      // two names the app writes (logo-<ts>.<ext>, favicon-<ts>.<ext>).
+      allow create, update: if request.auth != null
         && request.auth.uid == userId
+        && fileName.matches('^(logo|favicon)-[0-9]{1,16}[.][a-z0-9]{1,5}$')
         // Limit file size to 2MB
         && request.resource.size < 2 * 1024 * 1024
-        // Only allow image content types
-        && request.resource.contentType.matches('image/(png|jpeg|jpg|gif|webp|svg\\+xml|x-icon|vnd.microsoft.icon)');
+        // Raster images only. SVG can carry script, so it is not accepted.
+        && request.resource.contentType.matches('image/(png|jpeg|jpg|gif|webp|x-icon|vnd[.]microsoft[.]icon)');
 
       // Allow authenticated users to delete their own files
       allow delete: if request.auth != null && request.auth.uid == userId;

@@ -9,8 +9,7 @@ import {
   getDocs,
   query,
   where,
-  orderBy,
-  setDoc
+  orderBy
 } from 'firebase/firestore';
 import type { Website } from '../types';
 import { auth } from '../firebase'; // Added import for auth
@@ -277,152 +276,8 @@ export function useChecks(
 
 
 
-  // Direct Firestore operations with optimistic updates
-  const addCheck = useCallback(async (name: string, url: string) => {
-    if (!userId) throw new Error('Authentication required');
-    
-    // Enhanced URL validation
-    if (!url.trim().match(/^https?:\/\/.+/)) {
-      throw new Error("Invalid URL format. Must start with http:// or https://");
-    }
-    
-    // Check URL length
-    if (url.length < 10) {
-      throw new Error("URL too short (minimum 10 characters)");
-    }
-    
-    if (url.length > 2048) {
-      throw new Error("URL too long (maximum 2048 characters)");
-    }
-    
-    // Check for blocked domains
-    const blockedDomains = ['localhost', '127.0.0.1', '0.0.0.0', '::1', 'example.com', 'test.com', 'invalid.com'];
-    try {
-      const urlObj = new URL(url);
-      const hostname = urlObj.hostname.toLowerCase();
-      
-      const isBlocked = blockedDomains.some(blocked => 
-        hostname === blocked || hostname.endsWith(`.${blocked}`)
-      );
-      
-      if (isBlocked) {
-        throw new Error("This domain is not allowed for monitoring");
-      }
-      
-      // Check for local addresses
-      if (hostname.includes('localhost') || hostname.includes('127.0.0.1')) {
-        throw new Error("Local addresses are not allowed");
-      }
-      
-    } catch (error) {
-      if (error instanceof Error && error.message.includes("domain")) {
-        throw error;
-      }
-      throw new Error("Invalid URL format");
-    }
-    
-    // Allow duplicate URLs so users can monitor variants (http/https, www, paths, subdomains).
-    
-    const now = Date.now();
-    
-    // Calculate sparse orderIndex - add to bottom with large gap
-    // This avoids updating ALL existing checks (reduces N+1 writes to just 1 write)
-    const existingOrderIndexes = checks
-      .map(c => c.orderIndex)
-      .filter((idx): idx is number => typeof idx === 'number' && !isNaN(idx));
-    const maxOrderIndex = existingOrderIndexes.length > 0 
-      ? Math.max(...existingOrderIndexes) 
-      : 0;
-    const newOrderIndex = maxOrderIndex + ORDER_INDEX_GAP;
-    
-    // Create optimistic check data
-    const optimisticCheck: Website = {
-      id: `temp_${Date.now()}`, // Temporary ID
-      url: url.trim(),
-      name: (name || url).trim(),
-      userId,
-      createdAt: now,
-      updatedAt: now,
-      status: "unknown" as const,
-      downtimeCount: 0,
-      lastChecked: 0,
-      orderIndex: newOrderIndex, // Add to bottom with sparse index
-      lastDowntime: null,
-      checkFrequency: 5, // Default 5 minutes — best interval the free tier allows
-      consecutiveFailures: 0,
-      consecutiveSuccesses: 0,
-      userTier: 'free' as const,
-      type: 'website' as const,
-    };
-
-    // Optimistically add to local state (at end since we're using bottom placement)
-    setChecks(prevChecks => [...prevChecks, optimisticCheck]);
-    optimisticUpdatesRef.current.add(optimisticCheck.id);
-    pendingAddsRef.current.add(optimisticCheck.id);
-
-    try {
-      // Ensure all required fields are present and match Firestore rules exactly
-      const checkData = {
-        url: url.trim(),
-        name: (name || url).trim(),
-        userId,
-        createdAt: now,
-        updatedAt: now,
-        status: "unknown" as const,
-        downtimeCount: 0,
-        lastChecked: 0,
-        nextCheckAt: now, // Check immediately on next scheduler run
-        orderIndex: newOrderIndex, // Add to bottom with sparse index
-        lastDowntime: null,
-        // Required fields for cost optimization
-        checkFrequency: 5, // Default 5 minutes — best interval the free tier allows
-        consecutiveFailures: 0,
-        userTier: 'free' as const, // Default to free tier
-        // Default type for backward compatibility
-        type: 'website' as const,
-      };
-      
-      // Validate data before sending to Firestore
-      if (!checkData.url.match(/^https?:\/\/.+/)) {
-        throw new Error("Invalid URL format. Must start with http:// or https://");
-      }
-      
-      if (checkData.name.length < 2 || checkData.name.length > 200) {
-        throw new Error("Name must be between 2 and 200 characters");
-      }
-      
-      // Single document write - no need to update existing checks' orderIndex!
-      // This reduces writes from N+1 to just 1
-      const newCheckRef = doc(collection(db, 'checks'));
-      await setDoc(newCheckRef, checkData);
-      
-      // Remove from optimistic updates and invalidate cache
-      optimisticUpdatesRef.current.delete(optimisticCheck.id);
-      pendingAddsRef.current.delete(optimisticCheck.id);
-      invalidateCache();
-
-      // Update the optimistic check with the real ID
-      setChecks(prevChecks =>
-        prevChecks.map(check =>
-          check.id === optimisticCheck.id
-            ? { ...check, id: newCheckRef.id }
-            : check
-        )
-      );
-    } catch (error: any) {
-      // Revert optimistic update on failure
-      setChecks(prevChecks => prevChecks.filter(check => check.id !== optimisticCheck.id));
-      optimisticUpdatesRef.current.delete(optimisticCheck.id);
-      pendingAddsRef.current.delete(optimisticCheck.id);
-      
-      if (error.code === 'permission-denied') {
-        log('Permission denied: Cannot add check. Check user authentication and Firestore rules.');
-      } else {
-        log('Error adding check: ' + error.message);
-      }
-      throw error; // Re-throw to be caught by the caller
-    }
-  }, [userId, checks, invalidateCache, log]);
+  // Checks are created only through the addCheck callable (URL validation,
+  // tier caps and rate limits live there). The rules refuse client creates.
 
   const updateCheck = useCallback(async (request: UpdateWebsiteRequest) => {
     if (!userId) throw new Error('Authentication required');
@@ -1307,31 +1162,38 @@ export function useChecks(
     );
     ids.forEach(id => optimisticUpdatesRef.current.add(id));
 
-    // Batch update Firestore
-    const batch = writeBatch(db);
-    ids.forEach(id => {
-      const docRef = doc(db, 'checks', id);
-      batch.update(docRef, {
-        ...(settings.checkFrequency !== undefined && { checkFrequency: settings.checkFrequency }),
-        ...(settings.immediateRecheckEnabled !== undefined && { immediateRecheckEnabled: settings.immediateRecheckEnabled }),
-        ...(settings.downConfirmationAttempts !== undefined && { downConfirmationAttempts: settings.downConfirmationAttempts }),
-        ...(settings.expectedStatusCodes !== undefined && { expectedStatusCodes: settings.expectedStatusCodes }),
-        ...(settings.checkRegionOverride !== undefined && { checkRegionOverride: settings.checkRegionOverride }),
-        ...(settings.checkRegionOverride && { checkRegion: settings.checkRegionOverride }),
-        ...(settings.timezone !== undefined && { timezone: settings.timezone }),
-        ...(settings.domainAlertThresholds !== undefined && checksToUpdate.find(c => c.id === id)?.domainExpiry?.enabled && {
-          'domainExpiry.alertThresholds': settings.domainAlertThresholds
-        }),
-        ...(settings.severity !== undefined && { severity: settings.severity }),
-        ...(settings.public !== undefined && { public: settings.public }),
-        // Reset nextCheckAt when frequency or region changes so the correct scheduler picks it up
-        ...((settings.checkFrequency !== undefined || settings.checkRegionOverride) && { nextCheckAt: now }),
-        updatedAt: now
-      });
-    });
+    // Settings go through the updateCheck callable, one call per check, so
+    // the interval, region and admin-only public flag are validated server
+    // side. The rules refuse direct client writes to these fields.
+    const { domainAlertThresholds, ...checkSettings } = settings;
+    const hasCheckSettings = Object.keys(checkSettings).length > 0;
+    const applyToCheck = async (check: Website) => {
+      if (hasCheckSettings) {
+        const result = await apiClient.updateWebsite({
+          id: check.id,
+          url: check.url,
+          name: check.name,
+          ...checkSettings,
+        });
+        if (!result.success) throw new Error(result.error || 'Failed to update check');
+      }
+      if (domainAlertThresholds !== undefined && check.domainExpiry?.enabled) {
+        const result = await apiClient.updateDomainExpiry(check.id, domainAlertThresholds);
+        if (!result.success) throw new Error(result.error || 'Failed to update domain alert thresholds');
+      }
+    };
 
     try {
-      await batch.commit();
+      // A few at a time: updateCheck is capped at 10 instances.
+      const queue = [...checksToUpdate];
+      const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+        for (let next = queue.shift(); next; next = queue.shift()) {
+          await applyToCheck(next);
+        }
+      });
+      const settled = await Promise.allSettled(workers);
+      const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (failed) throw failed.reason;
 
       // Remove from optimistic updates and invalidate cache
       ids.forEach(id => optimisticUpdatesRef.current.delete(id));
@@ -1730,7 +1592,6 @@ export function useChecks(
   return {
     checks,
     loading,
-    addCheck,
     updateCheck,
     deleteCheck,
     bulkDeleteChecks,
