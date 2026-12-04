@@ -62,6 +62,7 @@ import {
 import { DEFAULT_NOTIFICATION_EVENTS, coversNewChecks, type GateSettings } from '@/lib/notification-shared';
 import { getMinCheckIntervalSecondsForTier } from '@/lib/subscription';
 import { cn } from '@/lib/utils';
+import { safeRedirectPath } from '@/lib/safe-redirect';
 import {
   trackBeginCheckout,
   trackCheckCreated,
@@ -393,10 +394,8 @@ export default function Onboarding() {
   // destination in `?next`. Honor it here once we know the user is already
   // onboarded, and again when they finish the flow below.
   const nextDestination = useMemo(() => {
-    const raw = searchParams.get('next');
-    if (!raw) return '/checks';
     // Only trust same-origin paths to prevent open-redirect abuse.
-    return raw.startsWith('/') && !raw.startsWith('//') ? raw : '/checks';
+    return safeRedirectPath(searchParams.get('next'), '/checks');
   }, [searchParams]);
 
   useEffect(() => {

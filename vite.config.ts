@@ -22,8 +22,9 @@ export default defineConfig({
         }
       }
     },
-    // Enable source maps for better debugging
-    sourcemap: true,
+    // Build source maps for local debugging, but leave out the
+    // sourceMappingURL comment so browsers never fetch them in production.
+    sourcemap: 'hidden',
     // Optimize for modern browsers
     target: 'es2020'
   },
