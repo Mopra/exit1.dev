@@ -14,7 +14,7 @@ import {
  * precomputes everything into Firestore so the unauthenticated HTTP endpoints
  * never touch BigQuery on the request path (critical at hundreds of pages).
  *
- * Only checks flagged `public: true` (curated under the connect@exit1.dev
+ * Only checks flagged `public: true` (curated under an admin
  * account) are surfaced. Two Firestore artifacts are produced each run:
  *   - public_monitors/index           → lightweight list for the hub + sitemap
  *   - public_monitor_pages/{slug}      → full per-monitor page payload
@@ -459,6 +459,22 @@ type StoredPages = Map<string, Record<string, unknown>>;
 const FULL_PRUNE_SWEEP_UTC_HOUR = 3;
 
 /**
+ * The owners among `userIds` whose synced users doc carries `admin: true`, the
+ * same flag the Firestore rules and syncAdminStatus read. A missing doc or a
+ * failed read counts as not admin.
+ */
+async function loadAdminOwners(userIds: string[]): Promise<Set<string>> {
+  const distinct = [...new Set(userIds)];
+  const admins = new Set<string>();
+  if (!distinct.length) return admins;
+  const snaps = await firestore.getAll(...distinct.map((uid) => firestore.collection('users').doc(uid)));
+  for (const snap of snaps) {
+    if (snap.exists && snap.data()?.admin === true) admins.add(snap.id);
+  }
+  return admins;
+}
+
+/**
  * Build the full set of public monitor pages + index from Firestore + BigQuery.
  * Pure-ish: returns the artifacts so both the cron and the cold-start fallback
  * can persist them. `stored` is the one read of the page docs per run: the
@@ -482,7 +498,7 @@ export async function buildPublicMonitors(
     source: MonitorSource;
   };
 
-  const checks: CheckMeta[] = [];
+  const allChecks: CheckMeta[] = [];
   for (const doc of snap.docs) {
     const d = doc.data() as Record<string, unknown>;
     if (d.type === 'domain') continue; // domain-only checks have no uptime data
@@ -495,7 +511,7 @@ export async function buildPublicMonitors(
     const url = typeof d.publicUrl === 'string' && d.publicUrl.trim() ? d.publicUrl.trim() : probeUrl;
     if (!userId || !url) continue;
     const source: MonitorSource = d.publicSource === 'vendor_status' ? 'vendor_status' : 'direct';
-    checks.push({
+    allChecks.push({
       id: doc.id,
       userId,
       url,
@@ -507,6 +523,18 @@ export async function buildPublicMonitors(
       source,
       explicitSlug: typeof d.publicSlug === 'string' && d.publicSlug.trim() ? slugify(d.publicSlug) : null,
     });
+  }
+
+  // Only admin accounts may publish. The `public` flag alone is not proof:
+  // this is the server-side backstop for the Firestore rules, so a flag that
+  // reaches a customer's check by any route still never gets a page on the
+  // marketing site. One read per distinct owner (one account today).
+  const adminOwners = await loadAdminOwners(allChecks.map((c) => c.userId));
+  const checks = allChecks.filter((c) => adminOwners.has(c.userId));
+  if (checks.length !== allChecks.length) {
+    logger.warn(
+      `[public-monitors] ignored ${allChecks.length - checks.length} public-flagged check(s) owned by non-admin accounts`,
+    );
   }
 
   if (!checks.length) {
