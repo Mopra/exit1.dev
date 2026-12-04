@@ -81,6 +81,15 @@ function describeScope(scope: string): ScopeCopy {
   );
 }
 
+/**
+ * Does the callback land on this computer? A local AI tool listens on
+ * localhost; anything else means the access is handed to a remote server.
+ */
+function isLoopbackHost(host: string): boolean {
+  const name = host.replace(/:\d+$/, "").toLowerCase();
+  return name === "localhost" || name === "127.0.0.1" || name === "[::1]";
+}
+
 export default function Authorize() {
   const { requestId = "" } = useParams<{ requestId: string }>();
   const account = useAccount();
@@ -183,8 +192,7 @@ export default function Authorize() {
           <CardContent className="space-y-4 px-6 pb-6 pt-0 sm:px-8 sm:pb-8">
             <p className="text-sm text-muted-foreground">
               If nothing happened, your AI tool has probably stopped waiting for this
-              connection. Retry it there &mdash; you won&rsquo;t have to approve again unless it
-              asks.
+              connection. Retry it there. You won&rsquo;t have to approve again unless it asks.
             </p>
             <Button asChild variant="secondary" className="cursor-pointer">
               <a href={handoffUrl}>Try the hand-off again</a>
@@ -200,6 +208,11 @@ export default function Authorize() {
   }
 
   const hasDestructive = request.scopes.some((s) => describeScope(s).emphasis === "destructive");
+  // Access leaves this computer: say so, loudly, before the Approve button.
+  const remoteRedirect = !isLoopbackHost(request.redirectHost);
+  // No publishing domain means the app typed its own name into a registration
+  // form. Anyone can call theirs "Claude Code", so it is shown as a claim.
+  const selfNamed = !request.clientHost;
 
   return (
     <ConsentShell>
@@ -210,13 +223,21 @@ export default function Authorize() {
               <Bot className="h-5 w-5 text-primary" />
             </div>
             <div className="min-w-0">
-              <CardTitle className="text-xl">
-                Connect {request.clientName} to exit1
+              <CardTitle className="text-xl break-words">
+                {selfNamed ? (
+                  <>Connect &ldquo;{request.clientName}&rdquo; to exit1</>
+                ) : (
+                  <>Connect {request.clientName} to exit1</>
+                )}
               </CardTitle>
-              {request.clientHost && (
+              {request.clientHost ? (
                 <div className="mt-1 text-xs text-muted-foreground">
                   Published by{" "}
                   <code className="rounded bg-muted px-1 py-0.5 text-xs">{request.clientHost}</code>
+                </div>
+              ) : (
+                <div className="mt-1 text-xs text-muted-foreground">
+                  The app chose this name itself. exit1 has not verified it.
                 </div>
               )}
               <CardDescription>
@@ -262,6 +283,26 @@ export default function Authorize() {
               <AlertTitle>This request includes delete access</AlertTitle>
               <AlertDescription>
                 Only approve this if you asked your AI tool to remove monitors.
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {remoteRedirect && (
+            <Alert variant="destructive" className="border-destructive/60">
+              <AlertTriangle className="h-4 w-4" />
+              <AlertTitle>Unverified app</AlertTitle>
+              <AlertDescription>
+                <p>
+                  If you approve, access to your account will be sent to{" "}
+                  <code className="rounded bg-muted px-1 py-0.5 text-xs font-semibold break-all">
+                    {request.redirectHost}
+                  </code>
+                  , not to an app on this computer.
+                </p>
+                <p>
+                  Only approve if you started this yourself and you know that address. If someone
+                  sent you this link, cancel.
+                </p>
               </AlertDescription>
             </Alert>
           )}
