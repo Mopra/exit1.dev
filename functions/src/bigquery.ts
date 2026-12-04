@@ -973,6 +973,28 @@ const FULL_HISTORY_COLUMNS = `
   alert_sent
 `;
 
+// Window a history read falls back to when the caller names no start. The table
+// is partitioned by day and clustering cannot prune inside a partition, so a
+// query with no lower time bound reads every partition (3.1 GB a call, dry run
+// 2026-12-04; 90 days is 1.5 GB, 7 days 175 MB).
+export const DEFAULT_HISTORY_LOOKBACK_MS = 90 * 24 * 60 * 60 * 1000;
+
+/**
+ * The lower time bound for a raw history query. There is always one:
+ * - no (or a non-positive, non-finite) start: DEFAULT_HISTORY_LOOKBACK_MS before the end,
+ * - a start older than the table's retention: the retention boundary.
+ * Callers that know the user's tier should clamp tighter themselves; this is
+ * the floor nobody can get under.
+ */
+export function resolveHistoryStart(startDate: unknown, endDate: unknown, now: number = Date.now()): number {
+  const floor = now - HISTORY_RETENTION_MS;
+  const end = typeof endDate === 'number' && Number.isFinite(endDate) && endDate > 0 ? Math.min(endDate, now) : now;
+  const start = typeof startDate === 'number' && Number.isFinite(startDate) && startDate > 0
+    ? startDate
+    : end - DEFAULT_HISTORY_LOOKBACK_MS;
+  return Math.max(start, floor);
+}
+
 export const getCheckHistory = async (
   websiteId: string,
   userId: string,
@@ -1006,11 +1028,9 @@ export const getCheckHistory = async (
       offset
     };
     
-    // Add date range filtering
-    if (startDate && startDate > 0) {
-      query += ` AND timestamp >= @startDate`;
-      params.startDate = new Date(startDate);
-    }
+    // Always bounded below, whatever the caller passed (see resolveHistoryStart).
+    query += ` AND timestamp >= @startDate`;
+    params.startDate = new Date(resolveHistoryStart(startDate, endDate));
     
     if (endDate && endDate > 0) {
       query += ` AND timestamp <= @endDate`;
@@ -1292,11 +1312,9 @@ export const getCheckHistoryCount = async (
       userId
     };
     
-    // Add date range filtering
-    if (startDate && startDate > 0) {
-      query += ` AND timestamp >= @startDate`;
-      params.startDate = new Date(startDate);
-    }
+    // Always bounded below, whatever the caller passed (see resolveHistoryStart).
+    query += ` AND timestamp >= @startDate`;
+    params.startDate = new Date(resolveHistoryStart(startDate, endDate));
     
     if (endDate && endDate > 0) {
       query += ` AND timestamp <= @endDate`;
@@ -2229,6 +2247,7 @@ export const getCheckHistoryForStats = async (
   limit: number = MAX_STATS_ROWS
 ): Promise<BigQueryCheckHistoryRow[]> => {
   try {
+    const safeEndDate = typeof endDate === 'number' && Number.isFinite(endDate) && endDate > 0 ? endDate : Date.now();
     // Only fetch columns needed for stats calculations
     const query = `
       SELECT 
@@ -2252,8 +2271,9 @@ export const getCheckHistoryForStats = async (
     const params: Record<string, unknown> = {
       websiteId,
       userId,
-      startDate: new Date(startDate),
-      endDate: new Date(endDate),
+      // A start of 0 (or anything else unusable) used to read every partition.
+      startDate: new Date(resolveHistoryStart(startDate, safeEndDate)),
+      endDate: new Date(safeEndDate),
       limit: Math.min(limit, MAX_STATS_ROWS),
     };
 
