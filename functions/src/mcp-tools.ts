@@ -315,7 +315,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     readOnly: true,
     scope: API_SCOPES.CHECKS_READ,
     description:
-      "Get individual check results over time — timestamps, status codes, response times and errors. Use when investigating an incident or confirming a fix held.",
+      "Get individual check results over time: timestamps, status codes, response times and errors. Use when investigating an incident or confirming a fix held. Without `from` only the last 7 days are searched, so pass `from` for older data. One request covers at most 90 days; for a longer span make several calls with an earlier `to`.",
     inputSchema: {
       type: "object",
       properties: {

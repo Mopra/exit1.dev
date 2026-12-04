@@ -71,6 +71,7 @@ import { JSON_PATH_OPERATORS, parseJsonPath, type JsonPathOperator } from "./jso
 import { parseIncludeParam, UptimeCache, type Window24h } from "./public-api-uptime";
 import { guardedFetch } from "./guarded-fetch";
 import {
+  HISTORY_MAX_WINDOW_DAYS,
   HISTORY_SCAN_DAYS_PER_USER_DAILY,
   HISTORY_SEARCH_MAX_LENGTH,
   resolveHistoryWindow,
@@ -291,9 +292,19 @@ function getStatusSnapshot(userId: string): Promise<StatusSnapshot> {
 // Read limits are per plan (public-api-rate-limits.ts). Picking the profile
 // needs the tier; the cache keeps that to one users-doc read per user per
 // instance per 15 minutes. A failed lookup is not cached as Free.
+// Users whose last tier lookup failed with nothing cached. TierCache answers
+// 'free' for those, which is right for rate limits (the tighter profile) but
+// wrong for anything that hides data a paid plan is sold: see the history
+// route, which skips the retention clamp for them.
+const tierLookupFailed = new Set<string>();
 const rateLimitTierCache = new TierCache(async (uid) => {
   const { tier, failedOpen } = await getUserTierDetailed(uid);
-  if (failedOpen) throw new Error('tier lookup failed');
+  if (failedOpen) {
+    if (tierLookupFailed.size >= 5000) tierLookupFailed.clear();
+    tierLookupFailed.add(uid);
+    throw new Error('tier lookup failed');
+  }
+  tierLookupFailed.delete(uid);
   return tier;
 });
 const ipGuardLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, maxKeys: 20_000 });
@@ -904,9 +915,12 @@ async function getOwnedCheck(
 // the moment the account is claimed (the principal stops carrying the flag).
 const UNCLAIMED_MAX_CHECKS = 5;
 const UNCLAIMED_MIN_INTERVAL_MINUTES = 15;
-const UNCLAIMED_INTERVAL_ERROR =
-  `Until this account is claimed, checks run at most every ${UNCLAIMED_MIN_INTERVAL_MINUTES} minutes. ` +
-  `Pass checkFrequency ${UNCLAIMED_MIN_INTERVAL_MINUTES} or higher, or have the owner open the claim link first.`;
+// A shorter interval asked for by an unclaimed account is raised to the floor,
+// not refused: an agent mid-onboarding should not lose a round trip to it. The
+// response carries the interval actually used.
+const UNCLAIMED_INTERVAL_NOTE =
+  `Until this account is claimed, checks run at most every ${UNCLAIMED_MIN_INTERVAL_MINUTES} minutes, ` +
+  `so checkFrequency was set to ${UNCLAIMED_MIN_INTERVAL_MINUTES}. The owner can lower it after opening the claim link.`;
 
 async function handleCreateCheck(
   req: Parameters<Parameters<typeof onRequest>[0]>[0],
@@ -1253,14 +1267,9 @@ async function handleCreateCheck(
   }
 
   // Check frequency
-  const finalCheckFrequency = checkFrequency ||
-    (accountUnclaimed
-      ? Math.max(CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES, UNCLAIMED_MIN_INTERVAL_MINUTES)
-      : CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES);
-  if (accountUnclaimed && finalCheckFrequency < UNCLAIMED_MIN_INTERVAL_MINUTES) {
-    res.status(400).json({ error: UNCLAIMED_INTERVAL_ERROR });
-    return;
-  }
+  const requestedCheckFrequency = checkFrequency || CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES;
+  const frequencyRaised = accountUnclaimed && requestedCheckFrequency < UNCLAIMED_MIN_INTERVAL_MINUTES;
+  const finalCheckFrequency = frequencyRaised ? UNCLAIMED_MIN_INTERVAL_MINUTES : requestedCheckFrequency;
   const freqValidation = CONFIG.validateCheckFrequencyForTier(finalCheckFrequency, userTier);
   if (!freqValidation.valid) {
     res.status(400).json({ error: freqValidation.reason || 'Check frequency not allowed for your plan' });
@@ -1345,6 +1354,13 @@ async function handleCreateCheck(
       statsSnap.exists ? { ...(statsSnap.data() as typeof stats) } : { ...stats },
       now,
     );
+    // withFirestoreRetry may run this again after an attempt whose commit
+    // went through but whose reply was lost. The index then already maps this
+    // URL to the id we generated: the check exists, so report success and do
+    // not count it twice or call it a duplicate.
+    if (fresh.urlHashes?.[urlHash] === docRef.id) {
+      return null;
+    }
     if (fresh.checkCount >= maxChecks) {
       return { status: 409, error: maxChecksError };
     }
@@ -1389,6 +1405,9 @@ async function handleCreateCheck(
   const responsePayload = {
     data: {
       id: docRef.id,
+      // Minutes between checks as stored, which can differ from what was asked.
+      checkFrequency: finalCheckFrequency,
+      ...(frequencyRaised ? { notice: UNCLAIMED_INTERVAL_NOTE } : {}),
       ...(heartbeatToken ? { heartbeatToken, heartbeatUrl: `https://vps.exit1.dev/heartbeat/${heartbeatToken}` } : {}),
     },
   };
@@ -1408,7 +1427,7 @@ async function handleUpdateCheck(
 
   const body = req.body || {};
   const {
-    url, name, checkFrequency, type, httpMethod,
+    url, name, checkFrequency: requestedCheckFrequency, type, httpMethod,
     expectedStatusCodes, requestHeaders, requestBody,
     responseValidation, redirectValidation, maxRedirects,
     immediateRecheckEnabled,
@@ -1416,6 +1435,10 @@ async function handleUpdateCheck(
     cacheControlNoCache, ignoreSslErrors, checkRegionOverride,
     pingPackets, timezone,
   } = body;
+
+  // An unclaimed account's interval is raised to its floor further down.
+  let checkFrequency = requestedCheckFrequency;
+  let frequencyRaised = false;
 
   // Type-check primitive fields. null is refused for the fields the runner
   // reads without a guard (a null url used to be stored as is).
@@ -1603,8 +1626,8 @@ async function handleUpdateCheck(
   // Check frequency validation
   if (checkFrequency !== undefined) {
     if (accountUnclaimed && checkFrequency < UNCLAIMED_MIN_INTERVAL_MINUTES) {
-      res.status(400).json({ error: UNCLAIMED_INTERVAL_ERROR });
-      return;
+      checkFrequency = UNCLAIMED_MIN_INTERVAL_MINUTES;
+      frequencyRaised = true;
     }
     const freqValidation = CONFIG.validateCheckFrequencyForTier(checkFrequency, userTier);
     if (!freqValidation.valid) {
@@ -1693,7 +1716,12 @@ async function handleUpdateCheck(
     await firestore.collection("user_check_stats").doc(userId).set({ urlHashes }, { merge: true });
   }
 
-  res.json({ data: { success: true } });
+  res.json({
+    data: {
+      success: true,
+      ...(frequencyRaised ? { checkFrequency, notice: UNCLAIMED_INTERVAL_NOTE } : {}),
+    },
+  });
 }
 
 async function handleDeleteCheck(
@@ -3061,10 +3089,14 @@ export const publicApi = onRequest({
       // returned, so the window is always bounded: by default, by the plan's
       // retention, and per request.
       const historyTier = await rateLimitTierCache.get(userId);
+      // 'free' here can be a guess after a failed lookup with nothing cached.
+      // A paid user must not lose their older history to that, so the plan
+      // clamp is skipped then; the per-request span cap still bounds the scan.
+      const historyTierKnown = !(historyTier === 'free' && tierLookupFailed.has(userId));
       const historyWindow = resolveHistoryWindow({
         from: req.query.from ? parseDateParam(String(req.query.from)) : undefined,
         to: req.query.to ? parseDateParam(String(req.query.to)) : undefined,
-        retentionDays: CONFIG.getHistoryRetentionDaysForTier(historyTier),
+        retentionDays: historyTierKnown ? CONFIG.getHistoryRetentionDaysForTier(historyTier) : null,
         now: Date.now(),
       });
       if ('error' in historyWindow) {
@@ -3135,6 +3167,11 @@ export const publicApi = onRequest({
           // The window actually searched (ms), after defaults and plan retention.
           from: startDate,
           to: endDate,
+          // True when `from` was moved later: it was older than the plan keeps,
+          // or the span was over the per-request maximum. Page back with an
+          // earlier `to` to read further into the past.
+          windowClamped: historyWindow.clamped,
+          maxWindowDays: HISTORY_MAX_WINDOW_DAYS,
         }
       });
       return;

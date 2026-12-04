@@ -26,13 +26,35 @@ test("history window: from is clamped to the plan's retention", () => {
   if ("error" in w) return;
   assert.equal(w.from, NOW - 60 * DAY);
   assert.equal(w.days, 60);
+  assert.equal(w.clamped, true);
 });
 
-test("history window: longer than the cap is refused, not silently cut", () => {
+test("history window: longer than the cap is clamped and says so, never refused", () => {
   const w = resolveHistoryWindow({ from: NOW - 200 * DAY, retentionDays: 1095, now: NOW });
-  assert.ok("error" in w);
+  assert.ok(!("error" in w));
+  if ("error" in w) return;
+  assert.equal(w.from, NOW - HISTORY_MAX_WINDOW_DAYS * DAY);
+  assert.equal(w.days, HISTORY_MAX_WINDOW_DAYS);
+  assert.equal(w.clamped, true);
+  // from=0 works on every plan, including those that keep more than the cap.
+  for (const retentionDays of [60, 90, 365, 1095]) {
+    const all = resolveHistoryWindow({ from: 0, retentionDays, now: NOW });
+    assert.ok(!("error" in all) && all.clamped && all.days <= HISTORY_MAX_WINDOW_DAYS);
+  }
   const ok = resolveHistoryWindow({ from: NOW - HISTORY_MAX_WINDOW_DAYS * DAY, retentionDays: 1095, now: NOW });
-  assert.ok(!("error" in ok));
+  assert.ok(!("error" in ok) && ok.clamped === false);
+});
+
+test("history window: an unknown plan skips the retention clamp but keeps the span cap", () => {
+  const w = resolveHistoryWindow({ from: NOW - 80 * DAY, retentionDays: null, now: NOW });
+  assert.ok(!("error" in w));
+  if ("error" in w) return;
+  assert.equal(w.from, NOW - 80 * DAY);
+  assert.equal(w.clamped, false);
+  const far = resolveHistoryWindow({ from: 0, retentionDays: null, now: NOW });
+  assert.ok(!("error" in far) && far.days === HISTORY_MAX_WINDOW_DAYS && far.clamped);
+  const oldTo = resolveHistoryWindow({ to: NOW - 300 * DAY, retentionDays: null, now: NOW });
+  assert.ok(!("error" in oldTo));
 });
 
 test("history window: to bounds the default and odd inputs fail cleanly", () => {
