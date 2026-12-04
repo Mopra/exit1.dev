@@ -290,3 +290,37 @@ test("metadata cache TTL honours Cache-Control within bounds", () => {
   assert.equal(cimdCacheTtlMs("public, max-age=7200"), 2 * 60 * 60 * 1000);
   assert.equal(cimdCacheTtlMs("max-age=31536000"), 24 * 60 * 60 * 1000);
 });
+
+// ── Hardening from the 2026-12 security review ──
+
+import { isAccessTokenShape, isExpectedResource, isLoopbackRedirectUri } from "../mcp-oauth-policy";
+
+test("only loopback callbacks count as the user's own machine", () => {
+  assert.equal(isLoopbackRedirectUri("http://localhost:33418/callback"), true);
+  assert.equal(isLoopbackRedirectUri("http://127.0.0.1/cb"), true);
+  assert.equal(isLoopbackRedirectUri("http://[::1]:9000/cb"), true);
+  assert.equal(isLoopbackRedirectUri("https://evil.example/cb"), false);
+  assert.equal(isLoopbackRedirectUri("https://localhost.evil.example/cb"), false);
+  assert.equal(isLoopbackRedirectUri("https://evil.example/?x=http://localhost"), false);
+  assert.equal(isLoopbackRedirectUri("not a url"), false);
+});
+
+test("resource must be the MCP endpoint when a client names one", () => {
+  const expected = "https://app.exit1.dev/mcp/v1";
+  assert.equal(isExpectedResource(null, expected), true);
+  assert.equal(isExpectedResource("", expected), true);
+  assert.equal(isExpectedResource(expected, expected), true);
+  assert.equal(isExpectedResource(`${expected}/`, expected), true);
+  assert.equal(isExpectedResource("https://app.exit1.dev", expected), false);
+  assert.equal(isExpectedResource("https://evil.example/mcp/v1", expected), false);
+  assert.equal(isExpectedResource(`${expected}/extra`, expected), false);
+});
+
+test("access token shape rejects anything we could not have minted", () => {
+  assert.equal(isAccessTokenShape(`ek_at_${"a".repeat(64)}`), true);
+  assert.equal(isAccessTokenShape(`ek_at_${"a".repeat(63)}`), false);
+  assert.equal(isAccessTokenShape(`ek_at_${"A".repeat(64)}`), false);
+  assert.equal(isAccessTokenShape(`ek_rt_${"a".repeat(64)}`), false);
+  assert.equal(isAccessTokenShape(`ek_at_${"a".repeat(64)}/x`), false);
+  assert.equal(isAccessTokenShape(""), false);
+});

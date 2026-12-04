@@ -16,6 +16,7 @@
 import https from "https";
 import dns from "dns";
 import net, { type LookupFunction } from "net";
+import * as logger from "firebase-functions/logger";
 import {
   cimdCacheTtlMs,
   isSpecialUseAddress,
@@ -24,6 +25,14 @@ import {
 } from "./mcp-oauth-policy";
 
 const FETCH_TIMEOUT_MS = 5000;
+// FETCH_TIMEOUT_MS only fires on an idle socket, so a server dripping a byte
+// every few seconds could hold the request until the function timed out. This
+// bounds the whole fetch.
+const FETCH_DEADLINE_MS = 8000;
+// What callers are told when the fetch fails, whatever the reason. The URL is
+// the caller's choice, so a status code or timeout in the reply would turn the
+// authorize endpoint into a probe of other people's servers.
+const FETCH_FAILED = "Could not fetch the client metadata document";
 // The draft recommends 5 KB. Claude Code's document is about 300 bytes.
 const MAX_DOCUMENT_BYTES = 5 * 1024;
 const CACHE_MAX_ENTRIES = 1000;
@@ -53,6 +62,10 @@ const safeLookup: LookupFunction = (hostname, options, callback) => {
 
 function fetchDocument(url: string): Promise<{ body: string; cacheControl: string | undefined }> {
   return new Promise((resolve, reject) => {
+    const deadline = setTimeout(
+      () => req.destroy(new CimdError("Timed out fetching client metadata document")),
+      FETCH_DEADLINE_MS
+    );
     const req = https.get(
       url,
       {
@@ -87,6 +100,7 @@ function fetchDocument(url: string): Promise<{ body: string; cacheControl: strin
     );
     req.on("timeout", () => req.destroy(new CimdError("Timed out fetching client metadata document")));
     req.on("error", reject);
+    req.on("close", () => clearTimeout(deadline));
   });
 }
 
@@ -102,23 +116,29 @@ export async function resolveCimdClient(clientIdUrl: string): Promise<CimdClient
 
   // Node connects to an IP-literal host without calling `lookup`, which would
   // skip the address check entirely. No real client publishes from a bare IP.
-  if (net.isIP(new URL(clientIdUrl).hostname.replace(/^\[|\]$/g, ""))) {
+  const url = new URL(clientIdUrl);
+  if (net.isIP(url.hostname.replace(/^\[|\]$/g, ""))) {
     throw new CimdError("Client metadata URL must use a domain name, not an IP address");
+  }
+  // `port` is empty for the default. Anything else would let an authorize link
+  // aim our fetch at an arbitrary service on a public host.
+  if (url.port) {
+    throw new CimdError("Client metadata URL must use the default https port");
   }
 
   let fetched: { body: string; cacheControl: string | undefined };
   try {
     fetched = await fetchDocument(clientIdUrl);
   } catch (error) {
-    if (error instanceof CimdError) throw error;
-    throw new CimdError("Could not fetch the client metadata document");
+    logger.warn("CIMD fetch failed", { clientIdUrl, reason: error instanceof Error ? error.message : String(error) });
+    throw new CimdError(FETCH_FAILED);
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(fetched.body);
   } catch {
-    throw new CimdError("Client metadata document is not valid JSON");
+    throw new CimdError(FETCH_FAILED);
   }
 
   const result = validateCimdDocument(parsed, clientIdUrl);

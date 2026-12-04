@@ -24,21 +24,26 @@
 import { onRequest, onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { createHash, randomBytes } from "crypto";
+import { Timestamp } from "firebase-admin/firestore";
 import { firestore } from "./init";
 import { FixedWindowRateLimiter, getClientIp } from "./rate-limit";
 import { type ApiScope } from "./api-scopes";
 import { resolveAccount } from "./team-access";
 import {
   DEFAULT_MCP_SCOPES,
+  MAX_STATE_LENGTH,
   appendQuery,
+  isAccessTokenShape,
   isAllowedRedirectUri,
   isCimdClientId,
+  isExpectedResource,
+  isLoopbackRedirectUri,
   parseScopes,
   redirectUriMatches,
   verifyPkce,
 } from "./mcp-oauth-policy";
 import { CimdError, resolveCimdClient } from "./mcp-cimd";
-import { checkAgentToken, handleAgentSignup } from "./agent-signup";
+import { AGENT_SIGNUP_CLIENT_ID, checkAgentToken, consumeSystemDailyCounter, handleAgentSignup } from "./agent-signup";
 import {
   CLERK_SECRET_KEY_PROD,
   CLERK_SECRET_KEY_DEV,
@@ -67,17 +72,56 @@ const TOKENS_COLLECTION = MCP_TOKENS_COLLECTION;
 // on its own, and still needs the user's own authenticated session to approve.
 const AUTH_REQUEST_TTL_MS = 60 * 60 * 1000;
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
-const ACCESS_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+// Short, because an access token can't be recalled once it leaks: rotation
+// only spends the refresh token. Clients refresh without the user noticing.
+const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
+// Agent-signup tokens keep the old lifetime. Their holders are plain HTTP
+// agents and exit1-mcp installs, some of which never refresh or share one
+// credentials file between processes, and every use is already re-checked
+// against the account's claim state (checkAgentToken).
+const PROVISIONAL_ACCESS_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const REFRESH_TOKEN_TTL_MS = 180 * 24 * 60 * 60 * 1000;
+
+// `ttlAt` is what the Firestore TTL policies on these collections delete by.
+// `expiresAt` stays a number for the code; TTL needs a Timestamp. Docs outlive
+// their expiry a little so a replayed code or a reused refresh token is still
+// recognised as one instead of looking unknown.
+const REQUEST_TTL_GRACE_MS = 24 * 60 * 60 * 1000;
+const CODE_TTL_GRACE_MS = 24 * 60 * 60 * 1000;
+const TOKEN_TTL_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+const ROTATED_REFRESH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const REVOKED_ACCESS_RETENTION_MS = 24 * 60 * 60 * 1000;
+// A registration nobody finished an authorization with is litter; one in use
+// is kept, and each use pushes the date out again.
+const UNUSED_CLIENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const USED_CLIENT_TTL_MS = 400 * 24 * 60 * 60 * 1000;
+
+// Two requests from one client racing to rotate the same refresh token (two
+// editor windows sharing a token store) look exactly like theft. Inside this
+// window the loser is refused but the family survives; after it, presenting a
+// spent refresh token revokes the family.
+const REFRESH_RACE_GRACE_MS = 10 * 1000;
+
+function ttlAt(ms: number): Timestamp {
+  return Timestamp.fromMillis(ms);
+}
 
 const MAX_REDIRECT_URIS = 10;
 const MAX_CLIENTS_PER_IP_PER_HOUR = 20;
 // Counted per CIMD authorize. A cache miss makes us fetch a URL of the caller's choosing.
 const MAX_CIMD_AUTHORIZES_PER_IP_PER_HOUR = 30;
+const MAX_AUTHORIZES_PER_IP_PER_HOUR = 60;
+// Every accepted authorize and register writes a document for a caller we
+// know nothing about. The per-IP limits are per instance and reset when one
+// recycles, so these Firestore counters are the real ceiling on what a flood
+// can make us write in a day. Real traffic is a few dozen a day.
+const MAX_AUTHORIZES_PER_DAY = 3000;
+const MAX_REGISTRATIONS_PER_DAY = 1000;
 
 const registrationLimiter = new FixedWindowRateLimiter({ windowMs: 60 * 60 * 1000, maxKeys: 10_000 });
 const tokenLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, maxKeys: 20_000 });
 const cimdLimiter = new FixedWindowRateLimiter({ windowMs: 60 * 60 * 1000, maxKeys: 10_000 });
+const authorizeLimiter = new FixedWindowRateLimiter({ windowMs: 60 * 60 * 1000, maxKeys: 20_000 });
 
 // ── Types ──
 
@@ -87,6 +131,7 @@ interface OAuthClientDoc {
   redirectUris: string[];
   createdAt: number;
   lastUsedAt?: number;
+  ttlAt?: Timestamp;
 }
 
 interface AuthRequestDoc {
@@ -102,6 +147,7 @@ interface AuthRequestDoc {
   createdAt: number;
   expiresAt: number;
   consumedAt?: number;
+  ttlAt?: Timestamp;
 }
 
 interface AuthCodeDoc {
@@ -119,6 +165,7 @@ interface AuthCodeDoc {
   createdAt: number;
   expiresAt: number;
   usedAt?: number;
+  ttlAt?: Timestamp;
 }
 
 export interface OAuthTokenDoc {
@@ -134,6 +181,9 @@ export interface OAuthTokenDoc {
   expiresAt: number;
   revoked: boolean;
   lastUsedAt?: number;
+  /** When a refresh token was spent by rotation (it is `revoked` from then on). */
+  rotatedAt?: number;
+  ttlAt?: Timestamp;
   /** Set on refresh tokens so rotating one can invalidate its predecessor's family. */
   familyId?: string;
   /** Minted by agent signup; only usable while agent-signup.ts says so. */
@@ -183,6 +233,7 @@ async function issueTokenPair(params: {
   provisional?: boolean;
 }): Promise<{ accessToken: string; refreshToken: string; expiresIn: number }> {
   const now = Date.now();
+  const accessTtlMs = params.provisional ? PROVISIONAL_ACCESS_TOKEN_TTL_MS : ACCESS_TOKEN_TTL_MS;
   const accessToken = `ek_at_${randomBytes(32).toString("hex")}`;
   const refreshToken = `ek_rt_${randomBytes(32).toString("hex")}`;
   const familyId = params.familyId || randomBytes(16).toString("hex");
@@ -200,7 +251,8 @@ async function issueTokenPair(params: {
     clientName: params.clientName,
     scopes: params.scopes,
     createdAt: now,
-    expiresAt: now + ACCESS_TOKEN_TTL_MS,
+    expiresAt: now + accessTtlMs,
+    ttlAt: ttlAt(now + accessTtlMs + TOKEN_TTL_GRACE_MS),
     revoked: false,
     familyId,
     ...(params.provisional ? { provisional: true } : {}),
@@ -216,6 +268,7 @@ async function issueTokenPair(params: {
     scopes: params.scopes,
     createdAt: now,
     expiresAt: now + REFRESH_TOKEN_TTL_MS,
+    ttlAt: ttlAt(now + REFRESH_TOKEN_TTL_MS + TOKEN_TTL_GRACE_MS),
     revoked: false,
     familyId,
     ...(params.provisional ? { provisional: true } : {}),
@@ -226,7 +279,7 @@ async function issueTokenPair(params: {
   return {
     accessToken,
     refreshToken,
-    expiresIn: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
+    expiresIn: Math.floor(accessTtlMs / 1000),
   };
 }
 
@@ -251,6 +304,18 @@ const PROVISIONAL_BEARER_CACHE_TTL_MS = 10 * 1000;
 const BEARER_CACHE_MAX = 5000;
 const bearerCache = new Map<string, { resolved: ResolvedBearer; expiresAt: number }>();
 
+// Tokens we looked up and found unknown, revoked or expired. None of those can
+// become valid again, so remembering them briefly is safe, and it stops a
+// client retrying a dead token from costing a Firestore read every time.
+const NEGATIVE_CACHE_TTL_MS = 60 * 1000;
+const NEGATIVE_CACHE_MAX = 5000;
+const negativeBearerCache = new Map<string, number>();
+
+function rememberInvalidBearer(hash: string): void {
+  if (negativeBearerCache.size >= NEGATIVE_CACHE_MAX) negativeBearerCache.clear();
+  negativeBearerCache.set(hash, Date.now() + NEGATIVE_CACHE_TTL_MS);
+}
+
 /** Drop cached entries for a user so a revoke takes effect immediately. */
 function invalidateBearerCacheForUser(userId: string): void {
   for (const [key, entry] of bearerCache) {
@@ -265,9 +330,16 @@ function invalidateBearerCacheForUser(userId: string): void {
  * unknown, revoked, expired, or a refresh token presented as an access token.
  */
 export async function resolveBearerToken(token: string): Promise<ResolvedBearer | null> {
-  if (!token.startsWith("ek_at_")) return null;
+  // Anything that isn't shaped like a token we mint can't be in the store.
+  if (!isAccessTokenShape(token)) return null;
 
   const hash = hashToken(token);
+
+  const invalidUntil = negativeBearerCache.get(hash);
+  if (invalidUntil) {
+    if (invalidUntil > Date.now()) return null;
+    negativeBearerCache.delete(hash);
+  }
 
   const cached = bearerCache.get(hash);
   if (cached) {
@@ -283,12 +355,16 @@ export async function resolveBearerToken(token: string): Promise<ResolvedBearer 
     .limit(1)
     .get();
 
-  if (snap.empty) return null;
+  if (snap.empty) {
+    rememberInvalidBearer(hash);
+    return null;
+  }
 
   const doc = snap.docs[0];
   const data = doc.data() as OAuthTokenDoc;
 
   if (data.type !== "access" || data.revoked || data.expiresAt <= Date.now()) {
+    rememberInvalidBearer(hash);
     return null;
   }
 
@@ -384,6 +460,12 @@ async function handleRegister(
       ? body.client_name.trim().slice(0, 120)
       : "MCP client";
 
+  if (!(await consumeSystemDailyCounter("mcp_oauth_register", MAX_REGISTRATIONS_PER_DAY))) {
+    logger.error("MCP OAuth registration hit its daily cap", { cap: MAX_REGISTRATIONS_PER_DAY });
+    oauthError(res, 429, "temporarily_unavailable", "Client registration is at today's limit. Try again tomorrow.");
+    return;
+  }
+
   const clientId = `mcpc_${randomBytes(16).toString("hex")}`;
   const now = Date.now();
 
@@ -392,6 +474,7 @@ async function handleRegister(
     clientName,
     redirectUris,
     createdAt: now,
+    ttlAt: ttlAt(now + UNUSED_CLIENT_TTL_MS),
   } satisfies OAuthClientDoc);
 
   logger.info("MCP OAuth client registered", { clientId, clientName, redirectUris });
@@ -456,8 +539,20 @@ async function handleAuthorize(req: OAuthRequest, res: OAuthResponse): Promise<v
     oauthError(res, 400, "invalid_request", "client_id is required");
     return;
   }
+  // Checked before anything is fetched or stored. It is echoed back in the
+  // redirect, so an over-long one is refused here, not truncated.
+  if (state !== null && state.length > MAX_STATE_LENGTH) {
+    oauthError(res, 400, "invalid_request", `state must be at most ${MAX_STATE_LENGTH} characters`);
+    return;
+  }
 
-  const client = await resolveClient(clientId, getClientIp(req));
+  const ip = getClientIp(req);
+  if (!authorizeLimiter.consume(`authz:${ip}`, MAX_AUTHORIZES_PER_IP_PER_HOUR).allowed) {
+    oauthError(res, 429, "temporarily_unavailable", "Too many authorization attempts. Try again later.");
+    return;
+  }
+
+  const client = await resolveClient(clientId, ip);
   if ("error" in client) {
     oauthError(res, 400, "invalid_client", client.error);
     return;
@@ -471,19 +566,38 @@ async function handleAuthorize(req: OAuthRequest, res: OAuthResponse): Promise<v
     return;
   }
 
+  // A malformed request is answered by redirect only when the callback is on
+  // the user's own machine. Anyone can register a client with a callback on a
+  // site they run, and a redirect would then make a link on our domain bounce
+  // a visitor there with no sign-in and no click.
+  const rejectRequest = (error: string, description: string): void => {
+    if (isLoopbackRedirectUri(redirectUri)) {
+      res.redirect(appendQuery(redirectUri, { error, error_description: description, state, iss: ISSUER }));
+    } else {
+      oauthError(res, 400, error, description);
+    }
+  };
+
   if (responseType !== "code") {
-    res.redirect(appendQuery(redirectUri, { error: "unsupported_response_type", state, iss: ISSUER }));
+    rejectRequest("unsupported_response_type", "response_type must be code");
     return;
   }
   if (!codeChallenge || codeChallengeMethod !== "S256") {
-    res.redirect(
-      appendQuery(redirectUri, {
-        error: "invalid_request",
-        error_description: "PKCE with code_challenge_method=S256 is required",
-        state,
-        iss: ISSUER,
-      })
-    );
+    rejectRequest("invalid_request", "PKCE with code_challenge_method=S256 is required");
+    return;
+  }
+  if (codeChallenge.length > 128) {
+    rejectRequest("invalid_request", "code_challenge is too long");
+    return;
+  }
+  if (!isExpectedResource(resource, MCP_RESOURCE_URL)) {
+    rejectRequest("invalid_target", `resource must be ${MCP_RESOURCE_URL}`);
+    return;
+  }
+
+  if (!(await consumeSystemDailyCounter("mcp_oauth_authorize", MAX_AUTHORIZES_PER_DAY))) {
+    logger.error("MCP OAuth authorize hit its daily cap", { cap: MAX_AUTHORIZES_PER_DAY });
+    oauthError(res, 429, "temporarily_unavailable", "Authorization is at today's limit. Try again tomorrow.");
     return;
   }
 
@@ -501,6 +615,7 @@ async function handleAuthorize(req: OAuthRequest, res: OAuthResponse): Promise<v
     resource,
     createdAt: now,
     expiresAt: now + AUTH_REQUEST_TTL_MS,
+    ttlAt: ttlAt(now + AUTH_REQUEST_TTL_MS + REQUEST_TTL_GRACE_MS),
   } satisfies AuthRequestDoc);
 
   // Hand off to the SPA. Passing an opaque request id (rather than the raw
@@ -566,24 +681,10 @@ async function handleAuthorizationCodeGrant(
   const codeDoc = snap.docs[0];
   const codeData = codeDoc.data() as AuthCodeDoc;
 
-  if (codeData.usedAt) {
-    // Replay. The code already bought a token pair, so burn the whole family —
-    // we can't tell whether the legitimate client or an attacker got there first.
-    await revokeTokensForClientAndUser(codeData.clientId, codeData.userId);
-    await codeDoc.ref.delete().catch(() => {});
-    logger.warn("MCP OAuth code replay detected — revoked tokens", {
-      clientId: codeData.clientId,
-      userId: codeData.userId,
-    });
-    oauthError(res, 400, "invalid_grant", "Authorization code has already been used");
-    return;
-  }
-
-  if (codeData.expiresAt <= Date.now()) {
-    await codeDoc.ref.delete().catch(() => {});
-    oauthError(res, 400, "invalid_grant", "Authorization code is invalid or expired");
-    return;
-  }
+  // Client binding and PKCE come first. Whoever passes them holds the verifier,
+  // so only the party the code was issued to can reach the replay branch below
+  // and revoke tokens with it. A used code found in a log or browser history
+  // gets nothing but an error.
   if (codeData.clientId !== clientId || codeData.redirectUri !== redirectUri) {
     oauthError(res, 400, "invalid_grant", "Authorization code was issued to a different client or redirect_uri");
     return;
@@ -592,8 +693,40 @@ async function handleAuthorizationCodeGrant(
     oauthError(res, 400, "invalid_grant", "PKCE verification failed");
     return;
   }
+  if (typeof body.resource === "string" && !isExpectedResource(body.resource, MCP_RESOURCE_URL)) {
+    oauthError(res, 400, "invalid_target", `resource must be ${MCP_RESOURCE_URL}`);
+    return;
+  }
 
-  await codeDoc.ref.update({ usedAt: Date.now() });
+  // Spend the code in a transaction: of two requests arriving together exactly
+  // one sees it unused, and the other is treated as the replay it is.
+  const outcome = await firestore.runTransaction(async (tx) => {
+    const fresh = await tx.get(codeDoc.ref);
+    const current = fresh.data() as AuthCodeDoc | undefined;
+    if (!fresh.exists || !current) return "invalid" as const;
+    if (current.usedAt) return "replay" as const;
+    if (current.expiresAt <= Date.now()) return "expired" as const;
+    tx.update(codeDoc.ref, { usedAt: Date.now() });
+    return "ok" as const;
+  });
+
+  if (outcome === "replay") {
+    // The code already bought a token pair, so burn what it bought: we can't
+    // tell whether the legitimate client or an attacker got there first.
+    await revokeTokensForClientAndUser(codeData.clientId, codeData.userId, codeData.memberUid ?? undefined);
+    await codeDoc.ref.delete().catch(() => {});
+    logger.warn("MCP OAuth code replay detected, revoked tokens", {
+      clientId: codeData.clientId,
+      userId: codeData.userId,
+    });
+    oauthError(res, 400, "invalid_grant", "Authorization code has already been used");
+    return;
+  }
+  if (outcome !== "ok") {
+    if (outcome === "expired") await codeDoc.ref.delete().catch(() => {});
+    oauthError(res, 400, "invalid_grant", "Authorization code is invalid or expired");
+    return;
+  }
 
   let clientName = codeData.clientName;
   if (!clientName && !isCimdClientId(clientId)) {
@@ -611,7 +744,12 @@ async function handleAuthorizationCodeGrant(
   });
 
   if (!isCimdClientId(clientId)) {
-    await firestore.collection(CLIENTS_COLLECTION).doc(clientId).update({ lastUsedAt: Date.now() }).catch(() => {});
+    const usedAt = Date.now();
+    await firestore
+      .collection(CLIENTS_COLLECTION)
+      .doc(clientId)
+      .update({ lastUsedAt: usedAt, ttlAt: ttlAt(usedAt + USED_CLIENT_TTL_MS) })
+      .catch(() => {});
   }
 
   sendJson(res, 200, {
@@ -653,26 +791,66 @@ async function handleRefreshTokenGrant(
     oauthError(res, 400, "invalid_grant", "Refresh token is invalid or expired");
     return;
   }
-  if (data.revoked) {
-    // A revoked refresh token being presented means either a stale client or a
-    // stolen one. Kill the family rather than guess.
-    await revokeTokensForFamily(data.familyId, data.userId);
-    oauthError(res, 400, "invalid_grant", "Refresh token has been revoked");
+  // Agent-signup tokens are exempt: published exit1-mcp versions refresh
+  // without a client_id, and there is only one such client.
+  if (!clientId && data.clientId !== AGENT_SIGNUP_CLIENT_ID) {
+    oauthError(res, 400, "invalid_request", "client_id is required");
     return;
   }
   if (clientId && data.clientId !== clientId) {
     oauthError(res, 400, "invalid_grant", "Refresh token was issued to a different client");
     return;
   }
+  if (typeof body.resource === "string" && !isExpectedResource(body.resource, MCP_RESOURCE_URL)) {
+    oauthError(res, 400, "invalid_target", `resource must be ${MCP_RESOURCE_URL}`);
+    return;
+  }
 
   // An agent cut off from its account must not keep minting fresh pairs.
-  if (data.provisional && !(await checkAgentToken(data.userId)).allowed) {
+  if (data.provisional && !data.revoked && !(await checkAgentToken(data.userId)).allowed) {
     oauthError(res, 400, "invalid_grant", "This agent no longer has access to the account");
     return;
   }
 
-  // Rotate: the presented token is spent the moment it is accepted.
-  await doc.ref.update({ revoked: true, lastUsedAt: Date.now() });
+  // Rotate in a transaction: the presented token is spent the moment it is
+  // accepted, and of two requests arriving together only one is accepted.
+  const now = Date.now();
+  const outcome = await firestore.runTransaction(async (tx) => {
+    const fresh = await tx.get(doc.ref);
+    const current = fresh.data() as OAuthTokenDoc | undefined;
+    if (!fresh.exists || !current) return "invalid" as const;
+    if (current.revoked) {
+      const sinceRotation = current.rotatedAt ? now - current.rotatedAt : Infinity;
+      return sinceRotation < REFRESH_RACE_GRACE_MS ? ("raced" as const) : ("reused" as const);
+    }
+    tx.update(doc.ref, {
+      revoked: true,
+      rotatedAt: now,
+      lastUsedAt: now,
+      ttlAt: ttlAt(now + ROTATED_REFRESH_RETENTION_MS),
+    });
+    return "ok" as const;
+  });
+
+  if (outcome === "reused") {
+    // A spent or revoked refresh token being presented means either a stale
+    // client or a stolen one. Kill the family, not guess.
+    await revokeTokensForFamily(data.familyId, data.userId);
+    logger.warn("MCP OAuth refresh token reuse detected, revoked family", {
+      clientId: data.clientId,
+      userId: data.userId,
+    });
+    oauthError(res, 400, "invalid_grant", "Refresh token has been revoked");
+    return;
+  }
+  if (outcome !== "ok") {
+    oauthError(res, 400, "invalid_grant", "Refresh token is invalid or was just used");
+    return;
+  }
+
+  // The access token that came with the spent refresh token goes with it, so
+  // rotating also cuts off a copy of the old access token.
+  await revokeLiveAccessTokensForFamily(data.familyId, data.userId);
 
   const tokens = await issueTokenPair({
     userId: data.userId,
@@ -726,6 +904,25 @@ async function revokeTokensForFamily(familyId: string | undefined, userId: strin
   if (snap.empty) return;
   const batch = firestore.batch();
   snap.docs.forEach((d) => batch.update(d.ref, { revoked: true }));
+  await batch.commit();
+  invalidateBearerCacheForUser(userId);
+}
+
+async function revokeLiveAccessTokensForFamily(familyId: string | undefined, userId: string): Promise<void> {
+  if (!familyId) return;
+  // Equality filters only, so no composite index is needed, and the result is
+  // the one live access token, not every token the family ever had.
+  const snap = await firestore
+    .collection(TOKENS_COLLECTION)
+    .where("userId", "==", userId)
+    .where("familyId", "==", familyId)
+    .where("type", "==", "access")
+    .where("revoked", "==", false)
+    .get();
+  if (snap.empty) return;
+  const batch = firestore.batch();
+  const retainUntil = ttlAt(Date.now() + REVOKED_ACCESS_RETENTION_MS);
+  snap.docs.forEach((d) => batch.update(d.ref, { revoked: true, ttlAt: retainUntil }));
   await batch.commit();
   invalidateBearerCacheForUser(userId);
 }
@@ -904,17 +1101,19 @@ export const approveMcpAuthorization = onCall({ cors: true, maxInstances: 10 }, 
   if (!requestId) throw new HttpsError("invalid-argument", "requestId is required");
 
   const requestRef = firestore.collection(REQUESTS_COLLECTION).doc(requestId);
-  const snap = await requestRef.get();
-  if (!snap.exists) throw new HttpsError("not-found", "Authorization request not found");
 
-  const data = snap.data() as AuthRequestDoc;
-  if (data.expiresAt <= Date.now() || data.consumedAt) {
-    throw new HttpsError("failed-precondition", "This authorization request has expired. Start over from your AI tool.");
-  }
-
-  // Single-use: consume before doing anything else so a double-click can't mint
-  // two codes for one consent.
-  await requestRef.update({ consumedAt: Date.now() });
+  // Single-use: consume before doing anything else, in a transaction, so a
+  // double-click can't mint two codes for one consent.
+  const data = await firestore.runTransaction(async (tx) => {
+    const snap = await tx.get(requestRef);
+    if (!snap.exists) throw new HttpsError("not-found", "Authorization request not found");
+    const current = snap.data() as AuthRequestDoc;
+    if (current.expiresAt <= Date.now() || current.consumedAt) {
+      throw new HttpsError("failed-precondition", "This authorization request has expired. Start over from your AI tool.");
+    }
+    tx.update(requestRef, { consumedAt: Date.now() });
+    return current;
+  });
 
   if (!approved) {
     return {
@@ -938,6 +1137,7 @@ export const approveMcpAuthorization = onCall({ cors: true, maxInstances: 10 }, 
     resource: data.resource,
     createdAt: now,
     expiresAt: now + AUTH_CODE_TTL_MS,
+    ttlAt: ttlAt(now + AUTH_CODE_TTL_MS + CODE_TTL_GRACE_MS),
   } satisfies AuthCodeDoc);
 
   // Attribution: first MCP grant marks where this user came from. Never

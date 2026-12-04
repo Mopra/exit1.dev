@@ -27,7 +27,8 @@ import {
 import { resolveBearerToken, buildWwwAuthenticate } from "./mcp-oauth";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { AGENT_SIGNUP_HINT } from "./agent-signup-policy";
-import { MCP_ALLOWED_METHODS, isMcpTransportMethod } from "./mcp-http-policy";
+import { InvalidTokenGuard, MCP_ALLOWED_METHODS, isMcpTransportMethod } from "./mcp-http-policy";
+import { getClientIp } from "./rate-limit";
 import {
   MCP_TOOLS,
   MCP_TOOLS_BY_NAME,
@@ -36,6 +37,9 @@ import {
   ToolError,
 } from "./mcp-tools";
 import { hasScope } from "./api-scopes";
+
+// 20 bad tokens a minute per address, then 429 until the minute is up.
+const invalidTokenGuard = new InvalidTokenGuard(20, 60_000);
 
 const SERVER_NAME = "exit1";
 const SERVER_VERSION = "1.0.0";
@@ -187,8 +191,20 @@ export const mcpServer = onRequest(
       return;
     }
 
+    const ip = getClientIp(req);
+    if (invalidTokenGuard.isBlocked(ip)) {
+      res.set("Retry-After", "60");
+      res.status(429).json({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Too many requests with an invalid access token. Try again in a minute." },
+        id: null,
+      });
+      return;
+    }
+
     const principal = await resolveBearerToken(token);
     if (!principal) {
+      invalidTokenGuard.recordFailure(ip);
       res.set("WWW-Authenticate", buildWwwAuthenticate("The access token is invalid or expired"));
       res.status(401).json({
         jsonrpc: "2.0",

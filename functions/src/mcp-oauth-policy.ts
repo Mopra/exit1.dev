@@ -313,3 +313,35 @@ export function appendQuery(base: string, params: Record<string, string | null |
   }
   return url.toString();
 }
+
+/** Longest `state` we store. Real clients send a short random string. */
+export const MAX_STATE_LENGTH = 512;
+
+/**
+ * Does this redirect URI land on the user's own machine?
+ *
+ * Decides two things: whether an authorize error may be sent to the callback
+ * (a loopback one can't be used to bounce a victim to a stranger's site), and
+ * whether the consent page warns that access is going to a remote host.
+ */
+export function isLoopbackRedirectUri(value: string): boolean {
+  try {
+    return LOOPBACK_HOSTS.has(new URL(value).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Is a requested `resource` (RFC 8707) the MCP endpoint these tokens are for?
+ * Absent is fine: there is only one resource. A trailing slash is tolerated.
+ */
+export function isExpectedResource(resource: string | null | undefined, expected: string): boolean {
+  if (resource === null || resource === undefined || resource === "") return true;
+  return resource.replace(/\/+$/, "") === expected.replace(/\/+$/, "");
+}
+
+/** Shape of every access token we mint: `ek_at_` plus 32 random bytes in hex. */
+export function isAccessTokenShape(token: string): boolean {
+  return /^ek_at_[a-f0-9]{64}$/.test(token);
+}

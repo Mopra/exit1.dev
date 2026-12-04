@@ -27,3 +27,18 @@ test("DELETE and every other method are refused; the stateless server has no ses
 test("Allow header advertises exactly what the handler accepts", () => {
   assert.equal(MCP_ALLOWED_METHODS, "POST, OPTIONS");
 });
+
+import { InvalidTokenGuard } from "../mcp-http-policy";
+
+test("an address is blocked after the failure limit and released when the window ends", () => {
+  const guard = new InvalidTokenGuard(3, 60_000);
+  const t0 = 1_000_000;
+  assert.equal(guard.isBlocked("1.2.3.4", t0), false);
+  guard.recordFailure("1.2.3.4", t0);
+  guard.recordFailure("1.2.3.4", t0 + 1);
+  assert.equal(guard.isBlocked("1.2.3.4", t0 + 2), false);
+  guard.recordFailure("1.2.3.4", t0 + 3);
+  assert.equal(guard.isBlocked("1.2.3.4", t0 + 4), true);
+  assert.equal(guard.isBlocked("5.6.7.8", t0 + 4), false);
+  assert.equal(guard.isBlocked("1.2.3.4", t0 + 60_001), false);
+});

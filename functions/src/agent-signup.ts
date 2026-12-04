@@ -20,6 +20,7 @@
 
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
+import { createHash } from "crypto";
 import { FieldValue } from "firebase-admin/firestore";
 import { firestore, getClerkClient } from "./init";
 import { FixedWindowRateLimiter, getClientIp } from "./rate-limit";
@@ -71,6 +72,10 @@ const MAX_SIGNUPS_PER_DOMAIN_PER_DAY = 20;
 // Account lookups (which answer "does this email have an account?") are
 // capped separately, so the 409 can't be used for unbounded enumeration.
 const MAX_LOOKUPS_PER_DAY = 1000;
+// One address may spend this much of the daily budgets above and no more, so a
+// single caller can't use them up and switch agent signup off for everyone.
+// Counted in Firestore, so it holds across instances and restarts.
+const MAX_ATTEMPTS_PER_IP_PER_DAY = 10;
 const signupLimiter = new FixedWindowRateLimiter({ windowMs: 60 * 60 * 1000, maxKeys: 10_000 });
 
 type ClerkInstance = "prod" | "dev";
@@ -141,10 +146,14 @@ function fail(res: HttpRes, status: number, error: string, description: string):
   res.status(status).json({ error, error_description: description });
 }
 
-/** Count one against a per-UTC-day cap; false once the cap is reached. */
-async function consumeDailyCounter(key: string, max: number): Promise<boolean> {
+/**
+ * Count one against a per-UTC-day cap kept in Firestore; false once the cap is
+ * reached. Shared with the OAuth endpoints (mcp-oauth.ts), whose in-memory
+ * limits reset with every instance.
+ */
+export async function consumeSystemDailyCounter(name: string, max: number): Promise<boolean> {
   const day = new Date().toISOString().slice(0, 10);
-  const ref = firestore.collection("system_counters").doc(`agent_signup_${key}_${day}`);
+  const ref = firestore.collection("system_counters").doc(`${name}_${day}`);
   return firestore.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     const count = snap.exists ? Number(snap.data()?.count) || 0 : 0;
@@ -152,6 +161,15 @@ async function consumeDailyCounter(key: string, max: number): Promise<boolean> {
     tx.set(ref, { count: count + 1, expiresAt: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000) }, { merge: true });
     return true;
   });
+}
+
+function consumeDailyCounter(key: string, max: number): Promise<boolean> {
+  return consumeSystemDailyCounter(`agent_signup_${key}`, max);
+}
+
+/** Doc-id-safe stand-in for a caller's address. */
+export function ipCounterKey(ip: string): string {
+  return createHash("sha256").update(ip).digest("hex").slice(0, 24);
 }
 
 export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens: IssueTokens): Promise<void> {
@@ -177,24 +195,29 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
     return;
   }
 
+  // Before the shared budgets, so this caller runs out before they do.
+  if (!(await consumeDailyCounter(`ip_${ipCounterKey(ip)}`, MAX_ATTEMPTS_PER_IP_PER_DAY))) {
+    fail(res, 429, "temporarily_unavailable", "Too many signups from this address today. Try again tomorrow.");
+    return;
+  }
+
   if (!(await consumeDailyCounter("lookups", MAX_LOOKUPS_PER_DAY))) {
     fail(res, 429, "temporarily_unavailable", "Agent signups are at today's limit. Try again tomorrow.");
     return;
   }
 
-  if ((await emailSuppression().getActiveSuppressions([email])).length > 0) {
-    fail(res, 400, "invalid_request", "This address can't receive email from exit1, so it can't be used to sign up.");
-    return;
-  }
-
-  const existing = await clerk.users.getUserList({ emailAddress: [email], limit: 1 });
-  if (existing.data.length > 0) {
+  // One answer for "has an account" and "is on our suppression list", so the
+  // reply can't be used to tell which addresses bounced or complained, and is
+  // a weaker test of who has an account.
+  const suppressed = (await emailSuppression().getActiveSuppressions([email])).length > 0;
+  const existing = suppressed ? null : await clerk.users.getUserList({ emailAddress: [email], limit: 1 });
+  if (suppressed || (existing && existing.data.length > 0)) {
     fail(
       res,
       409,
       "account_exists",
-      "An exit1 account already uses this email. Connect to it with OAuth instead: add the MCP server " +
-        `${APP_ORIGIN}/mcp/v1 to your client and sign in, or ask the owner for an API key.`
+      "This email can't be used for agent signup. If it already has an exit1 account, connect to it with OAuth " +
+        `instead: add the MCP server ${APP_ORIGIN}/mcp/v1 to your client and sign in, or ask the owner for an API key.`
     );
     return;
   }
