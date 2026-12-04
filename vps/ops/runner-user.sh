@@ -8,6 +8,7 @@
 #   ./runner-user.sh cutover    move the runner over, inside deploy mode (about a minute).
 #   ./runner-user.sh rollback   move the runner back under the deploy user's PM2.
 #   ./runner-user.sh status     where the runner runs and what the rules refused.
+#   ./runner-user.sh refresh    install this repo's deploy.sh and PM2 unit, lock the logs. Restarts nothing.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -351,6 +352,40 @@ cmd_rollback() {
   echo "Rolled back. The runner runs as $DEPLOY_USER again. The egress rules stay loaded but match nothing."
 }
 
+# After a pull that changed deploy.sh or pm2-exit1run.service on a box that is
+# already cut over: cutover exits early there and setup leaves a running PM2
+# alone, so without this the new files never reach the box. Restarts nothing.
+cmd_refresh() {
+  echo "--- deploy.sh ---"
+  if cmp -s "$HERE/deploy.sh" /opt/exit1/deploy.sh; then
+    echo "already current"
+  else
+    if [ -e /opt/exit1/deploy.sh ]; then
+      cp -p /opt/exit1/deploy.sh "/opt/exit1/deploy.sh.bak-$(date +%Y%m%d-%H%M%S)"
+    fi
+    install -m 755 "$HERE/deploy.sh" /opt/exit1/deploy.sh
+    echo "installed /opt/exit1/deploy.sh"
+  fi
+
+  echo "--- PM2 unit for $RUN_USER ---"
+  local tmp
+  tmp="$(mktemp)"
+  sed "s#@PM2_BIN@#$PM2_BIN#g" "$HERE/pm2-exit1run.service" > "$tmp"
+  if sudo -n cmp -s "$tmp" /etc/systemd/system/pm2-exit1run.service; then
+    echo "already current"
+  else
+    install_templated "$HERE/pm2-exit1run.service" /etc/systemd/system/pm2-exit1run.service 644
+    sudo -n systemctl daemon-reload
+    echo "installed. It takes effect when the PM2 daemon next restarts:"
+    echo "  sudo systemctl restart pm2-exit1run   (inside deploy mode, it restarts the runner)"
+  fi
+  rm -f "$tmp"
+
+  echo "--- logs readable by owner and group only ---"
+  lock_logs
+  ls -ld "$LOG_DIR" 2>/dev/null || true
+}
+
 cmd_status() {
   local pid
   pid=$(pgrep -f "lib/runner.js" | head -1 || true)
@@ -370,5 +405,6 @@ case "${1:-}" in
   cutover) cmd_cutover ;;
   rollback) cmd_rollback ;;
   status) cmd_status ;;
-  *) sed -n '2,10p' "$0"; exit 2 ;;
+  refresh) cmd_refresh ;;
+  *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

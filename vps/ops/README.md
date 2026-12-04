@@ -79,6 +79,7 @@ that back on every call, so after editing `.env` a normal deploy is enough.
 cd /opt/exit1/repo/vps/ops
 ./runner-user.sh status     # who runs the runner, the refuse counter, last log lines
 ./runner-user.sh test       # tries allowed and refused targets as exit1run
+./runner-user.sh refresh    # after a pull that changed deploy.sh or the PM2 unit: installs both, restarts nothing
 ```
 
 Refused packets are counted in the `refuse` chain and logged to the kernel log

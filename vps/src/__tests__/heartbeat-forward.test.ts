@@ -10,7 +10,6 @@ import assert from 'node:assert/strict';
 import {
   FORWARDED_HEADER,
   MAX_IN_FLIGHT,
-  MAX_IN_FLIGHT_PER_IP,
   MAX_MISSES_PER_IP,
   MISS_CACHE_MAX,
   MISS_TTL_MS,
@@ -159,7 +158,7 @@ test('one sender guessing tokens is turned away before the peer is asked', async
   assert.equal((await f.forward(tokenFor(1000), 'GET', undefined, undefined, '203.0.113.10')).status, 404);
 });
 
-test('one sender can not hold every forward slot', async () => {
+test('a sender pinging many valid tokens at once is never limited', async () => {
   let release: () => void = () => undefined;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const { impl } = fakeFetch(async () => {
@@ -169,13 +168,34 @@ test('one sender can not hold every forward slot', async () => {
   const f = createHeartbeatForwarder({ peerUrl: PEER, region: 'vps-eu-1', fetchImpl: impl });
   const tokenFor = (i: number) => i.toString(16).padStart(64, '0');
 
-  const held = Array.from({ length: MAX_IN_FLIGHT_PER_IP }, (_, i) =>
+  // One cron server firing a burst of pings in the same second.
+  const burst = Array.from({ length: MAX_IN_FLIGHT }, (_, i) =>
     f.forward(tokenFor(i), 'GET', undefined, undefined, '203.0.113.9'));
-  const extra = await f.forward(tokenFor(50), 'GET', undefined, undefined, '203.0.113.9');
-  assert.equal(extra.status, 429);
-  const other = f.forward(tokenFor(51), 'GET', undefined, undefined, '203.0.113.10');
-
   release();
-  for (const res of await Promise.all([...held, other])) assert.equal(res.status, 200);
+  for (const res of await Promise.all(burst)) assert.equal(res.status, 200);
+
+  // And many more over the minute: hits never count against the sender.
+  for (let i = 0; i < MAX_MISSES_PER_IP * 3; i++) {
+    assert.equal((await f.forward(tokenFor(i), 'GET', undefined, undefined, '203.0.113.9')).status, 200);
+  }
+  assert.equal(f.stats().ipLimited, 0);
   assert.equal(f.stats().inFlight, 0);
+});
+
+test('cached misses and peer errors do not count against the sender', async () => {
+  let status = 404;
+  const { impl } = fakeFetch(() => new Response('{}', { status }));
+  const f = createHeartbeatForwarder({ peerUrl: PEER, region: 'vps-eu-1', fetchImpl: impl });
+  const tokenFor = (i: number) => i.toString(16).padStart(64, '0');
+
+  // One dead token pinged over and over: one confirmed miss, the rest cached.
+  for (let i = 0; i < MAX_MISSES_PER_IP * 2; i++) {
+    assert.equal((await f.forward(TOKEN, 'GET', undefined, undefined, '203.0.113.9')).status, 404);
+  }
+  // The peer being down is not the sender's fault.
+  status = 500;
+  for (let i = 0; i < MAX_MISSES_PER_IP * 2; i++) {
+    assert.equal((await f.forward(tokenFor(i), 'GET', undefined, undefined, '203.0.113.9')).status, 502);
+  }
+  assert.equal(f.stats().ipLimited, 0);
 });

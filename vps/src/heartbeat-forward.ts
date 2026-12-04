@@ -13,10 +13,12 @@
  *  - a forwarded request is never forwarded again (FORWARDED_HEADER);
  *  - a token the peer did not know either is remembered for a minute;
  *  - at most MAX_IN_FLIGHT forwards run at once, the rest are shed;
- *  - one sender gets at most MAX_IN_FLIGHT_PER_IP of those slots, and after
- *    MAX_MISSES_PER_IP unknown tokens inside MISS_TTL_MS it is turned away
- *    before the peer is asked, so guessing tokens can not fill the slots that
- *    real pings for the other region need.
+ *  - a sender whose tokens the peer answered "not found" MAX_MISSES_PER_IP
+ *    times inside MISS_TTL_MS is turned away before the peer is asked again,
+ *    so guessing tokens can not fill the slots that real pings for the other
+ *    region need. Only tokens confirmed unknown in both regions count: valid
+ *    pings, cached misses and peer errors never do, so a cron server pinging
+ *    many real checks is never limited however fast it pings.
  */
 
 export const FORWARDED_HEADER = 'x-exit1-heartbeat-forwarded';
@@ -24,8 +26,7 @@ export const FORWARD_TIMEOUT_MS = 5_000;
 export const MISS_TTL_MS = 60_000;
 export const MISS_CACHE_MAX = 5_000;
 export const MAX_IN_FLIGHT = 20;
-export const MAX_IN_FLIGHT_PER_IP = 5;
-export const MAX_MISSES_PER_IP = 10;
+export const MAX_MISSES_PER_IP = 60;
 export const IP_TABLE_MAX = 20_000;
 
 const TOKEN_RE = /^[a-f0-9]{64}$/;
@@ -79,9 +80,8 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
     ipLimited: 0,
     errors: 0,
   };
-  // sender -> unknown tokens it sent in the current window.
+  // sender -> tokens of its that the peer confirmed unknown in the current window.
   const ipMisses = new Map<string, { count: number; resetAt: number }>();
-  const ipInFlight = new Map<string, number>();
 
   function ipIsOverMissLimit(ip: string): boolean {
     const entry = ipMisses.get(ip);
@@ -139,7 +139,7 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
     method: 'GET' | 'POST',
     body: string | undefined,
     contentType: string | undefined,
-    /** The sender's address. Without it the per-sender limits are skipped. */
+    /** The sender's address. Without it the per-sender limit is skipped. */
     clientIp?: string,
   ): Promise<ForwardResult> {
     if (!opts.peerUrl || !isWellFormedToken(token)) return json(404, 'not_found');
@@ -153,7 +153,6 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
     if (until !== undefined) {
       if (until > now()) {
         stats.cachedMisses++;
-        countMiss(clientIp);
         return json(404, 'not_found');
       }
       misses.delete(token);
@@ -164,13 +163,7 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
       return json(503, 'busy');
     }
 
-    if (clientIp && (ipInFlight.get(clientIp) ?? 0) >= MAX_IN_FLIGHT_PER_IP) {
-      stats.ipLimited++;
-      return json(429, 'rate_limited');
-    }
-
     inFlight++;
-    if (clientIp) ipInFlight.set(clientIp, (ipInFlight.get(clientIp) ?? 0) + 1);
     stats.forwarded++;
     try {
       const resp = await fetchImpl(`${opts.peerUrl}/heartbeat/${token}`, {
@@ -205,11 +198,6 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
       return json(502, 'peer_unavailable');
     } finally {
       inFlight--;
-      if (clientIp) {
-        const left = (ipInFlight.get(clientIp) ?? 1) - 1;
-        if (left > 0) ipInFlight.set(clientIp, left);
-        else ipInFlight.delete(clientIp);
-      }
     }
   }
 
