@@ -1,3 +1,4 @@
+import { createHash } from "crypto";
 import { getFirestore } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { Website, WebhookSettings, WebhookEvent, EmailSettings, SmsSettings } from './types';
@@ -392,7 +393,12 @@ export const fetchAlertSettingsFromFirestore = async (userId: string): Promise<A
   return {
     email: emailDoc.exists ? (emailDoc.data() as EmailSettings) : null,
     sms: smsDoc.exists ? (smsDoc.data() as SmsSettings) : null,
-    webhooks: webhooksSnapshot.docs.map(doc => doc.data() as WebhookSettings),
+    // The doc id is the stable identity: tracker keys and logs use it, so a
+    // doc saved without an `id` field never falls back to its secret URL.
+    webhooks: webhooksSnapshot.docs.map(doc => {
+      const data = doc.data() as WebhookSettings;
+      return data.id ? data : { ...data, id: doc.id };
+    }),
   };
 };
 
@@ -579,8 +585,39 @@ export const recordDeliveryFailure = (
 // TRACKER KEY HELPERS
 // ============================================================================
 
+/**
+ * Escape a value for an HTML text node or a double-quoted attribute. Every
+ * value interpolated into an HTML body goes through this: check names and URLs
+ * are user input, and error text and certificate fields come from the
+ * monitored server, which the recipient does not control.
+ */
+export const escapeHtml = (value: unknown): string =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+// A webhook URL is a credential (Slack and Discord URLs, Pushover tokens,
+// PagerDuty routing keys). Tracker keys end up in logs and metrics, so the URL
+// never goes in one: use the id, or a short hash when a doc has no id.
 export const getWebhookTrackerKey = (webhook: WebhookSettings) =>
-  `webhook:${webhook.userId}:${webhook.id || webhook.url}`;
+  `webhook:${webhook.userId}:${webhook.id || `url-${createHash('sha256').update(String(webhook.url ?? '')).digest('hex').slice(0, 16)}`}`;
+
+/** `jane.doe@example.com` becomes `j***@example.com`. For log lines only. */
+export const maskEmail = (email: unknown): string => {
+  const value = String(email ?? '').trim();
+  const at = value.lastIndexOf('@');
+  if (at <= 0) return '***';
+  return `${value[0]}***${value.slice(at)}`;
+};
+
+/** `+4512345678` becomes `***5678`. For log lines only. */
+export const maskPhone = (phone: unknown): string => {
+  const digits = String(phone ?? '').replace(/\D/g, '');
+  return digits.length >= 4 ? `***${digits.slice(-4)}` : '***';
+};
 
 export const getEmailTrackerKey = (userId: string, checkId: string, eventType: WebhookEvent) =>
   `email:${userId}:${checkId}:${eventType}`;

@@ -36,6 +36,8 @@ import {
   formatStatusCode,
   sleep,
   emitAlertMetric,
+  escapeHtml,
+  maskEmail,
   calculateDeliveryBackoff,
   evaluateDeliveryState,
   markDeliverySuccess,
@@ -68,8 +70,55 @@ import {
   extractPushoverCredentials,
   mapEventToPushoverPriority,
 } from './alert-pushover';
-import { sendTelegramAlert } from './alert-telegram';
+import { sendTelegramAlert, extractTelegramChatId } from './alert-telegram';
 import { guardedFetch } from './guarded-fetch';
+
+// ============================================================================
+// CHAT TEXT ENCODING
+// ============================================================================
+
+/**
+ * Slack reads `<...>` as links and mentions (`<!channel>`, `<@U123>`), so text
+ * we did not write is escaped the way Slack documents: & < > only. Check names
+ * are user input and error text comes from the monitored server.
+ */
+export const escapeSlack = (value: unknown): string =>
+  String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/** Discord: no mention in an alert ever pings anyone (@everyone, roles, users). */
+const DISCORD_NO_MENTIONS = { parse: [] as string[] };
+
+// ============================================================================
+// TELEGRAM CHAT OWNERSHIP (send-time backstop)
+// ============================================================================
+
+// telegram-link.ts refuses to save a Telegram webhook for a chat the account
+// did not link through the bot. This repeats that check when sending, so a
+// webhook doc written any other way cannot make our bot message a stranger.
+// Same lookup as assertTelegramChatLinked (telegramChats/{userId}_{chatId}).
+//
+// Cost: one Firestore read per (account, chat) per hour per process, so at
+// most 24 reads a day for each Telegram integration that fires.
+const TELEGRAM_LINK_CACHE_TTL_MS = 60 * 60 * 1000;
+const telegramLinkCache = new Map<string, { linked: boolean; expiresAt: number }>();
+
+async function isTelegramChatLinked(userId: string, url: string): Promise<boolean> {
+  const chatId = extractTelegramChatId(url);
+  if (!chatId) return false;
+  const key = `${userId}_${chatId}`;
+  const cached = telegramLinkCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.linked;
+  try {
+    const snap = await getFirestore().collection('telegramChats').doc(key).get();
+    if (telegramLinkCache.size > 5000) telegramLinkCache.clear();
+    telegramLinkCache.set(key, { linked: snap.exists, expiresAt: Date.now() + TELEGRAM_LINK_CACHE_TTL_MS });
+    return snap.exists;
+  } catch (error) {
+    // A lookup failure must not cost a real alert: the save path already checked.
+    logger.warn(`Telegram chat link lookup failed for ${key}; sending anyway`, error);
+    return true;
+  }
+}
 
 // ============================================================================
 // FAILURE TRACKER
@@ -260,9 +309,9 @@ export const sendWebhookFailureEmail = async (
 
           <div style="margin:12px 0;padding:12px;border-radius:8px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.2)">
             <p style="margin:0 0 12px 0;color:#e2e8f0">${explanationText}</p>
-            <div><strong>Webhook Name:</strong> ${webhook.name}</div>
-            <div><strong>Webhook URL:</strong> <code style="background:rgba(148,163,184,0.1);padding:2px 6px;border-radius:4px;color:#38bdf8">${webhook.url}</code></div>
-            <div><strong>Error:</strong> <code style="background:rgba(148,163,184,0.1);padding:2px 6px;border-radius:4px;color:#fca5a5">${errorMessage}</code></div>
+            <div><strong>Webhook Name:</strong> ${escapeHtml(webhook.name)}</div>
+            <div><strong>Webhook URL:</strong> <code style="background:rgba(148,163,184,0.1);padding:2px 6px;border-radius:4px;color:#38bdf8">${escapeHtml(webhook.url)}</code></div>
+            <div><strong>Error:</strong> <code style="background:rgba(148,163,184,0.1);padding:2px 6px;border-radius:4px;color:#fca5a5">${escapeHtml(errorMessage)}</code></div>
           </div>
 
           <div style="margin:16px 0;padding:12px;border-radius:8px;background:rgba(148,163,184,0.06);border:1px solid rgba(148,163,184,0.1)">
@@ -296,7 +345,7 @@ export const sendWebhookFailureEmail = async (
       meta: { userId: webhook.userId, webhookId: webhook.id, reason },
     });
 
-    logger.info(`Sent webhook failure email to ${userEmail} for webhook ${webhook.id}`);
+    logger.info(`Sent webhook failure email to ${maskEmail(userEmail)} for webhook ${webhook.id}`);
 
     // Update the webhook to track that we sent this notification
     if (webhook.id) {
@@ -476,7 +525,7 @@ const processWebhookRetryDoc = async (
               exhaustedRetryCount: newCount,
             });
             logger.error(
-              `Circuit breaker tripped for webhook ${data.webhook.id} (${data.webhook.url}): ${newCount} deliveries exhausted all retries`
+              `Circuit breaker tripped for webhook ${data.webhook.id}: ${newCount} deliveries exhausted all retries`
             );
             // Send email notification (fire and forget)
             sendWebhookFailureEmail(data.webhook, error, 'circuit_breaker').catch(err => {
@@ -590,7 +639,7 @@ const sendWebhookWithGuards = async (
   // Circuit breaker: skip webhooks already marked as permanently failed
   if (webhook.lastDeliveryStatus === 'permanent_failure') {
     logger.warn(
-      `Skipping webhook ${webhook.url} (${context.eventType}): marked as permanent_failure`
+      `Skipping webhook ${webhook.id} (${context.eventType}): marked as permanent_failure`
     );
     emitAlertMetric('webhook_circuit_breaker_skipped', {
       eventType: context.eventType,
@@ -605,7 +654,7 @@ const sendWebhookWithGuards = async (
   if (state === 'skipped') {
     const meta = webhookFailureTracker.get(trackerKey);
     logger.warn(
-      `Webhook delivery deferred for ${webhook.url} (${context.eventType}) due to backoff. Failures: ${meta?.failures || 0}, next retry: ${meta?.nextRetryAt ? new Date(meta.nextRetryAt).toISOString() : 'N/A'}`
+      `Webhook delivery deferred for ${trackerKey} (${context.eventType}) due to backoff. Failures: ${meta?.failures || 0}, next retry: ${meta?.nextRetryAt ? new Date(meta.nextRetryAt).toISOString() : 'N/A'}`
     );
     emitAlertMetric('webhook_deferred', {
       key: trackerKey,
@@ -617,7 +666,7 @@ const sendWebhookWithGuards = async (
   if (state === 'dropped') {
     const meta = webhookFailureTracker.get(trackerKey);
     logger.error(
-      `Webhook delivery dropped for ${webhook.url} (${context.eventType}). Failures: ${meta?.failures || 0}, error: ${meta?.lastErrorMessage || 'unknown'}`
+      `Webhook delivery dropped for ${trackerKey} (${context.eventType}). Failures: ${meta?.failures || 0}, error: ${meta?.lastErrorMessage || 'unknown'}`
     );
     emitAlertMetric('webhook_dropped', {
       key: trackerKey,
@@ -644,7 +693,7 @@ const sendWebhookWithGuards = async (
 
       if (isPermanentFailure) {
         logger.error(
-          `Webhook permanently failed (invalid/deleted URL) for ${webhook.url} - ${context.website.name}. ` +
+          `Webhook permanently failed (invalid/deleted URL) for ${trackerKey} - ${context.website.name}. ` +
           `Error: ${errorMessage}. Webhook will not be retried. Please check your webhook configuration.`
         );
         emitAlertMetric('webhook_permanent_failure', {
@@ -665,7 +714,7 @@ const sendWebhookWithGuards = async (
 
       recordDeliveryFailure(webhookFailureTracker, trackerKey, error);
       logger.error(
-        `Failed to send webhook to ${webhook.url} for ${context.website.name}`,
+        `Failed to send webhook ${trackerKey} for ${context.website.name}`,
         error
       );
       emitAlertMetric('webhook_failed', {
@@ -824,6 +873,11 @@ export async function sendWebhook(
     const baseUrl = process.env.FRONTEND_URL || 'https://app.exit1.dev';
     const incidentUrl = `${baseUrl}/logs?check=${encodeURIComponent(website.id)}`;
     if (!credentials) {
+      if (!(await isTelegramChatLinked(webhook.userId, webhook.url))) {
+        logger.warn(`Skipping Telegram webhook ${webhook.id}: chat is not linked to account ${webhook.userId}`);
+        emitAlertMetric('telegram_unlinked_chat_skipped', { webhookId: webhook.id, userId: webhook.userId });
+        return;
+      }
       await sendTelegramAlert(webhook.url, title, lines, { url: incidentUrl, label: 'Go to incident' });
       return;
     }
@@ -907,19 +961,19 @@ export async function sendWebhook(
                       eventType === 'ssl_error' ? 'SSL ERROR' :
                       eventType === 'ssl_warning' ? 'SSL WARNING' : 'ALERT';
 
-    let message = `${emoji} *${website.name}* is ${statusText}\nURL: ${website.url}\nTime: ${formatDateForCheck(new Date(), website.timezone)}`;
+    let message = `${emoji} *${escapeSlack(website.name)}* is ${statusText}\nURL: ${escapeSlack(website.url)}\nTime: ${formatDateForCheck(new Date(), website.timezone)}`;
 
     if (responseTimeMessage) {
-      message += `\n${responseTimeMessage}`;
+      message += `\n${escapeSlack(responseTimeMessage)}`;
     }
     if (statusCodeMessage) {
       message += `\nStatus Code: ${statusCodeMessage}`;
     }
     if (errorMessage) {
-      message += `\nError: ${errorMessage}`;
+      message += `\nError: ${escapeSlack(errorMessage)}`;
     }
     if (targetIpMessage) {
-      message += `\n${targetIpMessage}`;
+      message += `\n${escapeSlack(targetIpMessage)}`;
     }
 
     payload = { text: message };
@@ -949,7 +1003,7 @@ export async function sendWebhook(
       message += `\n${targetIpMessage}`;
     }
 
-    payload = { content: message };
+    payload = { content: message, allowed_mentions: DISCORD_NO_MENTIONS };
   } else if (isTeams) {
     const emoji = eventType === 'website_down' ? '🚨' :
                   eventType === 'website_up' ? '✅' :
@@ -1115,6 +1169,11 @@ export async function sendSSLWebhook(
     const baseUrl = process.env.FRONTEND_URL || 'https://app.exit1.dev';
     const incidentUrl = `${baseUrl}/logs?check=${encodeURIComponent(website.id)}`;
     if (!credentials) {
+      if (!(await isTelegramChatLinked(webhook.userId, webhook.url))) {
+        logger.warn(`Skipping Telegram webhook ${webhook.id}: chat is not linked to account ${webhook.userId}`);
+        emitAlertMetric('telegram_unlinked_chat_skipped', { webhookId: webhook.id, userId: webhook.userId });
+        return;
+      }
       await sendTelegramAlert(webhook.url, title, lines, { url: incidentUrl, label: 'Go to incident' });
       return;
     }
@@ -1184,11 +1243,11 @@ export async function sendSSLWebhook(
   } else if (isSlack) {
     const emoji = eventType === 'ssl_error' ? '🔒' : '⚠️';
     const statusText = eventType === 'ssl_error' ? 'SSL ERROR' : 'SSL WARNING';
-    const errorMsg = sslCertificate.error ? `\nError: ${sslCertificate.error}` : '';
+    const errorMsg = sslCertificate.error ? `\nError: ${escapeSlack(sslCertificate.error)}` : '';
     const expiryMsg = sslCertificate.daysUntilExpiry !== undefined ? `\nExpires in: ${sslCertificate.daysUntilExpiry} days` : '';
 
     payload = {
-      text: `${emoji} *${website.name}* - ${statusText}\nURL: ${website.url}\nTime: ${formatDateForCheck(new Date(), website.timezone)}${errorMsg}${expiryMsg}`
+      text: `${emoji} *${escapeSlack(website.name)}* - ${statusText}\nURL: ${escapeSlack(website.url)}\nTime: ${formatDateForCheck(new Date(), website.timezone)}${errorMsg}${expiryMsg}`
     };
   } else if (isDiscord) {
     const emoji = eventType === 'ssl_error' ? '🔒' : '⚠️';
@@ -1197,7 +1256,8 @@ export async function sendSSLWebhook(
     const expiryMsg = sslCertificate.daysUntilExpiry !== undefined ? `\nExpires in: ${sslCertificate.daysUntilExpiry} days` : '';
 
     payload = {
-      content: `${emoji} **${website.name}** - ${statusText}\nURL: ${website.url}\nTime: ${formatDateForCheck(new Date(), website.timezone)}${errorMsg}${expiryMsg}`
+      content: `${emoji} **${website.name}** - ${statusText}\nURL: ${website.url}\nTime: ${formatDateForCheck(new Date(), website.timezone)}${errorMsg}${expiryMsg}`,
+      allowed_mentions: DISCORD_NO_MENTIONS,
     };
   } else if (isTeams) {
     const emoji = eventType === 'ssl_error' ? '🔒' : '⚠️';

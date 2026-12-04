@@ -12,6 +12,8 @@ import {
   formatDateOnlyForCheck,
   formatStatusCode,
   emitAlertMetric,
+  escapeHtml,
+  maskEmail,
   evaluateDeliveryState,
   markDeliverySuccess,
   recordDeliveryFailure,
@@ -33,6 +35,22 @@ import { sendTransactionalEmail } from './email-send';
 import { formatDowntime } from './down-reminder';
 
 // ============================================================================
+// OUTPUT ENCODING
+// ============================================================================
+
+export { escapeHtml };
+
+/** An escaped href for a check URL: http and https only, anything else is inert. */
+export const safeHref = (value: unknown): string => {
+  const url = String(value ?? '').trim();
+  return /^https?:\/\//i.test(url) ? escapeHtml(url) : '#';
+};
+
+/** Subjects are headers: no line breaks, and a sane length. */
+export const cleanSubject = (value: string): string =>
+  value.replace(/[\r\n\u2028\u2029]+/g, ' ').slice(0, 250);
+
+// ============================================================================
 // BOUNCE SUPPRESSION GATE
 // ============================================================================
 
@@ -49,8 +67,8 @@ import { formatDowntime } from './down-reminder';
 const skipIfSuppressed = async (toEmail: string, eventType: WebhookEvent | string): Promise<boolean> => {
   const suppressed = await isEmailSuppressedCached(toEmail);
   if (suppressed) {
-    logger.info(`Skipping email to suppressed (bouncing) address`, { toEmail, eventType });
-    emitAlertMetric('email_suppressed_bounce', { toEmail, eventType });
+    logger.info(`Skipping email to suppressed (bouncing) address`, { toEmail: maskEmail(toEmail), eventType });
+    emitAlertMetric('email_suppressed_bounce', { toEmail: maskEmail(toEmail), eventType });
   }
   return suppressed;
 };
@@ -99,6 +117,68 @@ export const sendEmailWithGuards = async (
 // DELIVER EMAIL ALERT (with throttle + budget guards)
 // ============================================================================
 
+// Resolve the check's cached userTier to the budget lookup tier.
+// Legacy values migrate: premium → nano, scale/agency → pro.
+const resolveEmailBudgetTier = (website: Website): 'free' | 'indie' | 'nano' | 'pro' => {
+  const rawTier = website.userTier as unknown;
+  return rawTier === 'pro' || rawTier === 'agency' || rawTier === 'scale' ? 'pro'
+    : rawTier === 'nano' || rawTier === 'premium' ? 'nano'
+    : rawTier === 'indie' ? 'indie'
+    : 'free';
+};
+
+/**
+ * Recipients one alert may mail on the single budget unit deliverEmailAlert
+ * spends. The hourly budget equals the tier's check count on purpose (an
+ * outage of every check must still alert on each one), so a normal recipient
+ * list has to stay inside one unit.
+ */
+export const EMAIL_RECIPIENTS_PER_BUDGET_UNIT = 5;
+
+/**
+ * Trim a recipient list to what the user's budget covers. The first
+ * EMAIL_RECIPIENTS_PER_BUDGET_UNIT ride on the unit already spent for the
+ * alert; every further recipient spends one hourly and one monthly unit, and
+ * the list is cut at the first refusal. Without this, one alert could mail an
+ * unbounded list for the price of one.
+ *
+ * Cost: one hourly and one monthly budget write per recipient past the fifth
+ * (memory only in deferred write mode), so zero for ordinary accounts.
+ */
+export const limitEmailRecipientsToBudget = async (
+  website: Website,
+  recipients: string[],
+  context?: AlertContext,
+  budgetShare = 1,
+): Promise<string[]> => {
+  if (recipients.length <= EMAIL_RECIPIENTS_PER_BUDGET_UNIT) return recipients;
+  const share = budgetShare > 0 && budgetShare < 1 ? budgetShare : 1;
+  const capFor = (max: number) => (share < 1 ? Math.max(1, Math.floor(max * share)) : max);
+  const tier = resolveEmailBudgetTier(website);
+  const allowed = recipients.slice(0, EMAIL_RECIPIENTS_PER_BUDGET_UNIT);
+  for (const recipient of recipients.slice(EMAIL_RECIPIENTS_PER_BUDGET_UNIT)) {
+    const hourly = await acquireUserEmailBudget(
+      website.userId,
+      CONFIG.EMAIL_USER_BUDGET_WINDOW_MS,
+      capFor(CONFIG.getEmailBudgetMaxPerWindowForTier(tier)),
+      context?.budgetCache
+    );
+    const monthly = hourly && await acquireUserEmailMonthlyBudget(
+      website.userId,
+      CONFIG.EMAIL_USER_MONTHLY_BUDGET_WINDOW_MS,
+      capFor(CONFIG.getEmailMonthlyBudgetMaxPerWindowForTier(tier)),
+      context?.emailMonthlyBudgetCache
+    );
+    if (!monthly) {
+      logger.warn(`Email recipients cut to budget for user ${website.userId}: ${allowed.length}/${recipients.length} mailed`);
+      emitAlertMetric('email_recipients_budget_cut', { userId: website.userId, sent: allowed.length, total: recipients.length });
+      break;
+    }
+    allowed.push(recipient);
+  }
+  return allowed;
+};
+
 export const deliverEmailAlert = async ({
   website,
   eventType,
@@ -130,14 +210,7 @@ export const deliverEmailAlert = async ({
     return 'throttled';
   }
 
-  // Resolve the check's cached userTier to the budget lookup tier.
-  // Legacy values migrate: premium → nano, scale/agency → pro.
-  const rawTier = website.userTier as unknown;
-  const emailTier: 'free' | 'indie' | 'nano' | 'pro' =
-    rawTier === 'pro' || rawTier === 'agency' || rawTier === 'scale' ? 'pro'
-    : rawTier === 'nano' || rawTier === 'premium' ? 'nano'
-    : rawTier === 'indie' ? 'indie'
-    : 'free';
+  const emailTier = resolveEmailBudgetTier(website);
 
   const budgetAllowed = await acquireUserEmailBudget(
     website.userId,
@@ -217,7 +290,7 @@ export async function sendEmailNotification(
   const downtimeFieldLabel = isReminder ? 'Down for' : 'Downtime';
   const reminderFooter = 'This is a reminder because the check is still down. You will get one more email when it recovers. Turn reminders off under Email Alerts in your Exit1 settings.';
 
-  const subject = isReminder
+  const subject = cleanSubject(isReminder
     ? (downtimeLabel
       ? `STILL DOWN: ${website.name} has been down for ${downtimeLabel}`
       : `STILL DOWN: ${website.name} is still DOWN`)
@@ -227,16 +300,16 @@ export async function sendEmailNotification(
         ? (downtimeLabel
           ? `RESOLVED: ${website.name} is UP (down for ${downtimeLabel})`
           : `RESOLVED: ${website.name} is UP`)
-        : `NOTICE: ${website.name} alert`;
+        : `NOTICE: ${website.name} alert`);
 
   const downtimeHtml = downtimeLabel
-    ? `<div><strong>${downtimeFieldLabel}:</strong> <span style="color:${isReminder ? '#f87171' : '#86efac'}">${downtimeLabel}</span> <span style="color:#94a3b8">(since ${formatDateForCheck(new Date(extras!.downSince!), website.timezone)})</span></div>`
+    ? `<div><strong>${downtimeFieldLabel}:</strong> <span style="color:${isReminder ? '#f87171' : '#86efac'}">${escapeHtml(downtimeLabel)}</span> <span style="color:#94a3b8">(since ${escapeHtml(formatDateForCheck(new Date(extras!.downSince!), website.timezone))})</span></div>`
     : '';
 
   // Build response time info (informational only)
   let responseTimeHtml = '';
   if (website.responseTime) {
-    responseTimeHtml = `<div><strong>Response Time:</strong> <span style="color:#38bdf8">${website.responseTime}ms</span></div>`;
+    responseTimeHtml = `<div><strong>Response Time:</strong> <span style="color:#38bdf8">${escapeHtml(website.responseTime)}ms</span></div>`;
   }
 
   // Build status code info (skip for ping/websocket checks — status code is meaningless for these protocols)
@@ -244,20 +317,20 @@ export async function sendEmailNotification(
   const skipStatusCode = website.type === 'ping' || website.type === 'websocket';
   const statusCodeLabel = skipStatusCode ? null : formatStatusCode(website.lastStatusCode);
   if (statusCodeLabel) {
-    statusCodeHtml = `<div><strong>Status Code:</strong> <span style="color:#38bdf8">${statusCodeLabel}</span></div>`;
+    statusCodeHtml = `<div><strong>Status Code:</strong> <span style="color:#38bdf8">${escapeHtml(statusCodeLabel)}</span></div>`;
   }
 
   // Build error reason (especially useful for ping checks: "Host Unreachable" vs "Timeout")
   let errorHtml = '';
   if (website.lastError && eventType === 'website_down') {
-    const safeError = website.lastError.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const safeError = escapeHtml(website.lastError);
     errorHtml = `<div><strong>Error:</strong> <span style="color:#f87171">${safeError}</span></div>`;
   }
 
   // Build target IP info (helps identify which resolved IP failed for multi-IP hosts)
   let targetIpHtml = '';
   if (website.targetIp) {
-    targetIpHtml = `<div><strong>Target IP:</strong> <span style="color:#38bdf8">${website.targetIp}</span></div>`;
+    targetIpHtml = `<div><strong>Target IP:</strong> <span style="color:#38bdf8">${escapeHtml(website.targetIp)}</span></div>`;
   }
 
   // Phase 2 multi-region: when both regions agree the target is offline,
@@ -270,7 +343,7 @@ export async function sendEmailNotification(
     website.peerStatus === 'offline' &&
     website.peerRegion
   ) {
-    peerConfirmedHtml = `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:rgba(34,197,94,0.08);border:1px solid rgba(34,197,94,0.25);color:#86efac;font-size:13px"><strong>Confirmed by peer region (${website.peerRegion}):</strong> both regions reporting DOWN.</div>`;
+    peerConfirmedHtml = `<div style="margin-top:6px;padding:6px 10px;border-radius:6px;background:rgba(34,197,94,0.08);border:1px solid rgba(34,197,94,0.25);color:#86efac;font-size:13px"><strong>Confirmed by peer region (${escapeHtml(website.peerRegion)}):</strong> both regions reporting DOWN.</div>`;
   }
 
   // Build latency breakdown + bottleneck highlight
@@ -389,19 +462,19 @@ export async function sendEmailNotification(
     const html = `
     <div style="font-family:Inter,ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;line-height:1.6;padding:16px;background:#0b1220;color:#e2e8f0">
       <div style="max-width:560px;margin:0 auto;background:rgba(2,6,23,0.6);backdrop-filter:blur(12px);border:1px solid rgba(148,163,184,0.15);border-radius:12px;padding:20px">
-        <h2 style="margin:0 0 8px 0">${subject}</h2>
-        <p style="margin:0 0 12px 0;color:#94a3b8">${formatDateForCheck(new Date(), website.timezone)}</p>
+        <h2 style="margin:0 0 8px 0">${escapeHtml(subject)}</h2>
+        <p style="margin:0 0 12px 0;color:#94a3b8">${escapeHtml(formatDateForCheck(new Date(), website.timezone))}</p>
         <div style="margin:12px 0;padding:12px;border-radius:8px;background:rgba(14,165,233,0.08);border:1px solid rgba(14,165,233,0.2)">
-          <div><strong>Site:</strong> ${website.name}</div>
-          <div><strong>URL:</strong> <a href="${website.url}" style="color:#38bdf8">${website.url}</a></div>
-          <div><strong>Current Status:</strong> ${statusLabel}</div>
+          <div><strong>Site:</strong> ${escapeHtml(website.name)}</div>
+          <div><strong>URL:</strong> <a href="${safeHref(website.url)}" style="color:#38bdf8">${escapeHtml(website.url)}</a></div>
+          <div><strong>Current Status:</strong> ${escapeHtml(statusLabel)}</div>
           ${downtimeHtml}
           ${responseTimeHtml}
           ${statusCodeHtml}
           ${errorHtml}
           ${targetIpHtml}
           ${bottleneckHtml}
-          <div><strong>Previous Status:</strong> ${previousStatus}</div>
+          <div><strong>Previous Status:</strong> ${escapeHtml(previousStatus)}</div>
           ${peerConfirmedHtml}
         </div>
         ${timingsHtml}
@@ -457,24 +530,24 @@ export async function sendSSLEmailNotification(
 ): Promise<void> {
   if (await skipIfSuppressed(toEmail, eventType)) return;
 
-  const subject =
+  const subject = cleanSubject(
     eventType === 'ssl_error'
       ? `SSL ERROR: ${website.name} certificate is invalid`
       : sslCertificate.daysUntilExpiry !== undefined
         ? `SSL WARNING: ${website.name} certificate expires in ${sslCertificate.daysUntilExpiry} ${sslCertificate.daysUntilExpiry === 1 ? 'day' : 'days'}`
-        : `SSL WARNING: ${website.name} certificate expires soon`;
+        : `SSL WARNING: ${website.name} certificate expires soon`);
 
   const formatDate = (timestamp?: number) => formatDateOnlyForCheck(timestamp, website.timezone);
 
   const sslDetails = `
     <div style="margin:8px 0;padding:8px;border-radius:6px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.2)">
       <div><strong>Certificate Status:</strong> ${sslCertificate.valid ? 'Valid' : 'Invalid'}</div>
-      ${sslCertificate.issuer ? `<div><strong>Issuer:</strong> ${sslCertificate.issuer}</div>` : ''}
-      ${sslCertificate.subject ? `<div><strong>Subject:</strong> ${sslCertificate.subject}</div>` : ''}
-      ${sslCertificate.validFrom ? `<div><strong>Valid From:</strong> ${formatDate(sslCertificate.validFrom)}</div>` : ''}
-      ${sslCertificate.validTo ? `<div><strong>Valid Until:</strong> ${formatDate(sslCertificate.validTo)}</div>` : ''}
-      ${sslCertificate.daysUntilExpiry !== undefined ? `<div><strong>Days Until Expiry:</strong> ${sslCertificate.daysUntilExpiry}</div>` : ''}
-      ${sslCertificate.error ? `<div><strong>Error:</strong> ${sslCertificate.error}</div>` : ''}
+      ${sslCertificate.issuer ? `<div><strong>Issuer:</strong> ${escapeHtml(sslCertificate.issuer)}</div>` : ''}
+      ${sslCertificate.subject ? `<div><strong>Subject:</strong> ${escapeHtml(sslCertificate.subject)}</div>` : ''}
+      ${sslCertificate.validFrom ? `<div><strong>Valid From:</strong> ${escapeHtml(formatDate(sslCertificate.validFrom))}</div>` : ''}
+      ${sslCertificate.validTo ? `<div><strong>Valid Until:</strong> ${escapeHtml(formatDate(sslCertificate.validTo))}</div>` : ''}
+      ${sslCertificate.daysUntilExpiry !== undefined ? `<div><strong>Days Until Expiry:</strong> ${escapeHtml(sslCertificate.daysUntilExpiry)}</div>` : ''}
+      ${sslCertificate.error ? `<div><strong>Error:</strong> ${escapeHtml(sslCertificate.error)}</div>` : ''}
     </div>
   `;
 
@@ -510,11 +583,11 @@ export async function sendSSLEmailNotification(
     const html = `
     <div style="font-family:Inter,ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;line-height:1.6;padding:16px;background:#0b1220;color:#e2e8f0">
       <div style="max-width:560px;margin:0 auto;background:rgba(2,6,23,0.6);backdrop-filter:blur(12px);border:1px solid rgba(148,163,184,0.15);border-radius:12px;padding:20px">
-        <h2 style="margin:0 0 8px 0">${subject}</h2>
-        <p style="margin:0 0 12px 0;color:#94a3b8">${formatDateForCheck(new Date(), website.timezone)}</p>
+        <h2 style="margin:0 0 8px 0">${escapeHtml(subject)}</h2>
+        <p style="margin:0 0 12px 0;color:#94a3b8">${escapeHtml(formatDateForCheck(new Date(), website.timezone))}</p>
         <div style="margin:12px 0;padding:12px;border-radius:8px;background:rgba(14,165,233,0.08);border:1px solid rgba(14,165,233,0.2)">
-          <div><strong>Site:</strong> ${website.name}</div>
-          <div><strong>URL:</strong> <a href="${website.url}" style="color:#38bdf8">${website.url}</a></div>
+          <div><strong>Site:</strong> ${escapeHtml(website.name)}</div>
+          <div><strong>URL:</strong> <a href="${safeHref(website.url)}" style="color:#38bdf8">${escapeHtml(website.url)}</a></div>
           ${sslDetails}
         </div>
         <p style="margin:16px 0 0 0;color:#94a3b8">Manage SSL alerts in your Exit1 settings.</p>
@@ -546,11 +619,11 @@ export async function sendDnsChangeEmail(
   if (await skipIfSuppressed(toEmail, eventType)) return;
 
   const isMissing = eventType === 'dns_record_missing';
-  const subject = isMissing
-    ? `DNS ALERT: ${website.name} — records missing`
-    : `DNS ALERT: ${website.name} — records changed`;
+  const subject = cleanSubject(isMissing
+    ? `DNS ALERT: ${website.name}, records missing`
+    : `DNS ALERT: ${website.name}, records changed`);
 
-  const esc = (s: string) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const esc = escapeHtml;
   const joinValues = (values: string[]) => (values.length ? esc(values.join(', ')) : '(none)');
 
   const baseUrl = process.env.FRONTEND_URL || 'https://app.exit1.dev';
@@ -594,10 +667,10 @@ export async function sendDnsChangeEmail(
   const html = `
     <div style="font-family:Inter,ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;line-height:1.6;padding:16px;background:#0b1220;color:#e2e8f0">
       <div style="max-width:560px;margin:0 auto;background:rgba(2,6,23,0.6);backdrop-filter:blur(12px);border:1px solid rgba(148,163,184,0.15);border-radius:12px;padding:20px">
-        <h2 style="margin:0 0 8px 0">${subject}</h2>
-        <p style="margin:0 0 12px 0;color:#94a3b8">${formatDateForCheck(new Date(), website.timezone)}</p>
+        <h2 style="margin:0 0 8px 0">${escapeHtml(subject)}</h2>
+        <p style="margin:0 0 12px 0;color:#94a3b8">${escapeHtml(formatDateForCheck(new Date(), website.timezone))}</p>
         <div style="margin:12px 0;padding:12px;border-radius:8px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.2)">
-          <div><strong>Domain:</strong> <a href="${website.url}" style="color:#38bdf8">${esc(website.url)}</a></div>
+          <div><strong>Domain:</strong> <a href="${safeHref(/^https?:\/\//i.test(String(website.url ?? '')) ? website.url : `https://${website.url}`)}" style="color:#38bdf8">${esc(website.url)}</a></div>
           <div><strong>Check:</strong> ${esc(website.name)}</div>
         </div>
         <div style="margin:12px 0;padding:12px;border-radius:8px;background:rgba(148,163,184,0.06);border:1px solid rgba(148,163,184,0.1)">
@@ -770,7 +843,7 @@ export const sendLimitReachedEmail = async (
     });
 
     limitNotifiedThisWindow.add(dedupKey);
-    logger.info(`Sent ${channel} limit-reached email to ${userEmail} for user ${userId} (tier=${tier}, limit=${monthlyLimit})`);
+    logger.info(`Sent ${channel} limit-reached email to ${maskEmail(userEmail)} for user ${userId} (tier=${tier}, limit=${monthlyLimit})`);
   } catch (error) {
     logger.error(`Failed to send ${channel} limit-reached email for user ${userId}:`, error);
   }

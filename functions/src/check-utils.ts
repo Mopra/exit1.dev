@@ -256,6 +256,28 @@ const readBodySnippet = (
     res.once("error", onEnd);
   });
 
+// Request framing belongs to the HTTP client. A customer value here could
+// desync the request against whatever front end the target sits behind.
+const PROBE_FRAMING_HEADERS = new Set(['content-length', 'transfer-encoding', 'connection']);
+const PROBE_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+
+/**
+ * The customer's request headers, reduced to what a probe may send: string
+ * names and values only (a check doc can hold anything), and no framing
+ * headers. `Host` stays: probing an origin by IP with the site's Host header
+ * is a normal way to monitor a server behind a CDN.
+ */
+export function sanitizeProbeHeaders(headers: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return out;
+  for (const [name, value] of Object.entries(headers as Record<string, unknown>)) {
+    if (typeof value !== 'string' || !name) continue;
+    if (PROBE_FRAMING_HEADERS.has(name.trim().toLowerCase())) continue;
+    out[name] = value;
+  }
+  return out;
+}
+
 export const performHttpRequest = async ({
   url,
   method,
@@ -898,6 +920,11 @@ export async function checkRestEndpoint(
   // from the HTTP request's TLS socket instead of opening a separate TLS connection.
   // This eliminates one full TLS handshake (DNS + TCP + TLS) per SSL refresh cycle.
   // For non-HTTPS URLs, we still run the separate check (it returns immediately for HTTP).
+  // A doc with a missing or non-string url fails this one check with a clear
+  // error (the runner backs it off); it must not surface as a TypeError.
+  if (typeof website.url !== 'string' || !website.url) {
+    throw new Error(`Check ${website.id} has no usable url`);
+  }
   const isHttpsUrl = website.url.toLowerCase().startsWith('https://');
   const securityTtlMs = CONFIG.getSslRefreshIntervalMs(website.sslCertificate);
   const sslFresh = Boolean(website.sslCertificate?.lastChecked && (now - website.sslCertificate.lastChecked < securityTtlMs));
@@ -979,7 +1006,7 @@ export async function checkRestEndpoint(
       'User-Agent': CONFIG.USER_AGENT,
       'Accept': '*/*',
       'Accept-Encoding': 'identity',
-      ...website.requestHeaders
+      ...sanitizeProbeHeaders(website.requestHeaders)
     };
 
     if (website.cacheControlNoCache === true) {
@@ -987,7 +1014,10 @@ export async function checkRestEndpoint(
       requestHeaders['Pragma'] = 'no-cache';
     }
 
-    const requestedMethod = (website.httpMethod || defaultMethod).toString().toUpperCase();
+    // A check doc can hold any value here: anything that is not a known
+    // method falls back to the default instead of failing the probe.
+    const rawMethod = typeof website.httpMethod === 'string' ? website.httpMethod.trim().toUpperCase() : '';
+    const requestedMethod = PROBE_HTTP_METHODS.has(rawMethod) ? rawMethod : defaultMethod.toString().toUpperCase();
     const hasBody =
       ['POST', 'PUT', 'PATCH'].includes(requestedMethod) && Boolean(website.requestBody);
     const requestBody = hasBody ? website.requestBody : undefined;

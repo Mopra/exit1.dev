@@ -81,7 +81,8 @@ test("delivers a POST with the customer's headers and returns the response", asy
     const response = await guardedFetch(`http://127.0.0.1:${server.port}/hook?x=1`, {
       method: "POST",
       // A customer Content-Length must not be able to corrupt the request.
-      headers: { "Content-Type": "application/json", "X-Custom": "abc", "content-length": "3" },
+      // Nor may a customer Host steer it to another virtual host.
+      headers: { "Content-Type": "application/json", "X-Custom": "abc", "content-length": "3", Host: "internal.example" },
       body,
     });
     assert.equal(response.status, 201);
@@ -97,6 +98,7 @@ test("delivers a POST with the customer's headers and returns the response", asy
     assert.equal(seen.headers["x-custom"], "abc");
     assert.equal(seen.headers["content-type"], "application/json");
     assert.equal(seen.headers["content-length"], String(Buffer.byteLength(body)));
+    assert.equal(seen.headers.host, `127.0.0.1:${server.port}`);
   } finally {
     server.close();
     reset();

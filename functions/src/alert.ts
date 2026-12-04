@@ -27,6 +27,7 @@ import * as smsModule from './alert-sms';
 import * as whatsappModule from './alert-whatsapp';
 import { isWhatsAppConfigured } from './env';
 import { CONFIG } from './config';
+import { acquireUserSmsBudget, acquireUserSmsMonthlyBudget } from './alert-throttle';
 import { firestore } from './init';
 import { decideSSLAlertTransition, normalizeSSLAlertState, type SSLAlertState } from './ssl-alert-state';
 import { sendTransactionalEmail } from './email-send';
@@ -34,6 +35,49 @@ import { notifyPublicMonitorFollowers } from './public-monitor-follows';
 import { pushPublicMonitorTransition } from './public-monitor-freshness';
 import { eventAllowedForCheck } from './email-gate';
 import { DOWN_REMINDER_BUDGET_SHARE } from './down-reminder';
+
+/**
+ * SMS and WhatsApp cost money per message, so the budget is spent per message
+ * and not once per alert. deliverSmsAlert has already spent one hourly and one
+ * monthly unit, which covers the first message; each further number spends its
+ * own, and the lists are cut at the first refusal.
+ *
+ * Cost: one hourly and one monthly budget write per message after the first
+ * (memory only in deferred write mode).
+ */
+async function limitSmsRecipientsToBudget(
+  website: Website,
+  smsTier: 'free' | 'indie' | 'nano' | 'pro',
+  smsRecipients: string[],
+  whatsappRecipients: string[],
+  context?: helpers.AlertContext,
+): Promise<{ sms: string[]; whatsapp: string[] }> {
+  const total = smsRecipients.length + whatsappRecipients.length;
+  let allowed = Math.min(total, 1);
+  while (allowed < total) {
+    const hourly = await acquireUserSmsBudget(
+      website.userId,
+      CONFIG.SMS_USER_BUDGET_WINDOW_MS,
+      CONFIG.getSmsBudgetMaxPerWindowForTier(smsTier),
+      context?.smsBudgetCache
+    );
+    const monthly = hourly && await acquireUserSmsMonthlyBudget(
+      website.userId,
+      CONFIG.SMS_USER_MONTHLY_BUDGET_WINDOW_MS,
+      CONFIG.getSmsMonthlyBudgetMaxPerWindowForTier(smsTier),
+      context?.smsMonthlyBudgetCache
+    );
+    if (!monthly) {
+      logger.warn(`SMS recipients cut to budget for user ${website.userId}: ${allowed}/${total} messaged`);
+      break;
+    }
+    allowed++;
+  }
+  return {
+    sms: smsRecipients.slice(0, allowed),
+    whatsapp: whatsappRecipients.slice(0, Math.max(0, allowed - smsRecipients.length)),
+  };
+}
 
 // Re-exported so external consumers can `import { SSLAlertState } from './alert'`.
 export type { SSLAlertState } from './ssl-alert-state';
@@ -554,9 +598,11 @@ export async function triggerAlert(
                 eventType,
                 context,
                 send: async () => {
-                  // Send to all recipients (global + per-check) with delay to avoid Resend rate limit (2 req/sec)
-                  for (let i = 0; i < emailRecipients.length; i++) {
-                    const recipient = emailRecipients[i];
+                  // Send to all recipients (global + per-check) with delay to avoid Resend rate limit (2 req/sec).
+                  // Recipients past the first few each spend budget; the list is cut where it runs out.
+                  const budgeted = await emailModule.limitEmailRecipientsToBudget(website, emailRecipients, context);
+                  for (let i = 0; i < budgeted.length; i++) {
+                    const recipient = budgeted[i];
                     if (i > 0) {
                       await new Promise(resolve => setTimeout(resolve, 600));
                     }
@@ -650,35 +696,36 @@ export async function triggerAlert(
                 send: async () => {
                   // Send to all recipients, continuing even if some fail
                   const results: { recipient: string; success: boolean; error?: string }[] = [];
-                  for (const recipient of smsRecipients) {
+                  const budgeted = await limitSmsRecipientsToBudget(website, smsTier, smsRecipients, whatsappRecipients, context);
+                  for (const recipient of budgeted.sms) {
                     try {
                       await smsModule.sendSmsNotification(recipient, website, eventType, oldStatus);
                       results.push({ recipient, success: true });
                     } catch (recipientError) {
                       const errorMsg = recipientError instanceof Error ? recipientError.message : String(recipientError);
-                      logger.error(`SMS failed to ${recipient} for website ${website.name}: ${errorMsg}`);
+                      logger.error(`SMS failed to ${helpers.maskPhone(recipient)} for website ${website.name}: ${errorMsg}`);
                       results.push({ recipient, success: false, error: errorMsg });
                     }
                   }
-                  for (const recipient of whatsappRecipients) {
+                  for (const recipient of budgeted.whatsapp) {
                     try {
                       await whatsappModule.sendWhatsAppNotification(recipient, website, eventType, oldStatus);
                       results.push({ recipient, success: true });
                     } catch (recipientError) {
                       const errorMsg = recipientError instanceof Error ? recipientError.message : String(recipientError);
-                      logger.error(`WhatsApp failed to ${recipient} for website ${website.name}: ${errorMsg}`);
+                      logger.error(`WhatsApp failed to ${helpers.maskPhone(recipient)} for website ${website.name}: ${errorMsg}`);
                       results.push({ recipient, success: false, error: errorMsg });
                     }
                   }
                   // If all recipients failed, throw to trigger failure tracking
                   const successCount = results.filter(r => r.success).length;
                   if (successCount === 0) {
-                    const errors = results.map(r => `${r.recipient}: ${r.error}`).join('; ');
+                    const errors = results.map(r => `${helpers.maskPhone(r.recipient)}: ${r.error}`).join('; ');
                     throw new Error(`All SMS deliveries failed: ${errors}`);
                   }
                   // Log summary if some failed
                   if (successCount < results.length) {
-                    const failedRecipients = results.filter(r => !r.success).map(r => r.recipient);
+                    const failedRecipients = results.filter(r => !r.success).map(r => helpers.maskPhone(r.recipient));
                     logger.warn(`SMS partially delivered for ${website.name}: ${successCount}/${results.length} succeeded. Failed: ${failedRecipients.join(', ')}`);
                   }
                 },
@@ -797,9 +844,10 @@ export async function triggerDownReminderEmail(
       context,
       budgetShare: DOWN_REMINDER_BUDGET_SHARE,
       send: async () => {
-        for (let i = 0; i < recipients.length; i++) {
+        const budgeted = await emailModule.limitEmailRecipientsToBudget(website, recipients, context, DOWN_REMINDER_BUDGET_SHARE);
+        for (let i = 0; i < budgeted.length; i++) {
           if (i > 0) await new Promise(resolve => setTimeout(resolve, 600));
-          await emailModule.sendEmailNotification(recipients[i], website, 'website_down', 'offline',
+          await emailModule.sendEmailNotification(budgeted[i], website, 'website_down', 'offline',
             emailSettings.emailFormat || 'html', { downSince, reminder: true });
         }
       },
@@ -945,9 +993,11 @@ export async function triggerSSLAlert(
                 eventType,
                 context,
                 send: async () => {
-                  // Send to all recipients (global + per-check) with delay to avoid Resend rate limit (2 req/sec)
-                  for (let i = 0; i < emailRecipients.length; i++) {
-                    const recipient = emailRecipients[i];
+                  // Send to all recipients (global + per-check) with delay to avoid Resend rate limit (2 req/sec).
+                  // Recipients past the first few each spend budget; the list is cut where it runs out.
+                  const budgeted = await emailModule.limitEmailRecipientsToBudget(website, emailRecipients, context);
+                  for (let i = 0; i < budgeted.length; i++) {
+                    const recipient = budgeted[i];
                     if (i > 0) {
                       await new Promise(resolve => setTimeout(resolve, 600));
                     }
@@ -1032,35 +1082,36 @@ export async function triggerSSLAlert(
               send: async () => {
                 // Send to all recipients, continuing even if some fail
                 const results: { recipient: string; success: boolean; error?: string }[] = [];
-                for (const recipient of smsRecipients) {
+                const budgeted = await limitSmsRecipientsToBudget(website, smsTier, smsRecipients, whatsappRecipients, context);
+                for (const recipient of budgeted.sms) {
                   try {
                     await smsModule.sendSslSmsNotification(recipient, website, eventType, sslCertificate);
                     results.push({ recipient, success: true });
                   } catch (recipientError) {
                     const errorMsg = recipientError instanceof Error ? recipientError.message : String(recipientError);
-                    logger.error(`SSL SMS failed to ${recipient} for website ${website.name}: ${errorMsg}`);
+                    logger.error(`SSL SMS failed to ${helpers.maskPhone(recipient)} for website ${website.name}: ${errorMsg}`);
                     results.push({ recipient, success: false, error: errorMsg });
                   }
                 }
-                for (const recipient of whatsappRecipients) {
+                for (const recipient of budgeted.whatsapp) {
                   try {
                     await whatsappModule.sendSslWhatsAppNotification(recipient, website, eventType, sslCertificate);
                     results.push({ recipient, success: true });
                   } catch (recipientError) {
                     const errorMsg = recipientError instanceof Error ? recipientError.message : String(recipientError);
-                    logger.error(`SSL WhatsApp failed to ${recipient} for website ${website.name}: ${errorMsg}`);
+                    logger.error(`SSL WhatsApp failed to ${helpers.maskPhone(recipient)} for website ${website.name}: ${errorMsg}`);
                     results.push({ recipient, success: false, error: errorMsg });
                   }
                 }
                 // If all recipients failed, throw to trigger failure tracking
                 const successCount = results.filter(r => r.success).length;
                 if (successCount === 0) {
-                  const errors = results.map(r => `${r.recipient}: ${r.error}`).join('; ');
+                  const errors = results.map(r => `${helpers.maskPhone(r.recipient)}: ${r.error}`).join('; ');
                   throw new Error(`All SSL SMS deliveries failed: ${errors}`);
                 }
                 // Log summary if some failed
                 if (successCount < results.length) {
-                  const failedRecipients = results.filter(r => !r.success).map(r => r.recipient);
+                  const failedRecipients = results.filter(r => !r.success).map(r => helpers.maskPhone(r.recipient));
                   logger.warn(`SSL SMS partially delivered for ${website.name}: ${successCount}/${results.length} succeeded. Failed: ${failedRecipients.join(', ')}`);
                 }
               },

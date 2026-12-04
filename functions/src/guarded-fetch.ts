@@ -48,8 +48,10 @@ const NULL_BODY_STATUS = new Set([204, 205, 304]);
 const CREDENTIAL_HEADERS = new Set(["authorization", "cookie", "proxy-authorization"]);
 // Dropped when a redirect turns a POST into a GET.
 const BODY_HEADERS = new Set(["content-type", "content-length", "content-encoding", "content-language"]);
-// Set by this module from the real body. A customer value would corrupt the request.
-const FRAMING_HEADERS = new Set(["content-length", "transfer-encoding", "connection"]);
+// Set by this module from the real body and the real URL. A customer value
+// would corrupt the request, and a customer `Host` would steer it to another
+// virtual host behind the same address than the one the guard approved.
+const FRAMING_HEADERS = new Set(["content-length", "transfer-encoding", "connection", "host"]);
 
 /**
  * Our own services that customers (and we) deliver webhooks to, and that live
