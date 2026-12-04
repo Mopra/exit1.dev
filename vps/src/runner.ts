@@ -139,11 +139,17 @@ const HTTP_HOSTS = (process.env.VPS_HTTP_HOST ?? '')
 const VPS_CHECK_SECRET_ALT = process.env.VPS_MANUAL_CHECK_SECRET_ALT || undefined;
 const VPS_CHECK_SECRET_ALT_EXPIRES_MS = (() => {
   const raw = process.env.VPS_MANUAL_CHECK_SECRET_ALT_EXPIRES;
-  if (!raw) return Number.POSITIVE_INFINITY;
+  // No expiry means expired: a forgotten _ALT line must not keep a retired
+  // secret valid for ever. Every rotation step sets an expiry.
+  if (!raw) return 0;
   const ms = Date.parse(raw);
   // An unreadable expiry must not turn into "never expires".
   return Number.isNaN(ms) ? 0 : ms;
 })();
+
+if (VPS_CHECK_SECRET_ALT && !process.env.VPS_MANUAL_CHECK_SECRET_ALT_EXPIRES) {
+  console.warn('[Auth] VPS_MANUAL_CHECK_SECRET_ALT is set without VPS_MANUAL_CHECK_SECRET_ALT_EXPIRES and is IGNORED. Set an expiry to use it.');
+}
 
 type CheckType = 'website' | 'rest_endpoint' | 'tcp' | 'udp' | 'ping' | 'websocket' | 'redirect' | 'dns' | 'heartbeat';
 
@@ -365,6 +371,21 @@ async function handlePeerConfirm(req: IncomingMessage, res: ServerResponse) {
   }
 }
 
+/**
+ * The caller's address for the public endpoints. The reverse proxy on the box
+ * (Traefik or Caddy) appends the address it accepted the connection from, so
+ * the LAST X-Forwarded-For entry is the one a client can not forge.
+ */
+function proxyClientIp(req: IncomingMessage): string {
+  const xff = req.headers['x-forwarded-for'];
+  const value = Array.isArray(xff) ? xff[xff.length - 1] : xff;
+  if (typeof value === 'string' && value.length > 0) {
+    const last = value.split(',').pop()?.trim();
+    if (last) return last;
+  }
+  return req.socket.remoteAddress ?? 'unknown';
+}
+
 // ── Heartbeat Ping Handler ─────────────────────────────────────────────
 async function handleHeartbeatPing(req: IncomingMessage, res: ServerResponse) {
   const token = req.url!.slice('/heartbeat/'.length).split('?')[0];
@@ -387,6 +408,7 @@ async function handleHeartbeatPing(req: IncomingMessage, res: ServerResponse) {
           req.method === 'POST' ? 'POST' : 'GET',
           body,
           req.headers['content-type'],
+          proxyClientIp(req),
         );
       } catch {
         result = { status: 400, body: JSON.stringify({ error: 'bad_request' }) };

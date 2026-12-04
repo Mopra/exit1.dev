@@ -93,20 +93,31 @@ echo ""
 echo "--- Pulling latest ---"
 cd "$REPO"
 BEFORE=$(git rev-parse --short HEAD)
-GIT_SSH_COMMAND="ssh -i $SSH_KEY -o StrictHostKeyChecking=no" git pull origin master
+# GitHub's host keys are pinned here (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints),
+# so a machine in the middle can not hand this box other code to build and run.
+GITHUB_KNOWN_HOSTS="$(mktemp)"
+cat > "$GITHUB_KNOWN_HOSTS" <<'KEYS'
+github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+KEYS
+GIT_SSH_COMMAND="ssh -i $SSH_KEY -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$GITHUB_KNOWN_HOSTS -o GlobalKnownHostsFile=/dev/null" git pull origin master
+rm -f "$GITHUB_KNOWN_HOSTS"
 AFTER=$(git rev-parse --short HEAD)
 echo "HEAD: $BEFORE -> $AFTER"
 
 echo ""
 echo "--- Building functions ---"
 cd "$REPO/functions"
-npm ci --silent
+# --ignore-scripts: no package's install script runs on this box. The lockfile
+# flags only @clerk/shared and protobufjs (postinstall notices), esbuild (dev
+# only, the build is plain tsc) and fsevents (macOS only), so nothing is lost.
+npm ci --silent --ignore-scripts
 npm run build
 
 echo ""
 echo "--- Building VPS runner ---"
 cd "$REPO/vps"
-npm ci --silent
+npm ci --silent --ignore-scripts
 npm run build
 
 # ---------------------------------------------------------------------------

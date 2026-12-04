@@ -12,7 +12,11 @@
  *  - only well-formed tokens are forwarded (64 hex chars, as created);
  *  - a forwarded request is never forwarded again (FORWARDED_HEADER);
  *  - a token the peer did not know either is remembered for a minute;
- *  - at most MAX_IN_FLIGHT forwards run at once, the rest are shed.
+ *  - at most MAX_IN_FLIGHT forwards run at once, the rest are shed;
+ *  - one sender gets at most MAX_IN_FLIGHT_PER_IP of those slots, and after
+ *    MAX_MISSES_PER_IP unknown tokens inside MISS_TTL_MS it is turned away
+ *    before the peer is asked, so guessing tokens can not fill the slots that
+ *    real pings for the other region need.
  */
 
 export const FORWARDED_HEADER = 'x-exit1-heartbeat-forwarded';
@@ -20,6 +24,9 @@ export const FORWARD_TIMEOUT_MS = 5_000;
 export const MISS_TTL_MS = 60_000;
 export const MISS_CACHE_MAX = 5_000;
 export const MAX_IN_FLIGHT = 20;
+export const MAX_IN_FLIGHT_PER_IP = 5;
+export const MAX_MISSES_PER_IP = 10;
+export const IP_TABLE_MAX = 20_000;
 
 const TOKEN_RE = /^[a-f0-9]{64}$/;
 
@@ -47,6 +54,7 @@ export interface ForwardStats {
   peerMisses: number;
   cachedMisses: number;
   shed: number;
+  ipLimited: number;
   errors: number;
   inFlight: number;
 }
@@ -68,8 +76,40 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
     peerMisses: 0,
     cachedMisses: 0,
     shed: 0,
+    ipLimited: 0,
     errors: 0,
   };
+  // sender -> unknown tokens it sent in the current window.
+  const ipMisses = new Map<string, { count: number; resetAt: number }>();
+  const ipInFlight = new Map<string, number>();
+
+  function ipIsOverMissLimit(ip: string): boolean {
+    const entry = ipMisses.get(ip);
+    if (!entry) return false;
+    if (entry.resetAt <= now()) {
+      ipMisses.delete(ip);
+      return false;
+    }
+    return entry.count >= MAX_MISSES_PER_IP;
+  }
+
+  function countMiss(ip: string | undefined) {
+    if (!ip) return;
+    const t = now();
+    const entry = ipMisses.get(ip);
+    if (entry && entry.resetAt > t) {
+      entry.count++;
+      return;
+    }
+    if (ipMisses.size >= IP_TABLE_MAX) {
+      for (const [k, v] of ipMisses) if (v.resetAt <= t) ipMisses.delete(k);
+      if (ipMisses.size >= IP_TABLE_MAX) {
+        const oldest = ipMisses.keys().next().value;
+        if (oldest !== undefined) ipMisses.delete(oldest);
+      }
+    }
+    ipMisses.set(ip, { count: 1, resetAt: t + MISS_TTL_MS });
+  }
 
   function rememberMiss(token: string) {
     if (misses.size >= MISS_CACHE_MAX) {
@@ -99,13 +139,21 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
     method: 'GET' | 'POST',
     body: string | undefined,
     contentType: string | undefined,
+    /** The sender's address. Without it the per-sender limits are skipped. */
+    clientIp?: string,
   ): Promise<ForwardResult> {
     if (!opts.peerUrl || !isWellFormedToken(token)) return json(404, 'not_found');
+
+    if (clientIp && ipIsOverMissLimit(clientIp)) {
+      stats.ipLimited++;
+      return json(429, 'rate_limited');
+    }
 
     const until = misses.get(token);
     if (until !== undefined) {
       if (until > now()) {
         stats.cachedMisses++;
+        countMiss(clientIp);
         return json(404, 'not_found');
       }
       misses.delete(token);
@@ -116,7 +164,13 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
       return json(503, 'busy');
     }
 
+    if (clientIp && (ipInFlight.get(clientIp) ?? 0) >= MAX_IN_FLIGHT_PER_IP) {
+      stats.ipLimited++;
+      return json(429, 'rate_limited');
+    }
+
     inFlight++;
+    if (clientIp) ipInFlight.set(clientIp, (ipInFlight.get(clientIp) ?? 0) + 1);
     stats.forwarded++;
     try {
       const resp = await fetchImpl(`${opts.peerUrl}/heartbeat/${token}`, {
@@ -139,6 +193,7 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
       if (resp.status === 404) {
         stats.peerMisses++;
         rememberMiss(token);
+        countMiss(clientIp);
         return json(404, 'not_found');
       }
       // Anything else means the peer could not take the ping. Say so, so the
@@ -150,6 +205,11 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
       return json(502, 'peer_unavailable');
     } finally {
       inFlight--;
+      if (clientIp) {
+        const left = (ipInFlight.get(clientIp) ?? 1) - 1;
+        if (left > 0) ipInFlight.set(clientIp, left);
+        else ipInFlight.delete(clientIp);
+      }
     }
   }
 

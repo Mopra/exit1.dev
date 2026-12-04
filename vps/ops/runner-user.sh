@@ -39,6 +39,15 @@ has_proc() { case "$1" in *"\"name\":\"$PROC\""*) return 0 ;; *) return 1 ;; esa
 runner_has_proc() { local l; l="$(runner_pm2 jlist 2>/dev/null || true)"; has_proc "$l"; }
 deploy_has_proc() { local l; l="$(pm2 jlist 2>/dev/null || true)"; has_proc "$l"; }
 
+# Runner logs name customers' checks and alert targets: owner and the deploy
+# group only. New files get 640 from UMask=0027 in pm2-exit1run.service.
+LOG_DIR=/var/log/exit1
+lock_logs() {
+  [ -d "$LOG_DIR" ] || return 0
+  sudo -n chmod 2750 "$LOG_DIR"
+  sudo -n find "$LOG_DIR" -type f -exec chmod 640 {} +
+}
+
 grant_secrets() {
   for f in "${SECRETS[@]}"; do
     sudo -n chgrp "$RUN_USER" "$f"
@@ -75,6 +84,10 @@ cmd_setup() {
     as_runner test -r "$f" || { echo "!!! $RUN_USER can not read $f" >&2; exit 1; }
   done
   as_runner test -r "$REPO/vps/lib/runner.js" || { echo "!!! $RUN_USER can not read the built runner" >&2; exit 1; }
+
+  echo "--- logs readable by owner and group only ---"
+  lock_logs
+  ls -ld "$LOG_DIR" 2>/dev/null || true
 
   echo "--- nft rules ---"
   sudo -n install -d -m 755 /etc/exit1
@@ -309,6 +322,7 @@ cmd_cutover() {
   sudo -n chmod -R g+rwX "${DATA_DIRS[@]}"
   # setgid on the folders: files the runner creates keep the deploy user's group.
   sudo -n find "${DATA_DIRS[@]}" -type d -exec chmod g+s {} +
+  lock_logs
 
   echo "--- starting the runner under $RUN_USER ---"
   install_templated "$HERE/pm2-runner" "$WRAPPER" 755

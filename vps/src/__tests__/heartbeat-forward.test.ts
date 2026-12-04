@@ -10,6 +10,8 @@ import assert from 'node:assert/strict';
 import {
   FORWARDED_HEADER,
   MAX_IN_FLIGHT,
+  MAX_IN_FLIGHT_PER_IP,
+  MAX_MISSES_PER_IP,
   MISS_CACHE_MAX,
   MISS_TTL_MS,
   createHeartbeatForwarder,
@@ -138,4 +140,42 @@ test('miss cache stays bounded', async () => {
   const before = f.stats().cachedMisses;
   await f.forward(tok(0), 'GET', undefined, undefined);
   assert.equal(f.stats().cachedMisses, before);
+});
+
+test('one sender guessing tokens is turned away before the peer is asked', async () => {
+  const { calls, impl } = fakeFetch(() => new Response('{}', { status: 404 }));
+  const f = createHeartbeatForwarder({ peerUrl: PEER, region: 'vps-eu-1', fetchImpl: impl });
+  const tokenFor = (i: number) => i.toString(16).padStart(64, '0');
+
+  for (let i = 0; i < MAX_MISSES_PER_IP; i++) {
+    assert.equal((await f.forward(tokenFor(i), 'GET', undefined, undefined, '203.0.113.9')).status, 404);
+  }
+  const limited = await f.forward(tokenFor(999), 'GET', undefined, undefined, '203.0.113.9');
+  assert.equal(limited.status, 429);
+  assert.equal(calls.length, MAX_MISSES_PER_IP);
+  assert.equal(f.stats().ipLimited, 1);
+
+  // Another sender is not affected.
+  assert.equal((await f.forward(tokenFor(1000), 'GET', undefined, undefined, '203.0.113.10')).status, 404);
+});
+
+test('one sender can not hold every forward slot', async () => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { impl } = fakeFetch(async () => {
+    await gate;
+    return new Response('{"ok":true}', { status: 200 });
+  });
+  const f = createHeartbeatForwarder({ peerUrl: PEER, region: 'vps-eu-1', fetchImpl: impl });
+  const tokenFor = (i: number) => i.toString(16).padStart(64, '0');
+
+  const held = Array.from({ length: MAX_IN_FLIGHT_PER_IP }, (_, i) =>
+    f.forward(tokenFor(i), 'GET', undefined, undefined, '203.0.113.9'));
+  const extra = await f.forward(tokenFor(50), 'GET', undefined, undefined, '203.0.113.9');
+  assert.equal(extra.status, 429);
+  const other = f.forward(tokenFor(51), 'GET', undefined, undefined, '203.0.113.10');
+
+  release();
+  for (const res of await Promise.all([...held, other])) assert.equal(res.status, 200);
+  assert.equal(f.stats().inFlight, 0);
 });

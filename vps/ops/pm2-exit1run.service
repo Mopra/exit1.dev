@@ -15,6 +15,9 @@ LimitNOFILE=infinity
 LimitNPROC=infinity
 LimitCORE=infinity
 CPUWeight=1000
+# Logs and state files are created 640: readable by the runner and the deploy
+# group, not by other accounts on the box. Alert logs name customers' checks.
+UMask=0027
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=PM2_HOME=/var/lib/exit1run/.pm2
 PIDFile=/var/lib/exit1run/.pm2/pm2.pid
