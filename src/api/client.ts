@@ -200,7 +200,8 @@ export class Exit1ApiClient {
     return this.callUnwrap<Website[]>("getChecks", {}, 'Failed to get checks');
   }
 
-  updateWebsite(request: UpdateWebsiteRequest) {
+  // url and name may be left out: updateCheck keeps the stored ones.
+  updateWebsite(request: Partial<UpdateWebsiteRequest> & { id: string }) {
     return this.callVoid("updateCheck", request, 'Failed to update website');
   }
 

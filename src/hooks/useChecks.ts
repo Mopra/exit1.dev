@@ -1162,18 +1162,23 @@ export function useChecks(
 
     // Settings go through the updateCheck callable, one call per check, so
     // the interval, region and admin-only public flag are validated server
-    // side. The rules refuse direct client writes to these fields. updateCheck
-    // requires url and name on every call, so the stored ones are sent along.
+    // side. The rules refuse direct client writes to these fields. Each call
+    // carries only the id and the settings that differ from what the check has
+    // now: no url, no name. updateCheck keeps the stored values for anything
+    // left out and only re-probes when a probe setting really changes, so a
+    // bulk severity or timezone change does not fire a probe per check.
     const { domainAlertThresholds, ...checkSettings } = settings;
-    const hasCheckSettings = Object.keys(checkSettings).length > 0;
+    const sameValue = (a: unknown, b: unknown) =>
+      JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
     const applyToCheck = async (check: Website) => {
-      if (hasCheckSettings) {
-        const result = await apiClient.updateWebsite({
-          id: check.id,
-          url: check.url,
-          name: check.name,
-          ...checkSettings,
-        });
+      const stored = check as unknown as Record<string, unknown>;
+      const changed = Object.fromEntries(
+        Object.entries(checkSettings).filter(
+          ([key, value]) => value !== undefined && !sameValue(value, stored[key])
+        )
+      );
+      if (Object.keys(changed).length > 0) {
+        const result = await apiClient.updateWebsite({ id: check.id, ...changed });
         if (!result.success) throw new Error(result.error || 'Failed to update check');
       }
       if (domainAlertThresholds !== undefined && check.domainExpiry?.enabled) {
