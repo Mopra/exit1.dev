@@ -70,6 +70,11 @@ import { handleGetSlaReport, handleListSlaReports } from "./public-api-sla";
 import { JSON_PATH_OPERATORS, parseJsonPath, type JsonPathOperator } from "./json-path";
 import { parseIncludeParam, UptimeCache, type Window24h } from "./public-api-uptime";
 import { guardedFetch } from "./guarded-fetch";
+import {
+  HISTORY_SCAN_DAYS_PER_USER_DAILY,
+  HISTORY_SEARCH_MAX_LENGTH,
+  resolveHistoryWindow,
+} from "./public-api-history";
 
 const firestore = getFirestore();
 const API_KEYS_COLLECTION = 'apiKeys';
@@ -111,9 +116,35 @@ async function attachUptime(rows: Array<{ id: string; [key: string]: unknown }>,
   return rows.map(r => ({ ...r, ...fields.get(r.id) }));
 }
 
-// API key validation cache - reduces Firestore reads for repeated API calls
-const API_KEY_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+// API key validation cache - reduces Firestore reads for repeated API calls.
+// The TTL is how long a revoked key keeps working for reads on a warm
+// instance. Writes never use the cache (see the handler), so a leaked key
+// stops changing things the moment it is revoked.
+const API_KEY_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const API_KEY_CACHE_MAX = 5000;
+// Every key we ever issued has this shape (api-keys.ts). Anything else is
+// refused before it costs a Firestore query.
+const API_KEY_SHAPE = /^ek_live_[0-9a-f]{64}$/;
+// Hashes that matched no key, so a guessing loop costs one query per value
+// per minute per instance, not one per request.
+const API_KEY_MISS_TTL_MS = 60 * 1000;
+const API_KEY_MISS_CACHE_MAX = 20_000;
+const apiKeyMissCache = new Map<string, number>();
+
+const isCachedApiKeyMiss = (hash: string, now: number): boolean => {
+  const expiresAt = apiKeyMissCache.get(hash);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= now) {
+    apiKeyMissCache.delete(hash);
+    return false;
+  }
+  return true;
+};
+
+const cacheApiKeyMiss = (hash: string, now: number): void => {
+  if (apiKeyMissCache.size >= API_KEY_MISS_CACHE_MAX) apiKeyMissCache.clear();
+  apiKeyMissCache.set(hash, now + API_KEY_MISS_TTL_MS);
+};
 interface CachedApiKey {
   keyDocId: string;
   userId: string;
@@ -555,11 +586,23 @@ function sanitizeDomainExpiry(value: unknown) {
   };
 }
 
-function sanitizeCheck(doc: { id: string; [key: string]: unknown }) {
+// A heartbeat check's url is `heartbeat://<token>`, and whoever holds the token
+// can send pings that hide an outage. Only a credential that could rotate the
+// token anyway (checks:write) gets to read it; everyone else sees it masked.
+const HEARTBEAT_URL_MASK = 'heartbeat://(hidden)';
+const isHeartbeatSecret = (v: unknown): boolean => typeof v === 'string' && /^heartbeat:/i.test(v.trim());
+
+function sanitizeCheck(doc: { id: string; [key: string]: unknown }, revealSecrets = false) {
+  const isHeartbeat = doc.type === 'heartbeat' || isHeartbeatSecret(doc.url);
+  const hide = isHeartbeat && !revealSecrets;
+  const url = hide ? HEARTBEAT_URL_MASK : doc.url;
+  // The name used to default to the url, so old heartbeat checks carry the token there too.
+  const rawName = doc.name || doc.url;
+  const name = isHeartbeatSecret(rawName) ? 'Heartbeat' : rawName;
   return {
     id: doc.id,
-    name: doc.name || doc.url,
-    url: doc.url,
+    name,
+    url,
     status: doc.status,
     lastChecked: doc.lastChecked,
     responseTime: doc.responseTime ?? null,
@@ -741,9 +784,39 @@ function validateRequestBody(body: unknown): { valid: boolean; error?: string } 
   return { valid: true };
 }
 
+const CHECK_HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
+const MAX_EXPECTED_STATUS_CODES = 50;
+const MAX_TIMEZONE_LENGTH = 64;
+
+// These land in the check doc the VPS runner loads, so the type is checked
+// here for every check type, not only for rest_endpoint.
+function validateHttpMethod(method: unknown): string | null {
+  if (method === undefined) return null;
+  if (typeof method !== 'string' || !CHECK_HTTP_METHODS.includes(method)) {
+    return `httpMethod must be one of: ${CHECK_HTTP_METHODS.join(', ')}`;
+  }
+  return null;
+}
+
+function validateTimezone(tz: unknown): string | null {
+  if (tz === undefined || tz === null || tz === '') return null;
+  if (typeof tz !== 'string' || tz.length > MAX_TIMEZONE_LENGTH) {
+    return 'timezone must be an IANA time zone name like "Europe/Copenhagen"';
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+  } catch {
+    return 'timezone must be an IANA time zone name like "Europe/Copenhagen"';
+  }
+  return null;
+}
+
 function validateExpectedStatusCodes(codes: unknown): { valid: boolean; error?: string } {
   if (codes === undefined || codes === null) return { valid: true };
   if (!Array.isArray(codes)) return { valid: false, error: 'expectedStatusCodes must be an array' };
+  if (codes.length > MAX_EXPECTED_STATUS_CODES) {
+    return { valid: false, error: `expectedStatusCodes may hold at most ${MAX_EXPECTED_STATUS_CODES} codes` };
+  }
   for (const code of codes) {
     if (typeof code !== 'number' || !Number.isInteger(code) || code < 100 || code > 599) {
       return { valid: false, error: 'expectedStatusCodes must contain integers between 100 and 599' };
@@ -914,6 +987,11 @@ async function handleCreateCheck(
     res.status(400).json({ error: 'type must be a string' });
     return;
   }
+  const createFieldError = validateHttpMethod(httpMethod ?? undefined) || validateTimezone(timezone);
+  if (createFieldError) {
+    res.status(400).json({ error: createFieldError });
+    return;
+  }
 
   const now = Date.now();
   const userTier = await getUserTier(userId);
@@ -999,7 +1077,12 @@ async function handleCreateCheck(
       .get();
     if (!existingMonitor.empty) {
       const existing = existingMonitor.docs[0].data() as Website;
-      res.status(409).json({ error: `Domain "${inputDomain}" is already monitored on check "${existing.name}"` });
+      // A restricted key must not learn the name of a check outside its grant.
+      res.status(409).json({
+        error: access
+          ? `Domain "${inputDomain}" is already monitored on another check`
+          : `Domain "${inputDomain}" is already monitored on check "${existing.name}"`,
+      });
       return;
     }
     effectiveUrl = `domain://${inputDomain}`;
@@ -1176,11 +1259,12 @@ async function handleCreateCheck(
   }
   const checkRegion: CheckRegion = effectiveRegionOverride ?? "vps-eu-1";
 
-  const maxOrderIndex = stats.maxOrderIndex;
-  const docRef = await withFirestoreRetry(() =>
-    firestore.collection("checks").add({
+  const docRef = firestore.collection("checks").doc();
+  const statsRef = firestore.collection("user_check_stats").doc(userId);
+  const newCheck = {
       url: effectiveUrl,
-      name: name || effectiveUrl,
+      // Never default a heartbeat's name to its url: the url is the ping token.
+      name: name || (resolvedType === 'heartbeat' ? 'Heartbeat' : effectiveUrl),
       userId,
       userTier,
       checkRegion,
@@ -1200,7 +1284,6 @@ async function handleCreateCheck(
       // Domain-only checks live outside the uptime probe loop — keep
       // `nextCheckAt` null so `paginateDueChecks` skips them.
       nextCheckAt: resolvedType === 'domain' ? null : now,
-      orderIndex: maxOrderIndex + ORDER_INDEX_GAP,
       type: resolvedType,
       ...(folder ? { folder } : {}),
       // Attribution — lets us compare agent-onboarded accounts against the
@@ -1230,25 +1313,64 @@ async function handleCreateCheck(
         lastPingMetadata: null,
       } : {}),
       ...(domainExpirySeed ? { domainExpiry: domainExpirySeed } : {}),
-    })
-  );
+  };
 
-  // Update user stats
-  await firestore.collection("user_check_stats").doc(userId).set({
-    checkCount: stats.checkCount + 1,
-    maxOrderIndex: maxOrderIndex + ORDER_INDEX_GAP,
-    lastCheckAddedAt: now,
-    checksAddedLastMinute: stats.checksAddedLastMinute + 1,
-    checksAddedLastHour: stats.checksAddedLastHour + 1,
-    checksAddedLastDay: stats.checksAddedLastDay + 1,
-    lastMinuteWindowStart: stats.lastMinuteWindowStart,
-    lastHourWindowStart: stats.lastHourWindowStart,
-    lastDayWindowStart: stats.lastDayWindowStart,
-    ...urlHashSet(urlHash, docRef.id),
-  }, { merge: true });
+  // The cap, the creation limits and the counter move in one transaction.
+  // Read-then-write let parallel POSTs all pass the same count and overshoot
+  // the plan's check limit by however many ran at once.
+  const refusal = await withFirestoreRetry(() => firestore.runTransaction(async (tx) => {
+    const statsSnap = await tx.get(statsRef);
+    const fresh = refreshRateLimitWindows(
+      statsSnap.exists ? { ...(statsSnap.data() as typeof stats) } : { ...stats },
+      now,
+    );
+    if (fresh.checkCount >= maxChecks) {
+      return { status: 409, error: `Maximum of ${maxChecks} checks reached for your plan.` };
+    }
+    if (fresh.checksAddedLastMinute >= CONFIG.RATE_LIMIT_CHECKS_PER_MINUTE) {
+      return { status: 429, error: `Rate limit: max ${CONFIG.RATE_LIMIT_CHECKS_PER_MINUTE} checks/minute.` };
+    }
+    if (fresh.checksAddedLastHour >= CONFIG.RATE_LIMIT_CHECKS_PER_HOUR) {
+      return { status: 429, error: `Rate limit: max ${CONFIG.RATE_LIMIT_CHECKS_PER_HOUR} checks/hour.` };
+    }
+    if (fresh.checksAddedLastDay >= CONFIG.RATE_LIMIT_CHECKS_PER_DAY) {
+      return { status: 429, error: `Rate limit: max ${CONFIG.RATE_LIMIT_CHECKS_PER_DAY} checks/day.` };
+    }
+    // Stale entries were cleared by findDuplicateCheckId above, so a hit here
+    // is a check for the same URL created since.
+    if (fresh.urlHashes?.[urlHash]) {
+      return { status: 409, error: 'A check already exists for this URL' };
+    }
+    const orderIndex = (fresh.maxOrderIndex || 0) + ORDER_INDEX_GAP;
+    tx.set(docRef, { ...newCheck, orderIndex });
+    tx.set(statsRef, {
+      checkCount: fresh.checkCount + 1,
+      maxOrderIndex: orderIndex,
+      lastCheckAddedAt: now,
+      checksAddedLastMinute: fresh.checksAddedLastMinute + 1,
+      checksAddedLastHour: fresh.checksAddedLastHour + 1,
+      checksAddedLastDay: fresh.checksAddedLastDay + 1,
+      lastMinuteWindowStart: fresh.lastMinuteWindowStart,
+      lastHourWindowStart: fresh.lastHourWindowStart,
+      lastDayWindowStart: fresh.lastDayWindowStart,
+      ...urlHashSet(urlHash, docRef.id),
+    }, { merge: true });
+    return null;
+  }));
+  if (refusal) {
+    res.status(refusal.status).json({ error: refusal.error });
+    return;
+  }
 
   await checksModule().notifyCheckEdit(docRef.id, 'added');
-  const responsePayload = { data: { id: docRef.id } };
+  // A heartbeat check is useless without its ping URL, and reading it back
+  // needs checks:write (see sanitizeCheck), so hand it over here.
+  const responsePayload = {
+    data: {
+      id: docRef.id,
+      ...(heartbeatToken ? { heartbeatToken, heartbeatUrl: `https://vps.exit1.dev/heartbeat/${heartbeatToken}` } : {}),
+    },
+  };
   await saveIdempotency(userId, idempotencyKey, 'POST', path, 201, responsePayload);
   res.status(201).json(responsePayload);
 }
@@ -1273,9 +1395,19 @@ async function handleUpdateCheck(
     pingPackets, timezone,
   } = body;
 
-  // Type-check primitive fields
-  if (url !== undefined && url !== null && typeof url !== 'string') {
-    res.status(400).json({ error: 'url must be a string' });
+  // Type-check primitive fields. null is refused for the fields the runner
+  // reads without a guard (a null url used to be stored as is).
+  if (url !== undefined && (typeof url !== 'string' || !url.trim())) {
+    res.status(400).json({ error: 'url must be a non-empty string' });
+    return;
+  }
+  if (checkFrequency === null) {
+    res.status(400).json({ error: 'checkFrequency must be a positive number (minutes)' });
+    return;
+  }
+  const updateFieldError = validateHttpMethod(httpMethod) || validateTimezone(timezone);
+  if (updateFieldError) {
+    res.status(400).json({ error: updateFieldError });
     return;
   }
   if (name !== undefined && name !== null && (typeof name !== 'string' || name.length > 200)) {
@@ -1372,7 +1504,9 @@ async function handleUpdateCheck(
 
   // Domain-only: force-preserve the existing synthetic URL — the registered
   // domain can't change via update (delete + re-create instead).
-  const effectiveUrl = existingType === 'domain' ? existing.url : (url ?? existing.url);
+  // Heartbeat: the url is the ping token, which only regenerate-token changes.
+  const urlIsFixed = existingType === 'domain' || existingType === 'heartbeat';
+  const effectiveUrl = urlIsFixed ? existing.url : (url ?? existing.url);
 
   const urlValidation = CONFIG.validateUrl(effectiveUrl, targetType);
   if (!urlValidation.valid) {
@@ -1451,6 +1585,14 @@ async function handleUpdateCheck(
       res.status(400).json({ error: freqValidation.reason || 'Check frequency not allowed for your plan' });
       return;
     }
+    // DNS checks have their own, higher floor. Create enforced it; PATCH did not.
+    if (targetType === 'dns') {
+      const minDnsInterval = CONFIG.getMinDnsCheckIntervalMinutesForTier(userTier);
+      if (checkFrequency < minDnsInterval) {
+        res.status(400).json({ error: `DNS check interval too short. Minimum for your plan: ${minDnsInterval} minutes.` });
+        return;
+      }
+    }
   }
 
   // Build update payload
@@ -1473,8 +1615,8 @@ async function handleUpdateCheck(
   }
 
   // Skip url overwrite for domain-only checks (synthetic URL is read-only).
-  if (url !== undefined && existingType !== 'domain') updateData.url = url;
-  if (name !== undefined) updateData.name = name;
+  if (url !== undefined && !urlIsFixed) updateData.url = url;
+  if (name !== undefined) updateData.name = name || (existingType === 'heartbeat' ? 'Heartbeat' : effectiveUrl);
   if (checkFrequency !== undefined) updateData.checkFrequency = checkFrequency;
   if (immediateRecheckEnabled !== undefined) updateData.immediateRecheckEnabled = immediateRecheckEnabled;
   if (downConfirmationAttempts !== undefined) updateData.downConfirmationAttempts = downConfirmationAttempts;
@@ -1504,7 +1646,7 @@ async function handleUpdateCheck(
   if (cacheControlNoCache !== undefined) updateData.cacheControlNoCache = cacheControlNoCache === true;
   if (ignoreSslErrors !== undefined) updateData.ignoreSslErrors = ignoreSslErrors === true;
   if (typeof pingPackets === 'number' && pingPackets >= 1 && pingPackets <= 5) updateData.pingPackets = pingPackets;
-  if (timezone !== undefined) updateData.timezone = timezone || null;
+  if (timezone !== undefined) updateData.timezone = typeof timezone === 'string' && timezone ? timezone : null;
 
   if (effectiveRegionOverride !== undefined) {
     updateData.checkRegionOverride = effectiveRegionOverride;
@@ -1770,6 +1912,13 @@ function getConfiguredEmailRecipients(settings: EmailSettings): string[] {
   return [];
 }
 
+// Test alerts go to addresses nobody has confirmed, so they get a small budget
+// of their own. In memory, per instance (at most 5 instances).
+const TEST_EMAIL_PER_USER_HOURLY = 3;
+const TEST_EMAIL_PER_USER_DAILY = 6;
+const testEmailHourlyLimiter = new FixedWindowRateLimiter({ windowMs: 60 * 60 * 1000, maxKeys: 20_000 });
+const testEmailDailyLimiter = new FixedWindowRateLimiter({ windowMs: 24 * 60 * 60 * 1000, maxKeys: 20_000 });
+
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_EMAIL_RECIPIENTS = 10;
 
@@ -1908,6 +2057,20 @@ async function handleTestEmailAlert(
     return;
   }
 
+  for (const decision of [
+    testEmailHourlyLimiter.consume(`test-email:${userId}`, TEST_EMAIL_PER_USER_HOURLY),
+    testEmailDailyLimiter.consume(`test-email:${userId}`, TEST_EMAIL_PER_USER_DAILY),
+  ]) {
+    if (!decision.allowed) {
+      applyRateLimitHeaders(res, decision);
+      res.status(429).json({
+        error: `Test alerts are limited to ${TEST_EMAIL_PER_USER_HOURLY} an hour and ${TEST_EMAIL_PER_USER_DAILY} a day.`,
+        retryAfter: decision.retryAfterSeconds,
+      });
+      return;
+    }
+  }
+
   const format = settings.emailFormat || 'html';
   const subject = 'Test: Exit1 email alerts';
   const html = format === 'text' ? undefined : `
@@ -1938,9 +2101,9 @@ async function handleTestEmailAlert(
       delivered.push(recipients[i]);
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Failed to send test email';
+    // The provider's own message stays in the log; callers get a fixed one.
     logger.error('Public API test email threw', { userId, error });
-    res.status(502).json({ error: message, delivered });
+    res.status(502).json({ error: 'The email provider did not accept the test alert. Try again later.', delivered });
     return;
   }
 
@@ -2295,6 +2458,11 @@ async function handleGetAccount(
 // ============================================================
 
 export const publicApi = onRequest({
+  // The per-key, per-user and per-IP limits live in each instance's memory, so
+  // every extra instance multiplies them. Five instances at the default
+  // concurrency of 80 is far more than this API serves, and it bounds what a
+  // flood of bad credentials can cost.
+  maxInstances: 5,
   secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV, RESEND_API_KEY, RESEND_FROM, DAY3_API_KEY, DAY3_FROM],
 }, async (req, res) => {
   // CORS
@@ -2360,10 +2528,22 @@ export const publicApi = onRequest({
       isAgentSession = true;
       accountUnclaimed = resolved.accountUnclaimed;
     } else {
+      if (!API_KEY_SHAPE.test(apiKey)) {
+        res.status(401).json({ error: 'Invalid API key' });
+        return;
+      }
       const hash = await hashApiKey(apiKey);
+      if (isCachedApiKeyMiss(hash, Date.now())) {
+        res.status(401).json({ error: 'Invalid API key' });
+        return;
+      }
       let keyEnabled: boolean;
 
-      const cachedKey = getCachedApiKey(hash);
+      // A write always re-reads the key, so revoking or deleting one takes
+      // effect at once for anything that changes data. Reads may be served
+      // from the cache for up to API_KEY_CACHE_TTL_MS.
+      const isWriteRequest = req.method !== 'GET' && req.method !== 'HEAD';
+      const cachedKey = isWriteRequest ? null : getCachedApiKey(hash);
       if (cachedKey) {
         principalId = cachedKey.keyDocId;
         userId = cachedKey.userId;
@@ -2380,6 +2560,8 @@ export const publicApi = onRequest({
           .get();
 
         if (keySnap.empty) {
+          apiKeyValidationCache.delete(hash);
+          cacheApiKeyMiss(hash, Date.now());
           res.status(401).json({ error: 'Invalid API key' });
           return;
         }
@@ -2640,6 +2822,9 @@ export const publicApi = onRequest({
 
     // ============== READ ROUTES ==============
 
+    // Heartbeat tokens are shown only to credentials that could rotate them.
+    const canSeeSecrets = hasScope(keyScopes, API_SCOPES.CHECKS_WRITE);
+
     if (req.method !== 'GET') {
       res.status(405).json({ error: 'Method not allowed for this endpoint' });
       return;
@@ -2710,7 +2895,7 @@ export const publicApi = onRequest({
           : null;
         const hasNext = last ? compareByOrder(matched[matched.length - 1], last) > 0 : false;
 
-        const pageData = rows.map(row => sanitizeCheck({ id: row.id, ...row.data }));
+        const pageData = rows.map(row => sanitizeCheck({ id: row.id, ...row.data }, canSeeSecrets));
         res.json({
           data: includeUptime ? await attachUptime(pageData, userId) : pageData,
           meta: {
@@ -2759,7 +2944,7 @@ export const publicApi = onRequest({
       }
 
       const snap = await dataQuery.limit(limit).get();
-      const pageData = snap.docs.map(d => sanitizeCheck({ id: d.id, ...d.data() }));
+      const pageData = snap.docs.map(d => sanitizeCheck({ id: d.id, ...d.data() }, canSeeSecrets));
       const data = includeUptime ? await attachUptime(pageData, userId) : pageData;
       const lastDoc = snap.docs[snap.docs.length - 1];
       const nextCursor = lastDoc ? buildCursor(lastDoc) : null;
@@ -2819,7 +3004,7 @@ export const publicApi = onRequest({
         res.status(403).json({ error: 'Forbidden' });
         return;
       }
-      res.json({ data: sanitizeCheck({ ...data, id: doc.id }) });
+      res.json({ data: sanitizeCheck({ ...data, id: doc.id }, canSeeSecrets) });
       return;
     }
 
@@ -2843,10 +3028,38 @@ export const publicApi = onRequest({
 
       const limit = Math.min(parseInt(String(req.query.limit || '25'), 10) || 25, 200);
       const page = Math.max(parseInt(String(req.query.page || '1'), 10) || 1, 1);
-      const startDate = req.query.from ? parseDateParam(String(req.query.from)) : undefined;
-      const endDate = req.query.to ? parseDateParam(String(req.query.to)) : undefined;
       const statusFilter = String(req.query.status || 'all');
-      const searchTerm = String(req.query.q || '');
+      const searchTerm = String(req.query.q || '').slice(0, HISTORY_SEARCH_MAX_LENGTH);
+
+      // BigQuery bills by the day partitions a query touches, not by rows
+      // returned, so the window is always bounded: by default, by the plan's
+      // retention, and per request.
+      const historyTier = await rateLimitTierCache.get(userId);
+      const historyWindow = resolveHistoryWindow({
+        from: req.query.from ? parseDateParam(String(req.query.from)) : undefined,
+        to: req.query.to ? parseDateParam(String(req.query.to)) : undefined,
+        retentionDays: CONFIG.getHistoryRetentionDaysForTier(historyTier),
+        now: Date.now(),
+      });
+      if ('error' in historyWindow) {
+        res.status(400).json({ error: historyWindow.error });
+        return;
+      }
+      const startDate = historyWindow.from;
+      const endDate = historyWindow.to;
+
+      // Daily budget in partition-days scanned, per user. In memory, so it is
+      // per instance like the other quotas here.
+      const scanBudget = HISTORY_SCAN_DAYS_PER_USER_DAILY[historyTier] ?? HISTORY_SCAN_DAYS_PER_USER_DAILY.free;
+      const scanDecision = dailyQuotaLimiter.consume(`history-scan:user:${userId}`, scanBudget, Date.now(), historyWindow.days);
+      if (!scanDecision.allowed) {
+        applyRateLimitHeaders(res, scanDecision);
+        res.status(429).json({
+          error: 'Daily history quota exceeded. Narrower from/to windows use less of it.',
+          retryAfter: scanDecision.retryAfterSeconds,
+        });
+        return;
+      }
 
       const { getCheckHistory } = await import('./bigquery.js');
 
@@ -2892,7 +3105,10 @@ export const publicApi = onRequest({
           total: null,
           totalPages: null,
           hasNext,
-          hasPrev: page > 1
+          hasPrev: page > 1,
+          // The window actually searched (ms), after defaults and plan retention.
+          from: startDate,
+          to: endDate,
         }
       });
       return;

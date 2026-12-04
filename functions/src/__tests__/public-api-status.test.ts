@@ -113,3 +113,10 @@ test("If-None-Match matches strong, weak, listed and wildcard tags", () => {
   assert.equal(ifNoneMatchHits("*", etag), true);
   assert.equal(ifNoneMatchHits('"abd"', etag), false);
 });
+
+test("toStatusEntry never shows a heartbeat token as the name", () => {
+  const token = "heartbeat://" + "ab".repeat(32);
+  assert.equal(toStatusEntry("c1", { name: token, url: token, type: "heartbeat" }).name, "Heartbeat");
+  assert.equal(toStatusEntry("c2", { url: token }).name, "Heartbeat");
+  assert.equal(toStatusEntry("c3", { name: "Nightly job", url: token }).name, "Nightly job");
+});

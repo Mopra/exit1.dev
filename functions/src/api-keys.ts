@@ -3,6 +3,7 @@ import { firestore, getUserTierLive } from "./init";
 import { CONFIG } from "./config";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { resolveAccount } from "./team-access";
+import { ALL_SCOPES, type ApiScope } from "./api-scopes";
 import { KeyAccessError, parseExpiresInSeconds, parseKeyAccess, readStoredAccess, type KeyAccess } from "./public-api-access";
 
 const API_KEYS_COLLECTION = 'apiKeys';
@@ -82,6 +83,14 @@ export const createApiKey = onCall({
 
   const { name = '' , scopes = [], expiresInSeconds, access: rawAccess } = request.data || {};
 
+  // Only scopes the API knows. An unknown string was stored as is; harmless
+  // today (hasScope matches exactly) but it would turn into a grant the day a
+  // scope with that name is added.
+  if (!Array.isArray(scopes) || scopes.some((s) => typeof s !== 'string' || !ALL_SCOPES.includes(s as ApiScope))) {
+    throw new HttpsError("invalid-argument", `scopes must be a list of: ${ALL_SCOPES.join(', ')}`);
+  }
+  const grantedScopes = [...new Set(scopes as ApiScope[])];
+
   let expiresIn: number | null;
   let access: KeyAccess | null;
   try {
@@ -113,7 +122,7 @@ export const createApiKey = onCall({
     prefix: extractPrefix(key),
     last4: last4(key),
     enabled: true,
-    scopes: Array.isArray(scopes) ? scopes : [],
+    scopes: grantedScopes,
     expiresAt,
     access,
     createdAt: now,

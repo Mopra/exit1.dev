@@ -42,17 +42,19 @@ export class FixedWindowRateLimiter {
     this.maxKeys = options.maxKeys ?? 10_000;
   }
 
-  consume(key: string, limit: number, nowMs: number = Date.now()): RateLimitDecision {
+  /** `cost` lets one call spend more than one unit, for budgets measured in work done rather than calls. */
+  consume(key: string, limit: number, nowMs: number = Date.now(), cost: number = 1): RateLimitDecision {
     const now = nowMs;
     const existing = this.map.get(key);
+    const units = Number.isFinite(cost) && cost > 0 ? cost : 1;
 
     let record: RateLimitRecord;
     if (!existing || now > existing.resetAtMs) {
-      record = { count: 1, resetAtMs: now + this.windowMs };
+      record = { count: units, resetAtMs: now + this.windowMs };
       this.map.set(key, record);
       this.enforceMaxKeys();
     } else {
-      existing.count += 1;
+      existing.count += units;
       record = existing;
     }
 

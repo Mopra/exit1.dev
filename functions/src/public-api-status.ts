@@ -104,9 +104,13 @@ export function buildRegions(doc: StatusSourceDoc): CheckRegions {
 }
 
 export function toStatusEntry(id: string, doc: StatusSourceDoc): CheckStatusEntry {
+  // A heartbeat check's url is its ping token, and older ones were named after
+  // the url. The status route is readable with any key, so neither is shown.
+  const label = str(doc.name) ?? str(doc.url) ?? id;
+  const name = /^heartbeat:/i.test(label.trim()) ? "Heartbeat" : label;
   return {
     id,
-    name: str(doc.name) ?? str(doc.url) ?? id,
+    name,
     status: str(doc.status) ?? "unknown",
     lastStatusChange: num(doc.lastStatusChange),
     lastError: doc.status === "offline" ? str(doc.lastError) : null,
