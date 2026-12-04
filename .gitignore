@@ -75,3 +75,6 @@ nul
 # Cloudflare Workers
 workers/**/.wrangler
 workers/**/node_modules
+
+# Local analysis dumps of production data. Never commit.
+functions/.mrr/
