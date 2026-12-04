@@ -898,6 +898,16 @@ async function getOwnedCheck(
 // Write endpoint handlers
 // ============================================================
 
+// An account made by POST /oauth/agent-signup that nobody has claimed yet has
+// no proven owner. It can probe from our IPs, so it gets a small allowance
+// until a person signs in: a handful of checks, at a slower pace. Both lift
+// the moment the account is claimed (the principal stops carrying the flag).
+const UNCLAIMED_MAX_CHECKS = 5;
+const UNCLAIMED_MIN_INTERVAL_MINUTES = 15;
+const UNCLAIMED_INTERVAL_ERROR =
+  `Until this account is claimed, checks run at most every ${UNCLAIMED_MIN_INTERVAL_MINUTES} minutes. ` +
+  `Pass checkFrequency ${UNCLAIMED_MIN_INTERVAL_MINUTES} or higher, or have the owner open the claim link first.`;
+
 async function handleCreateCheck(
   req: Parameters<Parameters<typeof onRequest>[0]>[0],
   res: Parameters<Parameters<typeof onRequest>[0]>[1],
@@ -1025,11 +1035,15 @@ async function handleCreateCheck(
   }
 
   // Tier-based max checks (honours the legacy Free cap)
-  const maxChecks = await getMaxChecksForUser(userId, userTier);
+  const planMaxChecks = await getMaxChecksForUser(userId, userTier);
+  const maxChecks = accountUnclaimed ? Math.min(planMaxChecks, UNCLAIMED_MAX_CHECKS) : planMaxChecks;
+  const maxChecksError = accountUnclaimed
+    ? `An unclaimed account can hold ${maxChecks} checks. Have the owner open the claim link to lift this.`
+    : `Maximum of ${maxChecks} checks reached for your plan.`;
   if (stats.checkCount >= maxChecks) {
     stats = await initializeUserCheckStats(userId);
     if (stats.checkCount >= maxChecks) {
-      res.status(409).json({ error: `Maximum of ${maxChecks} checks reached for your plan.` });
+      res.status(409).json({ error: maxChecksError });
       return;
     }
   }
@@ -1239,7 +1253,14 @@ async function handleCreateCheck(
   }
 
   // Check frequency
-  const finalCheckFrequency = checkFrequency || CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES;
+  const finalCheckFrequency = checkFrequency ||
+    (accountUnclaimed
+      ? Math.max(CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES, UNCLAIMED_MIN_INTERVAL_MINUTES)
+      : CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES);
+  if (accountUnclaimed && finalCheckFrequency < UNCLAIMED_MIN_INTERVAL_MINUTES) {
+    res.status(400).json({ error: UNCLAIMED_INTERVAL_ERROR });
+    return;
+  }
   const freqValidation = CONFIG.validateCheckFrequencyForTier(finalCheckFrequency, userTier);
   if (!freqValidation.valid) {
     res.status(400).json({ error: freqValidation.reason || 'Check frequency not allowed for your plan' });
@@ -1325,7 +1346,7 @@ async function handleCreateCheck(
       now,
     );
     if (fresh.checkCount >= maxChecks) {
-      return { status: 409, error: `Maximum of ${maxChecks} checks reached for your plan.` };
+      return { status: 409, error: maxChecksError };
     }
     if (fresh.checksAddedLastMinute >= CONFIG.RATE_LIMIT_CHECKS_PER_MINUTE) {
       return { status: 429, error: `Rate limit: max ${CONFIG.RATE_LIMIT_CHECKS_PER_MINUTE} checks/minute.` };
@@ -1379,7 +1400,8 @@ async function handleUpdateCheck(
   req: Parameters<Parameters<typeof onRequest>[0]>[0],
   res: Parameters<Parameters<typeof onRequest>[0]>[1],
   userId: string,
-  checkId: string
+  checkId: string,
+  accountUnclaimed = false
 ): Promise<void> {
   const existing = await getOwnedCheck(checkId, userId, res);
   if (!existing) return;
@@ -1580,6 +1602,10 @@ async function handleUpdateCheck(
 
   // Check frequency validation
   if (checkFrequency !== undefined) {
+    if (accountUnclaimed && checkFrequency < UNCLAIMED_MIN_INTERVAL_MINUTES) {
+      res.status(400).json({ error: UNCLAIMED_INTERVAL_ERROR });
+      return;
+    }
     const freqValidation = CONFIG.validateCheckFrequencyForTier(checkFrequency, userTier);
     if (!freqValidation.valid) {
       res.status(400).json({ error: freqValidation.reason || 'Check frequency not allowed for your plan' });
@@ -2792,7 +2818,7 @@ export const publicApi = onRequest({
 
     // PATCH /v1/public/checks/:id - Update check
     if (req.method === 'PATCH' && segments.length === 4 && segments[0] === 'v1' && segments[1] === 'public' && segments[2] === 'checks') {
-      await handleUpdateCheck(req, res, userId, segments[3]);
+      await handleUpdateCheck(req, res, userId, segments[3], accountUnclaimed);
       return;
     }
 
