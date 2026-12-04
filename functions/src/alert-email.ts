@@ -128,55 +128,24 @@ const resolveEmailBudgetTier = (website: Website): 'free' | 'indie' | 'nano' | '
 };
 
 /**
- * Recipients one alert may mail on the single budget unit deliverEmailAlert
- * spends. The hourly budget equals the tier's check count on purpose (an
- * outage of every check must still alert on each one), so a normal recipient
- * list has to stay inside one unit.
+ * Hard ceiling on the addresses one alert mails. The budget is one unit per
+ * alert whatever the list length (the hourly budget equals the tier's check
+ * count on purpose, so an outage of every check still alerts on each one), so
+ * this ceiling is what stops one alert mailing an unbounded list. The settings
+ * callable caps new lists far below it; no normal account reaches it.
  */
-export const EMAIL_RECIPIENTS_PER_BUDGET_UNIT = 5;
+export const MAX_EMAIL_RECIPIENTS_PER_ALERT = 25;
 
 /**
- * Trim a recipient list to what the user's budget covers. The first
- * EMAIL_RECIPIENTS_PER_BUDGET_UNIT ride on the unit already spent for the
- * alert; every further recipient spends one hourly and one monthly unit, and
- * the list is cut at the first refusal. Without this, one alert could mail an
- * unbounded list for the price of one.
- *
- * Cost: one hourly and one monthly budget write per recipient past the fifth
- * (memory only in deferred write mode), so zero for ordinary accounts.
+ * The recipients one alert mails: the list in stored order, cut at the hard
+ * ceiling. Spends no budget and never returns an empty list for a non-empty
+ * input.
  */
-export const limitEmailRecipientsToBudget = async (
-  website: Website,
-  recipients: string[],
-  context?: AlertContext,
-  budgetShare = 1,
-): Promise<string[]> => {
-  if (recipients.length <= EMAIL_RECIPIENTS_PER_BUDGET_UNIT) return recipients;
-  const share = budgetShare > 0 && budgetShare < 1 ? budgetShare : 1;
-  const capFor = (max: number) => (share < 1 ? Math.max(1, Math.floor(max * share)) : max);
-  const tier = resolveEmailBudgetTier(website);
-  const allowed = recipients.slice(0, EMAIL_RECIPIENTS_PER_BUDGET_UNIT);
-  for (const recipient of recipients.slice(EMAIL_RECIPIENTS_PER_BUDGET_UNIT)) {
-    const hourly = await acquireUserEmailBudget(
-      website.userId,
-      CONFIG.EMAIL_USER_BUDGET_WINDOW_MS,
-      capFor(CONFIG.getEmailBudgetMaxPerWindowForTier(tier)),
-      context?.budgetCache
-    );
-    const monthly = hourly && await acquireUserEmailMonthlyBudget(
-      website.userId,
-      CONFIG.EMAIL_USER_MONTHLY_BUDGET_WINDOW_MS,
-      capFor(CONFIG.getEmailMonthlyBudgetMaxPerWindowForTier(tier)),
-      context?.emailMonthlyBudgetCache
-    );
-    if (!monthly) {
-      logger.warn(`Email recipients cut to budget for user ${website.userId}: ${allowed.length}/${recipients.length} mailed`);
-      emitAlertMetric('email_recipients_budget_cut', { userId: website.userId, sent: allowed.length, total: recipients.length });
-      break;
-    }
-    allowed.push(recipient);
-  }
-  return allowed;
+export const capEmailRecipients = (website: Website, recipients: string[]): string[] => {
+  if (recipients.length <= MAX_EMAIL_RECIPIENTS_PER_ALERT) return recipients;
+  logger.warn(`Email recipients cut to the per-alert ceiling for user ${website.userId}: ${MAX_EMAIL_RECIPIENTS_PER_ALERT}/${recipients.length} mailed`);
+  emitAlertMetric('email_recipients_ceiling_cut', { userId: website.userId, sent: MAX_EMAIL_RECIPIENTS_PER_ALERT, total: recipients.length });
+  return recipients.slice(0, MAX_EMAIL_RECIPIENTS_PER_ALERT);
 };
 
 export const deliverEmailAlert = async ({

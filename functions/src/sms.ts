@@ -638,7 +638,7 @@ export const sendTestSms = onCall({
       for (const recipient of whatsappNumbers) {
         await chargeBudget();
         await sendWhatsAppTemplate(recipient, WHATSAPP_TEMPLATES.test, []);
-        logger.info('sendTestSms: whatsapp sent', { uid, recipient });
+        logger.info('sendTestSms: whatsapp sent', { uid, recipient: `***${recipient.replace(/\D/g, '').slice(-4)}` });
       }
       return { success: true };
     }
@@ -654,7 +654,7 @@ export const sendTestSms = onCall({
     for (const recipient of recipients) {
       await chargeBudget();
       await sendTwilioMessage(recipient, body);
-      logger.info('sendTestSms: sent', { uid, recipient });
+      logger.info('sendTestSms: sent', { uid, recipient: `***${recipient.replace(/\D/g, '').slice(-4)}` });
     }
 
     return { success: true };

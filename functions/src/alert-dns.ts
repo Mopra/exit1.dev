@@ -2,8 +2,8 @@ import * as logger from "firebase-functions/logger";
 import { CheckSeverity, Website, WebhookEvent, DnsChange, EmailSettings } from "./types";
 import { firestore } from "./init";
 import { getEmailRecipientsForCheck, resolvePerFolder } from "./alert-helpers";
-import { deliverEmailAlert, limitEmailRecipientsToBudget, sendDnsChangeEmail } from "./alert-email";
-import { DISCORD_NO_MENTIONS, escapeSlack, isTelegramChatLinked } from "./alert-webhook";
+import { deliverEmailAlert, capEmailRecipients, sendDnsChangeEmail } from "./alert-email";
+import { DISCORD_NO_MENTIONS, escapeSlack, isTelegramChatLinked, TELEGRAM_UNLINKED_ERROR } from "./alert-webhook";
 import {
   PAGERDUTY_EVENTS_URL,
   buildPagerDutyEnvelope,
@@ -118,9 +118,9 @@ async function dispatchDnsEmail(
       website: check,
       eventType: event,
       send: async () => {
-        // One alert must not mail an unbounded list for one budget unit
+        // One alert must not mail an unbounded list: hard per-alert ceiling
         // (same rule as the status and SSL alerts in alert.ts).
-        const budgeted = await limitEmailRecipientsToBudget(check, emailRecipients);
+        const budgeted = capEmailRecipients(check, emailRecipients);
         // Space sends to stay under the provider's rate limit (matches alert.ts).
         for (let i = 0; i < budgeted.length; i++) {
           if (i > 0) await new Promise(resolve => setTimeout(resolve, 600));
@@ -186,7 +186,12 @@ async function dispatchDnsWebhooks(
       // Send-time backstop: our bot only messages a chat this account linked
       // (see isTelegramChatLinked in alert-webhook.ts).
       if (webhook.webhookType === 'telegram' && !(await isTelegramChatLinked(userId, webhook.url))) {
-        logger.warn(`DNS alert: Telegram chat not linked to the account, skipped webhook ${doc.id}`);
+        logger.warn(`DNS alert: Telegram chat not linked to the account, webhook ${doc.id} marked failed`);
+        await firestore.collection('webhooks').doc(doc.id).update({
+          lastDeliveryStatus: 'failed',
+          lastError: TELEGRAM_UNLINKED_ERROR,
+          lastErrorAt: Date.now(),
+        });
         continue;
       }
 

@@ -14,8 +14,8 @@ import {
   resolvePerFolder,
   webhookAppliesToCheck,
 } from './alert-helpers';
-import { cleanSubject, limitEmailRecipientsToBudget, safeHref } from './alert-email';
-import { DISCORD_NO_MENTIONS, escapeSlack, isTelegramChatLinked } from './alert-webhook';
+import { cleanSubject, capEmailRecipients, safeHref } from './alert-email';
+import { DISCORD_NO_MENTIONS, escapeSlack, isTelegramChatLinked, TELEGRAM_UNLINKED_ERROR } from './alert-webhook';
 import { sendSmsMessage } from './alert-sms';
 import { sendTransactionalEmail } from './email-send';
 import {
@@ -242,7 +242,14 @@ async function sendDomainWebhook(
     if (!credentials) {
       // Send-time backstop: our bot only messages a chat this account linked.
       if (!(await isTelegramChatLinked(webhook.userId, webhook.url))) {
-        logger.warn(`Domain alert: Telegram chat not linked to the account, skipped webhook ${getWebhookTrackerKey(webhook)}`);
+        logger.warn(`Domain alert: Telegram chat not linked to the account, webhook ${getWebhookTrackerKey(webhook)} marked failed`);
+        if (webhook.id) {
+          await firestore.collection('webhooks').doc(webhook.id).update({
+            lastDeliveryStatus: 'failed',
+            lastError: TELEGRAM_UNLINKED_ERROR,
+            lastErrorAt: Date.now(),
+          }).catch((err) => logger.warn('Failed to record the unlinked Telegram chat on the webhook', err));
+        }
         return;
       }
       await sendTelegramAlert(webhook.url, title, lines);
@@ -547,9 +554,8 @@ async function sendDomainAlertEmail(
       </div>
     `;
 
-    // The first few recipients ride free; a longer list spends the account's
-    // email budget per extra recipient and is cut when that runs out.
-    for (const recipient of await limitEmailRecipientsToBudget(check, emailRecipients)) {
+    // A list past the hard per-alert ceiling is cut; no budget is spent here.
+    for (const recipient of capEmailRecipients(check, emailRecipients)) {
       await sendTransactionalEmail({
         to: recipient,
         subject,
@@ -632,7 +638,7 @@ async function sendDomainRenewalEmail(
       </div>
     `;
 
-    for (const recipient of await limitEmailRecipientsToBudget(check, emailRecipients)) {
+    for (const recipient of capEmailRecipients(check, emailRecipients)) {
       await sendTransactionalEmail({
         to: recipient,
         subject,

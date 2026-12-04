@@ -19,6 +19,7 @@ import {
   acquireUserSmsMonthlyBudget,
 } from './alert-throttle';
 import { sendLimitReachedEmail } from './alert-email';
+import { maskPhone, redactPhoneNumbers } from './alert-helpers';
 
 // ============================================================================
 // FAILURE TRACKER
@@ -260,13 +261,13 @@ export const sendSmsMessage = async (toPhone: string, body: string): Promise<voi
     const codeStr = errorCode !== undefined ? ` (code ${errorCode})` : '';
     // Log additional context for common Twilio errors
     if (errorCode === 21408) {
-      logger.error(`Twilio geographic permission denied for ${toPhone}. Enable SMS permissions for this region in Twilio console.`);
+      logger.error(`Twilio geographic permission denied for ${maskPhone(toPhone)}. Enable SMS permissions for this region in Twilio console.`);
     } else if (errorCode === 21211) {
-      logger.error(`Invalid phone number format: ${toPhone}`);
+      logger.error(`Invalid phone number format: ${maskPhone(toPhone)}`);
     } else if (errorCode === 21614) {
-      logger.error(`Phone number ${toPhone} is not a valid mobile number or cannot receive SMS`);
+      logger.error(`Phone number ${maskPhone(toPhone)} is not a valid mobile number or cannot receive SMS`);
     }
-    throw new Error(`${message}${codeStr}`);
+    throw new Error(`${redactPhoneNumbers(message)}${codeStr}`);
   }
 };
 

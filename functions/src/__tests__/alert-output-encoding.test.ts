@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { escapeHtml, getWebhookTrackerKey, maskEmail, maskPhone } from "../alert-helpers";
-import { sanitizeProbeHeaders } from "../check-utils";
+import { escapeHtml, getWebhookTrackerKey, maskEmail, maskPhone, redactPhoneNumbers } from "../alert-helpers";
+import { capEmailRecipients, MAX_EMAIL_RECIPIENTS_PER_ALERT } from "../alert-email";
+import type { Website } from "../types";
+import { sanitizeProbeHeaders, withBodyLength } from "../check-utils";
 import type { WebhookSettings } from "../types";
 
 test("escapeHtml neutralises markup and attribute breakouts", () => {
@@ -49,4 +51,31 @@ test("probe headers: framing headers and non-string values are dropped", () => {
   assert.deepEqual(sanitizeProbeHeaders(null), {});
   assert.deepEqual(sanitizeProbeHeaders("nope"), {});
   assert.deepEqual(sanitizeProbeHeaders(["a"]), {});
+});
+
+test("a probe with a body sends its own Content-Length, never chunked", () => {
+  const body = JSON.stringify({ name: "café" });
+  const headers = withBodyLength({ "content-length": "1", Accept: "*/*" }, body);
+  assert.equal(headers["Content-Length"], String(Buffer.byteLength(body)));
+  assert.equal(headers["content-length"], undefined);
+  assert.equal(headers.Accept, "*/*");
+  assert.equal(withBodyLength({ Accept: "*/*" })["Content-Length"], undefined);
+});
+
+test("an alert mails the whole list up to the hard ceiling, in stored order", () => {
+  const site = { userId: "u1" } as Website;
+  const normal = ["a@x.io", "b@x.io", "c@x.io", "d@x.io", "e@x.io", "f@x.io", "g@x.io"];
+  assert.equal(capEmailRecipients(site, normal), normal);
+  const huge = Array.from({ length: 1000 }, (_, i) => `r${i}@x.io`);
+  const cut = capEmailRecipients(site, huge);
+  assert.equal(cut.length, MAX_EMAIL_RECIPIENTS_PER_ALERT);
+  assert.deepEqual(cut, huge.slice(0, MAX_EMAIL_RECIPIENTS_PER_ALERT));
+});
+
+test("provider error text loses the phone number it quotes", () => {
+  assert.equal(
+    redactPhoneNumbers("The 'To' number +45 12 34 56 78 is not a valid phone number"),
+    "The 'To' number ***5678 is not a valid phone number",
+  );
+  assert.equal(redactPhoneNumbers("Twilio request failed (400)"), "Twilio request failed (400)");
 });

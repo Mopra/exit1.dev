@@ -27,7 +27,6 @@ import * as smsModule from './alert-sms';
 import * as whatsappModule from './alert-whatsapp';
 import { isWhatsAppConfigured } from './env';
 import { CONFIG } from './config';
-import { acquireUserSmsBudget, acquireUserSmsMonthlyBudget } from './alert-throttle';
 import { firestore } from './init';
 import { decideSSLAlertTransition, normalizeSSLAlertState, type SSLAlertState } from './ssl-alert-state';
 import { sendTransactionalEmail } from './email-send';
@@ -37,46 +36,27 @@ import { eventAllowedForCheck } from './email-gate';
 import { DOWN_REMINDER_BUDGET_SHARE } from './down-reminder';
 
 /**
- * SMS and WhatsApp cost money per message, so the budget is spent per message
- * and not once per alert. deliverSmsAlert has already spent one hourly and one
- * monthly unit, which covers the first message; each further number spends its
- * own, and the lists are cut at the first refusal.
- *
- * Cost: one hourly and one monthly budget write per message after the first
- * (memory only in deferred write mode).
+ * Hard ceiling on the numbers one alert texts, SMS and WhatsApp together. The
+ * budget is one unit per alert whatever the list length, so this ceiling is
+ * what bounds the cost of one alert. The settings callable caps new lists
+ * below it; no normal account reaches it.
  */
-async function limitSmsRecipientsToBudget(
+const MAX_SMS_RECIPIENTS_PER_ALERT = 10;
+
+/**
+ * The numbers one alert texts: SMS first, then WhatsApp, in stored order, cut
+ * at the hard ceiling. Spends no budget.
+ */
+function capSmsRecipients(
   website: Website,
-  smsTier: 'free' | 'indie' | 'nano' | 'pro',
   smsRecipients: string[],
   whatsappRecipients: string[],
-  context?: helpers.AlertContext,
-): Promise<{ sms: string[]; whatsapp: string[] }> {
+): { sms: string[]; whatsapp: string[] } {
   const total = smsRecipients.length + whatsappRecipients.length;
-  let allowed = Math.min(total, 1);
-  while (allowed < total) {
-    const hourly = await acquireUserSmsBudget(
-      website.userId,
-      CONFIG.SMS_USER_BUDGET_WINDOW_MS,
-      CONFIG.getSmsBudgetMaxPerWindowForTier(smsTier),
-      context?.smsBudgetCache
-    );
-    const monthly = hourly && await acquireUserSmsMonthlyBudget(
-      website.userId,
-      CONFIG.SMS_USER_MONTHLY_BUDGET_WINDOW_MS,
-      CONFIG.getSmsMonthlyBudgetMaxPerWindowForTier(smsTier),
-      context?.smsMonthlyBudgetCache
-    );
-    if (!monthly) {
-      logger.warn(`SMS recipients cut to budget for user ${website.userId}: ${allowed}/${total} messaged`);
-      break;
-    }
-    allowed++;
-  }
-  return {
-    sms: smsRecipients.slice(0, allowed),
-    whatsapp: whatsappRecipients.slice(0, Math.max(0, allowed - smsRecipients.length)),
-  };
+  if (total <= MAX_SMS_RECIPIENTS_PER_ALERT) return { sms: smsRecipients, whatsapp: whatsappRecipients };
+  logger.warn(`SMS recipients cut to the per-alert ceiling for user ${website.userId}: ${MAX_SMS_RECIPIENTS_PER_ALERT}/${total} messaged`);
+  const sms = smsRecipients.slice(0, MAX_SMS_RECIPIENTS_PER_ALERT);
+  return { sms, whatsapp: whatsappRecipients.slice(0, MAX_SMS_RECIPIENTS_PER_ALERT - sms.length) };
 }
 
 // Re-exported so external consumers can `import { SSLAlertState } from './alert'`.
@@ -599,8 +579,8 @@ export async function triggerAlert(
                 context,
                 send: async () => {
                   // Send to all recipients (global + per-check) with delay to avoid Resend rate limit (2 req/sec).
-                  // Recipients past the first few each spend budget; the list is cut where it runs out.
-                  const budgeted = await emailModule.limitEmailRecipientsToBudget(website, emailRecipients, context);
+                  // One budget unit per alert; the list is only cut at the hard per-alert ceiling.
+                  const budgeted = emailModule.capEmailRecipients(website, emailRecipients);
                   for (let i = 0; i < budgeted.length; i++) {
                     const recipient = budgeted[i];
                     if (i > 0) {
@@ -696,7 +676,7 @@ export async function triggerAlert(
                 send: async () => {
                   // Send to all recipients, continuing even if some fail
                   const results: { recipient: string; success: boolean; error?: string }[] = [];
-                  const budgeted = await limitSmsRecipientsToBudget(website, smsTier, smsRecipients, whatsappRecipients, context);
+                  const budgeted = capSmsRecipients(website, smsRecipients, whatsappRecipients);
                   for (const recipient of budgeted.sms) {
                     try {
                       await smsModule.sendSmsNotification(recipient, website, eventType, oldStatus);
@@ -844,7 +824,7 @@ export async function triggerDownReminderEmail(
       context,
       budgetShare: DOWN_REMINDER_BUDGET_SHARE,
       send: async () => {
-        const budgeted = await emailModule.limitEmailRecipientsToBudget(website, recipients, context, DOWN_REMINDER_BUDGET_SHARE);
+        const budgeted = emailModule.capEmailRecipients(website, recipients);
         for (let i = 0; i < budgeted.length; i++) {
           if (i > 0) await new Promise(resolve => setTimeout(resolve, 600));
           await emailModule.sendEmailNotification(budgeted[i], website, 'website_down', 'offline',
@@ -994,8 +974,8 @@ export async function triggerSSLAlert(
                 context,
                 send: async () => {
                   // Send to all recipients (global + per-check) with delay to avoid Resend rate limit (2 req/sec).
-                  // Recipients past the first few each spend budget; the list is cut where it runs out.
-                  const budgeted = await emailModule.limitEmailRecipientsToBudget(website, emailRecipients, context);
+                  // One budget unit per alert; the list is only cut at the hard per-alert ceiling.
+                  const budgeted = emailModule.capEmailRecipients(website, emailRecipients);
                   for (let i = 0; i < budgeted.length; i++) {
                     const recipient = budgeted[i];
                     if (i > 0) {
@@ -1082,7 +1062,7 @@ export async function triggerSSLAlert(
               send: async () => {
                 // Send to all recipients, continuing even if some fail
                 const results: { recipient: string; success: boolean; error?: string }[] = [];
-                const budgeted = await limitSmsRecipientsToBudget(website, smsTier, smsRecipients, whatsappRecipients, context);
+                const budgeted = capSmsRecipients(website, smsRecipients, whatsappRecipients);
                 for (const recipient of budgeted.sms) {
                   try {
                     await smsModule.sendSslSmsNotification(recipient, website, eventType, sslCertificate);

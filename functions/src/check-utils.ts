@@ -278,6 +278,21 @@ export function sanitizeProbeHeaders(headers: unknown): Record<string, string> {
   return out;
 }
 
+/**
+ * The headers for one probe request, with Content-Length set from the body we
+ * send. The customer's own value was dropped by sanitizeProbeHeaders, and
+ * without one Node sends the body chunked, which some servers and WAFs refuse
+ * (411 or 400).
+ */
+export function withBodyLength(headers: Record<string, string>, body?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.trim().toLowerCase() !== 'content-length') out[name] = value;
+  }
+  if (body) out['Content-Length'] = String(Buffer.byteLength(body));
+  return out;
+}
+
 export const performHttpRequest = async ({
   url,
   method,
@@ -310,7 +325,7 @@ export const performHttpRequest = async ({
   assertPublicHost(urlObj.hostname);
   const transport = urlObj.protocol === "https:" ? https : http;
   const usedMethod = method.toUpperCase();
-  const requestHeaders: Record<string, string> = { ...headers };
+  const requestHeaders = withBodyLength(headers, body);
 
   if (useRange && usedMethod === "GET") {
     requestHeaders.Range = RANGE_HEADER_VALUE;

@@ -619,6 +619,14 @@ export const maskPhone = (phone: unknown): string => {
   return digits.length >= 4 ? `***${digits.slice(-4)}` : '***';
 };
 
+/**
+ * Provider error text can quote the number it refused ("The 'To' number
+ * +4512345678 is not valid"). Mask every run of 7 or more digits before the
+ * text is logged, stored or returned to a caller.
+ */
+export const redactPhoneNumbers = (text: unknown): string =>
+  String(text ?? '').replace(/\+?\d(?:[\s().-]?\d){6,}/g, (match) => maskPhone(match));
+
 export const getEmailTrackerKey = (userId: string, checkId: string, eventType: WebhookEvent) =>
   `email:${userId}:${checkId}:${eventType}`;
 

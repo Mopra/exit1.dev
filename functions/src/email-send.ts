@@ -29,7 +29,7 @@
 
 import * as logger from "firebase-functions/logger";
 import { getResendCredentials, getDay3EmailCredentials } from "./env";
-import { getResendClient, emitAlertMetric } from "./alert-helpers";
+import { getResendClient, emitAlertMetric, maskEmail } from "./alert-helpers";
 import { sendDay3Email, DAY3_EMAIL_SUPPRESSED } from "./day3-email";
 import {
   getEmailProviderSettings,
@@ -134,7 +134,7 @@ async function sendViaDay3(input: TransactionalEmailInput): Promise<string | nul
     // both providers at once. Surfaced as its own metric instead so the gap is
     // measurable while it stays a review decision rather than an automatic one.
     if (code === DAY3_EMAIL_SUPPRESSED) {
-      emitAlertMetric("email_day3_suppressed", { to: input.to, category: input.category });
+      emitAlertMetric("email_day3_suppressed", { to: maskEmail(input.to), category: input.category });
     }
     throw new TransactionalEmailError("day3", code, result.error?.message ?? "Day3 send failed");
   }
@@ -181,8 +181,8 @@ export async function sendTransactionalEmail(
       throw primaryError;
     }
 
-    logger.warn("Day3 send failed — falling back to Resend", {
-      to: input.to,
+    logger.warn("Day3 send failed, falling back to Resend", {
+      to: maskEmail(input.to),
       category: input.category,
       error: primaryError instanceof Error ? primaryError.message : String(primaryError),
       ...input.meta,

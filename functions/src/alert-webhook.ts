@@ -100,6 +100,8 @@ export const DISCORD_NO_MENTIONS = { parse: [] as string[] };
 // Cost: one Firestore read per (account, chat) per hour per process, so at
 // most 24 reads a day for each Telegram integration that fires.
 const TELEGRAM_LINK_CACHE_TTL_MS = 60 * 60 * 1000;
+/** Stored as the webhook's lastError when the send-time check refuses a chat. */
+export const TELEGRAM_UNLINKED_ERROR = 'Telegram chat is not linked to this account. Reconnect the bot.';
 const telegramLinkCache = new Map<string, { linked: boolean; expiresAt: number }>();
 
 export async function isTelegramChatLinked(userId: string, url: string): Promise<boolean> {
@@ -874,9 +876,10 @@ export async function sendWebhook(
     const incidentUrl = `${baseUrl}/logs?check=${encodeURIComponent(website.id)}`;
     if (!credentials) {
       if (!(await isTelegramChatLinked(webhook.userId, webhook.url))) {
-        logger.warn(`Skipping Telegram webhook ${webhook.id}: chat is not linked to account ${webhook.userId}`);
+        // A failed delivery, not a silent skip: the caller records lastError
+        // on the webhook so the owner sees why nothing arrived.
         emitAlertMetric('telegram_unlinked_chat_skipped', { webhookId: webhook.id, userId: webhook.userId });
-        return;
+        throw new Error(TELEGRAM_UNLINKED_ERROR);
       }
       await sendTelegramAlert(webhook.url, title, lines, { url: incidentUrl, label: 'Go to incident' });
       return;
@@ -1170,9 +1173,10 @@ export async function sendSSLWebhook(
     const incidentUrl = `${baseUrl}/logs?check=${encodeURIComponent(website.id)}`;
     if (!credentials) {
       if (!(await isTelegramChatLinked(webhook.userId, webhook.url))) {
-        logger.warn(`Skipping Telegram webhook ${webhook.id}: chat is not linked to account ${webhook.userId}`);
+        // A failed delivery, not a silent skip: the caller records lastError
+        // on the webhook so the owner sees why nothing arrived.
         emitAlertMetric('telegram_unlinked_chat_skipped', { webhookId: webhook.id, userId: webhook.userId });
-        return;
+        throw new Error(TELEGRAM_UNLINKED_ERROR);
       }
       await sendTelegramAlert(webhook.url, title, lines, { url: incidentUrl, label: 'Go to incident' });
       return;

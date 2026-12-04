@@ -1,7 +1,7 @@
 import * as logger from "firebase-functions/logger";
 import { Website, WebhookEvent } from './types';
 import { getWhatsAppCredentials } from './env';
-import { formatStatusCode } from './alert-helpers';
+import { formatStatusCode, maskPhone, redactPhoneNumbers } from './alert-helpers';
 
 // WhatsApp alerts go through Meta's WhatsApp Cloud API. Alerts are business
 // initiated, so each one is an approved "utility" template; free text is only
@@ -158,10 +158,10 @@ export const sendWhatsAppTemplate = async (
     } else if (errorCode === 190 || response.status === 401) {
       logger.error('WhatsApp access token is invalid or expired. Use a permanent System User token.');
     } else if (errorCode === 131030) {
-      logger.error(`WhatsApp test number restriction: ${toPhone} is not in the allowed recipient list.`);
+      logger.error(`WhatsApp test number restriction: ${maskPhone(toPhone)} is not in the allowed recipient list.`);
     }
     const codeStr = errorCode !== undefined ? ` (code ${errorCode})` : '';
-    throw new Error(`${message}${codeStr}`);
+    throw new Error(`${redactPhoneNumbers(message)}${codeStr}`);
   }
 };
 
