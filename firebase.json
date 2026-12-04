@@ -14,7 +14,8 @@
     "ignore": [
       "firebase.json",
       "**/.*",
-      "**/node_modules/**"
+      "**/node_modules/**",
+      "**/*.map"
     ],
     "rewrites": [
       {
@@ -85,6 +86,10 @@
           {
             "key": "Content-Security-Policy",
             "value": "frame-ancestors 'none'"
+          },
+          {
+            "key": "Content-Security-Policy-Report-Only",
+            "value": "default-src 'self'; script-src 'self' 'sha256-lqCnhQ9LL0K90Qq0U2eRxjbAr++WG7g8LG3/6pXStiA=' 'sha256-QZ2IP3yGsBdB32bl1CDmNmDn6bGgSHeclIBQuoGm7NQ=' 'sha256-updJ1LXiual1E52lmnkEPuVaqfKbEeVngEVF0Pxtb3Q=' https://www.googletagmanager.com https://*.clarity.ms https://clerk.exit1.dev https://challenges.cloudflare.com https://js.stripe.com https://*.js.stripe.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https://*.g.doubleclick.net https://*.google.com https://app.exit1.dev https://clerk.exit1.dev https://clerk-telemetry.com https://*.clerk-telemetry.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebasestorage.googleapis.com https://firebaseinstallations.googleapis.com https://us-central1-exit1-dev.cloudfunctions.net wss://live-eu.exit1.dev wss://live-us.exit1.dev https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com https://*.clarity.ms https://api.stripe.com https://maps.googleapis.com; frame-src 'self' https://challenges.cloudflare.com https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
           },
           {
             "key": "X-Frame-Options",

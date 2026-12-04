@@ -3,6 +3,11 @@
   <head>
     <meta charset="UTF-8" />
 
+    <!-- The three inline scripts in this file are allowed by sha256 hashes in
+         the Content-Security-Policy-Report-Only header in firebase.json. Any
+         change inside a script tag, even whitespace or line endings, needs the
+         hash there recomputed from dist/index.html. -->
+
     <!-- The agent-signup claim email links to /claim#ticket=<one-time sign-in
          ticket>. Move it into sessionStorage and out of the URL before any
          analytics script can record the page location. src/pages/Claim.tsx
