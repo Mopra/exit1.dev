@@ -3282,15 +3282,11 @@ export const updateCheck = onCall({
   // Get user tier for region enforcement
   const userTierForUpdate = await getUserTierLive(uid);
 
-  // Region choice is gated to tiers with regionChoice = true (Pro/Agency).
-  // Free + Nano are locked to vps-eu-1 regardless of what they pass.
-  const effectiveRegionOverride: typeof checkRegionOverride =
-    TIER_LIMITS[userTierForUpdate].regionChoice ? checkRegionOverride : "vps-eu-1";
-
-  // Validate checkRegionOverride if provided
+  // Validate checkRegionOverride if provided. What is stored is decided
+  // further down, once we know whether this update touches the probe at all.
   const VALID_REGIONS: CheckRegion[] = ["vps-eu-1", "vps-us-1"];
-  if (effectiveRegionOverride !== undefined && effectiveRegionOverride !== null) {
-    if (!VALID_REGIONS.includes(effectiveRegionOverride)) {
+  if (checkRegionOverride !== undefined && checkRegionOverride !== null) {
+    if (!VALID_REGIONS.includes(checkRegionOverride)) {
       throw new HttpsError("invalid-argument", `Invalid region. Must be one of: ${VALID_REGIONS.join(", ")}`);
     }
   }
@@ -3338,12 +3334,22 @@ export const updateCheck = onCall({
     const existingType = normalizeCheckType(checkData.type);
     const targetType = normalizeCheckType(type ?? checkData.type);
 
-    const nameCheck = validateCheckName(rawName);
-    if (!nameCheck.ok) {
-      throw new HttpsError('invalid-argument', nameCheck.reason);
+    // The name is validated only when it changes. Clients resend the stored
+    // name with every save, and a name that predates the rules (too long, a
+    // stray control character) must not block an unrelated edit.
+    const storedName = typeof checkData.name === 'string' ? checkData.name : '';
+    const nameUnchanged =
+      rawName === undefined || rawName === null ||
+      (typeof rawName === 'string' && (rawName === storedName || rawName.trim() === storedName.trim()));
+    let name = checkData.name;
+    if (!nameUnchanged) {
+      const nameCheck = validateCheckName(rawName);
+      if (!nameCheck.ok) {
+        throw new HttpsError('invalid-argument', nameCheck.reason);
+      }
+      // An empty name keeps the stored one.
+      name = nameCheck.name ?? checkData.name;
     }
-    // No name given keeps the stored one.
-    const name = nameCheck.name ?? checkData.name;
 
     // LLM checks are in admin-only preview — gate setting/keeping the type.
     if (targetType === 'llm' && !(await callerIsVerifiedAdmin(request))) {
@@ -3370,11 +3376,19 @@ export const updateCheck = onCall({
     // the user can't change the domain via update (delete + recreate instead).
     // Force-preserve the existing URL so we don't desync the dedup hash from
     // `domainExpiry.domain`.
-    const effectiveUrlForUpdate = existingType === 'domain' ? checkData.url : url;
+    // Partial input is accepted: a call that names no url keeps the stored one.
+    const effectiveUrlForUpdate =
+      existingType === 'domain' || url === undefined || url === null ? checkData.url : url;
+    const urlProvidedAndDiffers = effectiveUrlForUpdate !== checkData.url;
+    const typeChanged = targetType !== existingType;
 
-    const urlValidation = CONFIG.validateUrl(effectiveUrlForUpdate, targetType);
-    if (!urlValidation.valid) {
-      throw new HttpsError("invalid-argument", `URL validation failed: ${urlValidation.reason}`);
+    // The stored url was validated when it was saved. It is validated again
+    // only when it, or the type that decides its rules, actually changes.
+    if (urlProvidedAndDiffers || typeChanged) {
+      const urlValidation = CONFIG.validateUrl(effectiveUrlForUpdate, targetType);
+      if (!urlValidation.valid) {
+        throw new HttpsError("invalid-argument", `URL validation failed: ${urlValidation.reason}`);
+      }
     }
 
     if (targetType === 'rest_endpoint' || targetType === 'llm') {
@@ -3396,36 +3410,46 @@ export const updateCheck = onCall({
       }
     }
 
-    // OPTIMIZATION: Use URL hash index for O(1) duplicate detection
-    const canonicalUrl = getCanonicalUrlKey(effectiveUrlForUpdate);
-    const newUrlHash = hashCanonicalUrl(canonicalUrl);
+    // Duplicate detection through the URL hash index, and only when the url
+    // changes. An update that leaves the url alone cannot create a duplicate,
+    // so it skips the index reads, and a legacy duplicate no longer fails an
+    // unrelated edit (the bulk editor calls this once per check).
+    let newUrlHash = '';
+    let oldUrlHash: string | null = null;
+    let urlChanged = false;
+    if (urlProvidedAndDiffers) {
+      const canonicalUrl = getCanonicalUrlKey(effectiveUrlForUpdate);
+      newUrlHash = hashCanonicalUrl(canonicalUrl);
 
-    // Get old URL hash to update index if URL changed
-    const oldCanonicalUrl = getCanonicalUrlKeySafe(checkData.url);
-    const oldUrlHash = oldCanonicalUrl ? hashCanonicalUrl(oldCanonicalUrl) : null;
-    const urlChanged = oldUrlHash !== newUrlHash;
-    
-    // Check hash index for duplicate (exclude current check by checking if hash points to this check)
-    let stats = await getUserCheckStats(uid);
-    if (!stats) {
-      stats = await initializeUserCheckStats(uid);
+      // Get old URL hash to update index if URL changed
+      const oldCanonicalUrl = getCanonicalUrlKeySafe(checkData.url);
+      oldUrlHash = oldCanonicalUrl ? hashCanonicalUrl(oldCanonicalUrl) : null;
+      urlChanged = oldUrlHash !== newUrlHash;
     }
-    
-    const existingCheckId = await findDuplicateCheckId(uid, stats, newUrlHash);
-    if (existingCheckId && existingCheckId !== id) {
-      const typeLabel =
-        targetType === 'rest_endpoint'
-          ? 'API'
-          : targetType === 'tcp'
-            ? 'TCP'
-            : targetType === 'udp'
-              ? 'UDP'
-              : targetType === 'ping'
-                ? 'Ping'
-                : targetType === 'redirect'
-                  ? 'Redirect'
-                  : 'website';
-      throw new HttpsError("already-exists", `A ${typeLabel} check already exists for this URL`);
+
+    if (urlChanged) {
+      // Check hash index for duplicate (exclude current check by checking if hash points to this check)
+      let stats = await getUserCheckStats(uid);
+      if (!stats) {
+        stats = await initializeUserCheckStats(uid);
+      }
+
+      const existingCheckId = await findDuplicateCheckId(uid, stats, newUrlHash);
+      if (existingCheckId && existingCheckId !== id) {
+        const typeLabel =
+          targetType === 'rest_endpoint'
+            ? 'API'
+            : targetType === 'tcp'
+              ? 'TCP'
+              : targetType === 'udp'
+                ? 'UDP'
+                : targetType === 'ping'
+                  ? 'Ping'
+                  : targetType === 'redirect'
+                    ? 'Redirect'
+                    : 'website';
+        throw new HttpsError("already-exists", `A ${typeLabel} check already exists for this URL`);
+      }
     }
 
   // Validate check frequency against tier limits if frequency is being updated
@@ -3436,16 +3460,47 @@ export const updateCheck = onCall({
     }
   }
 
+  // Does this update change what the probe does or when it runs? Only then is
+  // the check re-probed at once and its region re-evaluated. A change of name,
+  // severity, timezone or alert-side settings leaves the schedule alone, so
+  // editing many checks at once does not fire a probe for each.
+  const differs = (key: string, value: unknown): boolean =>
+    value !== undefined && JSON.stringify(value ?? null) !== JSON.stringify(checkData[key] ?? null);
+  const probeChanged =
+    urlProvidedAndDiffers ||
+    typeChanged ||
+    differs('checkFrequency', checkFrequency) ||
+    differs('httpMethod', httpMethod) ||
+    differs('expectedStatusCodes', expectedStatusCodes) ||
+    differs('requestHeaders', requestHeaders) ||
+    differs('requestBody', requestBody) ||
+    differs('responseValidation', responseValidation) ||
+    differs('redirectValidation', redirectValidation) ||
+    differs('responseTimeLimit', responseTimeLimit) ||
+    differs('cacheControlNoCache', cacheControlNoCache) ||
+    differs('ignoreSslErrors', ignoreSslErrors) ||
+    differs('pingPackets', pingPackets) ||
+    differs('checkRegionOverride', checkRegionOverride);
+
+  // Region choice is gated to tiers with regionChoice = true (Pro/Agency).
+  // Other tiers are locked to vps-eu-1 whatever they pass, enforced whenever
+  // the update names a region or changes the probe. An update that does
+  // neither leaves both region fields as they are.
+  const effectiveRegionOverride: typeof checkRegionOverride =
+    TIER_LIMITS[userTierForUpdate].regionChoice
+      ? checkRegionOverride
+      : (checkRegionOverride !== undefined || probeChanged) ? "vps-eu-1" : undefined;
+
   // Prepare update data.
   // Domain-only checks: keep the synthetic URL untouched and don't reschedule
-  // the uptime probe (they aren't probed at all — see processOneCheck guard).
-  const updateData: Record<string, unknown> = existingType === 'domain'
+  // the uptime probe (they aren't probed at all, see processOneCheck guard).
+  const updateData: Record<string, unknown> = existingType === 'domain' || !probeChanged
     ? {
         name,
         updatedAt: Date.now(),
       }
     : {
-        url,
+        url: effectiveUrlForUpdate,
         name,
         updatedAt: Date.now(),
         lastChecked: 0, // Force re-check on next scheduled run
@@ -4451,7 +4506,10 @@ export const updateCheckRegions = onCall({
         try {
           logger.info(`Fetching BigQuery history for check ${doc.id} (${check.url})`);
           // Get the most recent check history entry (limit 1, sorted by timestamp desc)
-          const history = await getCheckHistory(doc.id, uid, 1, 0);
+          // Bounded on purpose: BigQuery bills by day partition, and without a
+          // start this read defaulted to 90 days (about 1.5 GB per check). The
+          // newest row is all that is wanted; two days covers every interval.
+          const history = await getCheckHistory(doc.id, uid, 1, 0, Date.now() - 2 * 24 * 60 * 60 * 1000);
           const historyArray = Array.isArray(history) ? history : [];
 
           logger.info(`BigQuery returned ${historyArray.length} history entries for check ${doc.id}`);

@@ -171,6 +171,30 @@ test("recipients: optional lists keep undefined and null, and enforce the cap", 
   assert.throws(() => sanitizeOptionalRecipients(["a@example.com", "b@example.com", "c@example.com"], 2));
 });
 
+test("recipients: real but unusual addresses pass", () => {
+  for (const good of ["o'brien@example.com", "user@bücher.de", "first.last+tag@sub.example.io"]) {
+    assert.equal(isValidEmailRecipient(good), true, good);
+  }
+});
+
+test("recipients: an entry already stored is accepted unchanged, new ones are still checked", () => {
+  const stored = ["Doe, John <j@x.com>", "legacy address"];
+  assert.deepEqual(
+    sanitizeEmailRecipients(["Doe, John <j@x.com>", " LEGACY ADDRESS ", "new@example.com"], stored),
+    ["Doe, John <j@x.com>", "LEGACY ADDRESS", "new@example.com"],
+  );
+  assert.throws(() => sanitizeEmailRecipients(["Doe, John <j@x.com>", "nope"], stored));
+  // Not stored here, so it is validated like any new entry.
+  assert.throws(() => sanitizeEmailRecipients(["Doe, John <j@x.com>"], []));
+});
+
+test("recipients: an override list over the cap may stay or shrink, not grow", () => {
+  const stored = ["a@example.com", "b@example.com", "c@example.com"];
+  assert.deepEqual(sanitizeOptionalRecipients(stored, 2, stored), stored);
+  assert.deepEqual(sanitizeOptionalRecipients(stored.slice(0, 2), 2, stored), stored.slice(0, 2));
+  assert.throws(() => sanitizeOptionalRecipients([...stored, "d@example.com"], 2, stored));
+});
+
 test("recipient cap: over the cap is refused unless the list is not growing", () => {
   assert.doesNotThrow(() => assertRecipientCount(10, 10, 0, "email addresses"));
   assert.throws(() => assertRecipientCount(11, 10, 0, "email addresses"));

@@ -13,10 +13,12 @@ export const MAX_SMS_NUMBERS = 5;
 const MAX_EVENTS = 20;
 const EVENT_PATTERN = /^[a-z][a-z0-9_]{1,39}$/;
 
-// local@domain.tld with no spaces, angle brackets or quotes, so the address
-// part can never carry a second address. Control characters are refused
-// separately (hasControlChars), which also keeps header lines out.
-const EMAIL_PATTERN = /^[^\s@<>"',;:\\()[\]]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+// Deliberately permissive: exactly one @, something before it, a dot in the
+// domain. Apostrophes (o'brien@) and non-ASCII domains (IDN) are real
+// addresses and must pass. What is refused is only what could smuggle a second
+// address or a header line into a send: whitespace, angle brackets, commas,
+// semicolons and double quotes here, control characters in hasControlChars.
+const EMAIL_PATTERN = /^[^\s@<>",;]+@[^\s@<>",;.]+(?:\.[^\s@<>",;.]+)+$/;
 const MAX_EMAIL_LENGTH = 254;
 const MAX_RECIPIENT_LENGTH = 320;
 // A display name may not hold anything that could start another address.
@@ -66,16 +68,25 @@ export function sanitizeAlertEvents(events: unknown): string[] {
 
 /**
  * Trim, validate and dedupe a recipient list. Throws on a bad address.
+ *
+ * `existing` is the list already stored in the same place. An entry it holds
+ * is accepted unchanged whatever its shape: the app resends the whole list on
+ * every save, so validating stored entries would lock a user with one odd
+ * address out of every later change.
  */
-export function sanitizeEmailRecipients(recipients: unknown): string[] {
+export function sanitizeEmailRecipients(recipients: unknown, existing: readonly unknown[] = []): string[] {
   if (!Array.isArray(recipients)) return [];
+  const stored = new Set<string>();
+  for (const e of existing) {
+    if (typeof e === "string" && e.trim()) stored.add(e.trim().toLowerCase());
+  }
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of recipients) {
     if (typeof raw !== "string") continue;
     const value = raw.trim();
     if (!value) continue;
-    if (!isValidEmailRecipient(value)) {
+    if (!stored.has(value.toLowerCase()) && !isValidEmailRecipient(value)) {
       throw new HttpsError("invalid-argument", `"${value.slice(0, 80)}" is not a valid email address`);
     }
     const key = value.toLowerCase();
@@ -110,15 +121,21 @@ export function sanitizeOptionalEvents(events: unknown): string[] | null | undef
 
 /**
  * Recipients from a per-check or per-folder override, validated and capped.
- * `undefined` (leave alone) and `null` (clear) pass through.
+ * `undefined` (leave alone) and `null` (clear) pass through. `existing` is the
+ * override list already stored: its entries are accepted unchanged, and a list
+ * already over the cap may stay or shrink, but not grow.
  */
-export function sanitizeOptionalRecipients(recipients: unknown, cap: number): string[] | null | undefined {
+export function sanitizeOptionalRecipients(
+  recipients: unknown,
+  cap: number,
+  existing: readonly unknown[] = [],
+): string[] | null | undefined {
   if (recipients === undefined || recipients === null) return recipients as null | undefined;
   if (!Array.isArray(recipients)) {
     throw new HttpsError("invalid-argument", "recipients must be an array when provided");
   }
-  const clean = sanitizeEmailRecipients(recipients);
-  if (clean.length > cap) {
+  const clean = sanitizeEmailRecipients(recipients, existing);
+  if (clean.length > cap && clean.length > existing.length) {
     throw new HttpsError("invalid-argument", `You can add up to ${cap} email addresses here.`);
   }
   return clean;

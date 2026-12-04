@@ -20,7 +20,6 @@ import { normalizeCheckFilter } from "./webhook-events";
 import { notifySettingsEdit } from "./check-helpers";
 import { resolveAccountId } from "./team-access";
 import { enforceCallableRateLimit } from "./callable-rate-limit";
-import { acquireUserSmsBudget, acquireUserSmsMonthlyBudget } from "./alert-throttle";
 import { sanitizeAlertEvents, MAX_SMS_NUMBERS, assertRecipientCount } from "./alert-settings-validation";
 import { isSmsDestinationAllowed, SMS_ALLOWED_REGIONS_LABEL } from "./sms-countries";
 import {
@@ -576,9 +575,12 @@ function getSmsRecipients(settings: SmsSettings): string[] {
 }
 
 // A test goes to at most this many numbers, and an account gets this many
-// tests an hour.
+// tests an hour and a day. Tests have their own allowance and do NOT spend the
+// alert budget: a user trying out their numbers must never use up the texts a
+// real outage needs.
 const MAX_TEST_RECIPIENTS = MAX_SMS_NUMBERS;
 const TEST_SMS_MAX_PER_HOUR = 5;
+const TEST_SMS_MAX_PER_DAY = 10;
 
 // Send a test SMS to the configured recipients
 export const sendTestSms = onCall({
@@ -588,6 +590,10 @@ export const sendTestSms = onCall({
 
   await ensureSmsTierOrAdmin(uid);
 
+  // So a failure part way through can say truthfully what already went out.
+  let sentCount = 0;
+  let totalCount = 0;
+
   try {
     const snap = await firestore.collection('smsSettings').doc(uid).get();
     if (!snap.exists) {
@@ -596,8 +602,8 @@ export const sendTestSms = onCall({
     const settings = snap.data() as SmsSettings;
 
     // Test sends cost real money and the numbers are not verified, so they
-    // are limited per account (shared across instances) and each message is
-    // charged to the same hourly and monthly budgets as a real alert.
+    // are limited per account, per hour and per day (Firestore-backed, shared
+    // across instances).
     await enforceCallableRateLimit({
       action: 'sendTestSms',
       key: uid,
@@ -605,24 +611,13 @@ export const sendTestSms = onCall({
       windowMs: 60 * 60 * 1000,
       message: 'You have sent several test messages recently. Please try again in an hour.',
     });
-    // Only an admin gets here on a tier without SMS; budget them as Pro.
-    const liveTier = await getUserTierLive(uid);
-    const smsTier = TIER_LIMITS[liveTier].smsAlerts ? liveTier : 'pro';
-    const chargeBudget = async (): Promise<void> => {
-      const hourly = await acquireUserSmsBudget(
-        uid,
-        CONFIG.SMS_USER_BUDGET_WINDOW_MS,
-        CONFIG.getSmsBudgetMaxPerWindowForTier(smsTier),
-      );
-      const monthly = hourly && await acquireUserSmsMonthlyBudget(
-        uid,
-        CONFIG.SMS_USER_MONTHLY_BUDGET_WINDOW_MS,
-        CONFIG.getSmsMonthlyBudgetMaxPerWindowForTier(smsTier),
-      );
-      if (!hourly || !monthly) {
-        throw new HttpsError('resource-exhausted', 'Your SMS budget is used up for now, so the test was not sent.');
-      }
-    };
+    await enforceCallableRateLimit({
+      action: 'sendTestSmsDaily',
+      key: uid,
+      limit: TEST_SMS_MAX_PER_DAY,
+      windowMs: 24 * 60 * 60 * 1000,
+      message: 'You have reached the daily limit for test messages. Please try again tomorrow.',
+    });
 
     if (request.data?.channel === 'whatsapp') {
       if (!isWhatsAppConfigured()) {
@@ -632,12 +627,13 @@ export const sendTestSms = onCall({
       if (whatsappNumbers.length === 0) {
         throw new HttpsError('failed-precondition', 'No WhatsApp numbers saved.');
       }
+      totalCount = whatsappNumbers.length;
       // Loaded on demand: alert-whatsapp pulls in the alert helpers, which the
       // other SMS callables do not need on a cold start.
       const { sendWhatsAppTemplate, WHATSAPP_TEMPLATES } = await import('./alert-whatsapp.js');
       for (const recipient of whatsappNumbers) {
-        await chargeBudget();
         await sendWhatsAppTemplate(recipient, WHATSAPP_TEMPLATES.test, []);
+        sentCount++;
         logger.info('sendTestSms: whatsapp sent', { uid, recipient: `***${recipient.replace(/\D/g, '').slice(-4)}` });
       }
       return { success: true };
@@ -649,11 +645,12 @@ export const sendTestSms = onCall({
     }
 
     const body = 'Exit1 SMS test: your alerts are ready.\nReply STOP to opt out.';
+    totalCount = recipients.length;
     
     // Send to all recipients
     for (const recipient of recipients) {
-      await chargeBudget();
       await sendTwilioMessage(recipient, body);
+      sentCount++;
       logger.info('sendTestSms: sent', { uid, recipient: `***${recipient.replace(/\D/g, '').slice(-4)}` });
     }
 
@@ -665,6 +662,12 @@ export const sendTestSms = onCall({
 
     const message = error instanceof Error ? error.message : 'Failed to send test SMS';
     logger.error('sendTestSms failed', error);
+    if (sentCount > 0) {
+      throw new HttpsError(
+        'internal',
+        `${sentCount} of ${totalCount} test messages were sent, then one failed and the rest were not sent. ${message}`,
+      );
+    }
     throw new HttpsError('internal', message);
   }
 });

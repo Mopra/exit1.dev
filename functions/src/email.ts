@@ -52,12 +52,21 @@ export const saveEmailSettings = onCall(async (request) => {
     return { success: true };
   }
 
+  const now = Date.now();
+  const docRef = firestore.collection('emailSettings').doc(uid);
+  const docSnap = await docRef.get();
+  const stored = docSnap.data() as Partial<EmailSettings> | undefined;
+  // Addresses already saved are accepted as they are; only new ones are validated.
+  const storedRecipients: string[] = stored?.recipients?.length
+    ? stored.recipients
+    : stored?.recipient ? [stored.recipient] : [];
+
   // Support both old 'recipient' field and new 'recipients' array for backwards compatibility
   let emailRecipients: string[] = [];
   if (Array.isArray(recipients) && recipients.length > 0) {
-    emailRecipients = sanitizeEmailRecipients(recipients);
+    emailRecipients = sanitizeEmailRecipients(recipients, storedRecipients);
   } else if (recipient && typeof recipient === 'string') {
-    emailRecipients = sanitizeEmailRecipients([recipient]);
+    emailRecipients = sanitizeEmailRecipients([recipient], storedRecipients);
   }
 
   if (emailRecipients.length === 0) {
@@ -71,16 +80,12 @@ export const saveEmailSettings = onCall(async (request) => {
   // Normalize checkFilter if provided
   const normalizedCheckFilter = normalizeCheckFilter(checkFilter);
 
-  const now = Date.now();
-  const docRef = firestore.collection('emailSettings').doc(uid);
-  const docSnap = await docRef.get();
-
   // Addresses are not verified, so the list is capped. A list that was
   // already longer may stay or shrink, but not grow.
   assertRecipientCount(
     emailRecipients.length,
     MAX_EMAIL_RECIPIENTS,
-    (docSnap.data() as Partial<EmailSettings> | undefined)?.recipients?.length ?? 0,
+    stored?.recipients?.length ?? 0,
     'email addresses',
   );
 
@@ -181,6 +186,21 @@ export const enableEmailAlertsForAllChecks = onCall(async (request) => {
   return { success: true };
 });
 
+/**
+ * The override recipients already stored for one check or folder. Reads the
+ * settings doc only when the call carries a recipient list.
+ */
+async function loadStoredOverrideRecipients(
+  uid: string,
+  rawRecipients: unknown,
+  pick: (data: FirebaseFirestore.DocumentData | undefined) => unknown,
+): Promise<string[]> {
+  if (!Array.isArray(rawRecipients) || rawRecipients.length === 0) return [];
+  const snap = await firestore.collection('emailSettings').doc(uid).get();
+  const stored = pick(snap.data());
+  return Array.isArray(stored) ? stored.filter((r): r is string => typeof r === 'string') : [];
+}
+
 // Update per-check overrides
 export const updateEmailPerCheck = onCall({
   secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
@@ -191,15 +211,17 @@ export const updateEmailPerCheck = onCall({
     throw new HttpsError('invalid-argument', 'checkId is required');
   }
   const events = sanitizeOptionalEvents(rawEvents);
-  const recipients = sanitizeOptionalRecipients(rawRecipients, MAX_EMAIL_OVERRIDE_RECIPIENTS);
+  // The stored override list is read first: its entries are accepted as they
+  // are and an over-cap list may stay or shrink. One read, only when the call
+  // carries recipients.
+  const existing = await loadStoredOverrideRecipients(uid, rawRecipients, (d) => d?.perCheck?.[checkId]?.recipients);
+  const recipients = sanitizeOptionalRecipients(rawRecipients, MAX_EMAIL_OVERRIDE_RECIPIENTS, existing);
 
   // Gate extra recipients behind Pro tier (grandfathered users can remove but not add).
   // Founders map to 'pro' via tierFromPlanKey, so they keep access.
   if (recipients !== undefined && recipients !== null && Array.isArray(recipients) && recipients.length > 0) {
     const tier = await getUserTier(uid);
     if (tier !== 'pro') {
-      const docSnap = await firestore.collection('emailSettings').doc(uid).get();
-      const existing: string[] = docSnap.data()?.perCheck?.[checkId]?.recipients ?? [];
       if (recipients.length > existing.length) {
         throw new HttpsError('permission-denied',
           'Extra recipients is a Pro feature. Upgrade to add per-check recipients.');
@@ -290,6 +312,14 @@ export const bulkUpdateEmailPerCheck = onCall({
   
   // Limit batch size to prevent abuse
   const MAX_BATCH_SIZE = 50;
+  // Stored override lists, read once and only when some update carries
+  // recipients: stored entries are accepted as they are (see the validator).
+  const carriesRecipients = updates.some(
+    (u: unknown) => !!u && typeof u === 'object' && Array.isArray((u as Record<string, unknown>).recipients),
+  );
+  const storedPerCheck: Record<string, { recipients?: string[] }> = carriesRecipients
+    ? (await firestore.collection('emailSettings').doc(uid).get()).data()?.perCheck ?? {}
+    : {};
   const limitedUpdates = updates
     .slice(0, MAX_BATCH_SIZE)
     .filter((u: unknown): u is Record<string, unknown> => !!u && typeof u === 'object')
@@ -297,7 +327,11 @@ export const bulkUpdateEmailPerCheck = onCall({
       checkId: typeof u.checkId === 'string' ? u.checkId : undefined,
       enabled: u.enabled as boolean | null | undefined,
       events: sanitizeOptionalEvents(u.events),
-      recipients: sanitizeOptionalRecipients(u.recipients, MAX_EMAIL_OVERRIDE_RECIPIENTS),
+      recipients: sanitizeOptionalRecipients(
+        u.recipients,
+        MAX_EMAIL_OVERRIDE_RECIPIENTS,
+        typeof u.checkId === 'string' ? storedPerCheck[u.checkId]?.recipients ?? [] : [],
+      ),
     }));
 
   // Gate extra recipients behind Pro tier (Founders resolve to 'pro' and keep access).
@@ -307,8 +341,7 @@ export const bulkUpdateEmailPerCheck = onCall({
   if (hasRecipientAdditions) {
     const tier = await getUserTier(uid);
     if (tier !== 'pro') {
-      const docSnap = await firestore.collection('emailSettings').doc(uid).get();
-      const existingPerCheck = docSnap.data()?.perCheck ?? {};
+      const existingPerCheck = storedPerCheck;
       const isAdding = limitedUpdates.some((u: { checkId?: string; recipients?: string[] | null }) => {
         if (!Array.isArray(u.recipients) || u.recipients.length === 0) return false;
         const existing: string[] = existingPerCheck[u.checkId ?? '']?.recipients ?? [];
@@ -411,20 +444,19 @@ export const updateEmailPerFolder = onCall(async (request) => {
     throw new HttpsError('invalid-argument', 'folderPath is required');
   }
   const events = sanitizeOptionalEvents(rawEvents);
-  const recipients = sanitizeOptionalRecipients(rawRecipients, MAX_EMAIL_OVERRIDE_RECIPIENTS);
 
   // Sanitize folder path
   const normalizedFolder = folderPath.trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
   if (!normalizedFolder) {
     throw new HttpsError('invalid-argument', 'Invalid folder path');
   }
+  const existing = await loadStoredOverrideRecipients(uid, rawRecipients, (d) => d?.perFolder?.[normalizedFolder]?.recipients);
+  const recipients = sanitizeOptionalRecipients(rawRecipients, MAX_EMAIL_OVERRIDE_RECIPIENTS, existing);
 
   // Gate folder-level extra recipients behind Pro tier (Founders map to 'pro').
   if (recipients !== undefined && recipients !== null && Array.isArray(recipients) && recipients.length > 0) {
     const tier = await getUserTier(uid);
     if (tier !== 'pro') {
-      const docSnap = await firestore.collection('emailSettings').doc(uid).get();
-      const existing: string[] = docSnap.data()?.perFolder?.[normalizedFolder]?.recipients ?? [];
       if (recipients.length > existing.length) {
         throw new HttpsError('permission-denied',
           'Extra recipients is a Pro feature. Upgrade to add per-folder recipients.');
