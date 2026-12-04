@@ -5,6 +5,9 @@ import { FieldPath } from "firebase-admin/firestore";
 import { firestore } from "./init";
 import { resolveAccount } from "./team-access";
 
+// Same placeholder the public API returns for a heartbeat check's url.
+const HEARTBEAT_URL_MASK = 'heartbeat://(hidden)';
+
 const MAX_CHECKS = 50;
 const HEARTBEAT_DAYS = 90;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -759,8 +762,15 @@ async function buildSnapshot(
   checkDocs.forEach((raw, id) => {
     const data = raw as { type?: string; name?: unknown; url?: unknown; disabled?: unknown; folder?: unknown; status?: unknown; lastChecked?: unknown; responseTime?: unknown };
     if (data.type === 'domain') return; // domain-only checks have no uptime data
-    const name = typeof data.name === 'string' && data.name.trim() ? data.name : 'Untitled check';
-    const url = typeof data.url === 'string' ? data.url : '';
+    // A heartbeat check's url is `heartbeat://<token>`, and whoever holds the
+    // token can send pings that hide an outage. This snapshot is served to
+    // anonymous visitors, so the token never leaves here, and neither does a
+    // name that old heartbeat checks inherited from the url.
+    const rawUrl = typeof data.url === 'string' ? data.url : '';
+    const isHeartbeat = data.type === 'heartbeat' || /^heartbeat:/i.test(rawUrl.trim());
+    const url = isHeartbeat ? HEARTBEAT_URL_MASK : rawUrl;
+    const rawName = typeof data.name === 'string' && data.name.trim() ? data.name : 'Untitled check';
+    const name = /^heartbeat:/i.test(rawName.trim()) ? 'Heartbeat' : rawName;
     const disabled = typeof data.disabled === 'boolean' ? data.disabled : false;
     const folder = typeof data.folder === 'string' ? data.folder : null;
     const status = typeof data.status === 'string' ? data.status : 'unknown';

@@ -43,7 +43,13 @@ import {
   verifyPkce,
 } from "./mcp-oauth-policy";
 import { CimdError, resolveCimdClient } from "./mcp-cimd";
-import { AGENT_SIGNUP_CLIENT_ID, checkAgentToken, consumeSystemDailyCounter, handleAgentSignup } from "./agent-signup";
+import {
+  AGENT_SIGNUP_CLIENT_ID,
+  checkAgentToken,
+  consumeSystemDailyCounter,
+  handleAgentSignup,
+  ipCounterKey,
+} from "./agent-signup";
 import {
   CLERK_SECRET_KEY_PROD,
   CLERK_SECRET_KEY_DEV,
@@ -72,9 +78,12 @@ const TOKENS_COLLECTION = MCP_TOKENS_COLLECTION;
 // on its own, and still needs the user's own authenticated session to approve.
 const AUTH_REQUEST_TTL_MS = 60 * 60 * 1000;
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
-// Short, because an access token can't be recalled once it leaks: rotation
-// only spends the refresh token. Clients refresh without the user noticing.
-const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
+// A day, down from 30. An access token can't be recalled once it leaks, so it
+// should not live long. It is not shorter still because clients that share one
+// token store between processes each refresh on expiry, and the loser of that
+// race presents a spent refresh token, which revokes the family. Hourly expiry
+// would make that an hourly risk; daily keeps it rare.
+const ACCESS_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 // Agent-signup tokens keep the old lifetime. Their holders are plain HTTP
 // agents and exit1-mcp installs, some of which never refresh or share one
 // credentials file between processes, and every use is already re-checked
@@ -92,8 +101,10 @@ const TOKEN_TTL_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const ROTATED_REFRESH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const REVOKED_ACCESS_RETENTION_MS = 24 * 60 * 60 * 1000;
 // A registration nobody finished an authorization with is litter; one in use
-// is kept, and each use pushes the date out again.
-const UNUSED_CLIENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+// is kept, and each use (a code exchange or a refresh) pushes the date out
+// again. Thirty days unused, because a client may cache its client_id and only
+// send the user to authorize later.
+const UNUSED_CLIENT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const USED_CLIENT_TTL_MS = 400 * 24 * 60 * 60 * 1000;
 
 // Two requests from one client racing to rotate the same refresh token (two
@@ -117,6 +128,11 @@ const MAX_AUTHORIZES_PER_IP_PER_HOUR = 60;
 // can make us write in a day. Real traffic is a few dozen a day.
 const MAX_AUTHORIZES_PER_DAY = 3000;
 const MAX_REGISTRATIONS_PER_DAY = 1000;
+// Per address, also in Firestore and counted BEFORE the shared caps above, so
+// one caller runs out long before it can spend everyone's day. The in-memory
+// hourly limits cannot do that job: they are per instance.
+const MAX_AUTHORIZES_PER_IP_PER_DAY = 300;
+const MAX_REGISTRATIONS_PER_IP_PER_DAY = 100;
 
 const registrationLimiter = new FixedWindowRateLimiter({ windowMs: 60 * 60 * 1000, maxKeys: 10_000 });
 const tokenLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, maxKeys: 20_000 });
@@ -326,6 +342,16 @@ function invalidateBearerCacheForUser(userId: string): void {
 }
 
 /**
+ * True when this token was validated moments ago and is still in the positive
+ * cache. No I/O: callers use it to wave a known-good token past a rate limit.
+ */
+export function isBearerTokenCached(token: string): boolean {
+  if (!isAccessTokenShape(token)) return false;
+  const cached = bearerCache.get(hashToken(token));
+  return !!cached && cached.expiresAt > Date.now();
+}
+
+/**
  * Validate a Bearer access token. Returns null for anything not currently valid —
  * unknown, revoked, expired, or a refresh token presented as an access token.
  */
@@ -460,6 +486,12 @@ async function handleRegister(
       ? body.client_name.trim().slice(0, 120)
       : "MCP client";
 
+  if (
+    !(await consumeSystemDailyCounter(`mcp_oauth_register_ip_${ipCounterKey(ip)}`, MAX_REGISTRATIONS_PER_IP_PER_DAY))
+  ) {
+    oauthError(res, 429, "temporarily_unavailable", "Too many client registrations from this address today.");
+    return;
+  }
   if (!(await consumeSystemDailyCounter("mcp_oauth_register", MAX_REGISTRATIONS_PER_DAY))) {
     logger.error("MCP OAuth registration hit its daily cap", { cap: MAX_REGISTRATIONS_PER_DAY });
     oauthError(res, 429, "temporarily_unavailable", "Client registration is at today's limit. Try again tomorrow.");
@@ -595,6 +627,12 @@ async function handleAuthorize(req: OAuthRequest, res: OAuthResponse): Promise<v
     return;
   }
 
+  if (
+    !(await consumeSystemDailyCounter(`mcp_oauth_authorize_ip_${ipCounterKey(ip)}`, MAX_AUTHORIZES_PER_IP_PER_DAY))
+  ) {
+    oauthError(res, 429, "temporarily_unavailable", "Too many authorization attempts from this address today.");
+    return;
+  }
   if (!(await consumeSystemDailyCounter("mcp_oauth_authorize", MAX_AUTHORIZES_PER_DAY))) {
     logger.error("MCP OAuth authorize hit its daily cap", { cap: MAX_AUTHORIZES_PER_DAY });
     oauthError(res, 429, "temporarily_unavailable", "Authorization is at today's limit. Try again tomorrow.");
@@ -743,14 +781,7 @@ async function handleAuthorizationCodeGrant(
     scopes: codeData.scopes,
   });
 
-  if (!isCimdClientId(clientId)) {
-    const usedAt = Date.now();
-    await firestore
-      .collection(CLIENTS_COLLECTION)
-      .doc(clientId)
-      .update({ lastUsedAt: usedAt, ttlAt: ttlAt(usedAt + USED_CLIENT_TTL_MS) })
-      .catch(() => {});
-  }
+  await touchRegisteredClient(clientId);
 
   sendJson(res, 200, {
     access_token: tokens.accessToken,
@@ -759,6 +790,20 @@ async function handleAuthorizationCodeGrant(
     refresh_token: tokens.refreshToken,
     scope: codeData.scopes.join(" "),
   });
+}
+
+/**
+ * Push a registered client's expiry out after it was used. CIMD clients and
+ * the agent-signup client have no registration doc.
+ */
+async function touchRegisteredClient(clientId: string): Promise<void> {
+  if (!/^mcpc_[a-f0-9]+$/.test(clientId)) return;
+  const usedAt = Date.now();
+  await firestore
+    .collection(CLIENTS_COLLECTION)
+    .doc(clientId)
+    .update({ lastUsedAt: usedAt, ttlAt: ttlAt(usedAt + USED_CLIENT_TTL_MS) })
+    .catch(() => {});
 }
 
 async function handleRefreshTokenGrant(
@@ -861,6 +906,9 @@ async function handleRefreshTokenGrant(
     familyId: data.familyId,
     provisional: data.provisional,
   });
+
+  // A connection that only ever refreshes must not lose its registration.
+  await touchRegisteredClient(data.clientId);
 
   sendJson(res, 200, {
     access_token: tokens.accessToken,
@@ -1169,20 +1217,28 @@ export const listMcpConnections = onCall({ cors: true, maxInstances: 10 }, async
   const account = await resolveAccount(request, "read");
   const uid = account.accountId;
 
+  // Listed from live refresh tokens, not access tokens. An access token lasts
+  // a day, a refresh token 180, so an agent that has been idle is still
+  // connected and must stay visible here to be revocable.
   const snap = await firestore
     .collection(TOKENS_COLLECTION)
     .where("userId", "==", uid)
-    .where("type", "==", "access")
     .where("revoked", "==", false)
     .get();
 
   const now = Date.now();
   const byClient = new Map<string, { clientId: string; clientName: string; scopes: string[]; createdAt: number; lastUsedAt: number | null }>();
+  const lastUsedByClient = new Map<string, number>();
 
   for (const doc of snap.docs) {
     const data = doc.data() as OAuthTokenDoc;
     if (data.expiresAt <= now) continue;
     if (account.isMember && data.memberUid !== account.actorUid) continue;
+    // Any live token of the client says when it last did something.
+    if (typeof data.lastUsedAt === "number" && data.lastUsedAt > (lastUsedByClient.get(data.clientId) ?? 0)) {
+      lastUsedByClient.set(data.clientId, data.lastUsedAt);
+    }
+    if (data.type !== "refresh") continue;
     const existing = byClient.get(data.clientId);
     if (!existing || data.createdAt > existing.createdAt) {
       byClient.set(data.clientId, {
@@ -1190,9 +1246,12 @@ export const listMcpConnections = onCall({ cors: true, maxInstances: 10 }, async
         clientName: data.clientName,
         scopes: data.scopes || [],
         createdAt: data.createdAt,
-        lastUsedAt: data.lastUsedAt ?? null,
+        lastUsedAt: null,
       });
     }
+  }
+  for (const entry of byClient.values()) {
+    entry.lastUsedAt = lastUsedByClient.get(entry.clientId) ?? null;
   }
 
   return {

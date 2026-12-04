@@ -537,6 +537,18 @@ export async function buildPublicMonitors(
     );
   }
 
+  // Public checks exist but none survived the admin filter. That is far more
+  // likely a lost or unsynced admin flag than a real unpublish of everything,
+  // and persisting an empty index would prune every page. Abort the build:
+  // both callers leave the stored pages untouched when this throws. (A failed
+  // users read throws out of loadAdminOwners with the same effect.)
+  if (allChecks.length > 0 && checks.length === 0) {
+    throw new Error(
+      `[public-monitors] ${allChecks.length} public-flagged check(s) but no owner has admin: true. ` +
+        'Build aborted, nothing persisted. Check the admin flag on the owning users doc.',
+    );
+  }
+
   if (!checks.length) {
     return { index: [], pages: [], incidents: null, stored: new Map() };
   }

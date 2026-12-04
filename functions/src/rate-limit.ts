@@ -189,6 +189,11 @@ const TRUSTED_PROXY_CIDRS_V4 = [
 
 const TRUSTED_PROXY_CIDRS_V6 = [
   '::1/128', 'fc00::/7', 'fe80::/10',
+  // Google front ends: the IPv6 side of the IPv4 list above. From Google's
+  // published goog.json (read 2026-12-05), keeping only the long-standing
+  // service prefixes. 2600:1900::/29 is left out on purpose: it holds Cloud
+  // customers' VMs, which are callers, not our proxies.
+  '2001:4860::/32', '2404:6800::/32', '2607:f8b0::/32', '2800:3f0::/32', '2a00:1450::/32', '2c0f:fb50::/32',
   // Fastly.
   '2a04:4e40::/32', '2a04:4e42::/32',
 ];

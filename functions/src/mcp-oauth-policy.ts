@@ -314,8 +314,11 @@ export function appendQuery(base: string, params: Record<string, string | null |
   return url.toString();
 }
 
-/** Longest `state` we store. Real clients send a short random string. */
-export const MAX_STATE_LENGTH = 512;
+/**
+ * Longest `state` we store. Most clients send a short random string, but some
+ * pack a signed or encoded payload into it, so the cap is generous.
+ */
+export const MAX_STATE_LENGTH = 2048;
 
 /**
  * Does this redirect URI land on the user's own machine?

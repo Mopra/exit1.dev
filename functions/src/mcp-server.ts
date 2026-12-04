@@ -24,11 +24,11 @@ import {
   ListPromptsRequestSchema,
   GetPromptRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { resolveBearerToken, buildWwwAuthenticate } from "./mcp-oauth";
+import { resolveBearerToken, isBearerTokenCached, buildWwwAuthenticate } from "./mcp-oauth";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { AGENT_SIGNUP_HINT } from "./agent-signup-policy";
 import { InvalidTokenGuard, MCP_ALLOWED_METHODS, isMcpTransportMethod } from "./mcp-http-policy";
-import { getClientIp } from "./rate-limit";
+import { FixedWindowRateLimiter, getClientIp } from "./rate-limit";
 import {
   MCP_TOOLS,
   MCP_TOOLS_BY_NAME,
@@ -40,6 +40,12 @@ import { hasScope } from "./api-scopes";
 
 // 20 bad tokens a minute per address, then 429 until the minute is up.
 const invalidTokenGuard = new InvalidTokenGuard(20, 60_000);
+// A blocked address is often shared (an office, a CI provider), so a valid
+// token must still get through. Tokens validated in the last minute pass with
+// no lookup; anything else from a blocked address gets this many lookups a
+// minute, which keeps the guard's point (bounded Firestore reads for junk).
+const BLOCKED_LOOKUPS_PER_MINUTE = 60;
+const blockedLookupLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, maxKeys: 10_000 });
 
 const SERVER_NAME = "exit1";
 const SERVER_VERSION = "1.0.0";
@@ -192,19 +198,34 @@ export const mcpServer = onRequest(
     }
 
     const ip = getClientIp(req);
-    if (invalidTokenGuard.isBlocked(ip)) {
+    const tooManyInvalid = (): void => {
       res.set("Retry-After", "60");
       res.status(429).json({
         jsonrpc: "2.0",
         error: { code: -32000, message: "Too many requests with an invalid access token. Try again in a minute." },
         id: null,
       });
+    };
+    // The guard only ever rejects INVALID tokens. From a blocked address a
+    // token is still resolved (from cache for free, otherwise by a rationed
+    // lookup), and a valid one is served as normal.
+    const blocked = invalidTokenGuard.isBlocked(ip);
+    if (
+      blocked &&
+      !isBearerTokenCached(token) &&
+      !blockedLookupLimiter.consume(`blocked:${ip}`, BLOCKED_LOOKUPS_PER_MINUTE).allowed
+    ) {
+      tooManyInvalid();
       return;
     }
 
     const principal = await resolveBearerToken(token);
     if (!principal) {
       invalidTokenGuard.recordFailure(ip);
+      if (blocked) {
+        tooManyInvalid();
+        return;
+      }
       res.set("WWW-Authenticate", buildWwwAuthenticate("The access token is invalid or expired"));
       res.status(401).json({
         jsonrpc: "2.0",
