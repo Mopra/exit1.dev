@@ -1,8 +1,19 @@
-import { onCall } from "firebase-functions/v2/https";
+import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { firestore } from "./init";
+import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
+import { requireAdmin } from "./require-admin";
 
-export const getSystemStatus = onCall(async () => {
+// Admin only: the response lists failing checks across every account.
+export const getSystemStatus = onCall({
+  secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
+}, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) {
+    throw new HttpsError("unauthenticated", "Authentication required");
+  }
+  await requireAdmin(uid);
+
   try {
     logger.info("Getting system status", { structuredData: true });
 

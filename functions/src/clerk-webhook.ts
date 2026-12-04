@@ -797,6 +797,7 @@ export const syncClerkUsersToResend = onCall({
   if (!uid) {
     throw new HttpsError('unauthenticated', 'Authentication required');
   }
+  await requireAdmin(uid);
 
   // Get the instance to sync from (defaults to prod)
   const { instance = 'prod', dryRun = false } = request.data || {};
@@ -1055,6 +1056,7 @@ export const syncSegmentsToResend = onCall({
   if (!uid) {
     throw new HttpsError('unauthenticated', 'Authentication required');
   }
+  await requireAdmin(uid);
 
   const { instance = 'prod', dryRun = false } = request.data || {};
 
@@ -1379,6 +1381,7 @@ export const resyncResendProperties = onCall({
   if (!uid) {
     throw new HttpsError('unauthenticated', 'Authentication required');
   }
+  await requireAdmin(uid);
 
   const {
     instance = 'prod',

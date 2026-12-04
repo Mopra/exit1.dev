@@ -565,23 +565,33 @@ async function resolvePageCheckIds(
 /**
  * The check docs for these ids, keyed by id; deleted checks are left out.
  * Docs the folder query already returned are not read again.
+ *
+ * Checks that belong to another account are left out too. A page's `checkIds`
+ * are written by the client, so without this anyone could list another
+ * account's check id on their own page and read its name and URL.
  */
 async function readCheckDocs(
   checkIds: string[],
   prefetched: Map<string, CheckDocData> | null,
+  ownerId: string,
 ): Promise<Map<string, CheckDocData>> {
   const out = new Map<string, CheckDocData>();
   const missing: string[] = [];
+  const owned = (data: CheckDocData): boolean =>
+    (data as { userId?: unknown }).userId === ownerId;
   for (const id of checkIds) {
     const data = prefetched?.get(id);
-    if (data) out.set(id, data);
-    else missing.push(id);
+    if (data) {
+      if (owned(data)) out.set(id, data);
+    } else {
+      missing.push(id);
+    }
   }
   if (missing.length > 0) {
     const snaps = await firestore.getAll(...missing.map((id) => firestore.collection('checks').doc(id)));
     for (const snap of snaps) {
       const data = snap.data();
-      if (snap.exists && data) out.set(snap.id, data);
+      if (snap.exists && data && owned(data)) out.set(snap.id, data);
     }
   }
   return out;
@@ -655,7 +665,7 @@ export const getStatusPageUptime = onCall({ cors: true, maxInstances: 10 }, asyn
 
   // Fetch check metadata to filter out deleted checks and domain-only entries
   // (the latter have no uptime data: they're RDAP-tracked, not probed).
-  const checkDocs = await readCheckDocs(checkIds, prefetched);
+  const checkDocs = await readCheckDocs(checkIds, prefetched, statusPage.userId);
   const validCheckIds = checkIds.filter((id) => {
     const data = checkDocs.get(id);
     return !!data && data.type !== 'domain';
@@ -744,7 +754,7 @@ async function buildSnapshot(
   // Read check docs from Firestore. These already contain status, lastChecked, etc.
   // from the scheduler's status-buffer writes (every 2 min).
   // This eliminates the need for a separate BigQuery getLatestCheckStatuses query.
-  const checkDocs = await readCheckDocs(checkIds, prefetched);
+  const checkDocs = await readCheckDocs(checkIds, prefetched, statusPage.userId);
   const checkMeta = new Map<string, { name: string; url: string; disabled?: boolean; folder?: string | null; status?: string; lastChecked?: number; responseTime?: number | null }>();
   checkDocs.forEach((raw, id) => {
     const data = raw as { type?: string; name?: unknown; url?: unknown; disabled?: unknown; folder?: unknown; status?: unknown; lastChecked?: unknown; responseTime?: unknown };
@@ -856,7 +866,7 @@ export const getStatusPageHeartbeat = onCall({ cors: true, maxInstances: 10 }, a
 
   // Fetch check metadata to filter out deleted checks and domain-only entries
   // (the latter have no uptime data: they're RDAP-tracked, not probed).
-  const checkDocs = await readCheckDocs(checkIds, prefetched);
+  const checkDocs = await readCheckDocs(checkIds, prefetched, statusPage.userId);
   const validCheckIds = checkIds.filter((id) => {
     const data = checkDocs.get(id);
     return !!data && data.type !== 'domain';
