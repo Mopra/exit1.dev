@@ -16,6 +16,7 @@ import { onRequest } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { Webhook } from "svix";
 import { createClerkClient } from "@clerk/backend";
+import { Timestamp } from "firebase-admin/firestore";
 import { firestore } from "./init";
 import {
   RESEND_API_KEY,
@@ -180,6 +181,37 @@ const notifyOwnersOfSuppression = async (
 // Endpoint
 // ----------------------------------------------------------------------------
 
+const WEBHOOK_EVENTS_COLLECTION = "resend_webhook_events";
+// Svix stops retrying after about a day; keep the claim a week.
+const WEBHOOK_EVENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * True when this delivery is the first with its svix-id. A Firestore failure
+ * other than "already exists" lets the event through: counting a bounce twice
+ * is better than losing it.
+ */
+async function claimWebhookEvent(svixId: string, type: string): Promise<boolean> {
+  const docId = svixId.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 200);
+  if (!docId) return true;
+  const now = Date.now();
+  try {
+    await firestore.collection(WEBHOOK_EVENTS_COLLECTION).doc(docId).create({
+      type,
+      receivedAt: now,
+      expireAt: Timestamp.fromMillis(now + WEBHOOK_EVENT_TTL_MS),
+    });
+    return true;
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === 6 || code === "already-exists") {
+      logger.info("Duplicate Resend webhook delivery ignored", { svixId: docId, type });
+      return false;
+    }
+    logger.warn("Could not record Resend webhook event id, processing anyway", { error });
+    return true;
+  }
+}
+
 export const resendWebhook = onRequest({
   secrets: [RESEND_WEBHOOK_SECRET, RESEND_API_KEY, RESEND_FROM, DAY3_API_KEY, DAY3_FROM, CLERK_SECRET_KEY_PROD],
   cors: false,
@@ -228,6 +260,14 @@ export const resendWebhook = onRequest({
 
   if (payload.type !== "email.bounced" && payload.type !== "email.complained") {
     res.status(200).json({ received: true, processed: false, reason: "unhandled_type" });
+    return;
+  }
+
+  // Svix retries and replays inside its tolerance window carry the same
+  // svix-id. Claim the id with a create-only write so one bounce is counted
+  // once. Cost: 1 write per bounce or complaint event (a handful a day).
+  if (!(await claimWebhookEvent(svixId, payload.type))) {
+    res.status(200).json({ received: true, processed: false, reason: "duplicate" });
     return;
   }
 

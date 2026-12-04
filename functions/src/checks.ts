@@ -52,6 +52,9 @@ import {
   type CheckType,
 } from "./check-helpers";
 import { resolveAccountId } from "./team-access";
+import { enforceCallableRateLimit } from "./callable-rate-limit";
+import { FixedWindowRateLimiter } from "./rate-limit";
+import { validateCheckName } from "./check-name";
 
 // AlertReason, shouldRetryAlert and applyPendingRetryFlags are pure and live in
 // ./alert-retry-flags so they can be unit-tested in isolation.
@@ -2460,7 +2463,7 @@ export const addCheck = onCall({
   try {
     const {
       url,
-      name,
+      name: rawName,
       checkFrequency,
       type = 'website',
       httpMethod,
@@ -2528,8 +2531,14 @@ export const addCheck = onCall({
 
     const resolvedType = normalizeCheckType(type);
 
+    const nameCheck = validateCheckName(rawName);
+    if (!nameCheck.ok) {
+      throw new HttpsError('invalid-argument', nameCheck.reason);
+    }
+    const name = nameCheck.name;
+
     // LLM checks are in admin-only preview.
-    if (resolvedType === 'llm' && !(await syncAdminStatus(uid))) {
+    if (resolvedType === 'llm' && !(await callerIsVerifiedAdmin(request))) {
       throw new HttpsError('permission-denied', 'LLM checks are currently in admin-only preview.');
     }
 
@@ -2713,7 +2722,7 @@ export const addCheck = onCall({
     // Public landing-page exposure is admin-only (surfaces on exit1.dev/status).
     const adminPublicFields: Record<string, unknown> = {};
     if (isPublic !== undefined || publicSlug !== undefined) {
-      if (await syncAdminStatus(uid)) {
+      if (await callerIsVerifiedAdmin(request)) {
         if (isPublic !== undefined) adminPublicFields.public = isPublic === true;
         if (publicSlug !== undefined) {
           const slug = String(publicSlug || '')
@@ -2991,7 +3000,7 @@ export const bulkAddChecks = onCall({
       try {
         const {
           url,
-          name,
+          name: rawName,
           checkFrequency,
           type = 'website',
           httpMethod,
@@ -3007,6 +3016,13 @@ export const bulkAddChecks = onCall({
         } = item;
 
         const resolvedType = normalizeCheckType(type);
+
+        const nameCheck = validateCheckName(rawName);
+        if (!nameCheck.ok) {
+          results.push({ url, success: false, error: nameCheck.reason });
+          continue;
+        }
+        const name = nameCheck.name;
 
         if (resolvedType === 'domain') {
           results.push({ url, name, success: false, error: "Domain-only checks aren't supported via bulk import. Add them from the Domain Intelligence page." });
@@ -3236,7 +3252,7 @@ export const updateCheck = onCall({
   const {
     id,
     url,
-    name,
+    name: rawName,
     checkFrequency,
     type,
     httpMethod,
@@ -3322,8 +3338,15 @@ export const updateCheck = onCall({
     const existingType = normalizeCheckType(checkData.type);
     const targetType = normalizeCheckType(type ?? checkData.type);
 
+    const nameCheck = validateCheckName(rawName);
+    if (!nameCheck.ok) {
+      throw new HttpsError('invalid-argument', nameCheck.reason);
+    }
+    // No name given keeps the stored one.
+    const name = nameCheck.name ?? checkData.name;
+
     // LLM checks are in admin-only preview — gate setting/keeping the type.
-    if (targetType === 'llm' && !(await syncAdminStatus(uid))) {
+    if (targetType === 'llm' && !(await callerIsVerifiedAdmin(request))) {
       throw new HttpsError('permission-denied', 'LLM checks are currently in admin-only preview.');
     }
 
@@ -3470,7 +3493,7 @@ export const updateCheck = onCall({
   // marketing site (exit1.dev/status). Silently ignore the fields for
   // non-admins so normal updates from other users still succeed.
   if (isPublic !== undefined || publicSlug !== undefined) {
-    const callerIsAdmin = await syncAdminStatus(uid);
+    const callerIsAdmin = await callerIsVerifiedAdmin(request);
     if (callerIsAdmin) {
       if (isPublic !== undefined) updateData.public = isPublic === true;
       if (publicSlug !== undefined) {
@@ -3957,6 +3980,23 @@ async function executeCheckViaVps(website: Website, checkType: CheckType) {
 }
 
 // Optional: Manual trigger for immediate checking (for testing)
+const MANUAL_CHECK_LIMITS = {
+  perCheckPerMinute: 4,
+  perAccountPerMinute: 20,
+};
+const manualCheckPerCheckLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, maxKeys: 20_000 });
+
+/**
+ * True when the person making this call is a verified admin. Admin gates must
+ * test the caller: `resolveAccountId` returns the account owner, so testing
+ * that would hand an admin's powers to every member of the admin's team.
+ */
+async function callerIsVerifiedAdmin(request: { auth?: { uid?: string } | null }): Promise<boolean> {
+  const callerUid = request.auth?.uid;
+  if (!callerUid) return false;
+  return syncAdminStatus(callerUid);
+}
+
 export const manualCheck = onCall({
   secrets: [
     RESEND_API_KEY,
@@ -3974,6 +4014,29 @@ export const manualCheck = onCall({
 }, async (request) => {
   const { checkId } = request.data || {};
   const uid = await resolveAccountId(request, "write");
+
+  // Every call probes the target from the VPS address, writes a history row
+  // and can fire alerts, so it is limited. The account limit lives in
+  // Firestore (holds across instances); the per-check one is a cheap
+  // in-memory guard against hammering one target.
+  if (typeof checkId === "string" && checkId) {
+    const perCheck = manualCheckPerCheckLimiter.consume(`${uid}:${checkId}`, MANUAL_CHECK_LIMITS.perCheckPerMinute);
+    if (!perCheck.allowed) {
+      throw new HttpsError(
+        "resource-exhausted",
+        `This check was just run. Try again in ${perCheck.retryAfterSeconds ?? perCheck.resetAfterSeconds} seconds.`,
+      );
+    }
+  }
+  await enforceCallableRateLimit({
+    action: "manualCheck",
+    key: uid,
+    limit: MANUAL_CHECK_LIMITS.perAccountPerMinute,
+    windowMs: 60_000,
+    message: "Too many manual checks. Please wait a minute and try again.",
+    // A Firestore hiccup should not take "Check now" away.
+    failOpen: true,
+  });
 
   // ── Deploy Mode guard: allow manual check to run but suppress alerts ──
   let deployModeActive = false;

@@ -18,6 +18,7 @@ import {
   type BounceTransition,
   type EmailSuppressionState,
 } from "./email-suppression-policy";
+import { decideUserResume, type UserResumeOutcome } from "./email-resume-policy";
 
 const COLLECTION = "emailSuppressions";
 
@@ -117,6 +118,38 @@ export const clearEmailSuppression = async (email: string): Promise<void> => {
   const key = normalizeEmail(email);
   await suppressionDoc(key).delete();
   suppressionCache.delete(key);
+};
+
+/**
+ * Resume from the Emails settings page. Unlike clearEmailSuppression this
+ * refuses complaints and repeat hard bounces, and it keeps the doc (with the
+ * suppression lifted) so the resume time survives for the next decision.
+ * Cost: 1 read + 1 write per call, user-initiated and rare.
+ */
+export const clearEmailSuppressionByUser = async (email: string): Promise<UserResumeOutcome> => {
+  const key = normalizeEmail(email);
+  const docRef = suppressionDoc(key);
+  const outcome = await firestore.runTransaction(async (tx) => {
+    const snap = await tx.get(docRef);
+    const state = snap.exists
+      ? (snap.data() as EmailSuppressionState & { userResumedAt?: number })
+      : null;
+    const now = Date.now();
+    const decision = decideUserResume(state, now);
+    if (decision === 'cleared' && state) {
+      tx.update(docRef, {
+        permanent: false,
+        suppressedUntil: null,
+        transientCount: 0,
+        escalations: 0,
+        userResumedAt: now,
+        updatedAt: now,
+      });
+    }
+    return decision;
+  });
+  if (outcome === 'cleared') suppressionCache.delete(key);
+  return outcome;
 };
 
 /**

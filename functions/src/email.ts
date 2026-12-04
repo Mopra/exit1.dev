@@ -7,7 +7,17 @@ import { RESEND_API_KEY, RESEND_FROM, DAY3_API_KEY, DAY3_FROM, CLERK_SECRET_KEY_
 import { CONFIG } from "./config";
 import { normalizeCheckFilter } from "./webhook-events";
 import { notifySettingsEdit } from "./check-helpers";
-import { getActiveSuppressions, clearEmailSuppression } from "./email-suppression";
+import { getActiveSuppressions, clearEmailSuppressionByUser } from "./email-suppression";
+import { enforceCallableRateLimit } from "./callable-rate-limit";
+import {
+  MAX_EMAIL_RECIPIENTS,
+  MAX_EMAIL_OVERRIDE_RECIPIENTS,
+  assertRecipientCount,
+  sanitizeAlertEvents,
+  sanitizeEmailRecipients,
+  sanitizeOptionalEvents,
+  sanitizeOptionalRecipients,
+} from "./alert-settings-validation";
 import { sendTransactionalEmail, isTransactionalEmailConfigured } from "./email-send";
 import { resolveAccountId } from "./team-access";
 import { normalizeDownReminderInterval } from "./down-reminder";
@@ -45,15 +55,16 @@ export const saveEmailSettings = onCall(async (request) => {
   // Support both old 'recipient' field and new 'recipients' array for backwards compatibility
   let emailRecipients: string[] = [];
   if (Array.isArray(recipients) && recipients.length > 0) {
-    emailRecipients = recipients.map((r: string) => r.trim()).filter((r: string) => r.length > 0);
+    emailRecipients = sanitizeEmailRecipients(recipients);
   } else if (recipient && typeof recipient === 'string') {
-    emailRecipients = [recipient.trim()];
+    emailRecipients = sanitizeEmailRecipients([recipient]);
   }
 
   if (emailRecipients.length === 0) {
     throw new HttpsError('invalid-argument', 'At least one recipient email is required');
   }
-  if (!Array.isArray(events) || events.length === 0) {
+  const cleanEvents = sanitizeAlertEvents(events);
+  if (cleanEvents.length === 0) {
     throw new HttpsError('invalid-argument', 'At least one event is required');
   }
 
@@ -62,6 +73,16 @@ export const saveEmailSettings = onCall(async (request) => {
 
   const now = Date.now();
   const docRef = firestore.collection('emailSettings').doc(uid);
+  const docSnap = await docRef.get();
+
+  // Addresses are not verified, so the list is capped. A list that was
+  // already longer may stay or shrink, but not grow.
+  assertRecipientCount(
+    emailRecipients.length,
+    MAX_EMAIL_RECIPIENTS,
+    (docSnap.data() as Partial<EmailSettings> | undefined)?.recipients?.length ?? 0,
+    'email addresses',
+  );
 
   // Use merge: true to avoid read-then-write pattern
   // This reduces 1 read + 1 write to just 1 write
@@ -69,7 +90,7 @@ export const saveEmailSettings = onCall(async (request) => {
     userId: uid,
     recipients: emailRecipients,
     enabled: Boolean(enabled),
-    events: events,
+    events: cleanEvents,
     updatedAt: now,
   };
   if (normalizedCheckFilter !== undefined) {
@@ -87,7 +108,6 @@ export const saveEmailSettings = onCall(async (request) => {
     setData.downReminderIntervalMinutes = normalizeDownReminderInterval(downReminderIntervalMinutes);
   }
   // merge: true preserves existing fields like createdAt — only set createdAt on first create
-  const docSnap = await docRef.get();
   if (!docSnap.exists) {
     setData.createdAt = now;
   }
@@ -113,9 +133,7 @@ export const enableEmailAlertsForAllChecks = onCall(async (request) => {
   const uid = await resolveAccountId(request, 'write');
 
   const { recipients, events } = (request.data || {}) as { recipients?: unknown; events?: unknown };
-  const incomingRecipients = Array.isArray(recipients)
-    ? recipients.filter((r): r is string => typeof r === 'string').map((r) => r.trim()).filter(Boolean)
-    : [];
+  const incomingRecipients = sanitizeEmailRecipients(recipients);
   if (incomingRecipients.length === 0) {
     throw new HttpsError('invalid-argument', 'At least one recipient email is required');
   }
@@ -144,6 +162,8 @@ export const enableEmailAlertsForAllChecks = onCall(async (request) => {
       }
     }
 
+    assertRecipientCount(mergedRecipients.length, MAX_EMAIL_RECIPIENTS, existingRecipients.length, 'email addresses');
+
     const mergedEvents = [...new Set([...(existing.events ?? []), ...incomingEvents])];
 
     tx.set(docRef, {
@@ -166,16 +186,12 @@ export const updateEmailPerCheck = onCall({
   secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
 }, async (request) => {
   const uid = await resolveAccountId(request, 'write');
-  const { checkId, enabled, events, recipients } = request.data || {};
+  const { checkId, enabled, events: rawEvents, recipients: rawRecipients } = request.data || {};
   if (!checkId || typeof checkId !== 'string') {
     throw new HttpsError('invalid-argument', 'checkId is required');
   }
-  if (events !== undefined && events !== null && !Array.isArray(events)) {
-    throw new HttpsError('invalid-argument', 'events must be an array when provided');
-  }
-  if (recipients !== undefined && recipients !== null && !Array.isArray(recipients)) {
-    throw new HttpsError('invalid-argument', 'recipients must be an array when provided');
-  }
+  const events = sanitizeOptionalEvents(rawEvents);
+  const recipients = sanitizeOptionalRecipients(rawRecipients, MAX_EMAIL_OVERRIDE_RECIPIENTS);
 
   // Gate extra recipients behind Pro tier (grandfathered users can remove but not add).
   // Founders map to 'pro' via tierFromPlanKey, so they keep access.
@@ -269,12 +285,20 @@ export const bulkUpdateEmailPerCheck = onCall({
   
   const { updates } = request.data || {};
   if (!Array.isArray(updates) || updates.length === 0) {
-    throw new Error('updates array is required');
+    throw new HttpsError('invalid-argument', 'updates array is required');
   }
   
   // Limit batch size to prevent abuse
   const MAX_BATCH_SIZE = 50;
-  const limitedUpdates = updates.slice(0, MAX_BATCH_SIZE);
+  const limitedUpdates = updates
+    .slice(0, MAX_BATCH_SIZE)
+    .filter((u: unknown): u is Record<string, unknown> => !!u && typeof u === 'object')
+    .map((u) => ({
+      checkId: typeof u.checkId === 'string' ? u.checkId : undefined,
+      enabled: u.enabled as boolean | null | undefined,
+      events: sanitizeOptionalEvents(u.events),
+      recipients: sanitizeOptionalRecipients(u.recipients, MAX_EMAIL_OVERRIDE_RECIPIENTS),
+    }));
 
   // Gate extra recipients behind Pro tier (Founders resolve to 'pro' and keep access).
   const hasRecipientAdditions = limitedUpdates.some(
@@ -382,16 +406,12 @@ export const bulkUpdateEmailPerCheck = onCall({
 // Update per-folder overrides (enable/disable email alerts for all checks in a folder)
 export const updateEmailPerFolder = onCall(async (request) => {
   const uid = await resolveAccountId(request, 'write');
-  const { folderPath, enabled, events, recipients } = request.data || {};
+  const { folderPath, enabled, events: rawEvents, recipients: rawRecipients } = request.data || {};
   if (!folderPath || typeof folderPath !== 'string') {
     throw new HttpsError('invalid-argument', 'folderPath is required');
   }
-  if (events !== undefined && events !== null && !Array.isArray(events)) {
-    throw new HttpsError('invalid-argument', 'events must be an array when provided');
-  }
-  if (recipients !== undefined && recipients !== null && !Array.isArray(recipients)) {
-    throw new HttpsError('invalid-argument', 'recipients must be an array when provided');
-  }
+  const events = sanitizeOptionalEvents(rawEvents);
+  const recipients = sanitizeOptionalRecipients(rawRecipients, MAX_EMAIL_OVERRIDE_RECIPIENTS);
 
   // Sanitize folder path
   const normalizedFolder = folderPath.trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
@@ -626,7 +646,21 @@ export const resumeSuppressedEmail = onCall(async (request) => {
     throw new HttpsError('permission-denied', 'Address is not in your email settings');
   }
 
-  await clearEmailSuppression(normalized);
+  const outcome = await clearEmailSuppressionByUser(normalized);
+  if (outcome === 'complaint') {
+    // The recipient marked our mail as spam. Only they can undo that, so an
+    // account that merely lists the address may not switch delivery back on.
+    throw new HttpsError(
+      'failed-precondition',
+      'This address reported our email as spam, so we cannot resume it from here. Ask the recipient to write to connect@exit1.dev from that address.',
+    );
+  }
+  if (outcome === 'cooldown') {
+    throw new HttpsError(
+      'failed-precondition',
+      'This address bounced again after it was resumed recently. Check the address, or write to connect@exit1.dev.',
+    );
+  }
   logger.info('Email suppression cleared by user', { uid, email: normalized });
   return { success: true };
 });
@@ -642,6 +676,8 @@ function getEmailRecipients(settings: EmailSettings): string[] {
   return [];
 }
 
+const TEST_EMAIL_MAX_PER_HOUR = 5;
+
 // Send a test email to the configured recipients
 export const sendTestEmail = onCall({
   secrets: [RESEND_API_KEY, RESEND_FROM, DAY3_API_KEY, DAY3_FROM],
@@ -654,11 +690,21 @@ export const sendTestEmail = onCall({
       throw new HttpsError('failed-precondition', 'Email settings not found');
     }
     const settings = snap.data() as EmailSettings;
-    const recipients = getEmailRecipients(settings);
+    const recipients = getEmailRecipients(settings).slice(0, MAX_EMAIL_RECIPIENTS);
 
     if (recipients.length === 0) {
       throw new HttpsError('failed-precondition', 'No recipient emails configured');
     }
+
+    // Recipients are not verified, so test mail is limited per account. The
+    // counter lives in Firestore and holds across instances.
+    await enforceCallableRateLimit({
+      action: 'sendTestEmail',
+      key: uid,
+      limit: TEST_EMAIL_MAX_PER_HOUR,
+      windowMs: 60 * 60 * 1000,
+      message: 'You have sent several test emails recently. Please try again in an hour.',
+    });
 
     if (!isTransactionalEmailConfigured()) {
       throw new HttpsError('failed-precondition', 'Email delivery is not configured');

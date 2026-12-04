@@ -5,6 +5,11 @@ import { Website } from "./types";
 import { buildTargetMetadataBestEffort, resolveTarget, TargetMetadata } from "./target-metadata";
 import { CONFIG } from "./config";
 import { resolveAccountId } from "./team-access";
+import { FixedWindowRateLimiter } from "./rate-limit";
+
+// Each refresh does a DNS lookup, a GeoIP request and a Firestore write.
+const REFRESH_METADATA_PER_MINUTE = 10;
+const refreshMetadataLimiter = new FixedWindowRateLimiter({ windowMs: 60_000 });
 
 const FIRESTORE_BATCH_SIZE = 400;
 const MAX_PARALLEL_LOOKUPS = 20;
@@ -292,6 +297,14 @@ export const refreshCheckMetadata = onCall(async (request) => {
   const checkId = typeof request.data?.checkId === "string" ? request.data.checkId : "";
   if (!checkId) {
     throw new HttpsError("invalid-argument", "checkId is required");
+  }
+
+  const decision = refreshMetadataLimiter.consume(uid, REFRESH_METADATA_PER_MINUTE);
+  if (!decision.allowed) {
+    throw new HttpsError(
+      "resource-exhausted",
+      `Too many refreshes. Try again in ${decision.retryAfterSeconds ?? decision.resetAfterSeconds} seconds.`,
+    );
   }
 
   const docRef = firestore.collection("checks").doc(checkId);

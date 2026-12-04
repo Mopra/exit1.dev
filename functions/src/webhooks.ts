@@ -1,4 +1,5 @@
-import { onCall } from "firebase-functions/v2/https";
+import { onCall, HttpsError } from "firebase-functions/v2/https";
+import { FixedWindowRateLimiter } from "./rate-limit";
 import * as logger from "firebase-functions/logger";
 import { firestore, getUserEmailFromClerk, getUserTierLive } from "./init";
 import { WebhookSettings, WebhookCheckFilter } from "./types";
@@ -247,6 +248,9 @@ export const deleteWebhook = onCall(async (request) => {
 });
 
 // Callable function to test webhook
+const TEST_WEBHOOK_PER_MINUTE = 10;
+const testWebhookLimiter = new FixedWindowRateLimiter({ windowMs: 60_000 });
+
 export const testWebhook = onCall({ secrets: [TELEGRAM_BOT_TOKEN] }, async (request) => {
   const { id } = request.data || {};
   const uid = await resolveAccountId(request, "write");
@@ -264,6 +268,16 @@ export const testWebhook = onCall({ secrets: [TELEGRAM_BOT_TOKEN] }, async (requ
     throw new Error("Insufficient permissions");
   }
 
+  // Each test makes an outbound request from our servers to a URL the user
+  // chose, so it is limited per account.
+  const testDecision = testWebhookLimiter.consume(uid, TEST_WEBHOOK_PER_MINUTE);
+  if (!testDecision.allowed) {
+    throw new HttpsError(
+      "resource-exhausted",
+      `Too many test sends. Try again in ${testDecision.retryAfterSeconds ?? testDecision.resetAfterSeconds} seconds.`,
+    );
+  }
+
   // Create test payload - detect Slack, Discord, and Teams webhooks and send appropriate format
   const isSlackWebhook = webhookData.webhookType === 'slack' || webhookData.webhookType === 'pumble' || webhookData.url.includes('hooks.slack.com') || webhookData.url.includes('api.pumble.com') || webhookData.url.includes('hooks.pumble.com');
   const isDiscordWebhook = webhookData.webhookType === 'discord' || webhookData.url.includes('discord.com') || webhookData.url.includes('discordapp.com');
@@ -273,6 +287,9 @@ export const testWebhook = onCall({ secrets: [TELEGRAM_BOT_TOKEN] }, async (requ
   const isPushoverWebhook = webhookData.webhookType === 'pushover';
 
   if (webhookData.webhookType === 'telegram') {
+    // The webhook doc may have been written straight to Firestore, past the
+    // save callables, so the chat link is checked again before the bot speaks.
+    await assertTelegramChatLinked(uid, webhookData.url);
     try {
       await sendTelegramAlert(webhookData.url, 'Exit1 test', ['Your Telegram integration is working. Real alerts will arrive here.']);
       return { success: true, status: 200, message: 'Test message sent. Check your Telegram chat.' };

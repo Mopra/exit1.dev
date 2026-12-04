@@ -19,6 +19,9 @@ import {
 import { normalizeCheckFilter } from "./webhook-events";
 import { notifySettingsEdit } from "./check-helpers";
 import { resolveAccountId } from "./team-access";
+import { enforceCallableRateLimit } from "./callable-rate-limit";
+import { acquireUserSmsBudget, acquireUserSmsMonthlyBudget } from "./alert-throttle";
+import { sanitizeAlertEvents, MAX_SMS_NUMBERS, assertRecipientCount } from "./alert-settings-validation";
 import { isSmsDestinationAllowed, SMS_ALLOWED_REGIONS_LABEL } from "./sms-countries";
 import {
   isWhatsAppDestinationAllowed,
@@ -223,7 +226,9 @@ export const saveSmsSettings = onCall({
   // Support both old 'recipient' field and new 'recipients' array for backwards compatibility
   let phoneRecipients: string[] = [];
   if (Array.isArray(recipients) && recipients.length > 0) {
-    phoneRecipients = recipients.map((r: string) => normalizePhone(r)).filter((r: string) => r.length > 0);
+    phoneRecipients = Array.from(new Set(
+      recipients.map((r: unknown) => normalizePhone(String(r ?? ''))).filter((r: string) => r.length > 0)
+    ));
   } else if (recipient && typeof recipient === 'string') {
     phoneRecipients = [normalizePhone(recipient)];
   }
@@ -249,7 +254,8 @@ export const saveSmsSettings = onCall({
   if (!explicitClear && phoneRecipients.length === 0 && !(whatsappNumbers && whatsappNumbers.length > 0)) {
     throw new HttpsError('invalid-argument', 'At least one recipient phone number is required');
   }
-  if (!Array.isArray(events) || events.length === 0) {
+  const cleanEvents = sanitizeAlertEvents(events);
+  if (cleanEvents.length === 0) {
     throw new HttpsError('invalid-argument', 'At least one event is required');
   }
 
@@ -258,6 +264,15 @@ export const saveSmsSettings = onCall({
 
   const now = Date.now();
   const docRef = firestore.collection('smsSettings').doc(uid);
+  const docSnap = await docRef.get();
+
+  // Numbers are not verified, so the list is kept short. An account that
+  // already holds more keeps them, but cannot add to them.
+  const existing = docSnap.data() as SmsSettings | undefined;
+  assertRecipientCount(phoneRecipients.length, MAX_SMS_NUMBERS, existing?.recipients?.length ?? 0, 'phone numbers');
+  if (whatsappNumbers) {
+    assertRecipientCount(whatsappNumbers.length, MAX_SMS_NUMBERS, existing?.whatsappRecipients?.length ?? 0, 'WhatsApp numbers');
+  }
 
   // Use merge: true to avoid read-then-write pattern
   // This reduces 1 read + 1 write to just 1 write
@@ -265,7 +280,7 @@ export const saveSmsSettings = onCall({
     userId: uid,
     recipients: phoneRecipients,
     enabled: Boolean(enabled),
-    events: events,
+    events: cleanEvents,
     updatedAt: now,
   };
   // The old single `recipient` field is the fallback readers use when the
@@ -274,7 +289,6 @@ export const saveSmsSettings = onCall({
   if (Array.isArray(recipients)) {
     setData.recipient = FieldValue.delete();
   }
-  const docSnap = await docRef.get();
   if (whatsappNumbers !== undefined) {
     setData.whatsappRecipients = whatsappNumbers;
     if (whatsappNumbers.length > 0) {
@@ -316,6 +330,8 @@ export const updateSmsPerCheck = onCall({
     throw new HttpsError('invalid-argument', 'events must be an array when provided');
   }
 
+  const cleanEvents = events === undefined || events === null ? events : sanitizeAlertEvents(events);
+
   const now = Date.now();
   const docRef = firestore.collection('smsSettings').doc(uid);
   const clearOverride = enabled === null && events === null;
@@ -331,7 +347,7 @@ export const updateSmsPerCheck = onCall({
 
     if (events !== undefined) {
       updateData[`perCheck.${checkId}.events`] =
-        events === null ? FieldValue.delete() : events;
+        events === null ? FieldValue.delete() : cleanEvents;
     }
   }
 
@@ -358,7 +374,7 @@ export const updateSmsPerCheck = onCall({
       perCheckEntry.enabled = Boolean(enabled);
     }
     if (events !== undefined && events !== null) {
-      perCheckEntry.events = events;
+      perCheckEntry.events = cleanEvents;
     }
 
     await docRef.set({
@@ -390,7 +406,15 @@ export const bulkUpdateSmsPerCheck = onCall({
 
   // Limit batch size to prevent abuse
   const MAX_BATCH_SIZE = 50;
-  const limitedUpdates = updates.slice(0, MAX_BATCH_SIZE);
+  const limitedUpdates = updates
+    .slice(0, MAX_BATCH_SIZE)
+    .filter((u: unknown): u is Record<string, unknown> => !!u && typeof u === 'object')
+    .map((u) => ({
+      checkId: u.checkId,
+      enabled: u.enabled,
+      // undefined and null keep their meaning (untouched, cleared).
+      events: Array.isArray(u.events) ? sanitizeAlertEvents(u.events) : (u.events === null ? null : undefined),
+    }));
 
   const now = Date.now();
   const docRef = firestore.collection('smsSettings').doc(uid);
@@ -551,6 +575,11 @@ function getSmsRecipients(settings: SmsSettings): string[] {
   return all.filter(isSmsDestinationAllowed);
 }
 
+// A test goes to at most this many numbers, and an account gets this many
+// tests an hour.
+const MAX_TEST_RECIPIENTS = MAX_SMS_NUMBERS;
+const TEST_SMS_MAX_PER_HOUR = 5;
+
 // Send a test SMS to the configured recipients
 export const sendTestSms = onCall({
   secrets: [TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, TWILIO_MESSAGING_SERVICE_SID, WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID],
@@ -566,11 +595,40 @@ export const sendTestSms = onCall({
     }
     const settings = snap.data() as SmsSettings;
 
+    // Test sends cost real money and the numbers are not verified, so they
+    // are limited per account (shared across instances) and each message is
+    // charged to the same hourly and monthly budgets as a real alert.
+    await enforceCallableRateLimit({
+      action: 'sendTestSms',
+      key: uid,
+      limit: TEST_SMS_MAX_PER_HOUR,
+      windowMs: 60 * 60 * 1000,
+      message: 'You have sent several test messages recently. Please try again in an hour.',
+    });
+    // Only an admin gets here on a tier without SMS; budget them as Pro.
+    const liveTier = await getUserTierLive(uid);
+    const smsTier = TIER_LIMITS[liveTier].smsAlerts ? liveTier : 'pro';
+    const chargeBudget = async (): Promise<void> => {
+      const hourly = await acquireUserSmsBudget(
+        uid,
+        CONFIG.SMS_USER_BUDGET_WINDOW_MS,
+        CONFIG.getSmsBudgetMaxPerWindowForTier(smsTier),
+      );
+      const monthly = hourly && await acquireUserSmsMonthlyBudget(
+        uid,
+        CONFIG.SMS_USER_MONTHLY_BUDGET_WINDOW_MS,
+        CONFIG.getSmsMonthlyBudgetMaxPerWindowForTier(smsTier),
+      );
+      if (!hourly || !monthly) {
+        throw new HttpsError('resource-exhausted', 'Your SMS budget is used up for now, so the test was not sent.');
+      }
+    };
+
     if (request.data?.channel === 'whatsapp') {
       if (!isWhatsAppConfigured()) {
         throw new HttpsError('failed-precondition', 'WhatsApp alerts are not available yet.');
       }
-      const whatsappNumbers = getWhatsAppRecipients(settings);
+      const whatsappNumbers = getWhatsAppRecipients(settings).slice(0, MAX_TEST_RECIPIENTS);
       if (whatsappNumbers.length === 0) {
         throw new HttpsError('failed-precondition', 'No WhatsApp numbers saved.');
       }
@@ -578,12 +636,13 @@ export const sendTestSms = onCall({
       // other SMS callables do not need on a cold start.
       const { sendWhatsAppTemplate, WHATSAPP_TEMPLATES } = await import('./alert-whatsapp.js');
       for (const recipient of whatsappNumbers) {
+        await chargeBudget();
         await sendWhatsAppTemplate(recipient, WHATSAPP_TEMPLATES.test, []);
         logger.info('sendTestSms: whatsapp sent', { uid, recipient });
       }
       return { success: true };
     }
-    const recipients = getSmsRecipients(settings);
+    const recipients = getSmsRecipients(settings).slice(0, MAX_TEST_RECIPIENTS);
 
     if (recipients.length === 0) {
       throw new HttpsError('failed-precondition', `No phone numbers we can text. SMS is available in ${SMS_ALLOWED_REGIONS_LABEL}.`);
@@ -593,6 +652,7 @@ export const sendTestSms = onCall({
     
     // Send to all recipients
     for (const recipient of recipients) {
+      await chargeBudget();
       await sendTwilioMessage(recipient, body);
       logger.info('sendTestSms: sent', { uid, recipient });
     }

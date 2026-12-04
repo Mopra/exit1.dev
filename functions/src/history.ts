@@ -1,6 +1,8 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
-import { firestore } from "./init";
+import { firestore, getUserTier } from "./init";
+import { CONFIG } from "./config";
+import { clampStatsRange } from "./stats-range";
 import { Website } from "./types";
 import { BigQueryCheckHistoryRow, purgeOldCheckHistory } from "./bigquery";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
@@ -747,13 +749,18 @@ export const getCheckReportMetrics = onCall({
 });
 
 // Callable function to get check history for statistics
-export const getCheckHistoryForStats = onCall(async (request) => {
+export const getCheckHistoryForStats = onCall({
+  // Clerk keys let the tier lookup refresh a stale cache, so a paid account is
+  // never clamped to the Free window by a failed-open lookup.
+  secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
+}, async (request) => {
   const uid = await resolveAccountId(request, "read");
 
-  const { websiteId, startDate, endDate } = request.data;
-  if (!websiteId) {
-    throw new Error("Website ID is required");
+  const { websiteId, startDate: rawStartDate, endDate: rawEndDate } = request.data || {};
+  if (!websiteId || typeof websiteId !== "string") {
+    throw new HttpsError("invalid-argument", "Website ID is required");
   }
+  enforceBigQueryStatsRateLimit(uid, websiteId);
 
   try {
     // Verify the user owns this website
@@ -770,6 +777,16 @@ export const getCheckHistoryForStats = onCall(async (request) => {
     if (websiteData.userId !== uid) {
       throw new Error("Access denied");
     }
+
+    // The range comes from the client. BigQuery bills by days scanned, so the
+    // start is held inside the plan's history retention: a missing, zero or
+    // ancient startDate would otherwise scan every partition.
+    const now = Date.now();
+    const tier = await getUserTier(uid);
+    // Never tighter than the 90 days the stats views ask for.
+    const retentionDays = Math.max(CONFIG.getHistoryRetentionDaysForTier(tier), 90);
+    const retentionMs = retentionDays * 24 * 60 * 60 * 1000;
+    const { startDate, endDate } = clampStatsRange(rawStartDate, rawEndDate, now, retentionMs);
 
     // Import BigQuery function
     const { getCheckHistoryForStats } = await import('./bigquery.js');

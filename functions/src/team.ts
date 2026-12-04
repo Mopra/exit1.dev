@@ -42,6 +42,7 @@ import {
   type TeamMemberDoc,
   type TeamRole,
 } from "./team-access";
+import { enforceCallableRateLimit } from "./callable-rate-limit";
 
 const INVITE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -326,6 +327,16 @@ export const inviteTeamMember = onCall({
   }
 
   await requireProOwner(ownerUid);
+
+  // Each call sends an invite email (a resend for an address already
+  // invited), so the owner gets a fixed number an hour.
+  await enforceCallableRateLimit({
+    action: "inviteTeamMember",
+    key: ownerUid,
+    limit: 20,
+    windowMs: 60 * 60 * 1000,
+    message: "You have sent a lot of invites in the last hour. Please try again later.",
+  });
 
   const owner = await getClerkUserSummary(ownerUid);
   if (owner?.verifiedEmails.includes(email) || owner?.primaryEmail === email) {
