@@ -51,6 +51,13 @@ const MAX_INBOUND_MSG_BYTES = 16 * 1024; // any frame > 16KB is malicious/buggy
 // fast. Plan target is 5MB.
 const MAX_BUFFERED_BYTES = 5 * 1024 * 1024;
 
+// Inbound message rate limit, per connection (token bucket). An honest client
+// sends one `auth` per token refresh and one `subscribe_history` per chart
+// open or reconnect. Each `subscribe_history` makes the server serialise up to
+// 24h of points, so an unthrottled sender could grow the heap at will.
+const MSG_BUCKET_CAPACITY = 10;
+const MSG_BUCKET_REFILL_PER_SEC = 2;
+
 // Per-IP connection rate limiting (separate budget from HTTP rate limit so
 // they don't starve each other). Sliding-window 1-min budget.
 const CONN_RATE_WINDOW_MS = 60_000;
@@ -162,6 +169,19 @@ interface Conn {
    * otherwise look healthy to the client until updates resume.
    */
   lastKeepaliveAt: number;
+  /** Inbound message token bucket (see MSG_BUCKET_*). */
+  msgTokens: number;
+  msgTokensAt: number;
+}
+
+/** Take one inbound-message token. False means the sender is over its rate. */
+function takeMessageToken(conn: Conn, now: number): boolean {
+  const elapsedSec = Math.max(0, now - conn.msgTokensAt) / 1000;
+  conn.msgTokens = Math.min(MSG_BUCKET_CAPACITY, conn.msgTokens + elapsedSec * MSG_BUCKET_REFILL_PER_SEC);
+  conn.msgTokensAt = now;
+  if (conn.msgTokens < 1) return false;
+  conn.msgTokens -= 1;
+  return true;
 }
 
 let wss: WebSocketServer | null = null;
@@ -196,6 +216,7 @@ let totalRefreshSent = 0;
 let totalIdleClosed = 0;
 let totalKeepalivesSent = 0;
 let totalBackpressureClosed = 0;
+let totalMessageRateClosed = 0;
 let totalBroadcastSent = 0;
 let totalBroadcastBytes = 0;
 let totalSnapshotChecksSent = 0;
@@ -249,6 +270,19 @@ function clientIp(req: IncomingMessage): string {
 
 function send(ws: WebSocket, msg: ServerMessage): void {
   if (ws.readyState !== WebSocket.OPEN) return;
+  // A client that is not reading must not be able to queue more data. This
+  // covers every direct reply (history, snapshot, replay), not only the
+  // broadcast path. terminate() drops the queued bytes at once; the 'close'
+  // handler does the bookkeeping.
+  if (ws.bufferedAmount > MAX_BUFFERED_BYTES) {
+    totalBackpressureClosed++;
+    try {
+      ws.terminate();
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
   try {
     const payload = JSON.stringify(msg);
     ws.send(payload);
@@ -261,9 +295,8 @@ function send(ws: WebSocket, msg: ServerMessage): void {
 /**
  * Check whether this connection's outbound buffer has grown past the
  * backpressure ceiling. If so, force-terminate the socket so it can't hold
- * memory hostage on the broadcast path. Called from the broadcast loop —
- * the auth path uses `send()` directly because those messages are tiny and
- * a backpressured socket there indicates a much deeper problem.
+ * memory hostage on the broadcast path. Called from the broadcast loop;
+ * `send()` applies the same ceiling to every direct reply.
  */
 function isBackpressured(conn: Conn): boolean {
   return conn.ws.bufferedAmount > MAX_BUFFERED_BYTES;
@@ -618,6 +651,8 @@ export function attachWsServer(httpServer: HttpServer, opts: AttachOptions): voi
       lastSeenAt: Date.now(),
       awaitingPong: false,
       lastKeepaliveAt: 0,
+      msgTokens: MSG_BUCKET_CAPACITY,
+      msgTokensAt: Date.now(),
     };
     allConns.add(conn);
 
@@ -631,6 +666,21 @@ export function attachWsServer(httpServer: HttpServer, opts: AttachOptions): voi
     ws.on('message', (raw: RawData) => {
       conn.lastSeenAt = Date.now();
       conn.awaitingPong = false;
+      if (conn.state === 'closing') return;
+
+      if (!takeMessageToken(conn, conn.lastSeenAt)) {
+        totalMessageRateClosed++;
+        conn.state = 'closing';
+        clearTimers(conn);
+        // terminate, not close: a flooding client may also not be reading,
+        // and a graceful close would wait on its queued frames.
+        try {
+          ws.terminate();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
 
       // Defensive payload bounding — wss.maxPayload already enforces this
       // at the protocol layer, but Buffer.byteLength avoids a JSON parse
@@ -918,6 +968,7 @@ export function broadcastState(
 
 export interface DeepWsStats extends WsStats {
   totalBackpressureClosed: number;
+  totalMessageRateClosed: number;
   totalBroadcastSent: number;
   totalBroadcastBytes: number;
   totalSnapshotChecksSent: number;
@@ -957,6 +1008,7 @@ export function getDeepWsStats(): DeepWsStats {
   return {
     ...base,
     totalBackpressureClosed,
+    totalMessageRateClosed,
     totalBroadcastSent,
     totalBroadcastBytes,
     totalSnapshotChecksSent,
