@@ -43,7 +43,10 @@ export interface UptimeFields {
   avgResponseTime24h: number | null;
 }
 
-export const UPTIME_24H_TTL_MS = 5 * 60 * 1000;
+// 15 min, not 5: a poller on a ~5 min cycle lands just past a 5 min TTL every
+// time and re-runs the raw 24h scan on every call. A 24h figure moves very
+// little in 15 min.
+export const UPTIME_24H_TTL_MS = 15 * 60 * 1000;
 export const UPTIME_30D_TTL_MS = 60 * 60 * 1000;
 const CACHE_MAX = 20000;
 

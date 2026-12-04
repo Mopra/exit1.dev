@@ -1,7 +1,7 @@
 import { createBigQuery } from './bigquery-client';
 import * as logger from 'firebase-functions/logger';
 import { CONFIG } from './config';
-import { chunkIds, capWebsiteIds, SUMMARY_QUERY_CHUNK, MAX_SUMMARY_WEBSITES } from './summary-batching';
+import { chunkIds, capWebsiteIds, rawFallbackStart, SUMMARY_QUERY_CHUNK, MAX_SUMMARY_WEBSITES } from './summary-batching';
 
 const bigquery = createBigQuery();
 
@@ -1355,6 +1355,9 @@ const STATS_MAX_BYTES_BILLED = String(3 * 1024 * 1024 * 1024); // 3 GiB
 // Keyed `userId|websiteId` → expiry ms. Skips the raw fallback for these so an empty check
 // isn't re-scanned on every dashboard refresh. Per-instance (warm instances absorb most
 // repeats); entries naturally expire once a check starts producing daily summaries.
+// Kept at 1h on purpose: the cache cannot tell an idle check from a brand-new one whose
+// first probe row hasn't landed yet, and a longer TTL would leave a new check's stats
+// blank for hours. The fallback it guards now scans only ~3 day partitions anyway.
 const NO_DATA_NEG_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 const noSummaryDataNegCache = new Map<string, number>();
 const negCacheKey = (userId: string, websiteId: string) => `${userId}|${websiteId}`;
@@ -1943,7 +1946,10 @@ export const getCheckStatsBatch = async (
   websiteIds: string[],
   userId: string,
   startDate?: number,
-  endDate?: number
+  endDate?: number,
+  // How far before the window the seed-row lookup reaches. Callers that already know
+  // older rows can't exist (the daily-summary fallback) pass less to scan fewer partitions.
+  seedLookbackMs: number = 7 * ONE_DAY_MS
 ): Promise<BatchCheckStats[]> => {
   if (!websiteIds.length) {
     return [];
@@ -1974,7 +1980,7 @@ export const getCheckStatsBatch = async (
         WHERE website_id IN UNNEST(@websiteIds)
           AND user_id = @userId
           AND timestamp < @startDate
-          AND timestamp >= TIMESTAMP_SUB(@startDate, INTERVAL 7 DAY)
+          AND timestamp >= @seedStart
         QUALIFY ROW_NUMBER() OVER (PARTITION BY website_id ORDER BY timestamp DESC) = 1
       ),
       seeded AS (
@@ -2045,6 +2051,7 @@ export const getCheckStatsBatch = async (
       userId,
       startDate: new Date(effectiveStartDate),
       endDate: new Date(effectiveEndDate),
+      seedStart: new Date(effectiveStartDate - seedLookbackMs),
     };
 
     const [rows] = await bigquery.query({ query, params, maximumBytesBilled: STATS_MAX_BYTES_BILLED });
@@ -2077,11 +2084,18 @@ export const getCheckStatsBatch = async (
 
 // Last-24h uptime and average response time for a page of checks
 // (GET /v1/public/checks?include=uptime). Same duration-weighted maths as
-// getCheckStatsBatch, but the seed-row lookup is bounded to 7 days before the
-// window, so the scan stays at ~8 day partitions instead of the whole
-// retention. That bound is what lets it take a full 100-id page in one query.
-const LIST_24H_SEED_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
-export const LIST_24H_MAX_IDS = 100;
+// getCheckStatsBatch, but the seed-row lookup (the status in force when the
+// window opens) is bounded to 1 day before the window, so the scan covers 3 day
+// partitions (~31 MiB) instead of 9 (~95 MiB, measured 2026-12-04).
+// The runner writes an hourly sample row, so an active check almost always has a
+// row in that day: on 2026-12-04, 10 of 4,830 checks with rows in the last 24h had
+// none. A check without a seed is measured from its first row inside the window,
+// the same path a brand-new check takes. A check with no row in 48h gets no
+// figure at all (uptime24h: null), never a guessed one.
+// Bytes scanned do not depend on the number of ids (it is a column scan of the
+// day partitions), so the cap matches the API's largest page (MAX_CHECKS_PAGE_SIZE).
+const LIST_24H_SEED_LOOKBACK_MS = ONE_DAY_MS;
+export const LIST_24H_MAX_IDS = 1000;
 
 export const getListUptime24h = async (
   websiteIds: string[],
@@ -3451,20 +3465,27 @@ export const getUptimeFromDailySummaries = async (
       if (exp && exp > now) return false; // known-empty, skip the raw scan
       return true;
     });
-    if (missingIds.length > 0) {
+    // Only the days the summary job may not have written yet (yesterday and today, UTC)
+    // can hold raw rows for a check with no summary row, so the fallback scans just those
+    // (~31 MiB instead of ~400 MiB for a 30-day window). A window that ends before them
+    // has nothing to find.
+    const fallbackStart = rawFallbackStart(effectiveStart, now);
+    if (missingIds.length > 0 && fallbackStart < effectiveEnd) {
       try {
-        const fallbackResults = await getCheckStatsBatch(missingIds, userId, startDate, endDate);
+        const fallbackResults = await getCheckStatsBatch(missingIds, userId, fallbackStart, effectiveEnd, ONE_DAY_MS);
         results.push(...fallbackResults);
-        // Any still-missing id genuinely has no recent data — negative-cache it so repeated
-        // dashboard refreshes don't re-scan the raw table for an empty check.
+        // Any still-missing id genuinely has no recent data. Negative-cache it so repeated
+        // dashboard refreshes don't re-scan the raw table for an empty check. Only ids the
+        // fallback actually queried count: getCheckStatsBatch keeps the first
+        // MAX_BATCH_WEBSITES, and an id past that cap was never looked at.
         const fallbackFound = new Set(fallbackResults.map(r => r.websiteId));
-        for (const id of missingIds) {
+        for (const id of missingIds.slice(0, MAX_BATCH_WEBSITES)) {
           if (!fallbackFound.has(id)) {
             noSummaryDataNegCache.set(negCacheKey(userId, id), now + NO_DATA_NEG_CACHE_TTL_MS);
           }
         }
       } catch (fallbackError) {
-        // maximumBytesBilled exceeded or transient failure — return what we have from
+        // maximumBytesBilled exceeded or transient failure: return what we have from
         // daily summaries rather than failing the whole batch.
         logger.warn('getUptimeFromDailySummaries: raw fallback failed; returning summary-only results', {
           missing: missingIds.length,

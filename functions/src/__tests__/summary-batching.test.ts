@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   chunkIds,
   capWebsiteIds,
+  rawFallbackStart,
   SUMMARY_QUERY_CHUNK,
   MAX_SUMMARY_WEBSITES,
 } from '../summary-batching';
@@ -70,4 +71,21 @@ test('capping over the limit reports what was dropped', () => {
   const { ids: capped, notice } = capWebsiteIds(ids(40), 25);
   assert.equal(capped.length, 25);
   assert.deepEqual(notice, { requested: 40, limit: 25, dropped: 15 });
+});
+
+test('raw fallback starts at yesterday 00:00 UTC for a long window', () => {
+  const now = Date.UTC(2026, 11, 4, 9, 30);
+  const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
+  assert.equal(rawFallbackStart(thirtyDaysAgo, now), Date.UTC(2026, 11, 3));
+});
+
+test('raw fallback keeps a window that already starts after the cutoff', () => {
+  const now = Date.UTC(2026, 11, 4, 9, 30);
+  const sixHoursAgo = now - 6 * 60 * 60 * 1000;
+  assert.equal(rawFallbackStart(sixHoursAgo, now), sixHoursAgo);
+});
+
+test('raw fallback cutoff right after midnight UTC still covers all of yesterday', () => {
+  const now = Date.UTC(2026, 11, 4, 0, 0, 1);
+  assert.equal(rawFallbackStart(0, now), Date.UTC(2026, 11, 3));
 });

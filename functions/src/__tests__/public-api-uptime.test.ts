@@ -73,3 +73,16 @@ test("UptimeCache does not cache a failed fetch", async () => {
   await cache.lookup("u1", ["a"], fetchers);
   assert.equal(calls.h24.length, 1);
 });
+
+test("a poller on a 5 min 3 s cycle reuses the 24h figure instead of re-scanning every call", async () => {
+  let now = 0;
+  const cache = new UptimeCache(() => now);
+  const { calls, fetchers } = fakeFetchers();
+  const pollMs = 5 * 60 * 1000 + 3000;
+  for (let i = 0; i < 12; i++) {
+    await cache.lookup("u1", ["a"], fetchers);
+    now += pollMs;
+  }
+  // 12 polls span ~60 min: a 15 min TTL means one fetch per ~3 polls, not one per poll.
+  assert.ok(calls.h24.length <= 4, `expected <= 4 fetches, got ${calls.h24.length}`);
+});
