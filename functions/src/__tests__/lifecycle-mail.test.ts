@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   allSwitchesOff,
+  calendarDaysBetween,
   decideDay30,
   decideOneCheck,
   decidePostTrial,
@@ -410,6 +411,21 @@ test("zero-check nudge links to adding a monitor and mentions the trial only whi
   const after = buildZeroCheckNudge({ firstName: null, daysSinceSignup: 3, trialDaysLeft: 0 });
   assert.ok(after.text.includes("3 days ago"));
   assert.ok(!after.text.includes("trial"));
+});
+
+test("days since signup are calendar days, so the day before yesterday is never called yesterday", () => {
+  // Signed up Monday 08:00 UTC, swept Wednesday 07:00 UTC: 47 hours, two days ago.
+  assert.equal(calendarDaysBetween(Date.UTC(2026, 11, 7, 8), Date.UTC(2026, 11, 9, 7)), 2);
+  // Signed up Tuesday 06:00 UTC, swept Wednesday 07:00 UTC: yesterday.
+  assert.equal(calendarDaysBetween(Date.UTC(2026, 11, 8, 6), Date.UTC(2026, 11, 9, 7)), 1);
+  assert.equal(calendarDaysBetween(Date.UTC(2026, 11, 9, 1), Date.UTC(2026, 11, 9, 7)), 0);
+  assert.equal(calendarDaysBetween(Date.UTC(2026, 11, 9, 7), Date.UTC(2026, 11, 8, 7)), 0);
+});
+
+test("one-check nudge does not promise a one-minute setup for what is already on", () => {
+  const mail = buildOneCheckNudge({ firstName: "Ada", host: "shop.example.com", domainExpiryIncluded: true, inTrial: true });
+  assert.ok(!mail.text.includes("takes about a minute"));
+  assert.ok(mail.text.includes("Add an API or heartbeat monitor here:"));
 });
 
 test("one-check nudge gives four things to monitor, each with its own link", () => {

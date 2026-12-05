@@ -55,6 +55,7 @@ export const LIFECYCLE_MAIL_STAMP: Record<LifecycleMailKind, string> = {
  * The owner only sets `enabled`. The code writes `enabledAt` the first time it
  * sees a switch on, and removes it again when the switch is off, so turning a
  * switch off and on later starts from the new moment instead of the old one.
+ * A dry run never writes to this document.
  */
 export const LIFECYCLE_MAIL_SWITCH_DOC = "system_settings/lifecycle_emails";
 
@@ -339,6 +340,16 @@ export function recommendPlan(opts: {
   if (opts.domainIntelOff > 0 || opts.regionsReset > 0) return "nano";
   if (opts.checkCount > opts.indieMaxChecks) return "nano";
   return "indie";
+}
+
+/**
+ * Calendar days from one moment to a later one, in UTC. Signed up Monday,
+ * mailed Wednesday morning is 2, even when fewer than 48 hours passed, so the
+ * zero-check email never says "yesterday" about the day before. Never below 0.
+ */
+export function calendarDaysBetween(fromMs: number, toMs: number): number {
+  const day = (ms: number) => Math.floor(ms / DAY_MS);
+  return Math.max(0, day(toMs) - day(fromMs));
 }
 
 /** "99.95" style. Never rounds a real outage up to 100. Null when there is nothing to report. */

@@ -20,6 +20,7 @@
  *   about 55 user docs: one range query on reverseTrialStartedAt, 36 days back
  *   per email sent (about 5 a night, capped at 25): 1 suppression read, the
  *   user's check docs (1 to 3 reads for most accounts), 1 stamp write
+ *   zero-check only: 1 teamMembers read (a query with limit 1) per due user
  *   day 30 only: one BigQuery query on check_daily_summaries bounded to the
  *   last 31 days, 8.8 MB scanned (dry run), billed as 10 MB, about 1.5 a day
  * With every switch off the run costs the 1 switch read and nothing else.
@@ -40,9 +41,11 @@ import { RESEND_RATE_LIMIT_MS } from "./resend-sync";
 import { sleep } from "./contact-model";
 import { hostnameOf, TRIAL_INVITE_FROM } from "./trial-invite-email";
 import { pastSoftDeadline } from "./lifecycle-policy";
+import { TEAM_MEMBERS_COLLECTION } from "./team-access";
 import { isReverseTrialActive, readReverseTrial, reverseTrialDaysLeft } from "./reverse-trial-policy";
 import {
   allSwitchesOff,
+  calendarDaysBetween,
   decideWelcome,
   dueSweepMail,
   formatUptime,
@@ -90,8 +93,10 @@ const planFacts = (): PlanFacts => ({
  * removes it when the switch is off. A failed write-back is only logged. The
  * in-memory value is "now", so the worst case is that the next run stamps a
  * slightly later moment, which only makes the guard stricter.
+ *
+ * `persist: false` (a dry run) reads only and never writes the doc.
  */
-export async function loadMailSwitches(now: number = Date.now()): Promise<MailSwitches> {
+export async function loadMailSwitches(now: number = Date.now(), persist = true): Promise<MailSwitches> {
   let parsed: ReturnType<typeof parseMailSwitches>;
   const ref = firestore.doc(LIFECYCLE_MAIL_SWITCH_DOC);
   try {
@@ -105,7 +110,7 @@ export async function loadMailSwitches(now: number = Date.now()): Promise<MailSw
   }
 
   const kinds = Object.keys(parsed.patch) as LifecycleMailKind[];
-  if (kinds.length > 0) {
+  if (persist && kinds.length > 0) {
     const write: Record<string, { enabledAt: number | FieldValue }> = {};
     for (const kind of kinds) {
       const v = parsed.patch[kind];
@@ -172,6 +177,16 @@ async function loadMailChecks(uid: string): Promise<MailCheck[]> {
       lastDowntime: Math.max(0, Number(d.get("lastDowntime")) || 0),
     };
   });
+}
+
+/**
+ * True when this user is a team member on someone else's account. Their own
+ * account is empty on purpose: the monitors they work with live on the owner's
+ * account, so "we are not watching anything for you" would be wrong.
+ */
+async function isTeamMember(uid: string): Promise<boolean> {
+  const snap = await firestore.collection(TEAM_MEMBERS_COLLECTION).where("memberUid", "==", uid).limit(1).get();
+  return !snap.empty;
 }
 
 const hostsOf = (checks: MailCheck[]) => checks.map((c) => c.host).filter((h): h is string => Boolean(h));
@@ -326,6 +341,8 @@ export interface LifecycleMailResult {
   skippedUnsubscribed: number;
   /** Subscribed since the cached tier was written. */
   skippedSubscribed: number;
+  /** Zero-check only: the user is a team member on another account. */
+  skippedTeamMember: number;
   /** The account changed since the counts were loaded (for example its last monitor was paused). */
   skippedChanged: number;
   failed: number;
@@ -367,7 +384,7 @@ export async function sendLifecycleMails(opts: {
 }): Promise<LifecycleMailResult> {
   const { dryRun, limit, counts, startedAt } = opts;
   const now = Date.now();
-  const switches = await loadMailSwitches(now);
+  const switches = await loadMailSwitches(now, !dryRun);
   const result: LifecycleMailResult = {
     dryRun,
     on: {
@@ -383,6 +400,7 @@ export async function sendLifecycleMails(opts: {
     skippedSuppressed: 0,
     skippedUnsubscribed: 0,
     skippedSubscribed: 0,
+    skippedTeamMember: 0,
     skippedChanged: 0,
     failed: 0,
     stampFailed: 0,
@@ -502,6 +520,24 @@ export async function sendLifecycleMails(opts: {
       }
     }
 
+    // An invited team member has no monitors of their own and does not need
+    // any. Unknown means retry tomorrow.
+    if (kind === "zeroCheck") {
+      try {
+        if (await isTeamMember(uid)) {
+          result.skippedTeamMember++;
+          continue;
+        }
+      } catch (e) {
+        result.failed++;
+        logger.warn("[lifecycle-mail] team lookup failed; skipping this run", {
+          userId: uid,
+          error: (e as Error)?.message ?? String(e),
+        });
+        continue;
+      }
+    }
+
     if (dryRun) {
       result.sent[kind]++;
       if (result.sampleUserIds.length < 10) result.sampleUserIds.push(uid);
@@ -566,7 +602,7 @@ async function buildSweepMail(opts: {
     if (checks.length > 0) return null;
     return buildZeroCheckNudge({
       firstName,
-      daysSinceSignup: Math.floor((now - user.signupAt) / DAY_MS),
+      daysSinceSignup: calendarDaysBetween(user.signupAt, now),
       trialDaysLeft: inTrial ? reverseTrialDaysLeft(user.trial.endsAt, now) : 0,
     });
   }
@@ -577,7 +613,8 @@ async function buildSweepMail(opts: {
     return buildOneCheckNudge({
       firstName,
       host: checks[0].host,
-      domainExpiryIncluded: limits?.domainIntel === true,
+      // A tier cached from the trial is stale once the trial is over.
+      domainExpiryIncluded: limits?.domainIntel === true && (inTrial || user.trial.tierSource !== "reverse_trial"),
       inTrial,
     });
   }

@@ -18,8 +18,7 @@ const DOCS = "https://docs.exit1.dev";
 export const LIFECYCLE_MAIL_REPLY_TO = "connect@exit1.dev";
 
 /**
- * The Checks page. `add=1` asks the page to open the "add monitor" form; until
- * the page reads it, the link lands on the Checks page with the add button.
+ * The Checks page. `add=1` opens the "add monitor" form (src/pages/Checks.tsx).
  */
 export const ADD_CHECK_URL = `${APP}/checks?add=1`;
 export const CHECKS_URL = `${APP}/checks`;
@@ -133,7 +132,7 @@ export function buildWelcome(opts: {
 
 export function buildZeroCheckNudge(opts: {
   firstName: string | null;
-  /** Whole days since signup, for the opening line. */
+  /** Calendar days since signup (see calendarDaysBetween), for the opening line. */
   daysSinceSignup: number;
   /** Whole days left of the Nano trial, 0 when it is over or there was none. */
   trialDaysLeft: number;
@@ -182,7 +181,7 @@ export function buildOneCheckNudge(opts: {
   const text = [
     greeting(opts.firstName),
     "",
-    `You have ${describeMonitors(1, opts.host ? [opts.host] : [])} running on exit1. Most outages people miss are not on the homepage, so here are four more things worth watching. Each takes about a minute to set up.`,
+    `You have ${describeMonitors(1, opts.host ? [opts.host] : [])} running on exit1. Most outages people miss are not on the homepage, so here are four more things worth watching.`,
     "",
     "1. SSL certificate expiry. It is already on for every https monitor, and we warn you before the certificate runs out:",
     SSL_DOCS_URL,
@@ -196,7 +195,7 @@ export function buildOneCheckNudge(opts: {
     "4. A cron job or backup. A heartbeat monitor tells you when a job stops reporting in:",
     HEARTBEAT_DOCS_URL,
     "",
-    "Add any of them here:",
+    "Add an API or heartbeat monitor here:",
     ADD_CHECK_URL,
     "",
     "If something is missing or in your way, reply and tell me.",
@@ -260,11 +259,11 @@ export function buildPostTrialFollowUp(opts: {
       `On Free an outage can run for up to ${span(plan.freeIntervalMinutes)} before we see it. Indie checks every minute and covers ${plan.indieMaxChecks} monitors (${PLAN_PRICE.indie}):`,
       planUrl("indie"),
       "",
-      `If you want the 30-second checks and domain expiry tracking back, that is Nano (${PLAN_PRICE.nano}):`,
+      `Nano brings back the 30-second checks and domain expiry tracking (${PLAN_PRICE.nano}):`,
       planUrl("nano"),
     ]
     : [
-      `To get all of it back, that is Nano (${PLAN_PRICE.nano}):`,
+      `Nano brings all of it back (${PLAN_PRICE.nano}):`,
       planUrl("nano"),
     ];
   const text = [
@@ -335,7 +334,7 @@ export function buildDay30Summary(opts: {
     "",
     ...next,
     "",
-    `On Free we check ${everyN(plan.freeIntervalMinutes)} at most. If you ever need to hear about an outage sooner, Indie checks every minute (${PLAN_PRICE.indie}):`,
+    `On Free the shortest check interval is ${span(plan.freeIntervalMinutes)}. If you ever need to hear about an outage sooner, Indie checks every minute (${PLAN_PRICE.indie}):`,
     planUrl("indie"),
     "",
     "If something is missing or in your way, reply and tell me.",
