@@ -5,6 +5,7 @@ import { createHash, randomBytes } from "crypto";
 import { firestore } from "./init";
 import { sendTransactionalEmail } from "./email-send";
 import { isEmailSuppressedCached } from "./email-suppression";
+import { RESEND_API_KEY, RESEND_FROM, DAY3_API_KEY, DAY3_FROM } from "./env";
 import { FixedWindowRateLimiter, getClientIp } from "./rate-limit";
 import {
   MAX_CONFIRM_SENDS_GLOBAL,
@@ -230,6 +231,10 @@ export const publicFollow = onRequest(
     memory: "256MiB",
     timeoutSeconds: 30,
     maxInstances: 10,
+    // The confirmation email needs these bound. Without them every send died
+    // with "DAY3_API_KEY is not configured" and nobody could confirm a follow
+    // (0 of 58 from launch on 2026-10-23 until 2026-12-05).
+    secrets: [RESEND_API_KEY, RESEND_FROM, DAY3_API_KEY, DAY3_FROM],
   },
   async (req, res) => {
     try {
