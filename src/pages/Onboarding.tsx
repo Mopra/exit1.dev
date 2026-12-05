@@ -76,6 +76,7 @@ import {
   type OnboardingStepName,
   type SignUpMethod,
 } from '@/lib/analytics';
+import { readAcquisition } from '@/lib/acquisition';
 import { Logo } from "@/components/ui/Logo"
 
 const PREFILL_WEBSITE_URL_KEY = 'exit1_website_url';
@@ -1632,6 +1633,13 @@ function useSignUpAnalytics({
 
     firedRef.current = true;
     markGaSignupFired(userId);
-    trackSignUp(resolveSignUpMethod(user));
+    const acq = readAcquisition();
+    trackSignUp(resolveSignUpMethod(user), {
+      channel: acq.first?.channel,
+      source: acq.first?.source,
+      lastChannel: acq.last?.channel,
+      placement: acq.placement,
+      placementCampaign: acq.placementCampaign,
+    });
   }, [userId, user]);
 }

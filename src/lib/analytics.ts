@@ -29,8 +29,29 @@ export function trackEvent(name: string, params?: Record<string, unknown>): void
 
 // GA4 recommended `sign_up` conversion event. Fire ONLY on genuine new-account
 // creation, exactly once per account. See useSignUpAnalytics in Onboarding.tsx.
-export function trackSignUp(method: SignUpMethod): void {
-  trackEvent('sign_up', { method });
+//
+// `source` is our own first-touch record (src/lib/acquisition.ts), sent along
+// because GA4's session source is often missing or wrong for signups. The CTA
+// placement reuses the `cta_medium` / `cta_campaign` names the website sends on
+// sign_up_click, so one pair of custom dimensions covers both events.
+export function trackSignUp(
+  method: SignUpMethod,
+  source?: {
+    channel?: string | null;
+    source?: string | null;
+    lastChannel?: string | null;
+    placement?: string | null;
+    placementCampaign?: string | null;
+  },
+): void {
+  trackEvent('sign_up', {
+    method,
+    acq_channel: source?.channel || '(none)',
+    acq_source: source?.source || '(none)',
+    acq_last_channel: source?.lastChannel || '(none)',
+    cta_medium: source?.placement || '(none)',
+    cta_campaign: source?.placementCampaign || '(none)',
+  });
 }
 
 // ---------------------------------------------------------------------------

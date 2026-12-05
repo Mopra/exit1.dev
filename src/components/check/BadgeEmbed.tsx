@@ -18,7 +18,9 @@ const VARIANTS: { value: BadgeVariant; label: string; description: string }[] = 
 ];
 
 const BASE_URL = 'https://app.exit1.dev/v1/badge';
-const LINK_URL = 'https://exit1.dev';
+// Tagged so a click on a customer's badge shows up as its own source. Snippets
+// copied before this was added keep the bare link.
+const LINK_URL = 'https://exit1.dev/?utm_source=badge&utm_medium=embed';
 
 function getBadgeUrl(checkId: string, variant: BadgeVariant, hideBranding: boolean): string {
   const base = `${BASE_URL}/${checkId}?type=${variant}`;
@@ -32,7 +34,7 @@ function getMarkdownSnippet(checkId: string, variant: BadgeVariant, checkName: s
 
 function getHtmlSnippet(checkId: string, variant: BadgeVariant, checkName: string, hideBranding: boolean): string {
   const url = getBadgeUrl(checkId, variant, hideBranding);
-  return `<a href="${LINK_URL}"><img src="${url}" alt="${checkName} ${variant}"></a>`;
+  return `<a href="${LINK_URL.replace(/&/g, '&amp;')}"><img src="${url}" alt="${checkName} ${variant}"></a>`;
 }
 
 function getScriptSnippet(checkId: string, variant: BadgeVariant, hideBranding: boolean): string {

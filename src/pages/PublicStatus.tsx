@@ -1433,9 +1433,9 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
               </div>
               {statusPage?.showPoweredBy !== false && (
                 <a
-                  href="https://exit1.dev"
+                  href="https://exit1.dev/?utm_source=status_page&utm_medium=powered_by"
                   target="_blank"
-                  rel="noopener noreferrer"
+                  rel="noopener"
                   className="inline-flex items-center gap-2 text-xs text-muted-foreground hover:text-foreground transition-colors"
                 >
                   <span>Powered by exit1.dev</span>

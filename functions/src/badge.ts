@@ -114,7 +114,9 @@ export const badge = onRequest({
     const js = '(function(){' +
       'var s=document.currentScript;' +
       'var a=document.createElement("a");' +
-      'a.href="https://exit1.dev";' +
+      // Tagged so badge clicks show up as their own source (BadgeEmbed.tsx
+      // uses the same tags in the HTML and Markdown snippets).
+      'a.href="https://exit1.dev/?utm_source=badge&utm_medium=embed";' +
       'a.target="_blank";' +
       'a.rel="noopener";' +
       'var i=document.createElement("img");' +

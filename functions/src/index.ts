@@ -320,5 +320,8 @@ lazy((): typeof import('./lifecycle') => require('./lifecycle'), [
 // In-app feedback (emails connect@exit1.dev via Resend)
 lazy((): typeof import('./feedback') => require('./feedback'), ['submitFeedback']);
 
+// Signup source (first and last touch) stored once on the user doc
+lazy((): typeof import('./acquisition') => require('./acquisition'), ['recordAcquisition']);
+
 // Inbound SMS on the Twilio number → forwarded to email via Resend
 lazy((): typeof import('./twilio-inbound') => require('./twilio-inbound'), ['twilioInboundSms']);

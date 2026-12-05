@@ -14,6 +14,7 @@ import { LoadingScreen, TooltipProvider, Toaster } from './components/ui';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { useOnboardingStatus } from './hooks/useOnboardingStatus';
 import { PendingFollow, PENDING_FOLLOW_STORAGE_KEY } from './components/follow/PendingFollow';
+import { AcquisitionCapture } from './components/AcquisitionCapture';
 import { StatusViewerContext } from './components/status/StatusViewerContext';
 
 // Website URL storage key
@@ -168,6 +169,7 @@ function App() {
       <TooltipProvider>
         <Router>
           <PendingFollow />
+          <AcquisitionCapture />
           <ErrorBoundary>
           <Suspense fallback={
             <Layout>
