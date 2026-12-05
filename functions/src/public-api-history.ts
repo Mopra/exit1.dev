@@ -25,19 +25,33 @@ export const HISTORY_MAX_WINDOW_DAYS = 90;
 export const HISTORY_SEARCH_MAX_LENGTH = 200;
 
 // Daily budget per user, in day partitions scanned (a 7 day window costs 7).
-// A plain "latest entries" call uses the default window and costs 7. Free must
-// fit what its key quota already promises, 500 calls a day, which also covers
-// a script polling every 5 minutes (288 a day): 500 * 7 = 3500. The paid tiers
-// step up from there to Pro's 1,000 default calls.
-// Worst case per user per day at about 25 MB a partition: Free 87 GB, Indie
+// A plain "latest entries" call uses the default window and costs 7. Free gets
+// 700, about 100 default calls a day: plenty for looking up history by hand or
+// through an agent, not enough for a script that polls history every 5 minutes
+// (288 calls a day). That is on purpose. One such poller on Free would read
+// about 50 GB a day, and polling for current state belongs on
+// GET /v1/public/checks/status, which reads Firestore and is outside this
+// budget. The 429 says so. Paid tiers fit a 5 minute poller on defaults.
+// Worst case per user per day at about 25 MB a partition: Free 17 GB, Indie
 // 105 GB, Nano 140 GB, Pro 175 GB. Before the window was bounded a Free key's
 // 500 calls a day could each read 3.1 GB.
+// A plan that is not known uses the Free budget.
 export const HISTORY_SCAN_DAYS_PER_USER_DAILY: Record<RateLimitTier, number> = {
-  free: 3500,
+  free: 700,
   indie: 4200,
   nano: 5600,
   pro: 7000,
 };
+
+/** Body text of the 429 sent when the daily scan budget is spent. */
+export function historyQuotaExceededMessage(budgetDays: number): string {
+  return (
+    `Daily history quota exceeded. The quota counts days of history scanned (${budgetDays} per day on your plan), ` +
+    `and each request costs the number of days between from and to (${HISTORY_DEFAULT_WINDOW_DAYS} when from is omitted), ` +
+    'so a narrower from/to window costs less. ' +
+    'To poll current up/down state, use GET /v1/public/checks/status, which is not subject to this quota.'
+  );
+}
 
 export type HistoryWindow =
   | { from: number; to: number; days: number; clamped: boolean }

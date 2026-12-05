@@ -74,6 +74,7 @@ import {
   HISTORY_MAX_WINDOW_DAYS,
   HISTORY_SCAN_DAYS_PER_USER_DAILY,
   HISTORY_SEARCH_MAX_LENGTH,
+  historyQuotaExceededMessage,
   resolveHistoryWindow,
 } from "./public-api-history";
 
@@ -3113,8 +3114,10 @@ export const publicApi = onRequest({
       if (!scanDecision.allowed) {
         applyRateLimitHeaders(res, scanDecision);
         res.status(429).json({
-          error: 'Daily history quota exceeded. Narrower from/to windows use less of it.',
+          error: historyQuotaExceededMessage(scanBudget),
           retryAfter: scanDecision.retryAfterSeconds,
+          quota: { unit: 'days_scanned', limitPerDay: scanBudget, requestCost: historyWindow.days },
+          statusEndpoint: '/v1/public/checks/status',
         });
         return;
       }

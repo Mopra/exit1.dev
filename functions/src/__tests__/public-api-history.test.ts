@@ -5,6 +5,8 @@ import {
   resolveHistoryWindow,
   HISTORY_DEFAULT_WINDOW_DAYS,
   HISTORY_MAX_WINDOW_DAYS,
+  HISTORY_SCAN_DAYS_PER_USER_DAILY,
+  historyQuotaExceededMessage,
 } from "../public-api-history";
 import { FixedWindowRateLimiter } from "../rate-limit";
 
@@ -75,4 +77,24 @@ test("FixedWindowRateLimiter: a call can spend more than one unit", () => {
   assert.equal(limiter.consume("k", 10, 1000, 7).allowed, true);
   assert.equal(limiter.consume("k", 10, 1001, 3).remaining, 0);
   assert.equal(limiter.consume("k", 10, 1002, 1).allowed, false);
+});
+
+test("history scan budget: Free is 700 partition-days, paid tiers fit a 5 minute poller", () => {
+  assert.deepEqual(HISTORY_SCAN_DAYS_PER_USER_DAILY, { free: 700, indie: 4200, nano: 5600, pro: 7000 });
+  const defaultCallsPerDay = (tier: keyof typeof HISTORY_SCAN_DAYS_PER_USER_DAILY) =>
+    Math.floor(HISTORY_SCAN_DAYS_PER_USER_DAILY[tier] / HISTORY_DEFAULT_WINDOW_DAYS);
+  assert.equal(defaultCallsPerDay("free"), 100);
+  // 288 calls is one default call every 5 minutes for a day.
+  for (const tier of ["indie", "nano", "pro"] as const) {
+    assert.ok(defaultCallsPerDay(tier) >= 288, `${tier} must fit a 5 minute poller`);
+  }
+});
+
+test("history quota 429 message explains the unit and points pollers at the status route", () => {
+  const msg = historyQuotaExceededMessage(700);
+  assert.match(msg, /^Daily history quota exceeded\./);
+  assert.match(msg, /days of history scanned \(700 per day/);
+  assert.match(msg, /narrower from\/to window costs less/);
+  assert.match(msg, /GET \/v1\/public\/checks\/status/);
+  assert.ok(!/[–—]|--/.test(msg));
 });
