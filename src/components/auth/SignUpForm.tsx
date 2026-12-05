@@ -17,6 +17,13 @@ import { Spinner } from '../ui';
 import { db } from '../../firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import { resolvePostAuthDestination, fromLocationState } from '@/hooks/useOnboardingStatus';
+import {
+  signUpMethodFromStrategy,
+  trackSignUpError,
+  trackSignUpSubmit,
+  trackSignUpVerifyShown,
+} from '@/lib/analytics';
+import { CAPTCHA_ERROR_MESSAGE, CLERK_CAPTCHA_PROPS, clerkErrorCode, isCaptchaError } from '@/lib/clerk-errors';
 
 type Phase = 'initial' | 'verifying';
 
@@ -72,8 +79,10 @@ export function SignUpForm({
   const handleSignUp = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    trackSignUpSubmit('email');
 
     if (!validateAgreement()) {
+      trackSignUpError('email', 'client_terms_not_accepted', 'validate');
       return;
     }
 
@@ -83,6 +92,7 @@ export function SignUpForm({
     setPasswordError(passwordErr);
 
     if (emailErr || passwordErr) {
+      trackSignUpError('email', emailErr ? 'client_invalid_email' : 'client_missing_password', 'validate');
       return;
     }
 
@@ -101,6 +111,7 @@ export function SignUpForm({
           if (migrationData.instance === 'dev' && !migrationData.migrated) {
             // User exists in dev instance - block sign-up
             setError('An account with this email already exists. Please sign in instead.');
+            trackSignUpError('email', 'client_dev_instance_account', 'create');
             return;
           }
           // If migrated, allow sign-up (though this shouldn't happen normally)
@@ -126,8 +137,10 @@ export function SignUpForm({
       } else if (result.status === 'missing_requirements') {
         await signUp!.prepareEmailAddressVerification({ strategy: 'email_code' });
         setPhase('verifying');
+        trackSignUpVerifyShown();
       } else {
         setError('Sign up incomplete.');
+        trackSignUpError('email', 'client_incomplete', 'create');
       }
     } catch (err: unknown) {
       const error = err as { errors?: Array<{ message: string; code?: string }>; message?: string; status?: number };
@@ -141,9 +154,12 @@ export function SignUpForm({
 
       // Provide more specific error messages
       const errorMessage = error?.errors?.[0]?.message;
-      const errorCode = error?.errors?.[0]?.code;
-      
-      if (errorCode === 'form_identifier_exists' || errorMessage?.toLowerCase().includes('already exists')) {
+      const errorCode = clerkErrorCode(err);
+      trackSignUpError('email', errorCode, 'create');
+
+      if (isCaptchaError(err)) {
+        setError(CAPTCHA_ERROR_MESSAGE);
+      } else if (errorCode === 'form_identifier_exists' || errorMessage?.toLowerCase().includes('already exists')) {
         setError('An account with this email already exists. Please sign in instead.');
       } else if (errorCode === 'form_password_pwned') {
         setError('This password has been found in a data breach. Please choose a different password.');
@@ -171,9 +187,11 @@ export function SignUpForm({
         navigate(resolvePostAuthDestination(fromLocationState(location.state)), { replace: true });
       } else {
         setError('Verification failed. Please try again.');
+        trackSignUpError('email', 'client_incomplete', 'verify');
       }
     } catch (err: unknown) {
       const error = err as { errors?: Array<{ message: string }> };
+      trackSignUpError('email', clerkErrorCode(err), 'verify');
       setError(error.errors?.[0]?.message || 'An error occurred during verification.');
     } finally {
       setLoading(false);
@@ -186,7 +204,11 @@ export function SignUpForm({
       return;
     }
 
+    const method = signUpMethodFromStrategy(strategy);
+    trackSignUpSubmit(method);
+
     if (!validateAgreement()) {
+      trackSignUpError(method, 'client_terms_not_accepted', 'validate');
       return;
     }
 
@@ -212,8 +234,11 @@ export function SignUpForm({
     } catch (err: unknown) {
       const e = err as { errors?: Array<{ message: string }>; status?: number; message?: string };
       console.error(`[SignUpForm] ${strategy} error:`, err);
+      trackSignUpError(method, clerkErrorCode(err) ?? (e.status === 429 ? 'client_rate_limited' : undefined), 'oauth');
 
-      if (e.status === 429 || e.message?.includes('rate') || e.message?.includes('Rate')) {
+      if (isCaptchaError(err)) {
+        setError(CAPTCHA_ERROR_MESSAGE);
+      } else if (e.status === 429 || e.message?.includes('rate') || e.message?.includes('Rate')) {
         setError('Too many sign-up attempts. Please wait a moment and try again.');
       } else {
         setError(e.errors?.[0]?.message || `Failed to sign up with ${strategy.replace('oauth_', '')}. Please try again.`);
@@ -407,18 +432,24 @@ export function SignUpForm({
                     )}
                   </div>
 
-                  {error && <p className="text-destructive text-sm">{error}</p>}
+                  {error && <p role="alert" className="text-destructive text-sm">{error}</p>}
 
-                  <Button type="submit" className="w-full" disabled={isButtonDisabled}>
-                    {loading ? (
-                      <div className="flex items-center justify-center w-full">
-                        <Spinner size="sm" className="mr-2" />
-                        <span>Signing Up...</span>
-                      </div>
-                    ) : (
-                      'Sign Up'
-                    )}
-                  </Button>
+                  {/* No gap in this wrapper: Clerk keeps the captcha element at
+                      zero height until a challenge has to be shown, for the
+                      email path and the OAuth buttons alike. */}
+                  <div className="flex flex-col">
+                    <div {...CLERK_CAPTCHA_PROPS} className="w-full overflow-hidden rounded-md" />
+                    <Button type="submit" className="w-full" disabled={isButtonDisabled}>
+                      {loading ? (
+                        <div className="flex items-center justify-center w-full">
+                          <Spinner size="sm" className="mr-2" />
+                          <span>Signing Up...</span>
+                        </div>
+                      ) : (
+                        'Sign Up'
+                      )}
+                    </Button>
+                  </div>
                 </div>
                 
                 <div className="text-center text-sm">

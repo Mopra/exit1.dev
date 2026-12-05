@@ -16,6 +16,8 @@ import { Spinner } from '../ui';
 import { db } from '../../firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import { resolvePostAuthDestination, fromLocationState } from '@/hooks/useOnboardingStatus';
+import { trackSignUpError, trackSignUpSubmit, trackSignUpVerifyShown } from '@/lib/analytics';
+import { CAPTCHA_ERROR_MESSAGE, CLERK_CAPTCHA_PROPS, clerkErrorCode, isCaptchaError } from '@/lib/clerk-errors';
 
 type Phase = 'sign-in' | 'verifying' | 'second-factor';
 
@@ -92,7 +94,9 @@ export function LoginForm({
       log('OAuth error', { strategy, error: e.message, status: e.status });
 
       // Handle rate limiting specifically
-      if (e.status === 429 || e.message?.includes('rate') || e.message?.includes('Rate')) {
+      if (isCaptchaError(err)) {
+        setError(CAPTCHA_ERROR_MESSAGE);
+      } else if (e.status === 429 || e.message?.includes('rate') || e.message?.includes('Rate')) {
         setError('Too many sign-in attempts. Please wait a moment and try again.');
       } else {
         setError(e.errors?.[0]?.message || `Failed to sign in with ${strategy.replace('oauth_', '')}. Please try again.`);
@@ -141,6 +145,7 @@ export function LoginForm({
     }
 
     log('Attempting sign-up fallback');
+    trackSignUpSubmit('email', 'login');
     try {
       const result = await signUp.create({
         emailAddress: email,
@@ -156,14 +161,21 @@ export function LoginForm({
         await signUp.prepareEmailAddressVerification({ strategy: 'email_code' });
         setPhase('verifying');
         setMessage('We created your account. Enter the code sent to your email.');
+        trackSignUpVerifyShown('login');
       } else {
         log('Sign-up incomplete', { status: result.status });
         setError('Sign up incomplete. Please try again.');
+        trackSignUpError('email', 'client_incomplete', 'create', 'login');
       }
     } catch (err: unknown) {
       const e = err as { errors?: Array<{ message: string }> };
       log('Sign-up fallback error', e);
-      setError(e?.errors?.[0]?.message || 'Could not create your account. Please try again.');
+      trackSignUpError('email', clerkErrorCode(err), 'create', 'login');
+      setError(
+        isCaptchaError(err)
+          ? CAPTCHA_ERROR_MESSAGE
+          : e?.errors?.[0]?.message || 'Could not create your account. Please try again.'
+      );
     }
   };
 
@@ -308,6 +320,8 @@ export function LoginForm({
 
       if (looksLikeNoAccount && isSignUpLoaded) {
         await trySignUpFallback();
+      } else if (isCaptchaError(err)) {
+        setError(CAPTCHA_ERROR_MESSAGE);
       } else if (code === 'form_password_incorrect') {
         setError('Incorrect email or password.');
       } else if (code === 'strategy_for_user_invalid') {
@@ -344,9 +358,11 @@ export function LoginForm({
         navigate(resolvePostAuthDestination(fromLocationState(location.state)), { replace: true });
       } else {
         setError('Verification failed. Please try again.');
+        trackSignUpError('email', 'client_incomplete', 'verify', 'login');
       }
     } catch (err: unknown) {
       const e = err as { errors?: Array<{ message: string }> };
+      trackSignUpError('email', clerkErrorCode(err), 'verify', 'login');
       setError(e?.errors?.[0]?.message || 'An error occurred during verification.');
     } finally {
       setLoading(false);
@@ -652,18 +668,25 @@ export function LoginForm({
                   )}
                   
                   {message && <p className="text-success text-sm">{message}</p>}
-                  {error && <p className="text-destructive text-sm">{error}</p>}
-                  
-                  <Button type="submit" className="w-full cursor-pointer" disabled={isButtonDisabled}>
-                    {loading ? (
-                      <div className="flex items-center justify-center w-full">
-                        <Spinner size="sm" className="mr-2" />
-                        <span>Signing In...</span>
-                      </div>
-                    ) : (
-                      'Sign In'
-                    )}
-                  </Button>
+                  {error && <p role="alert" className="text-destructive text-sm">{error}</p>}
+
+                  {/* This form creates an account when the email is unknown, so
+                      Clerk's bot protection can run here too. No gap in this
+                      wrapper: Clerk keeps the element at zero height until a
+                      challenge has to be shown. */}
+                  <div className="flex flex-col">
+                    <div {...CLERK_CAPTCHA_PROPS} className="w-full overflow-hidden rounded-md" />
+                    <Button type="submit" className="w-full cursor-pointer" disabled={isButtonDisabled}>
+                      {loading ? (
+                        <div className="flex items-center justify-center w-full">
+                          <Spinner size="sm" className="mr-2" />
+                          <span>Signing In...</span>
+                        </div>
+                      ) : (
+                        'Sign In'
+                      )}
+                    </Button>
+                  </div>
                 </div>
                 
                 <div className="text-center text-sm">

@@ -91,9 +91,20 @@ const Checks: React.FC = () => {
   const navigate = useNavigate();
   useEffect(() => {
     const state = location.state as { intent?: string } | null;
-    if (state?.intent === 'create-check') {
+    // Lifecycle emails link to /checks?add=1. Open the same form, then drop
+    // the parameter so a refresh does not reopen it.
+    const params = new URLSearchParams(location.search);
+    const addFromLink = params.get('add') === '1';
+    if (state?.intent === 'create-check' || addFromLink) {
+      setEditingCheck(null);
+      setDuplicatingCheck(null);
       setShowForm(true);
-      navigate(location.pathname, { replace: true, state: null });
+      params.delete('add');
+      const search = params.toString();
+      navigate(
+        { pathname: location.pathname, search: search ? `?${search}` : '', hash: location.hash },
+        { replace: true, state: null },
+      );
     }
   }, [location, navigate]);
 

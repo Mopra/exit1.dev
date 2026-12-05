@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { AuthenticateWithRedirectCallback } from '@clerk/clerk-react';
 import { Spinner } from '../ui';
 import { safeRedirectPath } from '@/lib/safe-redirect';
+import { CLERK_CAPTCHA_PROPS } from '@/lib/clerk-errors';
 
 const SSOCallback: React.FC = () => {
   const [searchParams] = useSearchParams();
@@ -19,6 +20,10 @@ const SSOCallback: React.FC = () => {
         <div className="text-xl tracking-widest uppercase mb-2">Processing Authentication</div>
         <div className="text-sm opacity-80">→ Completing authentication process</div>
         <AuthenticateWithRedirectCallback afterSignInUrl={target} afterSignUpUrl={target} />
+        {/* A first-time visitor who pressed an OAuth button is turned into a
+            sign-up on this page, so Clerk's bot protection needs its element
+            here as well. It stays at zero height unless a challenge shows. */}
+        <div {...CLERK_CAPTCHA_PROPS} className="mx-auto mt-4 w-full max-w-sm overflow-hidden rounded-md" />
       </div>
     </div>
   );

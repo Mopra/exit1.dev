@@ -90,6 +90,50 @@ export function trackSignUp(
 }
 
 // ---------------------------------------------------------------------------
+// Sign-up form funnel
+// ---------------------------------------------------------------------------
+//
+// Fills the gap between the /sign-up page view and `sign_up`: who pressed a
+// button, who was stopped by an error, and who reached the email code step.
+// `surface` is 'sign_up' for the sign-up page and 'login' for the sign-in
+// form, which creates an account when the email is unknown.
+
+export type SignUpSurface = 'sign_up' | 'login';
+export type SignUpStep = 'validate' | 'create' | 'oauth' | 'verify';
+
+/** 'oauth_google' and friends to the method names `sign_up` already uses. */
+export function signUpMethodFromStrategy(strategy: string): SignUpMethod {
+  const name = strategy.replace(/^oauth_/, '');
+  return name === 'google' || name === 'github' || name === 'discord' ? name : 'clerk';
+}
+
+// Only a code ever leaves the browser. Anything that does not look like a
+// code (a message, an email, something the visitor typed) becomes 'unknown'.
+function safeErrorCode(code: string | undefined): string {
+  return code && /^[a-z0-9_]{1,64}$/i.test(code) ? code.toLowerCase() : 'unknown';
+}
+
+/** The form was submitted or an OAuth button was pressed. */
+export function trackSignUpSubmit(method: SignUpMethod, surface: SignUpSurface = 'sign_up'): void {
+  trackEvent('sign_up_submit', { method, surface });
+}
+
+/** A sign-up attempt stopped. `code` is a Clerk error code or one of our own `client_` codes. */
+export function trackSignUpError(
+  method: SignUpMethod,
+  code: string | undefined,
+  step: SignUpStep,
+  surface: SignUpSurface = 'sign_up',
+): void {
+  trackEvent('sign_up_error', { method, error_code: safeErrorCode(code), step, surface });
+}
+
+/** The email code step appeared. */
+export function trackSignUpVerifyShown(surface: SignUpSurface = 'sign_up'): void {
+  trackEvent('sign_up_verify_shown', { method: 'email', surface });
+}
+
+// ---------------------------------------------------------------------------
 // Onboarding funnel
 // ---------------------------------------------------------------------------
 //
