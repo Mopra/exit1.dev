@@ -52,6 +52,7 @@ import { DAY3_IMPORT_CHUNK_SIZE } from "./day3-config";
 import { IDEMPOTENCY_CONFLICT } from "./day3-client";
 import { requireAdmin } from "./require-admin";
 import { startReverseTrial } from "./reverse-trial";
+import { sendWelcomeEmail } from "./lifecycle-mail";
 import {
   buildPaymentFailedEmail,
   shouldSendPaymentFailedEmail,
@@ -774,6 +775,21 @@ export const clerkWebhook = onRequest({
     lastName: user.last_name,
     createdAt: user.created_at,
   });
+
+  // Welcome email, sent by our own code through Day3. Off until the `welcome`
+  // switch in system_settings/lifecycle_emails is turned on, once per account,
+  // and only for accounts created after the switch. It never throws and never
+  // changes the answer to Clerk. The Resend `user.created` event above is left
+  // in place: whether an automation in the Resend dashboard listens to it
+  // cannot be seen from this repo. If one sends a welcome, switch that off
+  // before turning this on.
+  const welcome = await sendWelcomeEmail({
+    uid: user.id,
+    email: primaryEmail.email_address,
+    firstName: user.first_name,
+    createdAt: user.created_at,
+  });
+  if (welcome !== 'off') logger.info('Welcome email', { userId: user.id, outcome: welcome });
 
   if (result.success) {
     res.status(200).json({ received: true, processed: true, contactId: result.contactId });

@@ -79,6 +79,8 @@ import { decideReverseTrialReminder, hadReverseTrial } from "./reverse-trial-pol
 import { buildReverseTrialReminder } from "./reverse-trial-email";
 import { loadTrialChecks, summarizeUsage } from "./reverse-trial";
 import { getActiveSuppressions } from "./email-suppression";
+import { sendLifecycleMails } from "./lifecycle-mail";
+import { NIGHTLY_LIFECYCLE_MAIL_CAP, type SweepMailKind } from "./lifecycle-mail-policy";
 
 const APP_URL = process.env.FRONTEND_URL || "https://app.exit1.dev";
 const EMAILS_URL = `${APP_URL}/emails`;
@@ -882,6 +884,13 @@ export interface LifecycleSweepResult {
   reverseTrialReminders: number;
   /** Reverse-trial reminders that failed or could not be checked. Unstamped, so they retry. */
   reverseTrialRemindersFailed: number;
+  /**
+   * New-user emails mailed (or, on a dry run, that would be), per kind. All
+   * zero while their switches in system_settings/lifecycle_emails are off.
+   */
+  lifecycleMails: Record<SweepMailKind, number>;
+  /** New-user emails that failed or could not be checked. Unstamped, so they retry. */
+  lifecycleMailsFailed: number;
   propertiesSynced: number;
   errors: number;
   stampFailed: number;
@@ -1036,6 +1045,8 @@ export async function runSweep(opts: { dryRun: boolean; owner: string }): Promis
       trialInvitesFailed: 0,
       reverseTrialReminders: 0,
       reverseTrialRemindersFailed: 0,
+      lifecycleMails: { zeroCheck: 0, oneCheck: 0, postTrial: 0, day30: 0 },
+      lifecycleMailsFailed: 0,
       propertiesSynced: 0,
       errors: 0,
       stampFailed: 0,
@@ -1061,6 +1072,8 @@ export async function runSweep(opts: { dryRun: boolean; owner: string }): Promis
       trialInvitesFailed: 0,
       reverseTrialReminders: 0,
       reverseTrialRemindersFailed: 0,
+      lifecycleMails: { zeroCheck: 0, oneCheck: 0, postTrial: 0, day30: 0 },
+      lifecycleMailsFailed: 0,
       propertiesSynced: 0,
       errors: 0,
       stampFailed: 0,
@@ -1140,6 +1153,31 @@ export async function runSweep(opts: { dryRun: boolean; owner: string }): Promis
     } catch (e) {
       result.errors++;
       logger.error("[lifecycle] reverse-trial reminders failed", {
+        error: (e as Error)?.message ?? String(e),
+      });
+    }
+
+    // The new-user emails (zero-check, one-check, post-trial, day 30). Each is
+    // behind its own switch and off by default; with every switch off this is
+    // one document read. See lifecycle-mail.ts.
+    try {
+      const counts = new Map(
+        rows.map((r) => [r.userId, { checkCount: r.checkCount, enabledCheckCount: r.enabledCheckCount }] as const),
+      );
+      const mails = await sendLifecycleMails({
+        dryRun,
+        limit: NIGHTLY_LIFECYCLE_MAIL_CAP,
+        counts,
+        facts,
+        startedAt,
+      });
+      result.lifecycleMails = mails.sent;
+      result.lifecycleMailsFailed = mails.failed;
+      result.stampFailed += mails.stampFailed;
+      if (mails.truncated) result.truncated = true;
+    } catch (e) {
+      result.errors++;
+      logger.error("[lifecycle] new-user emails failed", {
         error: (e as Error)?.message ?? String(e),
       });
     }
