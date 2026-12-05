@@ -22,9 +22,44 @@ declare global {
 // the password path; the rest are Clerk OAuth providers.
 export type SignUpMethod = 'email' | 'google' | 'github' | 'discord' | 'clerk';
 
+// GA4 reads these event parameter names as the traffic source of the session.
+// An event that sent `source: 'button'` as plain data turned its session, and
+// that visitor's later direct sessions, into source "button" in the Unassigned
+// channel. Use `trigger` or `surface` for event data. If one of these names
+// slips in anyway, it is sent with an `ev_` prefix so it cannot touch
+// attribution.
+const RESERVED_TRAFFIC_PARAMS = new Set([
+  'source',
+  'medium',
+  'campaign',
+  'campaign_id',
+  'campaign_name',
+  'campaign_source',
+  'campaign_medium',
+  'campaign_term',
+  'campaign_content',
+  'term',
+  'content',
+]);
+
+function withoutTrafficParams(params: Record<string, unknown>): Record<string, unknown> {
+  const safe: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(params)) {
+    if (RESERVED_TRAFFIC_PARAMS.has(key)) {
+      if (import.meta.env.DEV) {
+        console.warn(`[analytics] "${key}" is a GA4 traffic source parameter, sent as "ev_${key}"`);
+      }
+      safe[`ev_${key}`] = value;
+    } else {
+      safe[key] = value;
+    }
+  }
+  return safe;
+}
+
 export function trackEvent(name: string, params?: Record<string, unknown>): void {
   if (typeof window === 'undefined' || typeof window.gtag !== 'function') return;
-  window.gtag('event', name, params ?? {});
+  window.gtag('event', name, withoutTrafficParams(params ?? {}));
 }
 
 // GA4 recommended `sign_up` conversion event. Fire ONLY on genuine new-account
@@ -83,8 +118,8 @@ export function trackOnboardingSkip(step: OnboardingStepName): void {
 }
 
 /** Fired when the alert step actually writes a channel, not when it renders. */
-export function trackOnboardingAlertsEnabled(source: 'button' | 'already_configured'): void {
-  trackEvent('onboarding_alerts_enabled', { source });
+export function trackOnboardingAlertsEnabled(trigger: 'button' | 'already_configured'): void {
+  trackEvent('onboarding_alerts_enabled', { trigger });
 }
 
 export function trackOnboardingComplete(planChoice: string, hadCheck: boolean, hadAlerts: boolean): void {
@@ -96,21 +131,22 @@ export function trackOnboardingComplete(planChoice: string, hadCheck: boolean, h
 }
 
 // GA4 ecommerce events for the plan picker. `value` is the annualised price so
-// monthly and annual plans are comparable in one report. `source` says which
-// surface started the checkout (onboarding, billing, or a CTA's ?src= tag).
+// monthly and annual plans are comparable in one report. `surface` says where
+// the checkout started (onboarding, billing, or a CTA's ?src= tag). It is not
+// called `source`, which GA4 would read as the traffic source.
 export function trackBeginCheckout(
   planKey: string,
   period: string,
   value: number,
-  source: string = 'onboarding',
+  surface: string = 'onboarding',
 ): void {
   trackEvent('begin_checkout', {
     currency: 'USD',
     value,
-    source,
+    surface,
     items: [{ item_id: planKey, item_name: planKey, item_category: 'plan', price: value }],
   });
-  if (source === 'onboarding') {
+  if (surface === 'onboarding') {
     trackEvent('onboarding_plan_selected', { plan: planKey, period });
   }
 }
@@ -120,11 +156,11 @@ export function trackBeginCheckout(
 // `purchase` inflated revenue with trials that may never convert. Real
 // purchases (the first successful charge) should be reported server-side from
 // the billing webhook, where the charge and its subscription id are known.
-export function trackTrialStart(planKey: string, period: string, source: string = 'onboarding'): void {
+export function trackTrialStart(planKey: string, period: string, surface: string = 'onboarding'): void {
   trackEvent('trial_start', {
     plan: planKey,
     period,
-    source,
+    surface,
     value: 0,
     currency: 'USD',
   });
@@ -151,8 +187,8 @@ export function trackPurchase(
 }
 
 /** Clicks on an upgrade CTA (UpgradeBanner, FeatureGate). */
-export function trackUpgradeCtaClick(source: string, targetTier: string): void {
-  trackEvent('upgrade_cta_click', { source, target_tier: targetTier });
+export function trackUpgradeCtaClick(surface: string, targetTier: string): void {
+  trackEvent('upgrade_cta_click', { surface, target_tier: targetTier });
 }
 
 /** A check was created successfully. */

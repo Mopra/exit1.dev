@@ -520,7 +520,7 @@ export default function Onboarding() {
         setFirstCheckError(addRes.error || 'Failed to add check');
         return;
       }
-      trackCheckCreated({ source: 'onboarding', check_type: 'website' });
+      trackCheckCreated({ surface: 'onboarding', check_type: 'website' });
 
       setFirstCheckResult({
         id: addRes.data.id,
@@ -729,7 +729,7 @@ export default function Onboarding() {
         kind: hasEverPaid ? 'resubscribe' : 'upgrade',
         plan: choice,
         period: billingPeriod,
-        source: 'onboarding',
+        surface: 'onboarding',
       });
     }
     void runSubmitAndFinish(choice, nextDestination);

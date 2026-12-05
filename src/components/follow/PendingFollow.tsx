@@ -33,7 +33,7 @@ export function PendingFollow() {
         toast.error(res.error || "Couldn't follow that service");
         return;
       }
-      trackEvent("follow_service", { slug, source: "status_page" });
+      trackEvent("follow_service", { slug, surface: "status_page" });
       toast.success(`Following ${res.data.name}`, {
         description: "We'll email you when it goes down, and when it's back.",
         action: { label: "Manage", onClick: () => navigate("/following") },

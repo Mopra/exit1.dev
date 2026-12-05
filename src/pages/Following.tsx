@@ -99,7 +99,7 @@ export default function Following() {
       return;
     }
     const added = res.data;
-    trackEvent("follow_service", { slug, source: "following_page" });
+    trackEvent("follow_service", { slug, surface: "following_page" });
     setFollows((prev) =>
       [...(prev ?? []).filter((f) => f.slug !== added.slug), added].sort((a, b) => a.name.localeCompare(b.name)),
     );

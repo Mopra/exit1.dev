@@ -160,7 +160,7 @@ function checkoutTracking(
       if (kind === "trial") {
         trackTrialStart(planKey, period, source)
       } else {
-        trackEvent("subscription_change", { kind, plan: planKey, period, source })
+        trackEvent("subscription_change", { kind, plan: planKey, period, surface: source })
       }
     },
   }

@@ -486,7 +486,7 @@ const Checks: React.FC = () => {
       } else {
         const fn = httpsCallable(functions, "addCheck");
         await fn(checkData);
-        trackCheckCreated({ source: 'checks', check_type: data.type ?? 'website' });
+        trackCheckCreated({ surface: 'checks', check_type: data.type ?? 'website' });
       }
 
       // Show success toast
