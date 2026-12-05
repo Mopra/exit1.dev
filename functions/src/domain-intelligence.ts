@@ -23,6 +23,7 @@ import { triggerDomainAlert, triggerDomainRenewalAlert } from "./alert";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { TIER_LIMITS } from "./config";
 import { resolveAccountId } from "./team-access";
+import { checkFromDoc } from "./check-doc";
 
 // Configuration
 const DI_MAX_BATCH_SIZE = 400; // Firestore batch limit is 500
@@ -85,7 +86,9 @@ export async function runDomainExpiryCheck(): Promise<void> {
       break;
     }
     
-    const check = doc.data() as Website;
+    // With the id: the domain alerts key their per-check filters on check.id
+    // (see check-doc.ts).
+    const check = checkFromDoc(doc);
 
     // Skip disabled checks (including domain-only checks the user paused).
     // We still keep the row, but pause RDAP refreshes until it's re-enabled.

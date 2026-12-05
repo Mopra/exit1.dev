@@ -4,6 +4,7 @@ import { Website } from "./types";
 import { checkSecurityAndExpiry } from "./security-utils.js";
 import { triggerSSLAlert } from "./alert";
 import { CONFIG } from "./config";
+import { checkFromDoc } from "./check-doc";
 
 // Reliability constants (reused from status-buffer.ts patterns)
 const FIRESTORE_BATCH_SIZE = 400;
@@ -162,7 +163,9 @@ const processWebsite = async (doc: FirebaseFirestore.QueryDocumentSnapshot): Pro
     return;
   }
 
-  const website = doc.data() as Website;
+  // With the id: triggerSSLAlert keys its enabled check, per-check filters and
+  // throttles on website.id (see check-doc.ts).
+  const website = checkFromDoc(doc);
   const docId = doc.id;
 
   // Only HTTPS URLs have certificates worth refreshing.
