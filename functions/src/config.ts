@@ -466,6 +466,16 @@ export const CONFIG = {
   PEER_CONFIRM_TIMEOUT_MS: 35_000,
   PEER_CONFIRM_CIRCUIT_THRESHOLD: 15,       // open after 15 consecutive errors — transient transatlantic spikes shouldn't trip it
   PEER_CONFIRM_CIRCUIT_COOLDOWN_MS: 60_000, // half-open after 60s
+  // Self-connectivity guard (self-connectivity.ts): what to do with a DOWN
+  // when the peer call itself failed. All in memory, no Firestore.
+  SELF_CONNECTIVITY_PROBE_TIMEOUT_MS: 3_000,  // per anchor TCP connect
+  SELF_CONNECTIVITY_CACHE_MS: 5_000,          // reuse one anchor probe this long
+  SELF_CONNECTIVITY_PROBE_INTERVAL_MS: 30_000, // background anchor probe, VPS runner only
+  SELF_OFFLINE_HOLD_MS: 3 * 60_000,           // anchors must stay healthy this long to end a trouble period
+  SELF_OFFLINE_MAX_DEFER_MS: 30 * 60_000,     // longest trouble period we believe before failing open
+  PEER_OUTAGE_GRACE_MS: 2 * 60_000,           // per check: defer this long from its first deferral
+  PEER_OUTAGE_GRACE_ENTRY_TTL_MS: 48 * 60 * 60_000, // drop a check from grace tracking when untouched this long
+  PEER_OUTAGE_GRACE_MAX_ENTRIES: 50_000,      // hard bound on the grace tracking map
   PEER_SETTINGS_CACHE_TTL_MS: 30_000,       // Firestore flag cache TTL on the runner
   // Transactional email provider flag (system_settings/email_provider). Read on
   // every send, so it is cached; 30s matches the peer-settings TTL and the

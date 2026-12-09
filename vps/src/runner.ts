@@ -44,6 +44,13 @@ const { invalidateEmailProviderCache, peekEmailProviderSettings } = await import
 const { drainDay3WebhookEvents, getDay3QueueDepth } = await import('../../functions/lib/day3-webhook-queue.js');
 // @ts-expect-error — functions/lib/ has no .d.ts files; types are verified at the source level
 const { getPeerCircuitSnapshot } = await import('../../functions/lib/peer-confirm.js');
+// @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
+const { getSelfConnectivitySnapshot, startSelfConnectivityMonitor } = await import('../../functions/lib/self-connectivity.js');
+// Arm the own-network guard before any check runs: it probes the anchors now
+// and every 30 seconds (unref'd timer), so "this box is offline" is known
+// before the first failing check. Only the runner starts it. Cloud Functions
+// never do, so the guard is inert there.
+const stopSelfConnectivityMonitor: () => void = startSelfConnectivityMonitor();
 // Team accounts: the same membership check the API uses, so a teammate can
 // stream the team's checks over the live socket.
 // @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
@@ -1127,6 +1134,9 @@ const handleRequest = (req: IncomingMessage, res: ServerResponse) => {
         // Outgoing calls *this* runner makes to its peer. Populated by
         // peer-confirm.ts (Phase 2 Step 3/4).
         outgoingCircuit: getPeerCircuitSnapshot(),
+        // Own-network guard used when an outgoing peer call fails
+        // (functions/src/self-connectivity.ts).
+        selfConnectivity: getSelfConnectivitySnapshot(),
         // Cached feature-flag snapshot. null = haven't read yet.
         settings: peekPeerSettings(),
       },
@@ -2184,6 +2194,7 @@ async function shutdown(signal: string) {
   clearInterval(resyncTimer);
   clearInterval(webhookRetryTimer);
   clearInterval(day3WebhookTimer);
+  stopSelfConnectivityMonitor();
   stopCronHost();
   clearInterval(budgetFlushTimer);
   clearInterval(heartbeatFlushTimer);

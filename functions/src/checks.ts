@@ -33,6 +33,7 @@ import { EmailSettings, SmsSettings, WebhookSettings } from "./types";
 import { insertCheckHistory, BigQueryCheckHistory, flushBigQueryInserts } from "./bigquery";
 import { CheckRegion, pickNearestRegion, peerRegionFor } from "./check-region";
 import { callPeerConfirm, isPeerEnabledForCheck, type PeerConfirmResult } from "./peer-confirm";
+import { clearUnconfirmedDown, evaluateUnconfirmedDown } from "./self-connectivity";
 import { sendPeerDisagreementEmail } from "./peer-disagreement-notify";
 import { handleCheckDisabled } from "./check-events";
 import { hasResponseValidation as hasResponseValidationConfig } from "./response-validation";
@@ -1447,12 +1448,30 @@ export async function processOneCheck(
     const peerSuppressed =
       peerResult !== null && peerResult.reachable === true && peerResult.status === "online";
 
+    // Self-connectivity guard (self-connectivity.ts). When the peer call
+    // itself failed (timeout, transport error, open circuit) nobody confirmed
+    // this DOWN, and the likeliest shared cause is that this runner lost its
+    // own network. Defer the verdict unless the runner can show its network
+    // works. Same invariant as the peer gate: this can only suppress a
+    // failure, never invent one. Bounded inside the guard, and it returns
+    // null (old behaviour: alert alone) on any internal error, and always
+    // outside the VPS runner (the guard is armed only there).
+    // The grace part is tracked per check: only a real peer verdict for this
+    // check, or a successful probe of it, ends its grace.
+    if (!observedIsDown) clearUnconfirmedDown(check.id);
+    const selfDeferReason = peerResult !== null
+      ? await evaluateUnconfirmedDown(check.id, peerResult)
+      : null;
+    // failureSuppressed: this offline probe must not count. Either the peer
+    // saw the target online, or we cannot trust our own observation.
+    const failureSuppressed = peerSuppressed || selfDeferReason !== null;
+
     const failureStartTime =
-      observedIsDown && !peerSuppressed
+      observedIsDown && !failureSuppressed
         ? (prevConsecutiveFailures > 0 && check.lastFailureTime ? check.lastFailureTime : now)
         : null;
     const withinConfirmationWindow =
-      observedIsDown && !peerSuppressed && failureStartTime
+      observedIsDown && !failureSuppressed && failureStartTime
         ? now - failureStartTime <= CONFIG.DOWN_CONFIRMATION_WINDOW_MS
         : false;
 
@@ -1469,15 +1488,15 @@ export async function processOneCheck(
     // advanced (no false alert) and isn't reset (a real ongoing outage
     // isn't forgotten). On non-suppressed paths, behavior is unchanged.
     const nextConsecutiveFailures =
-      peerSuppressed ? prevConsecutiveFailures
+      failureSuppressed ? prevConsecutiveFailures
       : observedIsDown ? prevConsecutiveFailures + 1
       : 0;
     const nextConsecutiveSuccesses =
-      peerSuppressed ? prevConsecutiveSuccesses
+      failureSuppressed ? prevConsecutiveSuccesses
       : observedIsDown ? 0
       : Math.min(prevConsecutiveSuccesses + 1, 100);
 
-    if (peerSuppressed) {
+    if (failureSuppressed) {
       // Status stays as previous — no transition, no alert.
       status = check.status ?? "unknown";
     }
@@ -1485,7 +1504,7 @@ export async function processOneCheck(
     // Down confirmation
     const requiredAttempts = check.downConfirmationAttempts ?? CONFIG.DOWN_CONFIRMATION_ATTEMPTS;
     const shouldConfirmDown =
-      observedIsDown && !peerSuppressed &&
+      observedIsDown && !failureSuppressed &&
       withinConfirmationWindow &&
       nextConsecutiveFailures < requiredAttempts;
     if (shouldConfirmDown) {
@@ -1667,6 +1686,13 @@ export async function processOneCheck(
     if (immediateRecheckEnabled && shouldImmediateConfirm) {
       nextCheckAt = now + CONFIG.IMMEDIATE_RECHECK_DELAY_MS;
     } else if (immediateRecheckEnabled && isNonUpStatus && isFirstFailure && !isRecentCheck) {
+      nextCheckAt = now + CONFIG.IMMEDIATE_RECHECK_DELAY_MS;
+    } else if (immediateRecheckEnabled && selfDeferReason === "peer_outage_grace") {
+      // Our network is fine and only the peer is unreachable, so few checks
+      // are affected: look again soon instead of waiting a full interval, so
+      // a real outage is not delayed by more than the grace period. Not done
+      // for the self-offline reasons, where every check on the box fails and
+      // quick rechecks would turn into a fleet-wide hot loop.
       nextCheckAt = now + CONFIG.IMMEDIATE_RECHECK_DELAY_MS;
     } else {
       nextCheckAt = CONFIG.getNextCheckAtMs(check.checkFrequency || CONFIG.CHECK_INTERVAL_MINUTES, now);
