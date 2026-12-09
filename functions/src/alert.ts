@@ -34,6 +34,7 @@ import { notifyPublicMonitorFollowers } from './public-monitor-follows';
 import { pushPublicMonitorTransition } from './public-monitor-freshness';
 import { eventAllowedForCheck } from './email-gate';
 import { DOWN_REMINDER_BUDGET_SHARE } from './down-reminder';
+import { abandonedAlertResult } from './abandoned-invocation';
 
 /**
  * Hard ceiling on the numbers one alert texts, SMS and WhatsApp together. The
@@ -411,11 +412,26 @@ export async function triggerAlert(
     skipWebhooks?: boolean; skipEmail?: boolean; skipSms?: boolean; isRetry?: boolean;
     /** Recovery only: when the outage began (ms), so the UP email can say how long it lasted. */
     downSince?: number;
+    /**
+     * Aborted when the caller has given up on this invocation (the VPS
+     * runner's per-check timeout). An abandoned invocation starts no new
+     * channel: its status write may never happen, and an alert without the
+     * matching state is how a DOWN mail ends up with no UP (2026-12-09). A
+     * send already in flight cannot be recalled; the caller handles that by
+     * publishing the state whenever `delivered` comes back true.
+     */
+    signal?: AbortSignal;
   }
 ): Promise<helpers.AlertResult> {
   // Suppress all alerts during maintenance mode
   if (website.maintenanceMode) {
     return { delivered: false, reason: 'maintenance_mode' };
+  }
+  const abandoned = () => options?.signal?.aborted === true;
+  // Before the health gate records the flip: an abandoned transition is not
+  // published, so it must not count toward the gate either.
+  if (abandoned()) {
+    return abandonedAlertResult(options);
   }
 
   // System health gate: only record REAL status transitions into the gate's
@@ -492,6 +508,13 @@ export async function triggerAlert(
     if (suppression) {
       return { delivered: false, reason: suppression };
     }
+    // The read above is a Firestore call with no deadline of its own. It is
+    // where the 2026-12-09 invocations sat while the runner had no network,
+    // long past the point their worker gave up on them. Nothing has been sent
+    // yet, so stop here.
+    if (abandoned()) {
+      return abandonedAlertResult(options);
+    }
 
     // Public monitors (exit1.dev/status pages) also email the users who follow
     // them and push the new status to the page right away. Fire-and-forget:
@@ -503,6 +526,9 @@ export async function triggerAlert(
     }
 
     const settings = await helpers.resolveAlertSettings(website.userId, context);
+    if (abandoned()) {
+      return abandonedAlertResult(options);
+    }
     const allWebhooks = settings.webhooks || [];
     const webhooks = helpers.filterWebhooksForEvent(allWebhooks, eventType, website.id, website.folder);
 
@@ -527,6 +553,12 @@ export async function triggerAlert(
       // is not re-sent on the follow-up probe (would duplicate the alert).
       if (options?.skipEmail) {
         emailOutcome = 'skipped';
+        return { delivered: false, reason: 'none' as const };
+      }
+      // Abandoned while the webhooks were going out: do not start the email.
+      // Reported as owed below, so a caller that persists re-drives it.
+      if (abandoned()) {
+        emailOutcome = 'aborted';
         return { delivered: false, reason: 'none' as const };
       }
       try {
@@ -633,6 +665,9 @@ export async function triggerAlert(
       // migrated to 'pro' in resolveSmsTier.
       if (options?.skipSms) {
         smsOutcome = 'skipped';
+      } else if (abandoned()) {
+        // Same rule as the email channel above.
+        smsOutcome = 'aborted';
       } else if (smsTier !== 'pro') {
         smsOutcome = 'tier';
       } else if (smsSettings) {
@@ -746,9 +781,11 @@ export async function triggerAlert(
     // pendingUp/DownEmail and smsNeedsRetry drives pendingUp/DownSms — so a
     // transition that satisfies one channel but defers the other (e.g. SMS
     // blocked by its per-user budget/throttle) doesn't drop the still-pending one.
-    const emailRetryReasons = ['flap', 'error', 'throttle'];
+    // 'aborted' = the channel never started because the invocation was
+    // abandoned mid-alert. It is owed like any other deferred channel.
+    const emailRetryReasons = ['flap', 'error', 'throttle', 'aborted'];
     const emailNeedsRetry = emailRetryReasons.includes(emailOutcome);
-    const smsNeedsRetry = smsOutcome === 'flap' || smsOutcome === 'error' || smsOutcome === 'throttle';
+    const smsNeedsRetry = smsOutcome === 'flap' || smsOutcome === 'error' || smsOutcome === 'throttle' || smsOutcome === 'aborted';
 
     // Return delivered=true if ANY channel succeeded.
     // Webhooks have their own retry mechanism (queueWebhookRetry), so a full

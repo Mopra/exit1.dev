@@ -119,7 +119,9 @@ export interface AlertContext {
 
 export type AlertResult = {
   delivered: boolean;
-  reason?: 'flap' | 'settings' | 'missingRecipient' | 'throttle' | 'none' | 'error' | 'maintenance_mode' | 'system_health_gate' | 'check_disabled' | 'account_unclaimed';
+  // 'aborted': the caller gave up on the invocation before any channel started
+  // (see abandoned-invocation.ts). Nothing was sent.
+  reason?: 'flap' | 'settings' | 'missingRecipient' | 'throttle' | 'none' | 'error' | 'maintenance_mode' | 'system_health_gate' | 'check_disabled' | 'account_unclaimed' | 'aborted';
   emailNeedsRetry?: boolean;
   smsNeedsRetry?: boolean;
   /** Webhooks were never dispatched for this transition (e.g. suppressed by

@@ -1044,11 +1044,15 @@ function buildCheckCtx(signal: AbortSignal): Record<string, unknown> {
       if (signal.aborted) return Promise.reject(new Error('check invocation aborted'));
       return getUserSettings(uid);
     },
-    enqueueHistoryRecord: (record: unknown) => {
+    enqueueHistoryRecord: (record: unknown, opts?: { force?: boolean }) => {
       // Dropping the row is the right call here: the worker has already
       // rescheduled this check, so a fresh probe will produce a current row
       // shortly. Writing the abandoned one risks out-of-order history.
-      if (signal.aborted) return Promise.resolve();
+      // `force` is the one exception: the abandoned invocation delivered an
+      // alert and is publishing that state after all (abandoned-invocation.ts
+      // in functions), so the transition row that carries alert_sent belongs
+      // in the history next to it.
+      if (signal.aborted && !opts?.force) return Promise.resolve();
       return insertCheckHistory(record).catch((err: unknown) => {
         console.error('Failed to enqueue history record:', err);
       });
