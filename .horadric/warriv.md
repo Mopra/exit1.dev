@@ -9,6 +9,7 @@
 - A timed quest ("after <date>") checked off before its date with no result is not done: file a fresh one when the date comes.
 
 ## Lately
+- 2026-12-09 Woken for "Growth follow-up": session waits on its three read-only workers (accounts, lifecycle sweep, GA4). Noted, left it.
 - 2026-12-06 Woken a second time for "Verify SSL refresh fix 282502b": EU report in (ran no jobs), session waits on the US worker. Noted, left it.
 - 2026-12-06 Woken for "Verify SSL refresh fix 282502b": session waits on its EU and US log-reading workers. Noted, left it.
 - 2026-11-29 Woken again for blocked "Server-side GA4 purchase from Clerk webhook": nothing new, still the human's (GA4 Measurement Protocol secret). Left it.
