@@ -16,8 +16,8 @@
  *
  * The invariant these helpers protect: a delivered alert and the stored status
  * always agree. An abandoned invocation starts no new alert channel, and if a
- * channel delivered anyway (a send already in flight), the state it announced
- * is published after all.
+ * channel delivered anyway (a send already in flight, or a webhook handed to
+ * the retry queue), the state it announced is published after all.
  *
  * Kept free of firebase imports so it can be unit-tested (same pattern as
  * status-transition.ts and alert-retry-flags.ts).
@@ -57,12 +57,28 @@ export function abandonedAlertResult(skip?: {
 }
 
 /**
+ * True when an alert call told the customer something, or will. A channel
+ * that delivered counts, and so does a webhook that failed and was handed to
+ * the webhook retry queue: the queue delivers it later on its own, with no
+ * further look at the check. If the state behind it were dropped, a DOWN
+ * webhook would arrive for a check the system still holds as online and the
+ * matching UP could never follow.
+ */
+export function alertAnnounced(result: Pick<AlertResult, 'delivered' | 'webhooksQueued'>): boolean {
+  return result.delivered === true || result.webhooksQueued === true;
+}
+
+/**
  * Turn the update an abandoned invocation built into the one it may still
  * publish after delivering an alert.
  *
- *  - nextCheckAt is removed: the runner already rescheduled the check, and the
- *    stale value would pull the schedule backwards (the status hook only moves
- *    the schedule when the field is present).
+ *  - nextCheckAt is replaced by "now": the probe's own value is stale, and the
+ *    runner's reschedule may already have run. If that newer probe wrote the
+ *    opposite status with a full-interval nextCheckAt and this late publish
+ *    then lands over it, the matching alert (the UP after a late DOWN) would
+ *    wait a whole check interval. An immediate recheck from the published
+ *    baseline closes that. It is one extra probe per abandoned invocation
+ *    that announced an alert, so it cannot loop.
  *  - lastChecked / updatedAt are restamped: the probe is minutes old, and a
  *    lastChecked from before a deploy window would make the next probe look
  *    like a post-deploy baseline and swallow the matching alert.
@@ -74,11 +90,7 @@ export function toAlertedStateUpdate<T extends { nextCheckAt?: unknown; lastChec
   update: T,
   nowMs: number,
 ): T {
-  // Typed as T: nextCheckAt is optional in every caller's type, and Omit<>
-  // would lose the named fields of a type that also has an index signature.
-  const published = { ...update, lastChecked: nowMs, updatedAt: nowMs };
-  delete published.nextCheckAt;
-  return published;
+  return { ...update, lastChecked: nowMs, updatedAt: nowMs, nextCheckAt: nowMs };
 }
 
 /**

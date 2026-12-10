@@ -17,6 +17,9 @@ import {
   acquireSmsThrottleSlot,
   acquireUserSmsBudget,
   acquireUserSmsMonthlyBudget,
+  refundSmsBudgetUnits,
+  releaseSmsThrottleSlot,
+  type ThrottleSlotRef,
 } from './alert-throttle';
 import { sendLimitReachedEmail } from './alert-email';
 import { maskPhone, redactPhoneNumbers } from './alert-helpers';
@@ -71,18 +74,23 @@ export const deliverSmsAlert = async ({
   context,
   send,
   smsTier,
+  shouldAbort,
 }: {
   website: Website;
   eventType: WebhookEvent;
   context?: AlertContext;
   send: SmsSendFn;
   smsTier: 'free' | 'indie' | 'nano' | 'pro';
-}): Promise<'sent' | 'throttled' | 'error'> => {
+  /** Same contract as deliverEmailAlert's shouldAbort. */
+  shouldAbort?: () => boolean;
+}): Promise<'sent' | 'throttled' | 'error' | 'aborted'> => {
+  const throttleSlot: ThrottleSlotRef = {};
   const throttleAllowed = await acquireSmsThrottleSlot(
     website.userId,
     website.id,
     eventType,
-    context?.smsThrottleCache
+    context?.smsThrottleCache,
+    throttleSlot
   );
   if (!throttleAllowed) {
     emitAlertMetric('sms_throttled', { userId: website.userId, eventType });
@@ -117,6 +125,14 @@ export const deliverSmsAlert = async ({
       monthlySmsMax
     ).catch(() => {});
     return 'throttled';
+  }
+
+  // See deliverEmailAlert: last look before the provider send.
+  if (shouldAbort?.()) {
+    releaseSmsThrottleSlot(throttleSlot, context?.smsThrottleCache);
+    refundSmsBudgetUnits(website.userId, context);
+    emitAlertMetric('sms_aborted', { userId: website.userId, eventType });
+    return 'aborted';
   }
 
   const trackerKey = getSmsTrackerKey(website.userId, website.id, eventType);

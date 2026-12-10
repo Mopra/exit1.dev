@@ -147,6 +147,108 @@ async function seedBudgetCountFromFirestore(
 }
 
 // ============================================================================
+// HANDING BACK A SLOT AND BUDGET UNITS (send skipped after they were taken)
+// ============================================================================
+//
+// An alert takes its throttle slot and budget units BEFORE the provider send.
+// When the invocation is abandoned in between (see abandoned-invocation.ts)
+// the send is skipped, and what was taken has to be handed back: the check is
+// probed again right away, and the real alert that follows would otherwise
+// find its own throttle slot occupied by an alert that never went out.
+
+/** Set by an acquire call that took the slot. */
+export interface ThrottleSlotRef { docId?: string }
+
+type ThrottleSlotDeleter = (collection: string, docId: string) => Promise<unknown>;
+
+const deleteThrottleSlotDoc: ThrottleSlotDeleter = (collection, docId) =>
+  getFirestore().collection(collection).doc(docId).delete();
+
+const releaseThrottleSlot = (
+  windowCache: Map<string, { windowStart: number; windowEnd: number }>,
+  collection: string,
+  slot: ThrottleSlotRef | undefined,
+  cache: Set<string> | undefined,
+  deleteDoc: ThrottleSlotDeleter,
+): void => {
+  const docId = slot?.docId;
+  if (!docId) return;
+  // In memory first: the caches alone would deny the next send on this box.
+  windowCache.delete(docId);
+  cache?.delete(docId);
+  slot.docId = undefined;
+  // Best effort and not awaited: the caller is an abandoned invocation, and
+  // Firestore may be the very thing that is slow. If the delete is lost, the
+  // doc throttles for the rest of its window (one minute for DOWN and UP) and
+  // the alert it blocks stays owed through the pending flags.
+  Promise.resolve()
+    .then(() => deleteDoc(collection, docId))
+    .catch((error) => {
+      logger.warn(`Could not hand back throttle slot ${collection}/${docId}: ${error instanceof Error ? error.message : String(error)}`);
+    });
+};
+
+export const releaseEmailThrottleSlot = (
+  slot: ThrottleSlotRef | undefined,
+  cache?: Set<string>,
+  deleteDoc: ThrottleSlotDeleter = deleteThrottleSlotDoc,
+): void => releaseThrottleSlot(throttleWindowCache, CONFIG.EMAIL_THROTTLE_COLLECTION, slot, cache, deleteDoc);
+
+export const releaseSmsThrottleSlot = (
+  slot: ThrottleSlotRef | undefined,
+  cache?: Set<string>,
+  deleteDoc: ThrottleSlotDeleter = deleteThrottleSlotDoc,
+): void => releaseThrottleSlot(smsThrottleWindowCache, CONFIG.SMS_THROTTLE_COLLECTION, slot, cache, deleteDoc);
+
+/**
+ * Give one budget unit back in memory. With deferred budget writes on (the
+ * VPS runner, the only place an invocation can be abandoned) the corrected
+ * count rides the next batched flush, so this adds no Firestore write. With
+ * them off the stored count stays one high until its window ends.
+ */
+const refundBudgetUnit = (
+  windowCache: Map<string, { windowStart: number; windowEnd: number; count: number }>,
+  cache: Map<string, number> | undefined,
+  collection: string,
+  userId: string,
+  ttlBufferMs: number,
+  now: number,
+): void => {
+  const entry = windowCache.get(userId);
+  if (!entry || entry.windowEnd <= now || entry.count <= 0) return;
+  const count = entry.count - 1;
+  windowCache.set(userId, { ...entry, count });
+  if (cache?.has(userId)) cache.set(userId, count);
+  if (deferredWriteMode) {
+    addDeferredBudgetWrite(collection, userId, entry.windowStart, entry.windowEnd, count, ttlBufferMs);
+  }
+};
+
+/** Hand back the hourly and monthly email units one skipped send had taken. */
+export const refundEmailBudgetUnits = (
+  userId: string,
+  caches?: { budgetCache?: Map<string, number>; emailMonthlyBudgetCache?: Map<string, number> },
+  now: number = Date.now(),
+): void => {
+  refundBudgetUnit(budgetWindowCache, caches?.budgetCache, CONFIG.EMAIL_USER_BUDGET_COLLECTION, userId,
+    CONFIG.EMAIL_USER_BUDGET_TTL_BUFFER_MS || (5 * 60 * 1000), now);
+  refundBudgetUnit(emailMonthlyBudgetWindowCache, caches?.emailMonthlyBudgetCache, CONFIG.EMAIL_USER_MONTHLY_BUDGET_COLLECTION, userId,
+    CONFIG.EMAIL_USER_MONTHLY_BUDGET_TTL_BUFFER_MS, now);
+};
+
+/** Hand back the hourly and monthly SMS units one skipped send had taken. */
+export const refundSmsBudgetUnits = (
+  userId: string,
+  caches?: { smsBudgetCache?: Map<string, number>; smsMonthlyBudgetCache?: Map<string, number> },
+  now: number = Date.now(),
+): void => {
+  refundBudgetUnit(smsBudgetWindowCache, caches?.smsBudgetCache, CONFIG.SMS_USER_BUDGET_COLLECTION, userId,
+    CONFIG.SMS_USER_BUDGET_TTL_BUFFER_MS, now);
+  refundBudgetUnit(smsMonthlyBudgetWindowCache, caches?.smsMonthlyBudgetCache, CONFIG.SMS_USER_MONTHLY_BUDGET_COLLECTION, userId,
+    CONFIG.SMS_USER_MONTHLY_BUDGET_TTL_BUFFER_MS, now);
+};
+
+// ============================================================================
 // CACHE PRUNING
 // ============================================================================
 
@@ -208,7 +310,9 @@ export async function acquireEmailThrottleSlot(
   userId: string,
   checkId: string,
   eventType: WebhookEvent,
-  cache?: Set<string>
+  cache?: Set<string>,
+  /** Filled with the slot's doc id when this call took it, so it can be handed back. */
+  slot?: ThrottleSlotRef
 ): Promise<boolean> {
   pruneEmailCaches();
   const guardKey = getGuardKey('throttle', `${userId}:${checkId}:${eventType}`);
@@ -257,6 +361,7 @@ export async function acquireEmailThrottleSlot(
       cache.add(docId);
     }
     throttleWindowCache.set(docId, { windowStart, windowEnd });
+    if (slot) slot.docId = docId;
     markDeliverySuccess(throttleGuardTracker, guardKey);
 
     return true;
@@ -534,7 +639,9 @@ export async function acquireSmsThrottleSlot(
   userId: string,
   checkId: string,
   eventType: WebhookEvent,
-  cache?: Set<string>
+  cache?: Set<string>,
+  /** Filled with the slot's doc id when this call took it, so it can be handed back. */
+  slot?: ThrottleSlotRef
 ): Promise<boolean> {
   pruneSmsCaches();
   const guardKey = getGuardKey('sms_throttle', `${userId}:${checkId}:${eventType}`);
@@ -579,6 +686,7 @@ export async function acquireSmsThrottleSlot(
       cache.add(docId);
     }
     smsThrottleWindowCache.set(docId, { windowStart, windowEnd });
+    if (slot) slot.docId = docId;
     markDeliverySuccess(smsThrottleGuardTracker, guardKey);
 
     return true;

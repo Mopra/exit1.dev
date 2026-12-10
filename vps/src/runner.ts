@@ -12,6 +12,7 @@ import { fileURLToPath } from 'url';
 import { createServer, IncomingMessage, ServerResponse } from 'http';
 import { timingSafeEqual } from 'crypto';
 import { monitorEventLoopDelay } from 'perf_hooks';
+import { AsyncLocalStorage } from 'async_hooks';
 
 // Load .env BEFORE any shared module imports.
 // GOOGLE_APPLICATION_CREDENTIALS must be in process.env before init.ts calls
@@ -51,6 +52,10 @@ const { getSelfConnectivitySnapshot, startSelfConnectivityMonitor } = await impo
 // before the first failing check. Only the runner starts it. Cloud Functions
 // never do, so the guard is inert there.
 const stopSelfConnectivityMonitor: () => void = startSelfConnectivityMonitor();
+// Internal check failures (our own exceptions inside processOneCheck), counted
+// in memory by functions/src/check-exception.ts and shown in /health.
+// @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
+const { getInternalFailureSnapshot } = await import('../../functions/lib/check-exception.js');
 // Team accounts: the same membership check the API uses, so a teammate can
 // stream the team's checks over the live socket.
 // @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
@@ -58,6 +63,7 @@ const { getMemberAccess } = await import('../../functions/lib/team-access.js');
 // @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
 const { CONFIG } = await import('../../functions/lib/config.js');
 import { CheckSchedule } from './check-schedule.js';
+import { InFlightGuard } from './in-flight-guard.js';
 import { FORWARDED_HEADER, createHeartbeatForwarder } from './heartbeat-forward.js';
 import { startCronHost } from './cron.js';
 import { attachWsServer, broadcastState, broadcastUpdate, getDeepWsStats, getWsStats } from './ws-server.js';
@@ -469,7 +475,11 @@ async function handleHeartbeatPing(req: IncomingMessage, res: ServerResponse) {
 
 // ── Worker Pool State ──────────────────────────────────────────────────
 const sem = new Semaphore(MAX_CONCURRENT);
-const inFlight = new Set<string>(); // prevents double-runs of same check
+// Prevents double-runs of the same check. Every claim has an owner token and
+// only the owner can release it (in-flight-guard.ts), so a status update from
+// an abandoned invocation cannot drop the guard of the invocation that
+// replaced it.
+const inFlight = new InFlightGuard();
 // Checks whose processOneCheck invocation is still running (checkId -> task).
 // The status hook deliberately releases a check from inFlight as
 // soon as nextCheckAt is known (so a buffer-flush stall can't block
@@ -492,8 +502,16 @@ interface WorkerTask {
   released: boolean;
   /** Aborted when the invocation exceeds CHECK_INVOCATION_TIMEOUT_MS. */
   controller: AbortController;
+  /** The inFlight claim this invocation owns. */
+  inFlightToken: number;
 }
 const executing = new Map<string, WorkerTask>();
+// Which invocation the current async call chain belongs to. The status hook
+// runs synchronously inside processOneCheck's addStatusUpdate, so it reads
+// the publishing invocation here and releases that invocation's own inFlight
+// claim, never another one's. An update published outside any invocation has
+// no store and releases nothing.
+const invocationContext = new AsyncLocalStorage<WorkerTask>();
 
 // Return a task's pool resources exactly once.
 //
@@ -511,7 +529,9 @@ function releaseSlot(task: WorkerTask): boolean {
   if (task.released) return false;
   task.released = true;
   sem.release();
-  inFlight.delete(task.id);
+  // Owner-checked, like `executing` below: a no-op when the status hook
+  // already released this claim or a newer invocation holds the check.
+  inFlight.release(task.id, task.inFlightToken);
   // Owner-checked: if this task was evicted and a newer run re-registered under
   // the same id, the newer run owns the guard and must keep it.
   if (executing.get(task.id) === task) executing.delete(task.id);
@@ -1103,6 +1123,10 @@ const handleRequest = (req: IncomingMessage, res: ServerResponse) => {
         executing: executing.size,
       },
       schedule: stats,
+      // Checks whose own processing (not the target) keeps failing. They keep
+      // their status and nobody is alerted, so this is where it shows.
+      // checksStuck > 0: grep the log for INTERNAL_CHECK_STUCK.
+      internalFailures: getInternalFailureSnapshot(),
       throughput: {
         checksLastMinute: lastMinuteChecks,
         avgResponseTimeMs: lastMinuteAvgMs || null,
@@ -1640,10 +1664,19 @@ setStatusUpdateHook((checkId: string, data: {
 }) => {
   if (data.nextCheckAt != null) {
     schedule.updateNextCheckAt(checkId, data.nextCheckAt);
-    // Release from inFlight immediately — the schedule is updated, so the
+    // Release from inFlight immediately: the schedule is updated, so the
     // dispatcher can reschedule this check without waiting for the buffer
     // flush that may block processOneCheck's addStatusUpdate for seconds.
-    inFlight.delete(checkId);
+    //
+    // Only the publishing invocation's OWN claim. An abandoned invocation
+    // that publishes late (nextCheckAt = now, see toAlertedStateUpdate in
+    // functions) holds a token that owns nothing any more, so it cannot drop
+    // the guard of a newer invocation still waiting for a permit. That used
+    // to start a second, concurrent run of the check (in-flight-guard.ts).
+    // The schedule move above still stands: with no newer invocation the
+    // check is due on the next tick, and a waiting one runs from the
+    // published state.
+    inFlight.release(checkId, invocationContext.getStore()?.inFlightToken);
   }
   // Capture the prior `disabled` value before updateCheck swaps it, so
   // we can detect runner-driven toggles (e.g. quota-exceeded auto-disable)
@@ -2093,7 +2126,7 @@ async function dispatch() {
       // local DNS resolver isn't saturated by a 250-check burst. Remaining
       // due checks stay queued in the schedule and are picked up next tick.
       if (inFlight.size >= effectiveCap) break;
-      inFlight.add(check.id);
+      const inFlightToken = inFlight.claim(check.id);
 
       // Fire-and-forget — semaphore controls concurrency
       sem.acquire().then(async () => {
@@ -2101,12 +2134,12 @@ async function dispatch() {
           // SIGTERM landed while this task sat in the semaphore queue —
           // don't start a fresh probe mid-drain.
           sem.release();
-          inFlight.delete(check.id);
+          inFlight.release(check.id, inFlightToken);
           return;
         }
         const start = Date.now();
         const task: WorkerTask = {
-          id: check.id, start, released: false, controller: new AbortController(),
+          id: check.id, start, released: false, controller: new AbortController(), inFlightToken,
         };
         executing.set(check.id, task);
         try {
@@ -2125,8 +2158,11 @@ async function dispatch() {
           // and because the await never settled the finally never ran and every
           // permit leaked. A timeout here means the finally always runs, so the
           // worst case is degraded throughput rather than a locked pool.
+          // Run inside invocationContext so the status hook knows which
+          // invocation a status update comes from, also after this await has
+          // given up on it.
           await withTimeout(
-            processOneCheck(check, buildCheckCtx(task.controller.signal)),
+            invocationContext.run(task, () => processOneCheck(check, buildCheckCtx(task.controller.signal))),
             CHECK_INVOCATION_TIMEOUT_MS,
             `check ${check.id}`,
           );
@@ -2162,8 +2198,8 @@ async function dispatch() {
           }
         }
       }).catch((err: unknown) => {
-        // Semaphore acquire itself failed (shouldn't happen) — clean up
-        inFlight.delete(check.id);
+        // Semaphore acquire itself failed (should not happen): clean up
+        inFlight.release(check.id, inFlightToken);
         executing.delete(check.id);
         console.error(`[Worker] Semaphore error for ${check.id}:`, err);
       });

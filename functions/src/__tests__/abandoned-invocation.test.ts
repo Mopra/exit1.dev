@@ -4,9 +4,23 @@ import assert from "node:assert/strict";
 import {
   abandonedAction,
   abandonedAlertResult,
+  alertAnnounced,
   isBaselineSuperseded,
   toAlertedStateUpdate,
 } from "../abandoned-invocation";
+import {
+  budgetWindowCache,
+  emailMonthlyBudgetWindowCache,
+  refundEmailBudgetUnits,
+  refundSmsBudgetUnits,
+  releaseEmailThrottleSlot,
+  releaseSmsThrottleSlot,
+  smsBudgetWindowCache,
+  smsMonthlyBudgetWindowCache,
+  smsThrottleWindowCache,
+  throttleWindowCache,
+} from "../alert-throttle";
+import { CONFIG } from "../config";
 import { applyPendingRetryFlags, shouldRetryAlert } from "../alert-retry-flags";
 import { __alertTestHooks, getSystemHealthGateStatus, triggerAlert } from "../alert";
 import type { Website } from "../types";
@@ -82,14 +96,13 @@ test("the bug: an abandoned invocation that delivered a DOWN and dropped its sta
 
 test("the fix: a delivered DOWN is published even when the invocation was abandoned, so the next healthy probe sends the UP", () => {
   const check = onlineCheck();
-  const rescheduledFor = check.nextCheckAt;
 
   assert.equal(abandonedAction(true), "publish_alerted");
   applyHook(check, toAlertedStateUpdate(downUpdate(), LATER));
 
   assert.equal(check.status, "offline", "the system now knows the check is in an alerted-down state");
   assert.equal(check.lastStatusChange, T0, "the outage keeps the time it was observed");
-  assert.equal(check.nextCheckAt, rescheduledFor, "the runner's reschedule is not overwritten");
+  assert.equal(check.nextCheckAt, LATER, "the check is probed again at once from the published baseline");
 
   const next = healthyProbe(check);
   assert.equal(next.alert, "website_up", "offline -> online: the matching UP goes out");
@@ -104,9 +117,10 @@ test("the reverse: an abandoned invocation that delivered nothing publishes noth
   assert.equal(check.status, "online");
 });
 
-test("toAlertedStateUpdate drops nextCheckAt and restamps the probe clock", () => {
+test("toAlertedStateUpdate replaces the stale nextCheckAt with an immediate recheck and restamps the probe clock", () => {
   const published = toAlertedStateUpdate(downUpdate(), LATER);
-  assert.equal("nextCheckAt" in published, false, "a stale nextCheckAt would pull the schedule backwards");
+  assert.notEqual(published.nextCheckAt, T0 + 60_000, "the probe's own nextCheckAt is minutes old");
+  assert.equal(published.nextCheckAt, LATER);
   // A lastChecked from before a deploy window would turn the next probe into
   // a silent post-deploy baseline and swallow the UP.
   assert.equal(published.lastChecked, LATER);
@@ -195,4 +209,154 @@ test("replay with a newer probe in flight: the stale online write is skipped and
   // from the offline baseline.
   const next = healthyProbe(check);
   assert.equal(next.alert, "website_up");
+});
+
+// ── Follow-ups from the review of the first fix ───────────────────────────
+
+test("late publish after a newer probe: the immediate recheck sends the UP without waiting a full interval", () => {
+  const INTERVAL = 60 * 60_000;
+  const check = onlineCheck();
+  // The rescheduled probe ran first, found the target healthy and wrote
+  // online with a full-interval nextCheckAt.
+  healthyProbe(check);
+  check.nextCheckAt = LATER + INTERVAL;
+  // Then the abandoned invocation's send completed and it published offline.
+  applyHook(check, toAlertedStateUpdate(downUpdate(), LATER + 5_000));
+  assert.equal(check.status, "offline");
+  assert.equal(check.nextCheckAt, LATER + 5_000, "due now, not in an hour");
+  assert.equal(healthyProbe(check).alert, "website_up");
+});
+
+test("a webhook left in the retry queue counts as announced, so its state is published", () => {
+  // Slow webhook endpoints pushed the invocation past the abort: the send
+  // failed and was queued, email and SMS were skipped as aborted. The queue
+  // delivers the DOWN webhook later with no look at the check.
+  const queuedOnly = {
+    delivered: false, reason: "none" as const,
+    emailNeedsRetry: true, smsNeedsRetry: true, webhooksQueued: true,
+  };
+  assert.equal(alertAnnounced(queuedOnly), true);
+  assert.equal(abandonedAction(alertAnnounced(queuedOnly)), "publish_alerted");
+
+  // The published state carries the channels that never started as owed.
+  const update: Record<string, unknown> = downUpdate();
+  applyPendingRetryFlags(update, queuedOnly, "offline", LATER, {});
+  assert.equal(update.pendingDownEmail, true);
+  assert.equal(update.pendingDownSms, true);
+  assert.equal(update.pendingDownWebhooks, false, "the retry queue owns the webhook, it is not re-driven");
+
+  const check = onlineCheck();
+  applyHook(check, toAlertedStateUpdate(update, LATER));
+  assert.equal(healthyProbe(check).alert, "website_up", "the DOWN webhook gets its UP");
+});
+
+test("alertAnnounced: nothing sent and nothing queued is still nothing", () => {
+  assert.equal(alertAnnounced(abandonedAlertResult()), false);
+  assert.equal(alertAnnounced({ delivered: false }), false);
+  assert.equal(alertAnnounced({ delivered: false, webhooksQueued: false }), false);
+  assert.equal(alertAnnounced({ delivered: true }), true);
+  assert.equal(abandonedAction(alertAnnounced(abandonedAlertResult())), "drop");
+});
+
+test("error path: an abandoned invocation that announced a DOWN publishes it the same way as the main path", () => {
+  // The update the error path builds for a confirmed DOWN. It used to be
+  // written as built: nextCheckAt and lastChecked from a probe minutes old.
+  const errorUpdate = { ...downUpdate(), lastError: "Check chk has no usable url", detailedStatus: "DOWN" };
+  const published = toAlertedStateUpdate(errorUpdate, LATER);
+  assert.equal(published.lastChecked, LATER, "not the stale probe time, which could read as a post-deploy baseline");
+  assert.equal(published.nextCheckAt, LATER);
+  assert.equal(published.status, "offline");
+  assert.equal(published.lastError, "Check chk has no usable url");
+  // And one that announced nothing publishes nothing.
+  assert.equal(abandonedAction(false), "drop");
+});
+
+test("an email skipped as aborted hands its throttle slot back, so the real alert is not throttled", async () => {
+  const docId = `user_1__check_1__website_down__${T0}`;
+  const runCache = new Set<string>([docId]);
+  throttleWindowCache.set(docId, { windowStart: T0, windowEnd: T0 + 60_000 });
+  const deleted: string[] = [];
+  const slot = { docId };
+
+  releaseEmailThrottleSlot(slot, runCache, async (collection, id) => { deleted.push(`${collection}/${id}`); });
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(throttleWindowCache.has(docId), false);
+  assert.equal(runCache.has(docId), false);
+  assert.deepEqual(deleted, [`${CONFIG.EMAIL_THROTTLE_COLLECTION}/${docId}`]);
+  assert.equal(slot.docId, undefined, "a slot is handed back once");
+});
+
+test("an SMS skipped as aborted hands its throttle slot back too", async () => {
+  const docId = `user_1__check_1__website_down__${T0}`;
+  const runCache = new Set<string>([docId]);
+  smsThrottleWindowCache.set(docId, { windowStart: T0, windowEnd: T0 + 60_000 });
+  const deleted: string[] = [];
+
+  releaseSmsThrottleSlot({ docId }, runCache, async (collection, id) => { deleted.push(`${collection}/${id}`); });
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(smsThrottleWindowCache.has(docId), false);
+  assert.equal(runCache.has(docId), false);
+  assert.deepEqual(deleted, [`${CONFIG.SMS_THROTTLE_COLLECTION}/${docId}`]);
+});
+
+test("handing back a slot that was never taken does nothing, and a failed delete is swallowed", async () => {
+  let calls = 0;
+  // Throttled sends never fill the slot ref: there is nothing to release.
+  releaseEmailThrottleSlot({}, new Set(), async () => { calls++; });
+  releaseEmailThrottleSlot(undefined, undefined, async () => { calls++; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 0);
+
+  // Firestore may be the very thing that is down. The caches are cleared
+  // anyway and the rejection must not surface.
+  const docId = `user_2__check_2__website_up__${T0}`;
+  throttleWindowCache.set(docId, { windowStart: T0, windowEnd: T0 + 60_000 });
+  releaseEmailThrottleSlot({ docId }, undefined, async () => { throw new Error("UNAVAILABLE"); });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(throttleWindowCache.has(docId), false);
+});
+
+test("an aborted send gives its budget units back", () => {
+  const userId = "user_refund";
+  const window = { windowStart: T0, windowEnd: T0 + 3_600_000 };
+  budgetWindowCache.set(userId, { ...window, count: 5 });
+  emailMonthlyBudgetWindowCache.set(userId, { ...window, count: 41 });
+  const budgetCache = new Map([[userId, 5]]);
+  const emailMonthlyBudgetCache = new Map([[userId, 41]]);
+
+  refundEmailBudgetUnits(userId, { budgetCache, emailMonthlyBudgetCache }, T0 + 1_000);
+
+  assert.equal(budgetWindowCache.get(userId)?.count, 4);
+  assert.equal(emailMonthlyBudgetWindowCache.get(userId)?.count, 40);
+  assert.equal(budgetCache.get(userId), 4);
+  assert.equal(emailMonthlyBudgetCache.get(userId), 40);
+
+  smsBudgetWindowCache.set(userId, { ...window, count: 1 });
+  smsMonthlyBudgetWindowCache.set(userId, { ...window, count: 9 });
+  refundSmsBudgetUnits(userId, undefined, T0 + 1_000);
+  assert.equal(smsBudgetWindowCache.get(userId)?.count, 0);
+  assert.equal(smsMonthlyBudgetWindowCache.get(userId)?.count, 8);
+
+  for (const cache of [budgetWindowCache, emailMonthlyBudgetWindowCache, smsBudgetWindowCache, smsMonthlyBudgetWindowCache]) {
+    cache.delete(userId);
+  }
+});
+
+test("a budget refund never goes below zero and leaves an expired window alone", () => {
+  const userId = "user_refund_edge";
+  budgetWindowCache.set(userId, { windowStart: T0, windowEnd: T0 + 3_600_000, count: 0 });
+  emailMonthlyBudgetWindowCache.set(userId, { windowStart: T0 - 10, windowEnd: T0 - 1, count: 7 });
+
+  refundEmailBudgetUnits(userId, undefined, T0);
+
+  assert.equal(budgetWindowCache.get(userId)?.count, 0);
+  assert.equal(emailMonthlyBudgetWindowCache.get(userId)?.count, 7, "the unit belonged to a window that is over");
+  // No entry at all: nothing to refund, nothing created.
+  refundEmailBudgetUnits("user_unknown", undefined, T0);
+  assert.equal(budgetWindowCache.has("user_unknown"), false);
+
+  budgetWindowCache.delete(userId);
+  emailMonthlyBudgetWindowCache.delete(userId);
 });

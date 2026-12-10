@@ -130,6 +130,13 @@ export type AlertResult = {
    *  dispatched, their failures are owned by the webhook retry queue — this
    *  flag stays unset so retries never double-send. */
   webhooksNeedRetry?: boolean;
+  /** At least one webhook failed its send and sits in the webhook retry
+   *  queue. The queue delivers it later without looking at the check again,
+   *  so the customer WILL be told. An abandoned invocation treats this like a
+   *  delivery and publishes its state (alertAnnounced in
+   *  abandoned-invocation.ts). Not part of `delivered`, so the retry flags and
+   *  the history row's alert_sent keep their meaning. */
+  webhooksQueued?: boolean;
 };
 
 export type SSLCertificateData = {

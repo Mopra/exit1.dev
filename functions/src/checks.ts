@@ -26,7 +26,8 @@ import { getDefaultExpectedStatusCodes, getDefaultHttpMethod } from "./check-def
 import { compareDnsResults } from "./dns-normalize";
 import { triggerAlert, triggerSSLAlert, triggerDownReminderEmail, AlertSettingsCache, AlertContext, drainQueuedWebhookRetries, enableDeferredBudgetWrites, disableDeferredBudgetWrites, flushDeferredBudgetWrites } from "./alert";
 import { applyPendingRetryFlags } from "./alert-retry-flags";
-import { abandonedAction, isBaselineSuperseded, toAlertedStateUpdate } from "./abandoned-invocation";
+import { abandonedAction, alertAnnounced, isBaselineSuperseded, toAlertedStateUpdate } from "./abandoned-invocation";
+import { INTERNAL_CHECK_FAILURE_TAG, announcedExceptionAction, endsInternalFailureStreak, internalFailureLogLine, type InternalFailureRecord, internalFailures, internalRecoveredLogLine, internalStuckLogLine, planCheckException, type CheckStage } from "./check-exception";
 import { isPostDeployBaseline as isPostDeployBaselineProbe } from "./deploy-baseline";
 import { DOWN_REMINDER_INTERVALS_MINUTES, clearDownReminder, getLastDownEmail, isDownReminderDue, noteDownEmail, noteRemindersOff, normalizeDownReminderInterval, remindersKnownOff, resolveDownSince } from "./down-reminder";
 import { triggerDnsRecordAlert } from "./alert-dns";
@@ -1079,8 +1080,9 @@ export interface ProcessOneCheckContext {
    * writes; the probe itself is bounded separately.
    *
    * One exception, because an alert and the stored status must agree: an
-   * abandoned invocation that DID deliver an alert publishes the state it
-   * announced (without nextCheckAt). The signal is also handed to
+   * abandoned invocation that DID announce an alert (a channel delivered, or
+   * a webhook went to the retry queue) publishes the state it announced and
+   * asks for an immediate recheck. The signal is also handed to
    * triggerAlert so an abandoned invocation starts no new alert channel.
    * See abandoned-invocation.ts.
    */
@@ -1150,6 +1152,22 @@ async function maybeSendDownReminder(args: {
 }
 
 export async function processOneCheck(
+  check: Website,
+  ctx: ProcessOneCheckContext,
+): Promise<ProcessOneCheckResult> {
+  const result = await runOneCheck(check, ctx);
+  // The first run that completes without an internal failure ends the
+  // check's internal failure streak (check-exception.ts). Memory only.
+  if (endsInternalFailureStreak(result)) {
+    const endedStreak = internalFailures.recordCompleted(check.id);
+    if (internalFailures.wasStuck(endedStreak)) {
+      logger.info(internalRecoveredLogLine(check.id, endedStreak));
+    }
+  }
+  return result;
+}
+
+async function runOneCheck(
   check: Website,
   ctx: ProcessOneCheckContext,
 ): Promise<ProcessOneCheckResult> {
@@ -1262,6 +1280,35 @@ export async function processOneCheck(
     return { id: check.id, skipped: true, reason: "auto-disabled", status: check.status ?? "unknown" };
   }
 
+  // Where the invocation is, for the catch block below: only an exception
+  // from the probe function is an observation about the customer's target.
+  // Everything else (settings read, tier lookup, peer plumbing, status
+  // buffer, history, alert dispatch) is our own failure and must never be
+  // booked as the target being down. See check-exception.ts.
+  let stage: CheckStage = "internal";
+  const probing = async <T>(run: () => Promise<T>): Promise<T> => {
+    stage = "probe";
+    const result = await run();
+    stage = "internal";
+    return result;
+  };
+
+  // Declared out here so the catch block can see them. True once any
+  // triggerAlert call in this invocation delivered on any channel, or left a
+  // webhook in the retry queue (which delivers it later on its own). From
+  // then on the status update MUST be published, even if the caller has
+  // abandoned the invocation or a later step throws: a customer who was told
+  // DOWN (or UP) and a stored status that says otherwise can never be paired
+  // again.
+  let alertDelivered = false;
+  // The status update this invocation has built so far and the history row
+  // that goes with it. A holder object rather than two `let`s: the fields are
+  // set deep inside the try and read in the catch.
+  const built: {
+    update: (StatusUpdateData & Record<string, unknown>) | null;
+    finalizeHistory: ((opts?: { force?: boolean }) => Promise<void>) | null;
+  } = { update: null, finalizeHistory: null };
+
   try {
     const now = Date.now();
     const isRecheckAttempt =
@@ -1303,7 +1350,7 @@ export async function processOneCheck(
       (!check.httpMethod || check.httpMethod === 'GET');
 
     if (isEligibleForTcpLight) {
-      const tcpResult = await checkTcpQuick(check.url);
+      const tcpResult = await probing(() => checkTcpQuick(check.url));
       if (tcpResult.status === 'online') {
         const nextSuccesses = Math.min(prevSuccesses + 1, 100);
         const tcpNextCheckAt = CONFIG.getNextCheckAtMs(
@@ -1355,13 +1402,13 @@ export async function processOneCheck(
         };
       }
     } else {
-      checkResult =
+      checkResult = await probing(async () =>
         checkType === "dns" ? await checkDnsEndpoint(check)
           : checkType === "tcp" ? await checkTcpEndpoint(check)
             : checkType === "udp" ? await checkUdpEndpoint(check)
               : checkType === "ping" ? await checkPingEndpoint(check)
                 : checkType === "websocket" ? await checkWebSocketEndpoint(check)
-                  : await checkRestEndpoint(check, { disableRange: isRecheckAttempt });
+                  : await checkRestEndpoint(check, { disableRange: isRecheckAttempt }));
     }
 
     // Response time limit enforcement
@@ -1610,15 +1657,17 @@ export async function processOneCheck(
       }
       await enqueueHistoryRecord(pendingHistoryRow, opts);
     };
-    // True once any triggerAlert call in this invocation delivered on any
-    // channel. From then on the status update MUST be published, even if the
-    // caller has abandoned the invocation: a customer who was told DOWN (or
-    // UP) and a stored status that says otherwise can never be paired again.
-    let alertDelivered = false;
+    built.finalizeHistory = finalizeHistoryRow;
+    // alertDelivered (declared above the try) decides whether an abandoned
+    // invocation still publishes.
     const publishAbandonedAlertState = async (
       update: StatusUpdateData & Record<string, unknown>,
     ): Promise<ProcessOneCheckResult> => {
       logger.warn(`Abandoned invocation for check ${check.id} (${check.name || check.url}) had already delivered an alert (${previousStatus}->${status}); publishing that state so the matching alert can follow`);
+      // toAlertedStateUpdate also asks for an immediate recheck: a newer
+      // probe may already have written the opposite status with a
+      // full-interval nextCheckAt, and the alert that pairs with this
+      // publish must not wait that long.
       await addStatusUpdate(check.id, toAlertedStateUpdate(update, Date.now()));
       await finalizeHistoryRow({ force: true });
       return { id: check.id, status, responseTime, skipped: true, reason: "aborted-alert-published" };
@@ -1841,6 +1890,7 @@ export async function processOneCheck(
       if (historyRecordedAt) {
         noChangeUpdate.lastHistoryAt = historyRecordedAt;
       }
+      built.update = noChangeUpdate;
 
       const ncDownEmailPending = (check as Website & { pendingDownEmail?: boolean }).pendingDownEmail === true;
       const ncDownSmsPending = (check as Website & { pendingDownSms?: boolean }).pendingDownSms === true;
@@ -1866,7 +1916,7 @@ export async function processOneCheck(
           { settings, throttleCache, budgetCache, emailMonthlyBudgetCache, smsThrottleCache, smsBudgetCache, smsMonthlyBudgetCache },
           { skipWebhooks: !ncDownWebhooksPending, skipEmail: !ncDownEmailPending, skipSms: !ncDownSmsPending, isRetry: true, signal }
         );
-        if (result.delivered) alertDelivered = true;
+        if (alertAnnounced(result)) alertDelivered = true;
         applyPendingRetryFlags(noChangeUpdate, result, "offline", now, check as Website & { pendingDownSince?: number });
       } else if (status === "offline" && check.status === "offline") {
         await maybeSendDownReminder({
@@ -1901,7 +1951,7 @@ export async function processOneCheck(
           { settings, throttleCache, budgetCache, emailMonthlyBudgetCache, smsThrottleCache, smsBudgetCache, smsMonthlyBudgetCache },
           { skipWebhooks: !ncUpWebhooksPending, skipEmail: !ncUpEmailPending, skipSms: !ncUpSmsPending, isRetry: true, signal }
         );
-        if (result.delivered) alertDelivered = true;
+        if (alertAnnounced(result)) alertDelivered = true;
         applyPendingRetryFlags(noChangeUpdate, result, "online", now, check as Website & { pendingUpSince?: number });
       }
       if (typeof checkResult.targetMetadataLastChecked === "number") {
@@ -1981,6 +2031,7 @@ export async function processOneCheck(
       ...peerStatusFields,
       ...(streakUpdate ?? {}),
     };
+    built.update = updateData;
 
     // ── DNS Record Monitoring: baseline comparison & change detection ──
     if (check.type === 'dns' && check.dnsMonitoring) {
@@ -2219,7 +2270,7 @@ export async function processOneCheck(
             { settings, throttleCache, budgetCache, emailMonthlyBudgetCache, smsThrottleCache, smsBudgetCache, smsMonthlyBudgetCache },
             { skipWebhooks: !owedDownWebhooks, skipEmail: !owedDownEmail, skipSms: !owedDownSms, isRetry: true, signal }
           );
-          if (owedResult.delivered) alertDelivered = true;
+          if (alertAnnounced(owedResult)) alertDelivered = true;
           if (owedResult.reason === 'system_health_gate') {
             gateCancelledPair = { email: owedDownEmail, sms: owedDownSms, webhooks: owedDownWebhooks };
           }
@@ -2254,7 +2305,7 @@ export async function processOneCheck(
         { settings, throttleCache, budgetCache, emailMonthlyBudgetCache, smsThrottleCache, smsBudgetCache, smsMonthlyBudgetCache },
         recoveryDownSince !== undefined ? { downSince: recoveryDownSince, signal } : { signal }
       );
-      if (result.delivered) alertDelivered = true;
+      if (alertAnnounced(result)) alertDelivered = true;
       // Start (or stop) the "still down" reminder clock for this check.
       if (status === "offline") noteDownEmail(check.id, now);
       else clearDownReminder(check.id);
@@ -2303,7 +2354,7 @@ export async function processOneCheck(
           { settings, throttleCache, budgetCache, emailMonthlyBudgetCache, smsThrottleCache, smsBudgetCache, smsMonthlyBudgetCache },
           { skipWebhooks: !sdDownWebhooksPending, skipEmail: !sdDownEmailPending, skipSms: !sdDownSmsPending, isRetry: true, signal }
         );
-        if (result.delivered) alertDelivered = true;
+        if (alertAnnounced(result)) alertDelivered = true;
         applyPendingRetryFlags(updateData, result, "offline", now, check as Website & { pendingDownSince?: number });
       } else if (status === "offline" && oldStatus === "offline") {
         await maybeSendDownReminder({
@@ -2338,7 +2389,7 @@ export async function processOneCheck(
           { settings, throttleCache, budgetCache, emailMonthlyBudgetCache, smsThrottleCache, smsBudgetCache, smsMonthlyBudgetCache },
           { skipWebhooks: !sdUpWebhooksPending, skipEmail: !sdUpEmailPending, skipSms: !sdUpSmsPending, isRetry: true, signal }
         );
-        if (result.delivered) alertDelivered = true;
+        if (alertAnnounced(result)) alertDelivered = true;
         applyPendingRetryFlags(updateData, result, "online", now, check as Website & { pendingUpSince?: number });
       }
     }
@@ -2362,6 +2413,46 @@ export async function processOneCheck(
     await finalizeHistoryRow();
     return { id: check.id, status, responseTime };
   } catch (error) {
+    // The exception came AFTER this invocation announced an alert (a later
+    // settings read, the SSL alert, the status write itself). The customer
+    // has been told, so the state behind the alert is published first, with
+    // the same helpers as the main path. Treating it as an internal retry
+    // would leave the status as it was, and the matching UP (or DOWN) could
+    // never follow. Nothing is published here when no alert was announced.
+    const announcedAction = announcedExceptionAction({
+      alertAnnounced: alertDelivered,
+      hasBuiltUpdate: built.update !== null,
+      aborted: signal?.aborted === true,
+    });
+    // Our own failures in a row for this check, this one included. Counted in
+    // memory only (check-exception.ts).
+    let internalStreak: InternalFailureRecord | null = null;
+    if (announcedAction !== "none" && built.update) {
+      const announcedError = error instanceof Error ? error.message : "Unknown error";
+      const announcedStatus = typeof built.update.status === "string" ? built.update.status : (check.status ?? "unknown");
+      const abandoned = announcedAction === "publish_abandoned";
+      // It is still a failure of ours: it shows in /health and in the log.
+      internalStreak = internalFailures.recordFailure(check.id, Date.now());
+      logger.error(`${INTERNAL_CHECK_FAILURE_TAG} check=${check.id} (${check.name || check.url || check.id}) threw after an alert was announced (${check.status ?? "unknown"}->${announcedStatus}); publishing that state${abandoned ? " (invocation abandoned)" : ""}, ${internalStreak.streak} in a row: ${announcedError}`);
+      if (internalStreak.crossedThreshold) {
+        logger.error(internalStuckLogLine(check, announcedError, internalStreak.streak, internalStreak.firstFailureAt));
+      }
+      try {
+        await addStatusUpdate(check.id, abandoned ? toAlertedStateUpdate(built.update, Date.now()) : built.update);
+        await built.finalizeHistory?.(abandoned ? { force: true } : undefined);
+        return {
+          id: check.id,
+          status: announcedStatus,
+          error: announcedError,
+          skipped: true,
+          reason: abandoned ? "aborted-alert-published" : "alert-published-after-error",
+        };
+      } catch (publishError) {
+        // The write itself is what fails. Nothing more can be done from
+        // here; the ordinary rules below apply and the next run tries again.
+        logger.error(`Could not publish the announced state of check ${check.id} after an exception: ${publishError instanceof Error ? publishError.message : String(publishError)}`);
+      }
+    }
     // Abandoned invocation: the "error" here is typically the abort itself
     // surfacing through a ctx read, not an observation about the endpoint.
     // Recording it as a failure would let a timed-out invocation push a
@@ -2378,33 +2469,60 @@ export async function processOneCheck(
     }
     const errorMessage = error instanceof Error ? error.message : "Unknown error";
     const now = Date.now();
-    const prevConsecutiveFailures = Number(check.consecutiveFailures || 0);
-    const nextConsecutiveFailures = prevConsecutiveFailures + 1;
-    const failureStartTime =
-      prevConsecutiveFailures > 0 && check.lastFailureTime
-        ? check.lastFailureTime
-        : now;
+    // An exception from the probe function is not an internal failure. Not
+    // counted twice when the publish above already did.
+    // (The cast: `stage` is only assigned inside the probing() closure, which
+    // the compiler's flow analysis does not follow.)
+    if ((stage as CheckStage) !== "probe" && !internalStreak) {
+      internalStreak = internalFailures.recordFailure(check.id, now);
+    }
+    const plan = planCheckException({
+      stage,
+      now,
+      internalStreak: internalStreak?.streak,
+      consecutiveFailures: check.consecutiveFailures,
+      lastFailureTime: check.lastFailureTime,
+      downConfirmationAttempts: check.downConfirmationAttempts,
+      immediateRecheckEnabled: check.immediateRecheckEnabled,
+      regularNextCheckAt: CONFIG.getNextCheckAtMs(check.checkFrequency || CONFIG.CHECK_INTERVAL_MINUTES, now),
+      rules: {
+        downConfirmationAttempts: CONFIG.DOWN_CONFIRMATION_ATTEMPTS,
+        downConfirmationWindowMs: CONFIG.DOWN_CONFIRMATION_WINDOW_MS,
+        immediateRecheckDelayMs: CONFIG.IMMEDIATE_RECHECK_DELAY_MS,
+      },
+    });
 
-    const requiredAttempts = check.downConfirmationAttempts ?? CONFIG.DOWN_CONFIRMATION_ATTEMPTS;
-    const withinConfirmationWindow =
-      failureStartTime ? now - failureStartTime <= CONFIG.DOWN_CONFIRMATION_WINDOW_MS : true;
-    const shouldConfirmDown = withinConfirmationWindow && nextConsecutiveFailures < requiredAttempts;
-    const immediateRecheckEnabled = check.immediateRecheckEnabled !== false;
+    // Our own failure, not the target's (2026-12-09: an alert-settings read
+    // timed out and customers got DOWN alerts that quoted the timeout). The
+    // check keeps its status and counters, nobody is alerted, and it is
+    // probed again after the short recheck delay. The update carries the
+    // schedule move only, so on the VPS it is a deferred heartbeat, not an
+    // extra Firestore write.
+    //
+    // Only the first few failures in a row get the short delay. After that
+    // the check goes back to its normal interval and one INTERNAL_CHECK_STUCK
+    // line is written; the runner's /health shows the counts. A long streak
+    // never becomes a DOWN alert.
+    if (plan.kind === "internal_retry") {
+      logger.error(internalFailureLogLine(check, errorMessage, plan.recheckDelayMs, internalStreak?.streak));
+      if (internalStreak?.crossedThreshold) {
+        logger.error(internalStuckLogLine(check, errorMessage, internalStreak.streak, internalStreak.firstFailureAt, plan.recheckDelayMs));
+      }
+      await addStatusUpdate(check.id, plan.update as StatusUpdateData);
+      return { id: check.id, status: check.status ?? "unknown", error: errorMessage, skipped: true, reason: "internal-error" };
+    }
 
-    if (shouldConfirmDown) {
-      const nextCheckAt = immediateRecheckEnabled
-        ? now + CONFIG.IMMEDIATE_RECHECK_DELAY_MS
-        : CONFIG.getNextCheckAtMs(check.checkFrequency || CONFIG.CHECK_INTERVAL_MINUTES, now);
-      await addStatusUpdate(check.id, {
-        lastChecked: now,
-        updatedAt: now,
-        nextCheckAt,
-        consecutiveFailures: nextConsecutiveFailures,
-        consecutiveSuccesses: 0,
-        lastFailureTime: failureStartTime,
-      } as StatusUpdateData);
+    // From here on the probe function itself threw. In practice that is a
+    // check the probe cannot even start on (no usable url, a url that does
+    // not parse): network failures come back as an offline result and take
+    // the main path, with the peer gate and the self-connectivity guard.
+    if (plan.kind === "confirming_down") {
+      await addStatusUpdate(check.id, plan.update as StatusUpdateData);
       return { id: check.id, status: check.status || "online", error: errorMessage, skipped: true, reason: "confirming-down" };
     }
+    const { nextConsecutiveFailures, failureStartTime } = plan;
+    // Same rule as the main path: compared again right before the write.
+    const errStatusAtDecision = check.status;
 
     // Confirmed down — defer enqueue until after we know whether the alert
     // attempt at the bottom of this branch was delivered, so the row can
@@ -2425,13 +2543,15 @@ export async function processOneCheck(
         }, undefined, { region: region as CheckRegion, confirmed: true })
       : null;
     let pendingErrorAlertSent: boolean | undefined;
-    const finalizeErrorHistoryRow = async () => {
+    const finalizeErrorHistoryRow = async (opts?: { force?: boolean }) => {
       if (!pendingErrorHistoryRow) return;
       if (pendingErrorAlertSent !== undefined) {
         pendingErrorHistoryRow.alert_sent = pendingErrorAlertSent;
       }
-      await enqueueHistoryRecord(pendingErrorHistoryRow);
+      await enqueueHistoryRecord(pendingErrorHistoryRow, opts);
     };
+    // Set once the alert below told the customer something (see alertAnnounced).
+    let errAlertAnnounced = false;
     const historyRecordedAt = isErrorTransitionRow ? now : undefined;
 
     const hasChanges = check.status !== "offline" || check.lastError !== errorMessage;
@@ -2508,12 +2628,7 @@ export async function processOneCheck(
         { settings, throttleCache, budgetCache, emailMonthlyBudgetCache, smsThrottleCache, smsBudgetCache, smsMonthlyBudgetCache },
         { signal }
       );
-      // Abandoned while the alert was parked and nothing went out: publish
-      // nothing, same as the main path. If a channel did deliver, fall
-      // through and write the offline state it announced.
-      if (signal?.aborted && !result.delivered) {
-        return { id: check.id, status: check.status ?? "unknown", error: errorMessage, skipped: true, reason: "aborted" };
-      }
+      if (alertAnnounced(result)) errAlertAnnounced = true;
       pendingErrorAlertSent = result.delivered;
       noteDownEmail(check.id, now);
       // This is a down transition — abandon any in-flight recovery retry, then
@@ -2526,6 +2641,27 @@ export async function processOneCheck(
       updateData.pendingUpWebhooks = false;
       applyPendingRetryFlags(updateData, result, "offline", now, check as Website & { pendingDownSince?: number });
     }
+    // The same three rules as the main path, in the same order.
+    // 1. Abandoned (the settings read or the alert above can outlast the
+    //    worker): publish nothing, unless the alert was announced. Then the
+    //    offline state it announced is published with fresh clocks and an
+    //    immediate recheck, and its history row is forced past the runner's
+    //    abort filter.
+    if (signal?.aborted) {
+      if (abandonedAction(errAlertAnnounced) === "publish_alerted") {
+        logger.warn(`Abandoned invocation for check ${check.id} (${check.name || check.url}) had already delivered an alert (${oldStatus}->offline, error path); publishing that state so the matching alert can follow`);
+        await addStatusUpdate(check.id, toAlertedStateUpdate(updateData, Date.now()));
+        await finalizeErrorHistoryRow({ force: true });
+        return { id: check.id, status: "offline", error: errorMessage, skipped: true, reason: "aborted-alert-published" };
+      }
+      return { id: check.id, status: check.status ?? "unknown", error: errorMessage, skipped: true, reason: "aborted" };
+    }
+    // 2. Another writer changed the status while this one was deciding.
+    if (!errAlertAnnounced && isBaselineSuperseded(errStatusAtDecision, check.status, "offline")) {
+      logger.info(`Status of check ${check.id} changed to ${check.status} while this probe (offline, error path) was in flight; skipping the stale write`);
+      return { id: check.id, status: check.status ?? "unknown", error: errorMessage, skipped: true, reason: "superseded" };
+    }
+    // 3. The ordinary write.
     await addStatusUpdate(check.id, updateData);
     await finalizeErrorHistoryRow();
     return { id: check.id, status: "offline", error: errorMessage };

@@ -25,6 +25,9 @@ import {
   acquireUserEmailBudget,
   acquireUserEmailMonthlyBudget,
   emailMonthlyBudgetWindowCache,
+  refundEmailBudgetUnits,
+  releaseEmailThrottleSlot,
+  type ThrottleSlotRef,
 } from './alert-throttle';
 import {
   emailCapWarningDedupKey,
@@ -154,25 +157,35 @@ export const deliverEmailAlert = async ({
   context,
   send,
   budgetShare = 1,
+  shouldAbort,
 }: {
   website: Website;
   eventType: WebhookEvent;
   context?: AlertContext;
   send: EmailSendFn;
   /**
+   * Asked once, right before the provider send. True means the caller has
+   * given up on this alert (an abandoned check invocation): nothing is sent,
+   * the throttle slot and budget units taken above are handed back, and the
+   * result is 'aborted'. Only callers that pass it can get that result.
+   */
+  shouldAbort?: () => boolean;
+  /**
    * Share (0 to 1) of the hourly and monthly budgets this send may use. Real
    * alerts use all of it; "still down" reminders pass less so they stop early
    * and leave room for the alerts that matter.
    */
   budgetShare?: number;
-}): Promise<'sent' | 'throttled' | 'error'> => {
+}): Promise<'sent' | 'throttled' | 'error' | 'aborted'> => {
   const share = budgetShare > 0 && budgetShare < 1 ? budgetShare : 1;
   const capFor = (max: number) => (share < 1 ? Math.max(1, Math.floor(max * share)) : max);
+  const throttleSlot: ThrottleSlotRef = {};
   const throttleAllowed = await acquireEmailThrottleSlot(
     website.userId,
     website.id,
     eventType,
-    context?.throttleCache
+    context?.throttleCache,
+    throttleSlot
   );
   if (!throttleAllowed) {
     emitAlertMetric('email_throttled', { userId: website.userId, eventType });
@@ -219,6 +232,17 @@ export const deliverEmailAlert = async ({
     if (typeof used === 'number' && shouldWarnEmailCap(used, cap)) {
       sendLimitWarningEmail(website.userId, emailTier, cap, used).catch(() => {});
     }
+  }
+
+  // The throttle create and the budget steps above are Firestore calls with
+  // no deadline. An invocation abandoned while parked there must not mail a
+  // stale alert once they return, and must not leave the slot occupied for
+  // the real alert that follows the recheck.
+  if (shouldAbort?.()) {
+    releaseEmailThrottleSlot(throttleSlot, context?.throttleCache);
+    refundEmailBudgetUnits(website.userId, context);
+    emitAlertMetric('email_aborted', { userId: website.userId, eventType });
+    return 'aborted';
   }
 
   const trackerKey = getEmailTrackerKey(website.userId, website.id, eventType);

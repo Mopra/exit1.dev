@@ -609,6 +609,11 @@ export async function triggerAlert(
                 website,
                 eventType,
                 context,
+                // Last look before the provider send: the throttle and budget
+                // steps inside are Firestore calls with no deadline, and an
+                // invocation parked there used to mail a stale DOWN minutes
+                // after its worker gave up on it.
+                shouldAbort: abandoned,
                 send: async () => {
                   // Send to all recipients (global + per-check) with delay to avoid Resend rate limit (2 req/sec).
                   // One budget unit per alert; the list is only cut at the hard per-alert ceiling.
@@ -632,6 +637,14 @@ export async function triggerAlert(
               if (deliveryResult === 'throttled') {
                 emailOutcome = 'throttle';
                 return { delivered: false, reason: 'throttle' };
+              }
+
+              if (deliveryResult === 'aborted') {
+                // Abandoned between the first check and the send. The
+                // throttle slot and budget units were handed back; the
+                // email is owed like any channel that never started.
+                emailOutcome = 'aborted';
+                return { delivered: false, reason: 'none' as const };
               }
 
               emailOutcome = 'error';
@@ -708,6 +721,8 @@ export async function triggerAlert(
                 eventType,
                 context,
                 smsTier,
+                // Same last look as the email channel above.
+                shouldAbort: abandoned,
                 send: async () => {
                   // Send to all recipients, continuing even if some fail
                   const results: { recipient: string; success: boolean; error?: string }[] = [];
@@ -750,6 +765,8 @@ export async function triggerAlert(
                 smsOutcome = 'sent';
               } else if (deliveryResult === 'throttled') {
                 smsOutcome = 'throttle';
+              } else if (deliveryResult === 'aborted') {
+                smsOutcome = 'aborted';
               } else {
                 smsOutcome = 'error';
               }
@@ -770,6 +787,11 @@ export async function triggerAlert(
 
     // Single summary log: only emit when something was actually delivered
     const anythingDelivered = webhookStats.sent > 0 || emailOutcome === 'sent' || smsOutcome === 'sent';
+    // A webhook that failed its send is in the webhook retry queue and will
+    // be delivered from there. Reported separately from `delivered` so the
+    // retry flags and alert_sent keep their meaning; an abandoned invocation
+    // reads it to publish the state that webhook announces.
+    const webhooksQueued = webhookStats.queued > 0;
     if (anythingDelivered) {
       const errSuffix = website.lastError ? ` err="${String(website.lastError).slice(0, 160)}"` : '';
       const codeSuffix = typeof website.lastStatusCode === 'number' ? ` code=${website.lastStatusCode}` : '';
@@ -794,9 +816,9 @@ export async function triggerAlert(
     // However, emailNeedsRetry/smsNeedsRetry let the caller retry just email/SMS
     // without re-dispatching webhooks (via skipWebhooks option).
     if (anythingDelivered) {
-      return { delivered: true, emailNeedsRetry, smsNeedsRetry };
+      return { delivered: true, emailNeedsRetry, smsNeedsRetry, ...(webhooksQueued ? { webhooksQueued } : {}) };
     }
-    return { ...emailResult, emailNeedsRetry, smsNeedsRetry };
+    return { ...emailResult, emailNeedsRetry, smsNeedsRetry, ...(webhooksQueued ? { webhooksQueued } : {}) };
   } catch (error) {
     logger.error("Error in triggerAlert:", error);
     // Report per-channel state from the hoisted outcome vars so a crash
@@ -815,6 +837,7 @@ export async function triggerAlert(
       smsNeedsRetry: !options?.skipSms && smsOutcome !== 'sent',
       webhooksNeedRetry: !options?.skipWebhooks &&
         webhookStats.sent === 0 && webhookStats.queued === 0 && webhookStats.skipped === 0,
+      ...(webhookStats.queued > 0 ? { webhooksQueued: true } : {}),
     };
   }
 }
@@ -872,7 +895,8 @@ export async function triggerDownReminderEmail(
     if (result === 'sent') {
       logger.info(`ALERT: ${website.name} still down (reminder) email=sent`);
     }
-    return result;
+    // 'aborted' needs shouldAbort, which reminders do not pass.
+    return result === 'aborted' ? 'skipped' : result;
   } catch (error) {
     logger.error('Error in triggerDownReminderEmail:', error);
     return 'error';
