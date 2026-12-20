@@ -12,8 +12,9 @@
  *
  * Each email is sent once per user (a `lifecycle.*At` stamp on the user doc),
  * skips addresses in emailSuppressions (hard bounces and complaints) and skips
- * contacts marked unsubscribed in Day3. Sent straight through Day3 from
- * Morten's address, like the trial emails.
+ * contacts marked unsubscribed in Day3. Sent from Morten's address through
+ * the transactional seam (email-send.ts, category "lifecycle"), so the
+ * provider flag decides: Day3 normally, Resend as the fallback.
  *
  * Cost, per nightly run with all switches on (about 10 signups a week):
  *   1 read of the switch doc
@@ -33,7 +34,7 @@ import { firestore, fetchTierFromClerkStrict } from "./init";
 import { TIER_LIMITS } from "./config";
 import { getClerkSecretKey, getDay3ApiKey } from "./env";
 import { createBigQuery } from "./bigquery-client";
-import { sendDay3Email } from "./day3-email";
+import { sendTransactionalEmail } from "./email-send";
 import { getDay3Contact } from "./day3-sync";
 import { getActiveSuppressions } from "./email-suppression";
 import { fetchClerkUserFacts, type ClerkUserFacts } from "./clerk-users";
@@ -224,21 +225,31 @@ async function loadUptime(uid: string, startMs: number, endMs: number): Promise<
   }
 }
 
-/** Send one email through Day3 and stamp it. The idempotency key makes a replay a no-op at the provider. */
+/**
+ * Send one email through the transactional seam and stamp it. The idempotency
+ * key makes a replay a no-op at the provider. Stamps only after the provider
+ * accepted the message.
+ */
 async function deliver(
-  day3Key: string,
   opts: { uid: string; kind: LifecycleMailKind; to: string; body: LifecycleMail },
 ): Promise<"sent" | "failed" | "stamp_failed"> {
-  const sent = await sendDay3Email(day3Key, {
-    from: TRIAL_INVITE_FROM,
-    to: opts.to,
-    subject: opts.body.subject,
-    text: opts.body.text,
-    replyTo: LIFECYCLE_MAIL_REPLY_TO,
-    idempotencyKey: `lifecycle-${opts.kind}:${opts.uid}`,
-  });
-  if (!sent.ok) {
-    logger.warn("[lifecycle-mail] send failed", { userId: opts.uid, kind: opts.kind, status: sent.status, error: sent.error });
+  try {
+    await sendTransactionalEmail({
+      from: TRIAL_INVITE_FROM,
+      to: opts.to,
+      subject: opts.body.subject,
+      text: opts.body.text,
+      replyTo: LIFECYCLE_MAIL_REPLY_TO,
+      idempotencyKey: `lifecycle-${opts.kind}:${opts.uid}`,
+      category: "lifecycle",
+      meta: { kind: `lifecycle_${opts.kind}`, userId: opts.uid },
+    });
+  } catch (e) {
+    logger.warn("[lifecycle-mail] send failed", {
+      userId: opts.uid,
+      kind: opts.kind,
+      error: (e as Error)?.message ?? String(e),
+    });
     return "failed";
   }
   try {
@@ -315,7 +326,7 @@ export async function sendWelcomeEmail(opts: {
       hostnames: hostsOf(checks.filter((c) => !c.disabled)),
       plan: planFacts(),
     });
-    return await deliver(day3Key, { uid: opts.uid, kind: "welcome", to: opts.email, body });
+    return await deliver({ uid: opts.uid, kind: "welcome", to: opts.email, body });
   } catch (e) {
     logger.warn("[lifecycle-mail] welcome email error", { userId: opts.uid, error: (e as Error)?.message ?? String(e) });
     return "failed";
@@ -559,7 +570,7 @@ export async function sendLifecycleMails(opts: {
     }
 
     const sendStarted = Date.now();
-    const outcome = await deliver(day3Key, { uid, kind, to: f.email, body });
+    const outcome = await deliver({ uid, kind, to: f.email, body });
     if (outcome === "failed") {
       result.failed++;
       continue;

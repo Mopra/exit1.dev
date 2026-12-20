@@ -65,7 +65,6 @@ import {
   type BillingFacts,
 } from "./lifecycle-policy";
 import { createClerkClient } from "@clerk/backend";
-import { sendDay3Email } from "./day3-email";
 import { getDay3Contact } from "./day3-sync";
 import {
   buildTrialInvite1,
@@ -663,21 +662,23 @@ export async function sendTrialInvites(opts: {
     }
 
     const sendStarted = Date.now();
-    const sent = await sendDay3Email(day3Key, {
-      from: TRIAL_INVITE_FROM,
-      to: f.email,
-      subject: body.subject,
-      text: body.text,
-      replyTo: TRIAL_INVITE_REPLY_TO,
-      idempotencyKey: `trial-${which}:${row.userId}`,
-    });
-    if (!sent.ok) {
+    try {
+      await sendTransactionalEmail({
+        from: TRIAL_INVITE_FROM,
+        to: f.email,
+        subject: body.subject,
+        text: body.text,
+        replyTo: TRIAL_INVITE_REPLY_TO,
+        idempotencyKey: `trial-${which}:${row.userId}`,
+        category: "lifecycle",
+        meta: { kind: `trial_${which}`, userId: row.userId },
+      });
+    } catch (e) {
       result.failed++;
       logger.warn("[lifecycle] trial invite send failed", {
         userId: row.userId,
         which,
-        status: sent.status,
-        error: sent.error,
+        error: (e as Error)?.message ?? String(e),
       });
       continue;
     }
@@ -835,17 +836,23 @@ export async function sendReverseTrialReminders(opts: {
     }
 
     const sendStarted = Date.now();
-    const sent = await sendDay3Email(day3Key, {
-      from: TRIAL_INVITE_FROM,
-      to: f.email,
-      subject: body.subject,
-      text: body.text,
-      replyTo: TRIAL_INVITE_REPLY_TO,
-      idempotencyKey: "reverse-trial-reminder:" + uid,
-    });
-    if (!sent.ok) {
+    try {
+      await sendTransactionalEmail({
+        from: TRIAL_INVITE_FROM,
+        to: f.email,
+        subject: body.subject,
+        text: body.text,
+        replyTo: TRIAL_INVITE_REPLY_TO,
+        idempotencyKey: "reverse-trial-reminder:" + uid,
+        category: "lifecycle",
+        meta: { kind: "reverse_trial_reminder", userId: uid },
+      });
+    } catch (e) {
       result.failed++;
-      logger.warn("[lifecycle] reverse-trial reminder send failed", { userId: uid, status: sent.status, error: sent.error });
+      logger.warn("[lifecycle] reverse-trial reminder send failed", {
+        userId: uid,
+        error: (e as Error)?.message ?? String(e),
+      });
       continue;
     }
     const ok = await writeStamps(uid, { "lifecycle.reverseTrialReminderAt": Date.now() });

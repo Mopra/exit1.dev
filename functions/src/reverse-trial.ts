@@ -6,7 +6,7 @@
  * Expiry runs hourly from the VPS cron host (vps/src/cron.ts). It drops a
  * trial account to Free through the same enforcement a lapsed subscription
  * takes (handlePlanDowngrade: clamp intervals, prune to the Free caps, never
- * delete), then sends one short email. The day-5 reminder is sent by the
+ * delete), then sends one short email through the transactional seam. The day-5 reminder is sent by the
  * nightly lifecycle sweep (lifecycle.ts).
  */
 import * as logger from "firebase-functions/logger";
@@ -23,8 +23,8 @@ import {
 } from "./reverse-trial-policy";
 import { buildReverseTrialEnded, type DowngradeChanges, type TrialUsage } from "./reverse-trial-email";
 import { hostnameOf, TRIAL_INVITE_FROM, TRIAL_INVITE_REPLY_TO } from "./trial-invite-email";
-import { sendDay3Email } from "./day3-email";
-import { getClerkSecretKey, getDay3ApiKey } from "./env";
+import { sendTransactionalEmail, isTransactionalEmailConfigured } from "./email-send";
+import { getClerkSecretKey } from "./env";
 import { fetchClerkUserFacts } from "./clerk-users";
 import { getActiveSuppressions } from "./email-suppression";
 
@@ -130,9 +130,8 @@ export interface ReverseTrialExpiryResult {
 
 async function sendEndedEmail(uid: string, changes: DowngradeChanges): Promise<"sent" | "skipped" | "failed"> {
   const secretKey = getClerkSecretKey();
-  const day3Key = getDay3ApiKey();
-  if (!secretKey || !day3Key) {
-    logger.warn("[reverse-trial] ended email not sent: Clerk or Day3 key missing", { uid });
+  if (!secretKey || !isTransactionalEmailConfigured()) {
+    logger.warn("[reverse-trial] ended email not sent: Clerk key or email provider missing", { uid });
     return "failed";
   }
   const facts = (await fetchClerkUserFacts([uid], secretKey, "reverse-trial")).get(uid);
@@ -144,16 +143,21 @@ async function sendEndedEmail(uid: string, changes: DowngradeChanges): Promise<"
   if (suppressed.length > 0) return "skipped";
 
   const body = buildReverseTrialEnded({ firstName: facts.firstName, changes });
-  const sent = await sendDay3Email(day3Key, {
-    from: TRIAL_INVITE_FROM,
-    to: facts.email,
-    subject: body.subject,
-    text: body.text,
-    replyTo: TRIAL_INVITE_REPLY_TO,
-    idempotencyKey: `reverse-trial-ended:${uid}`,
-  });
-  if (!sent.ok) {
-    logger.warn("[reverse-trial] ended email failed", { uid, status: sent.status, error: sent.error });
+  // Through the seam, so the provider flag decides (Day3 normally, Resend as
+  // the fallback). Only a successful return counts as sent.
+  try {
+    await sendTransactionalEmail({
+      from: TRIAL_INVITE_FROM,
+      to: facts.email,
+      subject: body.subject,
+      text: body.text,
+      replyTo: TRIAL_INVITE_REPLY_TO,
+      idempotencyKey: `reverse-trial-ended:${uid}`,
+      category: "account",
+      meta: { kind: "reverse_trial_ended", userId: uid },
+    });
+  } catch (e) {
+    logger.warn("[reverse-trial] ended email failed", { uid, error: (e as Error)?.message ?? String(e) });
     return "failed";
   }
   return "sent";

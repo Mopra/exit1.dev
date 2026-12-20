@@ -7,6 +7,7 @@ import { createClerkClient } from '@clerk/backend';
 import { createBigQuery } from './bigquery-client';
 import {
   RESEND_API_KEY,
+  RESEND_FROM,
   DAY3_API_KEY,
   getDay3ApiKey,
   getClerkSecretKey,
@@ -58,7 +59,7 @@ import {
   shouldSendPaymentFailedEmail,
   type PaymentAttemptPayload,
 } from "./payment-failed-email";
-import { sendDay3Email } from "./day3-email";
+import { sendTransactionalEmail, isTransactionalEmailConfigured } from "./email-send";
 import { TRIAL_INVITE_FROM, TRIAL_INVITE_REPLY_TO } from "./trial-invite-email";
 import { fetchClerkUserFacts } from "./clerk-users";
 import { getActiveSuppressions } from "./email-suppression";
@@ -420,9 +421,8 @@ export async function syncSignupToEmailProviders(params: {
 async function sendPaymentFailedEmail(
   attempt: PaymentAttemptPayload,
 ): Promise<'sent' | 'duplicate' | 'skipped' | 'failed'> {
-  const day3Key = getDay3ApiKey();
-  if (!day3Key) {
-    logger.error('Payment failed email not sent: Day3 key missing', { attemptId: attempt.id });
+  if (!isTransactionalEmailConfigured()) {
+    logger.error('Payment failed email not sent: no email provider configured', { attemptId: attempt.id });
     return 'failed';
   }
 
@@ -454,16 +454,21 @@ async function sendPaymentFailedEmail(
   }
 
   const body = buildPaymentFailedEmail({ firstName, attempt });
-  const sent = await sendDay3Email(day3Key, {
-    from: TRIAL_INVITE_FROM,
-    to: email,
-    subject: body.subject,
-    text: body.text,
-    replyTo: TRIAL_INVITE_REPLY_TO,
-    idempotencyKey: `payment-failed:${attempt.id}`,
-  });
-  if (!sent.ok) {
-    logger.warn('Payment failed email send failed', { attemptId: attempt.id, status: sent.status, error: sent.error });
+  // Through the seam, so the provider flag decides (Day3 normally, Resend as
+  // the fallback). Throws when every provider failed.
+  try {
+    await sendTransactionalEmail({
+      from: TRIAL_INVITE_FROM,
+      to: email,
+      subject: body.subject,
+      text: body.text,
+      replyTo: TRIAL_INVITE_REPLY_TO,
+      idempotencyKey: `payment-failed:${attempt.id}`,
+      category: 'account',
+      meta: { kind: 'payment_failed', attemptId: attempt.id, userId: userId ?? null },
+    });
+  } catch (e) {
+    logger.warn('Payment failed email send failed', { attemptId: attempt.id, error: e instanceof Error ? e.message : String(e) });
     await marker.delete().catch(() => undefined);
     return 'failed';
   }
@@ -537,7 +542,7 @@ async function recordGa4Purchase(
 }
 
 export const clerkWebhook = onRequest({
-  secrets: [RESEND_API_KEY, DAY3_API_KEY, CLERK_WEBHOOK_SECRET, CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV, GA4_MP_API_SECRET],
+  secrets: [RESEND_API_KEY, RESEND_FROM, DAY3_API_KEY, CLERK_WEBHOOK_SECRET, CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV, GA4_MP_API_SECRET],
   cors: false,
 }, async (req, res) => {
   // Only accept POST requests

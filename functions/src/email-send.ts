@@ -46,6 +46,20 @@ export interface TransactionalEmailInput {
   html?: string;
   text?: string;
   replyTo?: string;
+  /**
+   * Sender override, e.g. the personal "Morten from exit1" address the
+   * lifecycle and billing notes use. Must be on a domain both providers have
+   * verified (updates.exit1.dev is). Omitted: each provider's configured
+   * default sender.
+   */
+  from?: string;
+  /**
+   * Stable key so a replay is a no-op at the provider. Sent to Day3 and, on
+   * Resend, as the Idempotency-Key header (Resend keeps it 24 hours). The two
+   * providers keep separate key stores, so a Day3 send and its Resend fallback
+   * never collide. Omitted: Day3 gets a fresh UUID, Resend gets none.
+   */
+  idempotencyKey?: string;
   /** Decides how far along the migration ramp this message rides. */
   category: EmailCategory;
   /** Extra fields for the log line — check id, user id, event type. */
@@ -79,25 +93,27 @@ export class TransactionalEmailError extends Error {
 
 async function sendViaResend(input: TransactionalEmailInput): Promise<string | null> {
   const { resend, fromAddress } = getResendClient();
+  const from = input.from || fromAddress;
+  const requestOptions = input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : undefined;
 
   // The SDK's union types reject `html: string | undefined`, so the two body
   // shapes are built separately rather than with a spread.
   const response = input.html
     ? await resend.emails.send({
-        from: fromAddress,
+        from,
         to: input.to,
         subject: input.subject,
         html: input.html,
         ...(input.text ? { text: input.text } : {}),
         ...(input.replyTo ? { replyTo: input.replyTo } : {}),
-      })
+      }, requestOptions)
     : await resend.emails.send({
-        from: fromAddress,
+        from,
         to: input.to,
         subject: input.subject,
         text: input.text ?? "",
         ...(input.replyTo ? { replyTo: input.replyTo } : {}),
-      });
+      }, requestOptions);
 
   if (response.error) {
     throw new TransactionalEmailError(
@@ -116,12 +132,13 @@ async function sendViaDay3(input: TransactionalEmailInput): Promise<string | nul
   }
 
   const result = await sendDay3Email(apiKey, {
-    from: fromAddress,
+    from: input.from || fromAddress,
     to: input.to,
     subject: input.subject,
     html: input.html,
     text: input.text,
     replyTo: input.replyTo,
+    idempotencyKey: input.idempotencyKey,
   });
 
   if (!result.ok) {
