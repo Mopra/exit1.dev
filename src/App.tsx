@@ -185,7 +185,7 @@ function App() {
               <Route path="/" element={<GuestRoute><CustomSignIn /></GuestRoute>} />
               <Route path="/login" element={<GuestRoute><CustomSignIn /></GuestRoute>} />
               <Route path="/sign-up" element={<GuestRoute><CustomSignUp /></GuestRoute>} />
-              <Route path="/forgot-password" element={<GuestRoute redirectTo="/checks"><ForgotPassword /></GuestRoute>} />
+              <Route path="/forgot-password" element={<GuestRoute><ForgotPassword /></GuestRoute>} />
               <Route
                 path="/checks"
                 element={

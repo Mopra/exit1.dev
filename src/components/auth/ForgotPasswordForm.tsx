@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useSignIn } from '@clerk/clerk-react';
-import { useLocation, useNavigate, Link } from 'react-router-dom';
+import { useLocation, Link } from 'react-router-dom';
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/Button"
 import {
@@ -13,14 +13,14 @@ import {
 import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/Label"
 import { Spinner } from '../ui';
+import { resolvePostAuthDestination, fromLocationState } from '@/hooks/useOnboardingStatus';
 
 export function ForgotPasswordForm({
   className,
   ...props
 }: React.ComponentProps<"div">) {
-  const navigate = useNavigate();
   const location = useLocation();
-  const { isLoaded, signIn } = useSignIn();
+  const { isLoaded, signIn, setActive } = useSignIn();
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
@@ -29,6 +29,7 @@ export function ForgotPasswordForm({
   const [loading, setLoading] = useState(false);
   const [step, setStep] = useState<'email' | 'code' | 'newPassword'>('email');
   const [success, setSuccess] = useState(false);
+  const [signInFailed, setSignInFailed] = useState(false);
 
   const validateEmail = (value: string): string | undefined => {
     if (!value) return 'Email is required';
@@ -132,15 +133,19 @@ export function ForgotPasswordForm({
         password,
       });
 
-      if (result?.status === 'complete') {
+      if (result?.status === 'complete' || result?.status === 'needs_second_factor') {
+        // The password is changed from here on, so nothing below may say it failed.
         setSuccess(true);
-        // Navigate to sign in after a short delay
-        setTimeout(() => {
-          // `state.from` rides along, so a plan link still ends on that plan.
-          navigate('/login', { 
-            state: { ...location.state, message: 'Password reset successfully. Please sign in with your new password.' }
-          });
-        }, 2000);
+        // Clerk made a session with the reset. Use it: while it exists, Clerk
+        // refuses a new sign-in on /login. GuestRoute sees the session, takes
+        // this form down and goes to `state.from`, so there is no navigate here.
+        try {
+          if (!setActive || !result.createdSessionId) throw new Error('no session to activate');
+          await setActive({ session: result.createdSessionId });
+        } catch (err) {
+          console.error('[ForgotPasswordForm] Sign-in after reset failed:', err);
+          setSignInFailed(true);
+        }
       } else {
         setError('Password reset failed. Please try again.');
       }
@@ -282,8 +287,16 @@ export function ForgotPasswordForm({
   const renderSuccessStep = () => (
     <div className="grid gap-6 text-center">
       <div className="text-success text-sm">
-        ✓ Password reset successfully! Redirecting to sign in...
+        {signInFailed ? '✓ Your new password is saved.' : '✓ Your new password is saved. Signing you in...'}
       </div>
+      {/* A full page load, not a router link: Clerk picks the new session up
+          when it starts. Without a session it leads to the sign-in page. */}
+      <a
+        href={resolvePostAuthDestination(fromLocationState(location.state))}
+        className="text-sm underline underline-offset-4"
+      >
+        {signInFailed ? 'Continue to your account' : 'Taking too long? Continue here'}
+      </a>
     </div>
   );
 
@@ -294,14 +307,14 @@ export function ForgotPasswordForm({
           <CardTitle>
             {step === 'email' && 'Reset your password'}
             {step === 'code' && 'Enter verification code'}
-            {step === 'newPassword' && 'Set new password'}
+            {step === 'newPassword' && !success && 'Set new password'}
             {success && 'Password reset complete'}
           </CardTitle>
           <CardDescription>
             {step === 'email' && 'Enter your email address and we\'ll send you a reset code'}
             {step === 'code' && 'Check your email for the verification code'}
-            {step === 'newPassword' && 'Choose a new password for your account'}
-            {success && 'You can now sign in with your new password'}
+            {step === 'newPassword' && !success && 'Choose a new password for your account'}
+            {success && (signInFailed ? 'One more click to get in' : 'Taking you to your account')}
           </CardDescription>
         </CardHeader>
         <CardContent>
