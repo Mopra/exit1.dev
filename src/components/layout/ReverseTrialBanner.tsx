@@ -3,14 +3,16 @@ import { Sparkles } from "lucide-react"
 
 import { Button } from "@/components/ui/Button"
 import { usePlan } from "@/hooks/usePlan"
+import { TRIAL_CTA_LABEL, TRIAL_DAYS } from "@/components/billing/plan-matrix-data"
 
 /**
  * Slim app-wide line while a new account runs on the no-card Nano trial.
  * The button goes to the Nano card on Billing, annual selected, where the
- * normal Clerk checkout keeps the plan. Hidden on /billing itself.
+ * normal Clerk checkout keeps the plan, with the 7-day card trial when the
+ * account still gets one. Hidden on /billing itself.
  */
 export function ReverseTrialBanner() {
-  const { onReverseTrial, reverseTrial } = usePlan()
+  const { onReverseTrial, reverseTrial, trialEligible } = usePlan()
   const { pathname } = useLocation()
 
   if (!onReverseTrial || pathname === "/billing") return null
@@ -21,10 +23,16 @@ export function ReverseTrialBanner() {
       <Sparkles className="h-4 w-4 text-tier-nano shrink-0" />
       <p className="flex-1 min-w-0 truncate">
         <span className="font-medium">Nano trial: {days} day{days === 1 ? "" : "s"} left</span>
-        <span className="hidden sm:inline text-muted-foreground"> · then your account moves to Free</span>
+        <span className="hidden sm:inline text-muted-foreground">
+          {trialEligible
+            ? ` · keep it with ${TRIAL_DAYS} free days: card needed, nothing charged today`
+            : " · then your account moves to Free"}
+        </span>
       </p>
       <Button asChild size="sm" variant="outline" className="h-7 shrink-0 cursor-pointer">
-        <Link to="/billing?tab=plans&plan=nano&period=annual">Keep Nano</Link>
+        <Link to="/billing?tab=plans&plan=nano&period=annual">
+          {trialEligible ? TRIAL_CTA_LABEL : "Keep Nano"}
+        </Link>
       </Button>
     </div>
   )

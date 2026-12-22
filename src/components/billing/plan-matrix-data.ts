@@ -131,9 +131,11 @@ export const TIER_RANK: Record<Tier, number> = { free: 0, indie: 1, nano: 2, pro
 // charges. Keep the two in step, and keep this in step with TRIAL_DAYS in the
 // website repo (src/components/PricingCards.tsx).
 //
-// Clerk only grants a trial to users who have never paid and never trialed, so
-// trial wording belongs on a first-checkout CTA only. Plan switches for
-// existing subscribers are charged (prorated) straight away.
+// Clerk only grants a trial to users who have never paid and never had a card
+// trial, so trial wording is for those accounts only (see accountGetsTrial in
+// src/lib/trial-eligibility.ts). The no-card Nano week does not count: those
+// users still get the trial. Plan switches for existing subscribers are charged
+// (prorated) straight away.
 export const TRIAL_DAYS = 7
 
 /**
@@ -157,24 +159,34 @@ export function planHasTrial(key: PlanKey): boolean {
 
 export const TRIAL_CTA_LABEL = `Start ${TRIAL_DAYS}-day trial`
 
-/** CTA label for a paid card, trial wording only when the plan actually has one. */
-export function paidCtaLabel(entry: PlanMatrixEntry): string {
-  return planHasTrial(entry.key) ? TRIAL_CTA_LABEL : `Upgrade to ${entry.name}`
+/**
+ * Does this card start with a trial for this account? `accountEligible` is
+ * `trialEligible` from usePlan().
+ */
+export function offersTrial(entry: PlanMatrixEntry, accountEligible: boolean): boolean {
+  return accountEligible && entry.priceMonthly > 0 && planHasTrial(entry.key)
 }
 
+/** First-checkout CTA label for a paid card, trial wording only when it gives one. */
+export function paidCtaLabel(entry: PlanMatrixEntry, accountEligible: boolean): string {
+  return offersTrial(entry, accountEligible) ? TRIAL_CTA_LABEL : `Get ${entry.name}`
+}
+
+/** What starting a trial takes. Shown wherever the trial is offered. */
+export const TRIAL_TERMS = "Card needed, nothing charged today."
+
 /**
- * Reassurance line rendered under a trial CTA, e.g. "7 days free, then $20/mo".
- * Returns null for the Free row, which has nothing to trial. The price quoted
- * matches what `PlanPrice` shows for the same period.
+ * Reassurance line rendered under a trial CTA, e.g. "7 days free, then $20/mo."
+ * plus the card terms. Returns null when this checkout gives no trial. The price
+ * quoted matches what `PlanPrice` shows for the same period.
  */
 export function trialNote(
   entry: PlanMatrixEntry,
   period: BillingPeriod,
+  accountEligible: boolean,
 ): string | null {
-  if (entry.priceMonthly === 0) return null
-  const effectiveMonthly = effectiveMonthlyPrice(entry, period)
-  if (!planHasTrial(entry.key)) return `$${effectiveMonthly}/mo, cancel anytime`
-  return `${TRIAL_DAYS} days free, then $${effectiveMonthly}/mo`
+  if (!offersTrial(entry, accountEligible)) return null
+  return `${TRIAL_DAYS} days free, then $${effectiveMonthlyPrice(entry, period)}/mo. ${TRIAL_TERMS}`
 }
 
 /** Monthly-equivalent price for a period, matching what `PlanPrice` renders. */

@@ -1,0 +1,51 @@
+// Run with: node --test src/lib/__tests__/trial-eligibility.test.ts
+import test from "node:test"
+import assert from "node:assert/strict"
+
+import { accountGetsTrial } from "../trial-eligibility.ts"
+import {
+  findPlanEntry,
+  offersTrial,
+  paidCtaLabel,
+  trialNote,
+} from "../../components/billing/plan-matrix-data.ts"
+
+test("eligible: a free account Clerk says yes to, in the no-card week or after it", () => {
+  assert.equal(accountGetsTrial({ eligibleForFreeTrial: true }, "free"), true)
+})
+
+test("not eligible: someone who paid before or used a card trial, Clerk says no", () => {
+  assert.equal(accountGetsTrial({ eligibleForFreeTrial: false }, "free"), false)
+})
+
+test("not eligible while the answer is loading, missing or failed", () => {
+  assert.equal(accountGetsTrial(undefined, "free"), false)
+  assert.equal(accountGetsTrial(null, "free"), false)
+  assert.equal(accountGetsTrial({}, "free"), false)
+})
+
+test("not eligible on a paid plan, whatever Clerk says", () => {
+  for (const tier of ["indie", "nano", "pro"] as const) {
+    assert.equal(accountGetsTrial({ eligibleForFreeTrial: true }, tier), false)
+  }
+})
+
+test("cards: every paid plan offers the trial to an eligible account, Free never does", () => {
+  for (const key of ["indie", "nano", "pro"] as const) {
+    assert.equal(offersTrial(findPlanEntry(key), true), true)
+    assert.equal(offersTrial(findPlanEntry(key), false), false)
+  }
+  assert.equal(offersTrial(findPlanEntry("free"), true), false)
+})
+
+test("cards: trial wording only for an eligible account, and it names the card", () => {
+  const nano = findPlanEntry("nano")
+  assert.equal(paidCtaLabel(nano, true), "Start 7-day trial")
+  assert.equal(paidCtaLabel(nano, false), "Get Nano")
+  assert.equal(
+    trialNote(nano, "month", true),
+    "7 days free, then $9/mo. Card needed, nothing charged today.",
+  )
+  assert.equal(trialNote(nano, "month", false), null)
+  assert.equal(trialNote(findPlanEntry("free"), "month", true), null)
+})

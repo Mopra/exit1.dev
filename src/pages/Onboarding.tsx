@@ -51,10 +51,11 @@ import {
   annualisedPrice,
   findClerkPlan,
   findPlanEntry,
+  offersTrial,
   paidCtaLabel,
-  planHasTrial,
   recommendPlan,
   trialNote,
+  TRIAL_DAYS,
   type BillingPeriod,
   type PlanKey,
   type PlanMatrixEntry,
@@ -305,13 +306,11 @@ export default function Onboarding() {
   // also counts the no-card Nano reverse trial every new account starts on, so
   // the real test is paid AND not on the reverse trial. Trial users must still
   // see the picker, or nobody new ever gets offered a plan.
-  const { tier, paid, onReverseTrial, reverseTrial, isLoading } = usePlan();
+  const { tier, paid, onReverseTrial, reverseTrial, trialEligible, isLoading } = usePlan();
   const alreadySubscribed = paid && !onReverseTrial;
   const { data: plans } = usePlans();
-  // Same test as Billing's `hasEverPaid`: Clerk grants the trial only to an
-  // account that has never paid, so a churned user who lands here again is
-  // billed at once and must not be counted as a trial start. While the list is
-  // still loading we assume they have paid, so we never over-count trials.
+  // Only labels a checkout that gave no trial, in the analytics below. Whether
+  // one is given comes from Clerk (`trialEligible`).
   const { data: paymentAttempts, isLoading: isPaymentAttemptsLoading } =
     usePaymentAttempts({ for: 'user', pageSize: 6 });
   const hasEverPaid =
@@ -718,11 +717,13 @@ export default function Onboarding() {
   };
 
   const handlePaidCheckoutComplete = (choice: Exclude<PlanKey, 'free'>) => {
-    // A trial start only when Clerk really gave one: the plan has a trial
-    // configured and the account has never paid. Anything else was billed at
-    // once and is a subscription change, as Billing reports it. Neither is
-    // revenue; purchases are reported server-side from the Clerk webhook.
-    if (planHasTrial(choice) && !hasEverPaid) {
+    // A trial start only when Clerk really gave one, the same test the card's
+    // wording used. Clerk keeps the callback from the click, so `trialEligible`
+    // is the answer from before this checkout used the trial up. Anything else
+    // was billed at once and is a subscription change, as Billing reports it.
+    // Neither is revenue; purchases are reported server-side from the Clerk
+    // webhook.
+    if (offersTrial(findPlanEntry(choice), trialEligible)) {
       trackTrialStart(choice, billingPeriod, 'onboarding');
     } else {
       trackEvent('subscription_change', {
@@ -1258,7 +1259,10 @@ export default function Onboarding() {
               {onReverseTrial && reverseTrial.daysLeft > 0 && (
                 <p className="text-sm font-medium text-primary mb-2">
                   You're on Nano free for {reverseTrial.daysLeft} more{' '}
-                  {reverseTrial.daysLeft === 1 ? 'day' : 'days'}. Pick a plan to keep it.
+                  {reverseTrial.daysLeft === 1 ? 'day' : 'days'}.{' '}
+                  {trialEligible
+                    ? `To keep it, start a ${TRIAL_DAYS}-day trial: card needed, nothing charged today.`
+                    : 'Pick a plan to keep it.'}
                 </p>
               )}
               <p className="text-muted-foreground text-base">
@@ -1285,12 +1289,13 @@ export default function Onboarding() {
                   billingPeriod={billingPeriod}
                   highlighted={entry.key === recommendation.recommended}
                   highlightLabel="Recommended"
-                  ctaNote={trialNote(entry, billingPeriod)}
+                  ctaNote={trialNote(entry, billingPeriod, trialEligible)}
                   cta={renderOnboardingCta({
                     entry,
                     billingPeriod,
                     clerkPlans: plans,
                     submitting,
+                    trialEligible,
                     onContinueFree: handleContinueFree,
                     onBeginCheckout: handleBeginCheckout,
                     onCheckoutComplete: handlePaidCheckoutComplete,
@@ -1467,15 +1472,15 @@ function ProTestimonial() {
 // Render the CTA for a plan card in the onboarding step-5 grid. Free: inline
 // "Continue with Free" button (submits + bounces to the default next page).
 // Paid plans: CheckoutButton wired up with onboarding-completion handlers.
-// Step 5 only runs for users with no active subscription, and in practice only
-// once per account, so every paid card here is a free-trial entry point and
-// carries the trial label. (Billing does the stricter check against payment
-// history, which matters there because churned users come back to that page.)
+// Step 5 only runs for users with no active subscription, so nearly every paid
+// card here is a free-trial entry point. The label still follows Clerk's answer,
+// as on Billing, because a churned user can land here again.
 function renderOnboardingCta({
   entry,
   billingPeriod,
   clerkPlans,
   submitting,
+  trialEligible,
   onContinueFree,
   onBeginCheckout,
   onCheckoutComplete,
@@ -1485,6 +1490,7 @@ function renderOnboardingCta({
   billingPeriod: BillingPeriod;
   clerkPlans: ReturnType<typeof usePlans>['data'];
   submitting: boolean;
+  trialEligible: boolean;
   onContinueFree: () => void;
   onBeginCheckout: (choice: Exclude<PlanKey, 'free'>) => void;
   onCheckoutComplete: (choice: Exclude<PlanKey, 'free'>) => void;
@@ -1517,10 +1523,7 @@ function renderOnboardingCta({
   );
   const clerkPlan = findClerkPlan(clerkPlans, entry.clerkSlugs);
 
-  // Trial wording only when that plan really has a trial configured in Clerk. See
-  // TRIAL_PLAN_KEYS: nothing at runtime can verify the dashboard toggle, so the
-  // claim is opt-in rather than assumed.
-  const label = paidCtaLabel(entry);
+  const label = paidCtaLabel(entry, trialEligible);
 
   if (clerkPlan?.id) {
     return (

@@ -58,9 +58,10 @@ import {
   TIER_RANK,
   annualisedPrice,
   findClerkPlan,
-  planHasTrial,
+  offersTrial,
+  paidCtaLabel,
   trialNote,
-  TRIAL_CTA_LABEL,
+  TRIAL_DAYS,
   type BillingPeriod,
   type ClerkPlan,
   type PlanFeatureRow,
@@ -233,7 +234,7 @@ function getCardExpiry(m: Record<string, unknown>): string {
 export default function Billing() {
   const {
     subscription, tier, realTier, isFounders, isLoading, isFetching, error, revalidate,
-    onReverseTrial, reverseTrial,
+    onReverseTrial, reverseTrial, trialEligible,
   } = usePlan()
   // Legacy aliases so the existing billing UI (Phase B2 will redesign this) keeps compiling.
   const nano = tier !== "free"
@@ -389,15 +390,6 @@ export default function Billing() {
       .join(", ")
     return paymentMethods.length > 2 ? `${cards} +${paymentMethods.length - 2}` : cards
   }, [isPaymentMethodsLoading, paymentMethods])
-
-  // Clerk grants a free trial only to accounts that have never paid, so a
-  // churned user coming back to Free must not be shown trial wording. Any
-  // settled payment on the account rules the trial out. `usePaymentAttempts`
-  // above pages at 6, which is enough: a returning subscriber's recent history
-  // carries their old charges. While it is still loading we assume they have
-  // paid, so the CTA never over-promises on first paint.
-  const hasEverPaid =
-    isPaymentAttemptsLoading || paymentAttemptItems.some((p) => Boolean(p.paidAt))
 
   return (
     <PageContainer>
@@ -870,7 +862,20 @@ export default function Billing() {
                           You are on a free Nano trial: {reverseTrial.daysLeft} day{reverseTrial.daysLeft === 1 ? "" : "s"} left.
                         </span>{" "}
                         <span className="text-muted-foreground">
-                          Pick Nano below to keep it. Otherwise your account moves to Free when the trial ends; nothing is deleted.
+                          {trialEligible
+                            ? `To keep it, start the ${TRIAL_DAYS}-day trial below. It runs ${TRIAL_DAYS} days from today and needs a card, but nothing is charged today.`
+                            : "Pick Nano below to keep it."}{" "}
+                          Otherwise your account moves to Free when the trial ends; nothing is deleted.
+                        </span>
+                      </p>
+                    )}
+                    {trialEligible && reverseTrial.hadTrial && !reverseTrial.active && (
+                      <p className="rounded-lg border border-tier-nano/30 bg-tier-nano/5 px-3 py-2 text-sm">
+                        <span className="font-medium">
+                          Your first Nano week is over, but you still get {TRIAL_DAYS} free days on any paid plan.
+                        </span>{" "}
+                        <span className="text-muted-foreground">
+                          You need a card, but nothing is charged today.
                         </span>
                       </p>
                     )}
@@ -883,16 +888,14 @@ export default function Billing() {
                       billingPeriod={billingPeriod}
                       subscribedPeriod={subscribedPeriod}
                       clerkPlans={clerkPlans}
-                      // A reverse-trial user is charged at once when they pick
-                      // Nano; Clerk grants no second trial. Treat as "has paid"
-                      // so the cards drop the "Start 7-day trial" wording.
-                      hasEverPaid={hasEverPaid || onReverseTrial}
+                      trialEligible={trialEligible}
                       selectedPlanKey={selectedPlanKey}
                       onRequestAction={setPlanAction}
                     />
 
                     <BillingHelp
                       isPaid={realNano}
+                      trialEligible={trialEligible}
                       onOpenPaymentSettings={openPaymentSettings}
                       onShowInvoices={showAccountTabs ? () => handleTabChange("history") : null}
                       onCancel={realNano ? () => setPlanAction({ kind: "cancel" }) : null}
@@ -1136,8 +1139,8 @@ interface PlanMatrixProps {
   /** The cadence the user pays on today, or null on Free. */
   subscribedPeriod: BillingPeriod | null
   clerkPlans: ClerkPlan[] | null | undefined
-  /** Whether the account has any settled payment (blocks trial wording). */
-  hasEverPaid: boolean
+  /** Whether Clerk will start this account on the trial (gates trial wording). */
+  trialEligible: boolean
   /** Plan key from `?plan=`, marked and scrolled to. */
   selectedPlanKey: string | null
   onRequestAction: (action: PlanAction) => void
@@ -1150,7 +1153,7 @@ function PlanMatrix({
   billingPeriod,
   subscribedPeriod,
   clerkPlans,
-  hasEverPaid,
+  trialEligible,
   selectedPlanKey,
   onRequestAction,
 }: PlanMatrixProps) {
@@ -1167,9 +1170,6 @@ function PlanMatrix({
     // is inert is a separate question, answered in PlanCTA.
     const isCurrent = !isFounders && realTier === entry.tier
     const clerkPlan = findClerkPlan(clerkPlans, entry.clerkSlugs)
-    // Only a free user starting their first paid subscription gets the trial.
-    // See the note on TRIAL_DAYS in plan-matrix-data.ts.
-    const isTrialCta = isTrialEligible(realTier, isFounders, hasEverPaid, entry)
     // The plan the user came here to buy takes the badge from "Most popular".
     const isSelected = selectedPlanKey === entry.key && !isCurrent
     return (
@@ -1181,7 +1181,7 @@ function PlanMatrix({
         highlighted={selectedPlanKey && !isCurrent ? isSelected : highlighted}
         highlightLabel={isSelected ? "Your pick" : undefined}
         isCurrent={isCurrent}
-        ctaNote={isTrialCta ? trialNote(entry, billingPeriod) : null}
+        ctaNote={trialNote(entry, billingPeriod, trialEligible)}
         cta={
           <PlanCTA
             entry={entry}
@@ -1192,7 +1192,7 @@ function PlanMatrix({
             plansLoaded={plansLoaded}
             billingPeriod={billingPeriod}
             subscribedPeriod={subscribedPeriod}
-            hasEverPaid={hasEverPaid}
+            trialEligible={trialEligible}
             onRequestAction={onRequestAction}
           />
         }
@@ -1227,7 +1227,7 @@ function PlanCTA({
   plansLoaded,
   billingPeriod,
   subscribedPeriod,
-  hasEverPaid,
+  trialEligible,
   onRequestAction,
 }: {
   entry: PlanMatrixEntry
@@ -1239,7 +1239,7 @@ function PlanCTA({
   plansLoaded: boolean
   billingPeriod: BillingPeriod
   subscribedPeriod: BillingPeriod | null
-  hasEverPaid: boolean
+  trialEligible: boolean
   onRequestAction: (action: PlanAction) => void
 }) {
   const primaryClass = cn("w-full cursor-pointer", TIER_BUTTON_PRIMARY[entry.tier])
@@ -1361,18 +1361,14 @@ function PlanCTA({
   // Everything left is revenue-positive: a free user subscribing or a paid user
   // moving up. Straight to checkout, no interstitial. Clerk prorates the
   // remainder of the current cycle and shows the credit on the way through.
-  const trialEligible = !isPaidUser && isTrialEligible(realTier, isFounders, hasEverPaid, entry)
-  const label = isPaidUser
-    ? `Upgrade to ${entry.name}`
-    : trialEligible
-      ? TRIAL_CTA_LABEL
-      : `Get ${entry.name}`
+  const startsTrial = offersTrial(entry, trialEligible)
+  const label = isPaidUser ? `Upgrade to ${entry.name}` : paidCtaLabel(entry, trialEligible)
   const upgradeTracking = checkoutTracking(
     entry,
     entry.key,
     billingPeriod,
     source,
-    trialEligible ? "trial" : "upgrade",
+    startsTrial ? "trial" : "upgrade",
   )
 
   return (
@@ -1385,29 +1381,6 @@ function PlanCTA({
         {label}
       </Button>
     </CheckoutButton>
-  )
-}
-
-// Clerk grants a free trial only on a first paid subscription, so trial copy is
-// limited to free (non-Founders) users looking at a paid plan who have never
-// paid us before. Everyone else is switching or resuming a subscription and gets
-// billed right away.
-function isTrialEligible(
-  realTier: Tier,
-  isFounders: boolean,
-  hasEverPaid: boolean,
-  entry: PlanMatrixEntry,
-): boolean {
-  return (
-    !isFounders
-    && realTier === "free"
-    && !hasEverPaid
-    && entry.priceMonthly > 0
-    // Clerk decides eligibility per user, but whether the plan has a trial at all
-    // is a dashboard setting nothing here can read. TRIAL_PLAN_KEYS is the manual
-    // mirror of it: drop a key there and this card stops claiming a trial rather
-    // than promising one the customer will not get.
-    && planHasTrial(entry.key)
   )
 }
 
@@ -1464,11 +1437,13 @@ function FoundersCard({ period }: { period: BillingPeriod }) {
  */
 function BillingHelp({
   isPaid,
+  trialEligible,
   onOpenPaymentSettings,
   onShowInvoices,
   onCancel,
 }: {
   isPaid: boolean
+  trialEligible: boolean
   onOpenPaymentSettings: () => void
   /** Null when the account has no invoices to show yet. */
   onShowInvoices: (() => void) | null
@@ -1480,7 +1455,9 @@ function BillingHelp({
       q: "How do I upgrade?",
       a: isPaid
         ? "Click Upgrade on the plan you want. It switches on right away, and you only pay the difference for the rest of this billing period."
-        : "Click the button on the plan you want and pay by card. Your new limits switch on right away.",
+        : trialEligible
+          ? `Click the button on the plan you want and add a card. Your new limits switch on right away. Nothing is charged today, and the first charge comes after ${TRIAL_DAYS} days unless you cancel.`
+          : "Click the button on the plan you want and pay by card. Your new limits switch on right away.",
     },
     {
       q: "How do I change my card?",

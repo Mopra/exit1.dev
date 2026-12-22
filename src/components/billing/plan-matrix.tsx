@@ -198,7 +198,7 @@ export function PlanCard({
 
       <div className="mt-4 mb-4">
         {cta}
-        <div className="min-h-[1.125rem] mt-1.5">
+        <div className="min-h-[1.75rem] mt-1.5">
           {ctaNote && (
             <p className="text-[11px] leading-tight text-center text-muted-foreground">
               {ctaNote}

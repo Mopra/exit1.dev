@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { useSubscription } from "@clerk/clerk-react/experimental";
 import { useUser } from "@clerk/clerk-react";
 import { getTierLimits, resolvePlanKey } from "@/lib/subscription";
+import { accountGetsTrial } from "@/lib/trial-eligibility";
 import { useAdminTierPreview } from "./useAdminTierPreview";
 import { useOptionalAccount } from "@/AccountProvider";
 import { useReverseTrial } from "./useReverseTrial";
@@ -147,6 +148,8 @@ export function usePlan() {
     /** True while the account runs on Nano through the no-card reverse trial. */
     onReverseTrial,
     reverseTrial,
+    /** True when Clerk's checkout will start this account on the 7-day trial. */
+    trialEligible: accountGetsTrial(subscription, realTier),
     maxChecks,
     limits,
     // Named entitlements — read these, not the tier booleans. `apiAccess` in
