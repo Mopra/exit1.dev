@@ -28,17 +28,34 @@ import {
   type PublicIncident,
 } from "./public-incidents";
 import { applyIndexFreshness, planPageWrite, stalePageSlugs } from "./public-monitor-persist";
+import {
+  buildPublicSummarySql,
+  buildPublicUptimeSql,
+  measureKey,
+  mergeUptimeScan,
+  outageReadStart,
+  pageOutageWindow,
+  publicSummaryParams,
+  publicUptime,
+  publicUptimeParams,
+  readPublicUptimeRows,
+  storedMeasurement,
+  uptimeScanStart,
+  uptimeSince,
+  type MeasuredDay,
+  type PublicDayMeasures,
+  type PublicUptimeCache,
+} from "./public-monitor-uptime";
+import { carryMsForFrequency, SLA_DEFAULT_CARRY_MS, type CarryEntry } from "./sla-rollup-sql";
 
 const bigquery = createBigQuery();
 const DATASET_ID = "checks";
-const DAILY_SUMMARY_TABLE_ID = "check_daily_summaries";
 const HISTORY_TABLE_ID = "check_history_new";
 
 const INDEX_DOC = "public_monitors/index";
 const PAGES_COLLECTION = "public_monitor_pages";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const HEARTBEAT_DAYS = 90;
 const FIRESTORE_BATCH_LIMIT = 450; // under the 500 hard cap, leaves headroom
 
 // HTTP response cache headers — CDN caches for s-maxage; cron refreshes hourly.
@@ -111,16 +128,11 @@ type DailyRow = {
   website_id: string;
   day: { value: string } | string;
   total_checks: number | null;
-  online_checks: number | null;
   offline_checks: number | null;
   has_issues: boolean | null;
   avg_response_time: number | null;
+  aggregated_at: { value: string } | string;
 };
-
-function getDayStartUtc(timestamp: number): number {
-  const d = new Date(timestamp);
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
-}
 
 /** Normalize a check URL into a hostname-based slug (e.g. https://www.GitHub.com/x → github.com). */
 function hostFromUrl(url: string): string {
@@ -140,159 +152,98 @@ function slugify(raw: string): string {
     .replace(/-{2,}/g, '-');
 }
 
-/** Sum online/total across daily rows on/after `sinceMs` → uptime %, rounded to 2dp. */
-function uptimeSince(days: HeartbeatDay[], sinceMs: number): number | null {
-  let online = 0;
-  let total = 0;
-  for (const d of days) {
-    if (d.day < sinceMs) continue;
-    if (d.totalChecks <= 0) continue;
-    total += d.totalChecks;
-    // Recover online count from stored uptime% × total (we only persist pct + total).
-    online += d.uptimePercentage != null ? (d.uptimePercentage / 100) * d.totalChecks : 0;
-  }
-  if (total <= 0) return null;
-  return Math.round((online / total) * 10000) / 100;
-}
-
 /**
- * One batched BigQuery scan per user over the 90-day window. Returns a map of
- * checkId → ordered daily summaries. Scans check_daily_summaries (~12 MB),
- * never the raw history table.
+ * The days a page shows (publicHistoryStart to today) per user. Returns a map of
+ * checkId → ordered days. Bars and check counts come from
+ * check_daily_summaries (~30 MB); the uptime of the same days is measured from
+ * the history, see fetchDayMeasures. Throws when either read fails or comes
+ * back empty: the caller then keeps the figures the pages already have.
  */
 async function fetchDailyBatch(
   websiteIds: string[],
   userId: string,
-  startDate: number,
-  endDate: number,
-): Promise<Map<string, HeartbeatDay[]>> {
-  const result = new Map<string, HeartbeatDay[]>();
+  now: number,
+  carry: CarryEntry[],
+): Promise<Map<string, MeasuredDay[]>> {
+  const result = new Map<string, MeasuredDay[]>();
   if (!websiteIds.length) return result;
 
-  const query = `
-    SELECT website_id, day, total_checks, online_checks, offline_checks, has_issues, avg_response_time
-    FROM \`${bigquery.projectId}.${DATASET_ID}.${DAILY_SUMMARY_TABLE_ID}\`
-    WHERE website_id IN UNNEST(@websiteIds)
-      AND user_id = @userId
-      AND day >= DATE(@startDate)
-      AND day <= DATE(@endDate)
-    ORDER BY website_id, day ASC
-  `;
-
   const [rows] = await bigquery.query({
-    query,
-    params: {
-      websiteIds,
-      userId,
-      startDate: new Date(startDate),
-      endDate: new Date(endDate),
-    },
+    query: buildPublicSummarySql(),
+    params: publicSummaryParams(websiteIds, userId, now),
   });
 
-  const blocked = await fetchBlockedCounts(websiteIds, userId, startDate, endDate);
-
-  for (const row of rows as DailyRow[]) {
-    const id = String(row.website_id);
+  const days = (rows as DailyRow[]).flatMap((row) => {
     const dayValue = typeof row.day === 'string' ? row.day : row.day?.value;
-    if (!dayValue) continue;
-    const dayMs = getDayStartUtc(new Date(`${dayValue}T00:00:00Z`).getTime());
+    if (!dayValue) return [];
+    const builtAt = typeof row.aggregated_at === 'string' ? row.aggregated_at : row.aggregated_at?.value;
+    return [{ row, dayValue, dayMs: Date.parse(`${dayValue}T00:00:00Z`), builtAt: Date.parse(builtAt) }];
+  });
+  if (!days.length) throw new Error('no daily summaries');
+
+  // Measure the days the summaries cover, up to when the newest was built.
+  let firstDay = Infinity;
+  let lastDay = -Infinity;
+  for (const d of days) {
+    firstDay = Math.min(firstDay, d.dayMs);
+    lastDay = Math.max(lastDay, d.dayMs);
+  }
+  let cut = -Infinity;
+  for (const d of days) if (d.dayMs === lastDay) cut = Math.max(cut, d.builtAt);
+  if (!Number.isFinite(cut)) throw new Error('daily summaries carry no build time');
+  const measures = await fetchDayMeasures(websiteIds, userId, firstDay, Math.min(cut, now), carry);
+
+  for (const { row, dayValue, dayMs } of days) {
+    const id = String(row.website_id);
     const responseMs = row.avg_response_time != null ? Math.round(Number(row.avg_response_time)) : null;
     const counts = {
       totalChecks: Number(row.total_checks) || 0,
-      onlineChecks: Number(row.online_checks) || 0,
       offlineChecks: Number(row.offline_checks) || 0,
       hasIssues: Boolean(row.has_issues),
     };
+    const measure = measures.get(measureKey(id, dayValue));
+    const { upMs, downMs, refused } = measure ?? { upMs: 0, downMs: 0, refused: 0 };
+    const time = measure && { upMs, downMs, uptimePercentage: publicUptime(upMs, downMs) };
 
     const arr = result.get(id) ?? [];
-    arr.push(buildPublicDay(dayMs, counts, responseMs, blocked.get(`${id}|${dayValue}`) ?? 0));
+    arr.push({
+      bar: buildPublicDay(dayMs, counts, responseMs, refused, time),
+      time: { upMs, downMs },
+    });
     result.set(id, arr);
   }
 
   return result;
 }
 
-// Past days' blocked counts never change, and the full window scans ~0.8 GB of
-// raw history (the daily partitions are too small for clustering to prune).
-// The refresh runs hourly in the long-lived VPS process, so keep the counts per
-// user and rescan the whole window once a day; other runs read only the last
-// two days (yesterday can still gain late rows).
-const BLOCKED_FULL_RESCAN_MS = 24 * 60 * 60 * 1000;
-const BLOCKED_RECENT_DAYS = 2;
-const blockedCache = new Map<string, { fullAt: number; startDate: number; counts: Map<string, number> }>();
+// The whole window scans ~0.55 GB of raw history (the daily partitions are too
+// small for clustering to prune) and finished days never change. The refresh
+// runs in the long-lived VPS process, so keep what was measured per user: a
+// process scans the window once, then ~40 MB after each rebuild of the daily
+// summaries (twice a day), and nothing on the runs in between.
+const uptimeCache = new Map<string, PublicUptimeCache>();
 
-async function fetchBlockedCounts(
+/** Measured time and refused probes per check per day over [fromMs, cutMs). Throws when the read fails. */
+async function fetchDayMeasures(
   websiteIds: string[],
   userId: string,
-  startDate: number,
-  endDate: number,
-): Promise<Map<string, number>> {
-  const cached = blockedCache.get(userId);
-  if (!cached || cached.startDate > startDate || endDate - cached.fullAt > BLOCKED_FULL_RESCAN_MS) {
-    const counts = await queryBlockedCounts(websiteIds, userId, startDate, endDate);
-    if (counts) blockedCache.set(userId, { fullAt: endDate, startDate, counts });
-    return counts ?? new Map();
-  }
+  fromMs: number,
+  cutMs: number,
+  carry: CarryEntry[],
+): Promise<PublicDayMeasures> {
+  const cached = uptimeCache.get(userId);
+  const scanStart = uptimeScanStart(cached, websiteIds, fromMs, cutMs);
+  if (cached && scanStart === null) return cached.days;
 
-  const recentStart = getDayStartUtc(endDate - (BLOCKED_RECENT_DAYS - 1) * DAY_MS);
-  const recent = await queryBlockedCounts(websiteIds, userId, recentStart, endDate);
-  if (recent) {
-    const recentFirstDay = new Date(recentStart).toISOString().slice(0, 10);
-    for (const key of [...cached.counts.keys()]) {
-      if (key.slice(key.lastIndexOf('|') + 1) >= recentFirstDay) cached.counts.delete(key);
-    }
-    for (const [key, n] of recent) cached.counts.set(key, n);
-  }
-  return cached.counts;
-}
-
-/**
- * Count refused-probe observations (firewall blocks and 4xx answers) per check
- * per day, keyed `${id}|YYYY-MM-DD`. The daily summary table has no error or
- * status code column, so this reads the raw history, clustered on
- * user_id/website_id. A failure is logged and returns null, which the caller
- * treats as "nothing blocked" (or keeps its cached counts).
- */
-async function queryBlockedCounts(
-  websiteIds: string[],
-  userId: string,
-  startDate: number,
-  endDate: number,
-): Promise<Map<string, number> | null> {
-  const result = new Map<string, number>();
-
-  const query = `
-    SELECT website_id, DATE(timestamp) AS day, COUNT(*) AS blocked
-    FROM \`${bigquery.projectId}.${DATASET_ID}.${HISTORY_TABLE_ID}\`
-    WHERE user_id = @userId
-      AND website_id IN UNNEST(@websiteIds)
-      AND timestamp >= @since
-      AND timestamp <= @endDate
-      AND status = 'offline'
-      AND (status_code BETWEEN 400 AND 499
-        OR ${WAF_BLOCK_ERROR_PREFIXES.map((_, i) => `STARTS_WITH(error, @prefix${i})`).join(' OR ')})
-    GROUP BY website_id, day
-  `;
-  const params: Record<string, unknown> = {
-    userId,
-    websiteIds,
-    since: new Date(startDate),
-    endDate: new Date(endDate),
-  };
-  WAF_BLOCK_ERROR_PREFIXES.forEach((p, i) => { params[`prefix${i}`] = p; });
-
-  try {
-    const [rows] = await bigquery.query({ query, params });
-    for (const row of rows as Array<{ website_id: string; day: { value: string } | string; blocked: number }>) {
-      const dayValue = typeof row.day === 'string' ? row.day : row.day?.value;
-      if (!dayValue) continue;
-      result.set(`${row.website_id}|${dayValue}`, Number(row.blocked) || 0);
-    }
-  } catch (err) {
-    logger.error('[public-monitors] blocked-count query failed:', err);
-    return null;
-  }
-  return result;
+  const start = scanStart ?? fromMs;
+  const [rows] = await bigquery.query({
+    query: buildPublicUptimeSql(),
+    ...publicUptimeParams(websiteIds, userId, start, cutMs, carry),
+  });
+  if (!rows.length) throw new Error('no history rows');
+  const next = mergeUptimeScan(cached, readPublicUptimeRows(rows, start), start, websiteIds, fromMs, cutMs);
+  uptimeCache.set(userId, next);
+  return next.days;
 }
 
 // How far back to look for a check's last probe. Public checks run every few
@@ -343,7 +294,7 @@ async function fetchLastProbed(
 /**
  * How much history each hourly run re-reads for outage windows. Long enough to
  * close any outage that ends within it; older incidents stay as stored. A
- * one-off backfill passes 90 days (scripts call runPublicMonitorsRefresh).
+ * one-off backfill may pass more, up to the oldest day a page shows.
  */
 export const INCIDENT_LOOKBACK_MS = 3 * DAY_MS;
 
@@ -494,6 +445,7 @@ export async function buildPublicMonitors(
     status: string;
     lastChecked: number;
     responseTime: number | null;
+    carryMs: number;
     explicitSlug: string | null;
     source: MonitorSource;
   };
@@ -520,6 +472,7 @@ export async function buildPublicMonitors(
       status: publicCurrentStatus(typeof d.status === 'string' ? d.status : 'unknown', d.lastError, d.lastStatusCode),
       lastChecked: typeof d.lastChecked === 'number' ? d.lastChecked : 0,
       responseTime: source === 'direct' && typeof d.responseTime === 'number' ? d.responseTime : null,
+      carryMs: carryMsForFrequency(d.checkFrequency),
       source,
       explicitSlug: typeof d.publicSlug === 'string' && d.publicSlug.trim() ? slugify(d.publicSlug) : null,
     });
@@ -570,7 +523,6 @@ export async function buildPublicMonitors(
   // Batch the BigQuery scan per user (all curated checks share one account today,
   // but group defensively in case the public set ever spans accounts).
   const endDate = Date.now();
-  const startDate = getDayStartUtc(endDate - (HEARTBEAT_DAYS - 1) * DAY_MS);
   const byUser = new Map<string, string[]>();
   for (const c of checks) {
     const arr = byUser.get(c.userId) ?? [];
@@ -578,13 +530,20 @@ export async function buildPublicMonitors(
     byUser.set(c.userId, arr);
   }
 
-  const dailyByCheck = new Map<string, HeartbeatDay[]>();
+  // Owners whose figures could not be read this run. Their pages keep the ones
+  // they have; status, last probe and outages are still refreshed.
+  const unmeasuredOwners = new Set<string>();
+  const carry = checks
+    .filter((c) => c.carryMs > SLA_DEFAULT_CARRY_MS)
+    .map((c) => ({ website_id: c.id, carry_ms: c.carryMs }));
+  const dailyByCheck = new Map<string, MeasuredDay[]>();
   for (const [userId, ids] of byUser) {
     try {
-      const batch = await fetchDailyBatch(ids, userId, startDate, endDate);
+      const batch = await fetchDailyBatch(ids, userId, endDate, carry);
       for (const [id, days] of batch) dailyByCheck.set(id, days);
     } catch (err) {
-      logger.error(`[public-monitors] daily batch failed for user ${userId}:`, err);
+      unmeasuredOwners.add(userId);
+      logger.error(`[public-monitors] daily batch failed for user ${userId}, keeping stored figures:`, err);
     }
   }
 
@@ -601,7 +560,7 @@ export async function buildPublicMonitors(
   // Outage windows. One failed read leaves every stored list untouched. No
   // rows are written while a check stays down, so an outage still open began
   // with a row that may sit before the lookback: read back to its start.
-  let windowStart = endDate - incidentLookbackMs;
+  const storedOutages: PublicIncident[] = [];
   const stored: StoredPages = new Map();
   for (let i = 0; i < checks.length; i += FIRESTORE_BATCH_LIMIT) {
     const refs = checks
@@ -610,11 +569,10 @@ export async function buildPublicMonitors(
     for (const doc of await firestore.getAll(...refs)) {
       const data = doc.data();
       if (data) stored.set(doc.id, data);
-      for (const inc of normalizeStoredIncidents(doc.get("incidents"))) {
-        if (inc.ongoing && inc.startedAt < windowStart) windowStart = inc.startedAt - 60 * 1000;
-      }
+      storedOutages.push(...normalizeStoredIncidents(doc.get("incidents")));
     }
   }
+  const windowStart = outageReadStart(storedOutages, incidentLookbackMs, endDate);
   const islandsByCheck = new Map<string, IncidentIsland[]>();
   let incidentsOk = true;
   for (const [userId, ids] of byUser) {
@@ -645,15 +603,17 @@ export async function buildPublicMonitors(
   for (const c of checks) {
     const slug = slugOf.get(c.id)!;
     const daily = dailyByCheck.get(c.id) ?? [];
-    const heartbeat = c.source === 'vendor_status' ? daily.map((d) => ({ ...d, responseMs: null })) : daily;
+    const measured: HeartbeatDay[] = daily.map(({ bar }) =>
+      c.source === 'vendor_status' ? { ...bar, responseMs: null } : bar,
+    );
 
     // 30-day average response + total checks from the daily series.
     let respSum = 0;
     let respDays = 0;
     let totalChecks30d = 0;
-    let daysWithData = 0;
-    for (const d of heartbeat) {
-      if (d.totalChecks > 0) daysWithData += 1;
+    let measuredDays = 0;
+    for (const d of measured) {
+      if (d.totalChecks > 0) measuredDays += 1;
       if (d.day < thirtyDaysAgo) continue;
       totalChecks30d += d.totalChecks;
       if (d.responseMs != null && d.totalChecks > 0) {
@@ -662,7 +622,18 @@ export async function buildPublicMonitors(
       }
     }
     const avgResponseMs = respDays > 0 ? Math.round(respSum / respDays) : c.responseTime;
-    const uptime30d = uptimeSince(heartbeat, thirtyDaysAgo);
+    const kept = unmeasuredOwners.has(c.userId) ? storedMeasurement<MonitorStats>(stored.get(slug), c.id) : null;
+    const { heartbeat, stats, daysWithData } = kept ?? {
+      heartbeat: measured,
+      stats: {
+        uptime7d: uptimeSince(daily, sevenDaysAgo),
+        uptime30d: uptimeSince(daily, thirtyDaysAgo),
+        uptime90d: uptimeSince(daily, ninetyDaysAgo),
+        avgResponseMs,
+        totalChecks30d,
+      },
+      daysWithData: measuredDays,
+    };
 
     const host = hostFromUrl(c.url);
     const indexEntry: MonitorIndexEntry = {
@@ -673,7 +644,7 @@ export async function buildPublicMonitors(
       type: c.type,
       status: c.status,
       lastChecked: c.lastChecked,
-      uptime30d,
+      uptime30d: stats.uptime30d,
       daysWithData,
     };
     index.push(indexEntry);
@@ -682,13 +653,7 @@ export async function buildPublicMonitors(
       ...indexEntry,
       checkId: c.id,
       source: c.source,
-      stats: {
-        uptime7d: uptimeSince(heartbeat, sevenDaysAgo),
-        uptime30d,
-        uptime90d: uptimeSince(heartbeat, ninetyDaysAgo),
-        avgResponseMs,
-        totalChecks30d,
-      },
+      stats,
       heartbeat,
       updatedAt: endDate,
     });
@@ -718,12 +683,10 @@ async function persistPublicMonitors(
 
   const plan = (page: MonitorPage, existing: Record<string, unknown> | undefined) => {
     if (incidents) {
-      page.incidents = mergeIncidentHistory(
-        normalizeStoredIncidents(existing?.incidents),
-        incidents.bySlug.get(page.slug) ?? [],
-        incidents.windowStart,
-        updatedAt,
-      );
+      const shown = normalizeStoredIncidents(existing?.incidents);
+      const from = pageOutageWindow(shown, incidents.windowStart, buildStartedAt);
+      const fresh = (incidents.bySlug.get(page.slug) ?? []).filter((i) => i.startedAt >= from);
+      page.incidents = mergeIncidentHistory(shown, fresh, from, updatedAt);
     }
     return planPageWrite(existing, page, buildStartedAt, updatedAt);
   };

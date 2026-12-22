@@ -42,7 +42,6 @@ export type PublicDay = {
 
 export type DayCounts = {
   totalChecks: number;
-  onlineChecks: number;
   offlineChecks: number;
   hasIssues: boolean;
 };
@@ -50,13 +49,21 @@ export type DayCounts = {
 /**
  * Build a heartbeat day from the daily summary counts minus the blocked
  * observations (firewall blocks and 4xx). `blocked` rows are always offline rows, so they come off both
- * total and offline. Whatever offline rows remain are real downtime.
+ * total and offline.
+ * The uptime % and the colour come from `time`, the day's measured time
+ * (public-monitor-uptime.ts): red means confirmed downtime that day. The counts
+ * alone get that wrong, since `hasIssues` also counts an outage carried over
+ * from the day before. They decide the colour only when nothing was read for
+ * the day (`time` undefined). A day whose only sign of trouble is such a carried
+ * over outage is unknown: part of it was never measured, so neither red nor green
+ * can be backed up.
  */
 export function buildPublicDay(
   day: number,
   counts: DayCounts,
   responseMs: number | null,
   blocked: number,
+  time: { upMs: number; downMs: number; uptimePercentage: number | null } | undefined,
 ): PublicDay {
   // The summary's offline bucket can hold fewer rows than the raw offline
   // count (it skips a few classifications), so subtract from each side
@@ -64,18 +71,23 @@ export function buildPublicDay(
   const removed = Math.min(Math.max(blocked, 0), counts.totalChecks);
   const totalChecks = counts.totalChecks - removed;
   const offlineChecks = Math.max(counts.offlineChecks - removed, 0);
-  const onlineChecks = Math.min(counts.onlineChecks, totalChecks);
 
-  const uptimePercentage =
-    totalChecks > 0 ? Math.round((onlineChecks / totalChecks) * 10000) / 100 : null;
+  const onlyCarriedOver = counts.hasIssues && counts.offlineChecks === 0 && removed === 0 && time?.downMs === 0;
 
   let status: PublicDay["status"];
-  if (totalChecks <= 0) status = "unknown";
+  if (totalChecks <= 0 || onlyCarriedOver) status = "unknown";
+  else if (time) status = time.downMs > 0 ? "offline" : time.upMs > 0 ? "online" : "unknown";
   else if (removed > 0) status = offlineChecks > 0 ? "offline" : "online";
   else status = counts.hasIssues ? "offline" : "online";
 
   // A day of only block pages timed Cloudflare's edge, not the site.
-  return { day, status, uptimePercentage, totalChecks, responseMs: totalChecks > 0 ? responseMs : null };
+  return {
+    day,
+    status,
+    uptimePercentage: status === "unknown" ? null : time?.uptimePercentage ?? null,
+    totalChecks,
+    responseMs: totalChecks > 0 ? responseMs : null,
+  };
 }
 
 /**
