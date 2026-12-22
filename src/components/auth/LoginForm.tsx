@@ -641,6 +641,7 @@ export function LoginForm({
                       <Label htmlFor="password">Password</Label>
                       <Link
                         to="/forgot-password"
+                        state={location.state}
                         className="ml-auto text-sm underline-offset-4 hover:underline cursor-pointer"
                       >
                         Forgot your password?

@@ -1,6 +1,7 @@
 import { useAuth } from '@clerk/clerk-react';
 import { Navigate, useLocation } from 'react-router-dom';
 import type { ReactNode } from 'react';
+import { authRedirect } from '@/lib/auth-redirect';
 
 interface AuthGuardProps {
   children: ReactNode;
@@ -23,13 +24,10 @@ const AuthGuard = ({ children, fallbackPath = '/login' }: AuthGuardProps) => {
     );
   }
 
-  // Redirect to login if not signed in. A `plan=` link comes from a pricing
-  // CTA on the website, so that visitor most likely has no account yet: send
-  // them to sign-up instead. Both forms forward `state.from` (path and query)
-  // back here after auth, so the chosen plan and period survive either way.
-  if (!isSignedIn) {
-    const wantsPlan = new URLSearchParams(location.search).has('plan');
-    const target = wantsPlan && fallbackPath === '/login' ? '/sign-up' : fallbackPath;
+  // Sign-in or sign-up, see authRedirect. Both forms forward `state.from` (path
+  // and query) back here after auth, so a chosen plan and period survive.
+  const target = authRedirect({ isSignedIn, search: location.search, fallbackPath });
+  if (target) {
     return <Navigate to={target} state={{ from: location }} replace />;
   }
 

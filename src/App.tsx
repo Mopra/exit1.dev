@@ -1,5 +1,5 @@
 import React from 'react';
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { Suspense } from 'react';
 import { lazyWithRetry as lazy } from './utils/lazyWithRetry';
 import { useAuth, useUser } from '@clerk/clerk-react';
@@ -12,7 +12,7 @@ import { AccountProvider } from './AccountProvider';
 import { AuthReadyProvider } from './AuthReadyProvider';
 import { LoadingScreen, TooltipProvider, Toaster } from './components/ui';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { useOnboardingStatus } from './hooks/useOnboardingStatus';
+import { fromLocationState, resolvePostAuthDestination, useOnboardingStatus } from './hooks/useOnboardingStatus';
 import { PendingFollow, PENDING_FOLLOW_STORAGE_KEY } from './components/follow/PendingFollow';
 import { AcquisitionCapture } from './components/AcquisitionCapture';
 import { StatusViewerContext } from './components/status/StatusViewerContext';
@@ -84,10 +84,15 @@ function ClerkStatusViewerProvider({ children }: { children: React.ReactNode }) 
 function GuestRoute({ children, redirectTo }: { children: React.ReactNode; redirectTo?: string }) {
   const { isSignedIn, isLoaded } = useAuth();
   const { hydrated, completed } = useOnboardingStatus();
+  const from = fromLocationState(useLocation().state);
   if (!isLoaded) return null;
   if (isSignedIn) {
     if (!redirectTo && !hydrated) return null;
-    const dest = redirectTo || (completed ? '/checks' : '/onboarding');
+    // The form navigates on its own after sign-in, and either redirect can come
+    // last. Both must lead to the page AuthGuard sent the visitor from, or a
+    // plan link can end on /checks. An onboarded user goes there directly:
+    // sending both redirects through /onboarding can leave them stuck on it.
+    const dest = redirectTo || (completed ? from ?? '/checks' : resolvePostAuthDestination(from));
     return <Layout><Navigate to={dest} replace /></Layout>;
   }
   return <>{children}</>;

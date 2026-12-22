@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useSignIn } from '@clerk/clerk-react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useLocation, useNavigate, Link } from 'react-router-dom';
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/Button"
 import {
@@ -19,6 +19,7 @@ export function ForgotPasswordForm({
   ...props
 }: React.ComponentProps<"div">) {
   const navigate = useNavigate();
+  const location = useLocation();
   const { isLoaded, signIn } = useSignIn();
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
@@ -135,8 +136,9 @@ export function ForgotPasswordForm({
         setSuccess(true);
         // Navigate to sign in after a short delay
         setTimeout(() => {
-          navigate('/sign-in', { 
-            state: { message: 'Password reset successfully. Please sign in with your new password.' }
+          // `state.from` rides along, so a plan link still ends on that plan.
+          navigate('/login', { 
+            state: { ...location.state, message: 'Password reset successfully. Please sign in with your new password.' }
           });
         }, 2000);
       } else {
@@ -180,7 +182,7 @@ export function ForgotPasswordForm({
         
         <div className="text-center text-sm">
           Remember your password?{" "}
-          <Link to="/sign-in" className="underline underline-offset-4">
+          <Link to="/login" state={location.state} className="underline underline-offset-4">
             Sign in
           </Link>
         </div>
