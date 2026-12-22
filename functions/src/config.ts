@@ -904,6 +904,12 @@ export const CONFIG = {
     return TIER_LIMITS[tier].retentionDays;
   },
 
+  // The longest history any tier keeps. Partition expiry on the history tables
+  // uses this, so it can never cut a tier short.
+  getMaxHistoryRetentionDays(): number {
+    return Math.max(...Object.values(TIER_LIMITS).map((t) => t.retentionDays));
+  },
+
   // Get minimum check interval in minutes for a given tier
   getMinCheckIntervalMinutesForTier(tier: Tier): number {
     return TIER_LIMITS[tier].minCheckIntervalMinutes;

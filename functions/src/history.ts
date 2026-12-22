@@ -1,10 +1,13 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
-import { firestore, getUserTier } from "./init";
+import { createClerkClient } from "@clerk/backend";
+import { fetchTierFromClerkStrict, firestore, getUserTier, PLAN_KEY_TO_TIER } from "./init";
 import { CONFIG } from "./config";
 import { clampStatsRange } from "./stats-range";
 import { Website } from "./types";
-import { BigQueryCheckHistoryRow, purgeOldCheckHistory } from "./bigquery";
+import { BigQueryCheckHistoryRow, listAccountsWithOldHistory, purgeOldCheckHistory } from "./bigquery";
+import { CLERK_LIST_CHUNK } from "./clerk-users";
+import { runHistoryPurge, type ClerkAccount } from "./history-retention";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { FixedWindowRateLimiter } from "./rate-limit";
 import { createHash } from "crypto";
@@ -821,20 +824,70 @@ export const getCheckHistoryForStats = onCall({
   }
 });
 
+/** Raw `tier` per user doc. Users without a doc are absent. */
+async function readStoredTiers(userIds: string[]): Promise<Map<string, unknown>> {
+  const out = new Map<string, unknown>();
+  for (let i = 0; i < userIds.length; i += 300) {
+    const refs = userIds.slice(i, i + 300).map((id) => firestore.collection('users').doc(id));
+    const snaps = await firestore.getAll(...refs, { fieldMask: ['tier'] });
+    for (const snap of snaps) if (snap.exists) out.set(snap.id, snap.get('tier'));
+  }
+  return out;
+}
+
+/**
+ * Production Clerk only: against the dev instance every real account would look
+ * deleted. Throws when a batch fails, so absent always means "does not exist".
+ */
+async function readClerkAccounts(userIds: string[]): Promise<Map<string, ClerkAccount>> {
+  const secretKey = CLERK_SECRET_KEY_PROD.value()?.trim();
+  if (!secretKey) throw new Error('CLERK_SECRET_KEY_PROD is not set; cannot confirm plans');
+  const client = createClerkClient({ secretKey });
+  const out = new Map<string, ClerkAccount>();
+  for (let i = 0; i < userIds.length; i += CLERK_LIST_CHUNK) {
+    const chunk = userIds.slice(i, i + CLERK_LIST_CHUNK);
+    const res = await client.users.getUserList({ userId: chunk, limit: chunk.length });
+    for (const u of res.data) {
+      out.set(u.id, {
+        hasProGrant: u.publicMetadata?.admin === true || u.publicMetadata?.lifetimeNano === true,
+      });
+    }
+  }
+  return out;
+}
+
+/** Nightly: delete check history past each account's plan retention. Rules in history-retention.ts. */
 export async function runBigQueryHistoryPurge(): Promise<void> {
   try {
-    // Collect users whose tier entitles them to longer-than-free retention.
-    // Current lineup: Free = 60d, Indie = 60d, Nano = 60d, Pro = 1095d.
-    // Only Pro users need their rows kept past the Free cutoff. 'agency' is
-    // queried too so rows written before the tier was retired are not purged
-    // early if a user doc hasn't been recomputed yet.
-    const paidRetentionUserIds: string[] = [];
-    for (const legacyTier of ['pro', 'agency'] as const) {
-      const snap = await firestore.collection('users').where('tier', '==', legacyTier).get();
-      snap.forEach((doc) => paidRetentionUserIds.push(doc.id));
-    }
+    const outcome = await runHistoryPurge({
+      now: Date.now(),
+      knownPlanKeys: new Set(Object.keys(PLAN_KEY_TO_TIER)),
+      listCandidates: listAccountsWithOldHistory,
+      readStoredTiers,
+      readClerkAccounts,
+      fetchPaidTier: fetchTierFromClerkStrict,
+      ownsChecks: async (userId) =>
+        !(await firestore.collection('checks').where('userId', '==', userId).limit(1).get()).empty,
+      deleteRows: purgeOldCheckHistory,
+    });
 
-    await purgeOldCheckHistory(paidRetentionUserIds);
+    if (outcome.status === 'skipped') {
+      logger.error(`BigQuery retention purge skipped, nothing deleted: ${outcome.reason}`);
+      return;
+    }
+    if (outcome.kept.length > 0) {
+      const reasons: Record<string, number> = {};
+      for (const k of outcome.kept) reasons[k.reason] = (reasons[k.reason] ?? 0) + 1;
+      logger.error('BigQuery retention purge kept accounts whose plan could not be confirmed', {
+        accounts: outcome.kept.length,
+        reasons,
+        sample: outcome.kept.slice(0, 10),
+      });
+    }
+    logger.info('BigQuery retention purge completed', {
+      deletedRows: outcome.deletedRows,
+      accounts: Object.fromEntries((outcome.request?.groups ?? []).map((g) => [g.tier, g.userIds.length])),
+    });
   } catch (error) {
     logger.error("BigQuery retention purge failed:", error);
   }

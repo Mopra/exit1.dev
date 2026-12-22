@@ -3,6 +3,7 @@ import * as logger from 'firebase-functions/logger';
 import { CONFIG } from './config';
 import { chunkIds, capWebsiteIds, rawFallbackStart, SUMMARY_QUERY_CHUNK, MAX_SUMMARY_WEBSITES } from './summary-batching';
 import { measureUptimeWindows } from './time-weighted-uptime';
+import { buildPurgeStatement, type PurgeCandidate, type PurgeRequest } from './history-retention';
 
 const bigquery = createBigQuery();
 
@@ -28,9 +29,9 @@ const BACKOFF_INITIAL_MS = 5_000;
 const BACKOFF_MAX_MS = 5 * 60 * 1000;
 const MAX_FAILURES_BEFORE_DROP = 10;
 const FAILURE_TIMEOUT_MS = 10 * 60 * 1000;
-// Retention: Partition expiration set to the widest tier retention (Pro = 1095 days / 3 years).
-// Per-tier purging is handled in purgeOldCheckHistory().
-const HISTORY_RETENTION_DAYS = CONFIG.getHistoryRetentionDaysForTier('pro');
+// Retention: partition expiration is the widest tier retention. Each plan's own
+// retention is applied nightly: rules in history-retention.ts, delete in purgeOldCheckHistory().
+const HISTORY_RETENTION_DAYS = CONFIG.getMaxHistoryRetentionDays();
 const HISTORY_RETENTION_MS = HISTORY_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 // Maximum lookback for incident intervals - most users care about recent incidents
@@ -2700,75 +2701,44 @@ export const getIncidentsForHour = async (
   }
 };
 
-/**
- * Purge BigQuery history rows past the retention boundary for each user's tier.
- *
- * @param nanoUserIds — IDs of users entitled to the longer "paid" retention.
- *   Callers pass every user whose resolved tier is Pro (they get the
- *   widest retention — 1095 days). The remainder are purged at Free's
- *   retention. This coarse-grained approach is intentional: we don't want to
- *   issue one DELETE per tier here; the backstop query at the end cleans up
- *   anything older than the widest tier anyway.
- */
-// The purge reads every partition older than free retention, which grows with Pro
-// history (kept 1095 days), so it gets more room than the client default.
+// The candidate scan reads two columns of every partition older than the shortest
+// retention, which grows with Pro history, so it gets more room than the default.
 const PURGE_MAX_BYTES_BILLED = String(20 * 1024 * 1024 * 1024); // 20 GiB
 
-export const purgeOldCheckHistory = async (nanoUserIds?: string[]): Promise<void> => {
-  const now = Date.now();
-  const paidSet = new Set(nanoUserIds ?? []);
+/** Accounts with rows in [floorMs, olderThanMs), and the oldest such row of each. */
+export const listAccountsWithOldHistory = async (
+  olderThanMs: number,
+  floorMs: number,
+): Promise<PurgeCandidate[]> => {
+  const [rows] = await bigquery.query({
+    query: `
+      SELECT user_id, UNIX_MILLIS(MIN(timestamp)) AS oldest_ms
+      FROM \`${bigquery.projectId}.${DATASET_ID}.${TABLE_ID}\`
+      WHERE timestamp >= @floor
+        AND timestamp < @olderThan
+      GROUP BY user_id
+    `,
+    params: { floor: new Date(floorMs), olderThan: new Date(olderThanMs) },
+    maximumBytesBilled: PURGE_MAX_BYTES_BILLED,
+  });
+  return (rows as Array<{ user_id: string | null; oldest_ms: number }>)
+    .filter((r) => r.user_id)
+    .map((r) => ({ userId: r.user_id as string, oldestMs: Number(r.oldest_ms) }));
+};
 
-  try {
-    await ensureCheckHistoryTableSchema();
-
-    // 1. Purge free-tier rows older than free retention (60 days).
-    const freeRetentionDays = CONFIG.getHistoryRetentionDaysForTier('free');
-    const freeCutoff = new Date(now - freeRetentionDays * 24 * 60 * 60 * 1000);
-    if (paidSet.size > 0) {
-      // Delete rows older than free retention that do NOT belong to paid users
-      const freeQuery = `
-        DELETE FROM \`${bigquery.projectId}.${DATASET_ID}.${TABLE_ID}\`
-        WHERE timestamp < @cutoffDate
-          AND user_id NOT IN UNNEST(@nanoUserIds)
-      `;
-      await bigquery.query({
-        query: freeQuery,
-        params: { cutoffDate: freeCutoff, nanoUserIds: Array.from(paidSet) },
-        maximumBytesBilled: PURGE_MAX_BYTES_BILLED,
-      });
-    } else {
-      // No paid users – purge everything older than free retention
-      const allQuery = `
-        DELETE FROM \`${bigquery.projectId}.${DATASET_ID}.${TABLE_ID}\`
-        WHERE timestamp < @cutoffDate
-      `;
-      await bigquery.query({
-        query: allQuery,
-        params: { cutoffDate: freeCutoff },
-        maximumBytesBilled: PURGE_MAX_BYTES_BILLED,
-      });
-    }
-
-    // 2. Backstop: purge anything older than the widest tier retention (Pro).
-    //    Catches Nano data older than 60d (Nano's retention dropped from 365 → 60 in the
-    //    tier restructure) and Pro data older than 1095d.
-    const maxRetentionDays = CONFIG.getHistoryRetentionDaysForTier('pro');
-    const maxCutoff = new Date(now - maxRetentionDays * 24 * 60 * 60 * 1000);
-    const maxQuery = `
-      DELETE FROM \`${bigquery.projectId}.${DATASET_ID}.${TABLE_ID}\`
-      WHERE timestamp < @cutoffDate
-    `;
-    await bigquery.query({
-      query: maxQuery,
-      params: { cutoffDate: maxCutoff },
-      maximumBytesBilled: PURGE_MAX_BYTES_BILLED,
-    });
-
-    logger.info(`BigQuery retention purge completed (free cutoff=${freeCutoff.toISOString()}, max cutoff=${maxCutoff.toISOString()}, paid users=${paidSet.size})`);
-  } catch (error) {
-    logger.error('Error purging BigQuery history rows:', error);
-    throw error;
-  }
+/**
+ * Delete the rows a purge request names and nothing else. Deciding who is in the
+ * request is history-retention.ts. Returns the number of rows deleted.
+ */
+export const purgeOldCheckHistory = async (request: PurgeRequest): Promise<number> => {
+  await ensureCheckHistoryTableSchema();
+  const [job] = await bigquery.createQueryJob({
+    ...buildPurgeStatement(`${bigquery.projectId}.${DATASET_ID}.${TABLE_ID}`, request),
+    maximumBytesBilled: PURGE_MAX_BYTES_BILLED,
+  });
+  await job.getQueryResults();
+  const [metadata] = await job.getMetadata();
+  return Number(metadata?.statistics?.query?.numDmlAffectedRows ?? 0);
 };
 
 export const getDatabaseUsage = async (): Promise<{
