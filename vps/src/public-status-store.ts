@@ -39,6 +39,7 @@ export function parseStates(text: string): Map<string, SlugState> | null {
       goneAt: timeOrNull(raw.goneAt),
       refusedInRun: raw.refusedInRun === true,
       realFailures: timeOrNull(raw.realFailures) ?? 0,
+      followUpAt: timeOrNull(raw.followUpAt),
     });
   }
   return out;

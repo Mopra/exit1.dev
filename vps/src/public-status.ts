@@ -81,19 +81,36 @@ export type SlugState = {
   refusedInRun: boolean;
   /** Believed, not refused failures in a row since the last refusal, up to 2. */
   realFailures: number;
+  /**
+   * When the page is owed one more notice, so it picks up the outage history
+   * the hourly job writes. Null when none is owed.
+   */
+  followUpAt: number | null;
 };
 
 export type SlugStates = ReadonlyMap<string, SlugState>;
 
 export type Change = { slug: string; hub: boolean };
 /** A change plus the label it speaks for, so an ack is booked on what was sent. */
-export type PlannedChange = Change & { label: PublicLabel };
+export type PlannedChange = Change & {
+  label: PublicLabel;
+  /** The due follow-up this notice settles, null when it settles none. */
+  followUpAt: number | null;
+};
 
 /** Flips between online and unknown reach a page at most this often. */
 export const SOFT_DEBOUNCE_MS = 10 * 60_000;
 /** A state other than offline must hold this long before the hub list hears of it. */
 export const HUB_SETTLE_MS = 10 * 60_000;
 export const MAX_CHANGES_PER_REQUEST = 50;
+/** Follow-ups go out at this minute of the hour. */
+export const FOLLOW_UP_MINUTE = 15;
+/**
+ * And at least this long after the change. The outage history job starts at
+ * minute 5 (publicMonitorsRefresh in cron.ts), so a change has to be a minute
+ * ahead of that, or HH:15 comes round before a job that has seen it.
+ */
+export const FOLLOW_UP_LEAD_MS = 11 * 60_000;
 /** Real failures in a row it takes to call a site down that refuses our probes. */
 export const FAILURES_AFTER_REFUSAL = 2;
 /**
@@ -241,6 +258,18 @@ function followRun(prev: SlugState, obs: Observation, before: Observation | unde
   return { ...prev, refusedInRun, realFailures };
 }
 
+const realChange = (a: PublicLabel, b: PublicLabel): boolean => a !== b && (a === 'offline' || b === 'offline');
+
+const needsFollowUp = (from: PublicLabel, to: PublicLabel): boolean =>
+  realChange(from, to) && from !== 'maintenance' && to !== 'maintenance';
+
+/** The first HH:15 that follows an outage history run which saw the change. */
+export function followUpTime(changedAt: number): number {
+  const hour = 60 * 60_000;
+  const minute = FOLLOW_UP_MINUTE * 60_000;
+  return Math.ceil((changedAt + FOLLOW_UP_LEAD_MS - minute) / hour) * hour + minute;
+}
+
 function nextState(
   prev: SlugState | undefined,
   obs: Observation,
@@ -261,6 +290,7 @@ function nextState(
       goneAt: null,
       refusedInRun: obs.probe === 'refused',
       realFailures: 0,
+      followUpAt: null,
     };
   }
   const back = followRun(prev.goneAt === null ? prev : { ...prev, goneAt: null }, obs, before);
@@ -274,7 +304,13 @@ function nextState(
   // The check's own time counts only when it belongs to this change. It does
   // not move when an offline check goes from "refused" to really failing.
   const own = obs.changedAt !== null && obs.changedAt > (back.since ?? 0) && obs.changedAt <= now;
-  return { ...back, label, since: own ? obs.changedAt : now };
+  return {
+    ...back,
+    label,
+    since: own ? obs.changedAt : now,
+    // One per slug: a newer outage or recovery moves the one that is owed.
+    followUpAt: needsFollowUp(back.label, label) ? followUpTime(now) : back.followUpAt,
+  };
 }
 
 /**
@@ -312,8 +348,6 @@ export function followStates(
 
 // ── What to tell the website ───────────────────────────────────────────────
 
-const realChange = (a: PublicLabel, b: PublicLabel): boolean => a !== b && (a === 'offline' || b === 'offline');
-
 function planOne(slug: string, s: SlugState, now: number): PlannedChange | null {
   if (s.goneAt !== null || !NOTIFIABLE_SLUG_RE.test(slug)) return null;
   const settled = s.since === null || now - s.since >= HUB_SETTLE_MS;
@@ -322,18 +356,22 @@ function planOne(slug: string, s: SlugState, now: number): PlannedChange | null 
     s.pageOwed ||
     realChange(s.page, s.label) ||
     (s.page !== s.label && (s.ackedAt === null || now - s.ackedAt >= SOFT_DEBOUNCE_MS));
-  return hub || page ? { slug, hub, label: s.label } : null;
+  const followUpAt = s.followUpAt !== null && now >= s.followUpAt ? s.followUpAt : null;
+  return hub || page || followUpAt !== null ? { slug, hub, label: s.label, followUpAt } : null;
 }
 
-/** Everything due now, changes to and from offline first. */
+/** Everything due now: changes to and from offline first, follow-ups last. */
 export function planChanges(states: SlugStates, now: number): PlannedChange[] {
   const urgent: PlannedChange[] = [];
   const rest: PlannedChange[] = [];
+  const followUps: PlannedChange[] = [];
   for (const [slug, s] of states) {
     const change = planOne(slug, s, now);
-    if (change) (realChange(s.page, s.label) ? urgent : rest).push(change);
+    if (!change) continue;
+    if (realChange(s.page, s.label)) urgent.push(change);
+    else (change.followUpAt === null ? rest : followUps).push(change);
   }
-  return [...urgent, ...rest];
+  return [...urgent, ...rest, ...followUps];
 }
 
 export function toBatches<T>(items: readonly T[], size: number = MAX_CHANGES_PER_REQUEST): T[][] {
@@ -367,6 +405,8 @@ export function markAcked(states: SlugStates, batch: readonly PlannedChange[], n
     page: c.label,
     pageOwed: false,
     ackedAt: now,
+    // A change during the request moved the follow-up: that one stays owed.
+    followUpAt: s.followUpAt === c.followUpAt ? null : s.followUpAt,
     ...(c.hub ? { hub: c.label, hubOwed: false } : {}),
   }));
 }

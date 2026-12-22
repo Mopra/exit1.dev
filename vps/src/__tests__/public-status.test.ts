@@ -20,6 +20,8 @@ import {
   SOFT_DEBOUNCE_MS,
   assignSlugs,
   followStates,
+  followUpTime,
+  markAcked,
   planChanges,
   publicLabel,
   retryDelayMs,
@@ -174,7 +176,7 @@ test('a slug that disappears is remembered, stays quiet, and is dropped after a 
   assert.equal(gone.get('a')!.goneAt, T0);
   assert.deepEqual(planChanges(gone, T0), []);
   const back = followStates(gone, [{ ...obs[0], label: 'offline' }], NONE, 0, T0 + 5);
-  assert.deepEqual(planChanges(back, T0 + 5), [{ slug: 'a', hub: true, label: 'offline' }]);
+  assert.deepEqual(planChanges(back, T0 + 5), [{ slug: 'a', hub: true, label: 'offline', followUpAt: null }]);
   assert.equal(followStates(gone, [], NONE, 0, T0 + GONE_KEEP_MS).size, 0);
 });
 
@@ -510,6 +512,111 @@ test('confirmation made of refusals plus one timeout is unknown, one of real fai
   w.set('a', 'online', { consecutiveFailures: 0 });
   await notifier.sweep();
   assert.equal(await run([500, 500, 500]), 'offline');
+});
+
+// ── Follow-up after the hourly history job ─────────────────────────────────
+
+const at = (hhmm: string, day = 1) => Date.parse(`2027-01-0${day}T${hhmm}:00Z`);
+
+test('follow-up time: the first HH:15 after a history run that saw the change', () => {
+  for (const [changed, due] of [
+    ['10:16', '11:15'], ['10:59', '11:15'], ['11:00', '11:15'], ['11:04', '11:15'],
+    // The 11:05 run may have missed these, so 11:15 would be too soon.
+    ['11:05', '12:15'], ['11:08', '12:15'], ['11:15', '12:15'],
+  ]) {
+    assert.equal(followUpTime(at(changed)), at(due), changed);
+  }
+  assert.equal(followUpTime(at('23:30')), at('00:15', 2));
+});
+
+/** A quiet site at 10:20, one sweep per step. */
+async function quietSite(label: Partial<PublicCheck> = {}) {
+  const w = world([check('a', label), check('b')]);
+  w.t = at('10:20');
+  const run = await boot(w);
+  await run.notifier.sweep();
+  return { w, run, sweepAt: async (t: number) => { w.t = t; await run.notifier.sweep(); return w.take(); } };
+}
+const FOLLOW_UP = [{ slug: 'a.com', hub: false }];
+
+test('follow-up: one after a real change, and a newer change moves it', async () => {
+  const { w, sweepAt } = await quietSite();
+  w.set('a', 'offline', { lastStatusCode: 500 });
+  assert.deepEqual(await sweepAt(at('10:21')), [{ slug: 'a.com', hub: true }]);
+  assert.deepEqual(await sweepAt(at('11:15') - 1), []);
+  assert.deepEqual(await sweepAt(at('11:15')), FOLLOW_UP);
+  assert.deepEqual(await sweepAt(at('11:16')), [], 'once');
+
+  w.t = at('11:20');
+  w.set('a', 'online');
+  assert.equal((await sweepAt(at('11:20'))).length, 1);
+  w.t = at('12:10');
+  w.set('a', 'offline', { lastStatusCode: 500 });
+  assert.equal((await sweepAt(at('12:10'))).length, 1);
+  assert.deepEqual(await sweepAt(at('12:15')), [], 'moved');
+  assert.deepEqual(await sweepAt(at('13:15')), FOLLOW_UP);
+  assert.deepEqual(await sweepAt(at('14:15')), []);
+});
+
+test('follow-up: none for online/unknown flips or maintenance', async () => {
+  const { w, run, sweepAt } = await quietSite();
+  const none = () => assert.equal(run.tracker.getStates().get('a.com')!.followUpAt, null);
+  w.set('a', 'offline', REFUSED);
+  await sweepAt(at('10:21'));
+  none();
+  w.set('a', 'online');
+  await sweepAt(at('10:40'));
+  none();
+  Object.assign(w.checks[0], { maintenanceMode: true, maintenanceStartedAt: w.t });
+  await sweepAt(at('10:50'));
+  none();
+  Object.assign(w.checks[0], { status: 'offline', lastStatusCode: 500 });
+  await sweepAt(at('10:55'));
+  Object.assign(w.checks[0], { maintenanceMode: false });
+  await sweepAt(at('10:56'));
+  assert.equal(run.tracker.getSnapshot()!.monitors.get('a.com')!.status, 'offline');
+  none();
+});
+
+test('follow-up: survives a restart, is retried, and old state files load', async () => {
+  const { w, run, sweepAt } = await quietSite();
+  w.set('a', 'offline', { lastStatusCode: 500 });
+  await sweepAt(at('10:21'));
+  await run.notifier.stop();
+  w.t = at('11:14');
+  const next = await boot(w);
+  const again = async (t: number) => { w.t = t; await next.notifier.sweep(); return w.take(); };
+  assert.deepEqual(await again(at('11:14')), []);
+  w.fail = new Error('HTTP 503');
+  assert.deepEqual(await again(at('11:15')), FOLLOW_UP);
+  w.fail = null;
+  assert.deepEqual(await again(at('11:15') + 5_000), FOLLOW_UP);
+  assert.deepEqual(await again(at('11:16')), []);
+
+  const old = JSON.parse(await readFile(w.path, 'utf8'));
+  for (const s of Object.values<Record<string, unknown>>(old.slugs)) delete s.followUpAt;
+  const loaded = parseStates(JSON.stringify(old))!;
+  assert.equal(loaded.size, 2);
+  assert.equal(loaded.get('a.com')!.followUpAt, null);
+});
+
+test('follow-up: urgent notices go first, and a change during the request keeps its own', async () => {
+  const { w, run, sweepAt } = await quietSite();
+  w.set('a', 'offline', { lastStatusCode: 500 });
+  await sweepAt(at('10:21'));
+  w.t = at('11:15');
+  w.set('b', 'offline', { lastStatusCode: 500 });
+  assert.deepEqual(await sweepAt(at('11:15')), [{ slug: 'b.com', hub: true }, ...FOLLOW_UP]);
+
+  // b's follow-up is out when b recovers.
+  w.t = at('12:15');
+  const planned = planChanges(run.tracker.getStates(), w.t);
+  assert.deepEqual(planned.map((c) => c.slug), ['b.com']);
+  w.set('b', 'online');
+  run.tracker.refresh();
+  const states = markAcked(run.tracker.getStates(), planned, w.t);
+  assert.equal(states.get('b.com')!.followUpAt, at('13:15'));
+  assert.deepEqual(planChanges(states, w.t).map((c) => c.hub), [true], 'the recovery itself is still due');
 });
 
 // ── Secret, shutdown, bad starts ───────────────────────────────────────────
