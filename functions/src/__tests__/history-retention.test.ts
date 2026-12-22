@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 
 import { CONFIG, TIER_LIMITS, type Tier } from "../config";
 import {
+  activePlanKeys,
   buildPurgeStatement,
+  isClerkNotFound,
   resolveRetentionTier,
   runHistoryPurge,
   type ClerkAccount,
@@ -24,12 +26,15 @@ interface Account {
   doc?: { tier: unknown };
   /** null: not in Clerk. */
   clerk?: ClerkAccount | null;
-  paid?: { tier: unknown; planKey: string | null } | "fails";
+  /** Active plan slugs in Clerk. */
+  plans?: string[] | "fails";
+  /** Answer of the single-user lookup when there is no user doc. */
+  missing?: boolean | "fails";
   ownsChecks?: boolean;
 }
 
 const known = (id: string, tier: string, oldestDays: number, over: Partial<Account> = {}): Account => ({
-  id, oldestDays, doc: { tier }, paid: { tier, planKey: PLAN_KEYS[tier] ?? null }, ...over,
+  id, oldestDays, doc: { tier }, plans: [PLAN_KEYS[tier] ?? "pro"], ...over,
 });
 // A paid account that loses nothing, so the plausibility check passes.
 const anchor = known("anchor", "pro", 100);
@@ -39,17 +44,22 @@ async function run(accounts: Account[], over: Partial<PurgeDeps> = {}) {
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const outcome = await runHistoryPurge({
     now: NOW,
-    knownPlanKeys: new Set(["free_user", "indie", "nano", "nanov2", "pro", "agency"]),
+    planTiers: { free_user: "free", indie: "indie", nano: "pro", nanov2: "nano", pro: "pro", agency: "pro" },
     listCandidates: async () => accounts.map((a) => ({ userId: a.id, oldestMs: NOW - a.oldestDays * DAY })),
     readStoredTiers: async () =>
       new Map(accounts.flatMap((a) => (a.doc ? [[a.id, a.doc.tier] as [string, unknown]] : []))),
     readClerkAccounts: async () =>
       new Map(accounts.flatMap((a) =>
         a.clerk === null ? [] : [[a.id, a.clerk ?? { hasProGrant: false }] as [string, ClerkAccount]])),
-    fetchPaidTier: async (id) => {
-      const paid = byId.get(id)?.paid;
-      if (!paid || paid === "fails") throw new Error("Clerk unavailable");
-      return paid;
+    fetchActivePlanKeys: async (id) => {
+      const plans = byId.get(id)?.plans;
+      if (!plans || plans === "fails") throw new Error("Clerk unavailable");
+      return plans;
+    },
+    isMissingInClerk: async (id) => {
+      const missing = byId.get(id)?.missing;
+      if (missing === undefined || missing === "fails") throw new Error("Clerk unavailable");
+      return missing;
     },
     ownsChecks: async (id) => byId.get(id)?.ownsChecks === true,
     deleteRows: async (r) => { deletes.push(r); return 1; },
@@ -91,8 +101,8 @@ test("legacy names: agency and scale follow Pro, premium follows Nano", async ()
   assert.equal(resolveRetentionTier("scale"), "pro");
   assert.equal(resolveRetentionTier("premium"), "nano");
   const { cutDays } = await run([
-    known("in", "agency", 1000, { paid: { tier: "pro", planKey: "agency" } }),
-    known("out", "agency", 1096, { paid: { tier: "pro", planKey: "agency" } }),
+    known("in", "agency", 1000, { plans: ["agency"] }),
+    known("out", "agency", 1096, { plans: ["agency"] }),
   ]);
   assert.equal(cutDays("in"), null);
   assert.equal(cutDays("out"), TIER_LIMITS.pro.retentionDays);
@@ -102,7 +112,7 @@ test("an unknown or missing tier keeps its rows and is reported", async () => {
   for (const tier of ["enterprise", "", null, undefined, 3, "toString", "__proto__"]) {
     const { outcome, deletes } = await run([
       anchor,
-      { id: "x", oldestDays: 900, doc: { tier }, paid: { tier: "free", planKey: "free_user" } },
+      { id: "x", oldestDays: 900, doc: { tier }, plans: ["free_user"] },
     ]);
     assert.equal(deletes.length, 0, String(tier));
     assert.equal(keptReason(outcome, "x"), "unknown_tier");
@@ -111,19 +121,52 @@ test("an unknown or missing tier keeps its rows and is reported", async () => {
 
 test("a failed Clerk lookup keeps that account and still purges the others", async () => {
   const { outcome, cutDays } = await run([
-    anchor, known("down", "free", 400, { paid: "fails" }), known("ok", "free", 61),
+    anchor, known("down", "free", 400, { plans: "fails" }), known("ok", "free", 61),
   ]);
   assert.equal(cutDays("down"), null);
   assert.equal(keptReason(outcome, "down"), "clerk_lookup_failed");
   assert.equal(cutDays("ok"), TIER_LIMITS.free.retentionDays);
 });
 
-test("a plan slug we do not map keeps the rows, though it resolves to free", async () => {
-  const { outcome, deletes } = await run([
-    anchor, known("x", "free", 400, { paid: { tier: "free", planKey: "enterprise" } }),
+test("any active plan slug we do not map keeps the rows, in any order", async () => {
+  for (const plans of [["enterprise"], ["free_user", "enterprise"], ["enterprise", "free_user"], ["toString"]]) {
+    const { outcome, deletes } = await run([anchor, known("x", "free", 400, { plans })]);
+    assert.equal(deletes.length, 0, plans.join());
+    assert.equal(keptReason(outcome, "x"), "unknown_plan");
+  }
+});
+
+test("with several active plans the longest retention wins", async () => {
+  const { cutDays } = await run([
+    anchor,
+    known("a", "free", 400, { plans: ["free_user", "nanov2", "indie"] }),
+    known("b", "free", 400, { plans: ["pro", "free_user"] }),
+    known("none", "free", 400, { plans: [] }),
   ]);
-  assert.equal(deletes.length, 0);
-  assert.equal(keptReason(outcome, "x"), "unknown_plan");
+  assert.equal(cutDays("a"), TIER_LIMITS.nano.retentionDays);
+  assert.equal(cutDays("b"), null);
+  assert.equal(cutDays("none"), TIER_LIMITS.free.retentionDays);
+});
+
+test("activePlanKeys lists every active slug and throws on an answer it cannot read", () => {
+  const item = (status: string, slug?: string) => ({ status, plan: slug === undefined ? null : { slug } });
+  assert.deepEqual(
+    activePlanKeys({ subscriptionItems: [
+      item("active", "free_user"), item("upcoming", "enterprise"), item("past_due", "pro"), item("ended", "indie"),
+    ] }),
+    ["free_user", "enterprise", "pro"],
+  );
+  assert.deepEqual(activePlanKeys({ subscriptionItems: [] }), []);
+  for (const bad of [null, undefined, "x", {}, { subscriptionItems: [item("active")] }]) {
+    assert.throws(() => activePlanKeys(bad));
+  }
+});
+
+test("only a 404 counts as missing from Clerk", () => {
+  assert.equal(isClerkNotFound(Object.assign(new Error("not found"), { status: 404 })), true);
+  for (const e of [new Error("timeout"), { status: 401 }, { status: 429 }, { status: 500 }, null, undefined]) {
+    assert.equal(isClerkNotFound(e), false);
+  }
 });
 
 test("a failed bulk lookup aborts the run before any delete", async () => {
@@ -146,7 +189,7 @@ test("no paid account at all skips the run", async () => {
 test("a stale 'free' on the user doc does not shorten a paid plan", async () => {
   const { deletes } = await run([
     anchor,
-    known("nano", "free", 300, { paid: { tier: "nano", planKey: "nanov2" } }),
+    known("nano", "free", 300, { plans: ["nanov2"] }),
     // Billing says free, but the lifetime grant is in Clerk metadata.
     known("lifetime", "free", 900, { clerk: { hasProGrant: true } }),
   ]);
@@ -154,7 +197,7 @@ test("a stale 'free' on the user doc does not shorten a paid plan", async () => 
 });
 
 test("a running reverse trial (doc nano, Clerk free) keeps Nano retention", async () => {
-  const { cutDays } = await run([known("t", "nano", 100, { paid: { tier: "free", planKey: "free_user" } })]);
+  const { cutDays } = await run([known("t", "nano", 100, { plans: ["free_user"] })]);
   assert.equal(cutDays("t"), null);
 });
 
@@ -164,16 +207,20 @@ test("a confirmed downgrade is cut at the new plan's retention", async () => {
   assert.equal(deletes[0].floorMs, NOW - 800 * DAY);
 });
 
-test("no user doc: purged only when the account is gone from Clerk and owns no checks", async () => {
+test("no user doc: purged only when Clerk confirms the account is gone and it owns no checks", async () => {
   const { outcome, cutDays } = await run([
     anchor,
-    { id: "deleted", oldestDays: 61, clerk: null },
+    { id: "deleted", oldestDays: 61, clerk: null, missing: true },
+    { id: "found", oldestDays: 61, clerk: null, missing: false },
+    { id: "unsure", oldestDays: 61, clerk: null, missing: "fails" },
     { id: "live", oldestDays: 61 },
-    { id: "checks", oldestDays: 61, clerk: null, ownsChecks: true },
+    { id: "checks", oldestDays: 61, clerk: null, missing: true, ownsChecks: true },
     known("doc_only", "free", 61, { clerk: null }),
   ]);
   assert.equal(cutDays("deleted"), TIER_LIMITS.free.retentionDays);
   assert.equal(keptReason(outcome, "live"), "no_user_doc");
+  assert.equal(keptReason(outcome, "found"), "no_user_doc");
+  assert.equal(keptReason(outcome, "unsure"), "clerk_lookup_failed");
   assert.equal(keptReason(outcome, "checks"), "no_user_doc");
   assert.equal(keptReason(outcome, "doc_only"), "not_in_clerk");
 });

@@ -54,15 +54,17 @@ export type KeepReason =
 
 export interface PurgeDeps {
   now: number;
-  /** Plan slugs we can map to a tier. */
-  knownPlanKeys: ReadonlySet<string>;
+  /** Clerk plan slug to tier. A slug missing here keeps the account's rows. */
+  planTiers: Readonly<Record<string, Tier>>;
   listCandidates(olderThanMs: number, floorMs: number): Promise<PurgeCandidate[]>;
   /** Raw `tier` per user doc. A user without a doc is absent from the map. */
   readStoredTiers(userIds: string[]): Promise<Map<string, unknown>>;
   /** Must throw when Clerk does not answer; an absent account means "does not exist". */
   readClerkAccounts(userIds: string[]): Promise<Map<string, ClerkAccount>>;
   /** Must throw when Clerk does not answer. */
-  fetchPaidTier(userId: string): Promise<{ tier: unknown; planKey: string | null }>;
+  fetchActivePlanKeys(userId: string): Promise<string[]>;
+  /** True only when Clerk says 404 for this one user. Must throw on any other failure. */
+  isMissingInClerk(userId: string): Promise<boolean>;
   ownsChecks(userId: string): Promise<boolean>;
   deleteRows(request: PurgeRequest): Promise<number>;
 }
@@ -100,10 +102,15 @@ async function judgeAccount(
 
   if (!stored.has(userId)) {
     // Account deletion removes the user doc, the checks and the Clerk user, and
-    // leaves the history to this purge. Only when all three are gone is the
-    // account known to be deleted; its rows then go at the Free cutoff.
+    // leaves the history to this purge. Only when all three are gone, the last
+    // one confirmed by a lookup of that user, is the account known to be
+    // deleted; its rows then go at the Free cutoff.
     if (account || (await deps.ownsChecks(userId))) return { keep: "no_user_doc" };
-    return { tier: "free" };
+    try {
+      return (await deps.isMissingInClerk(userId)) ? { tier: "free" } : { keep: "no_user_doc" };
+    } catch {
+      return { keep: "clerk_lookup_failed" };
+    }
   }
 
   const storedTier = resolveRetentionTier(stored.get(userId));
@@ -111,18 +118,36 @@ async function judgeAccount(
   if (!account) return { keep: "not_in_clerk" };
   if (account.hasProGrant) return { tier: longerRetention(storedTier, "pro") };
 
-  let paid: { tier: unknown; planKey: string | null };
+  let planKeys: string[];
   try {
-    paid = await deps.fetchPaidTier(userId);
+    planKeys = await deps.fetchActivePlanKeys(userId);
   } catch {
     return { keep: "clerk_lookup_failed" };
   }
-  // An unmapped plan slug resolves to 'free', so check the slug itself.
-  if (paid.planKey && !deps.knownPlanKeys.has(paid.planKey)) return { keep: "unknown_plan" };
-  const paidTier = resolveRetentionTier(paid.tier);
-  if (!paidTier) return { keep: "unknown_plan" };
-  return { tier: longerRetention(storedTier, paidTier) };
+  // One unmapped slug is enough to keep the rows, whatever else is active.
+  if (planKeys.some((key) => !Object.hasOwn(deps.planTiers, key))) return { keep: "unknown_plan" };
+  return { tier: planKeys.map((key) => deps.planTiers[key]).reduce(longerRetention, storedTier) };
 }
+
+/**
+ * Every active plan slug on a Clerk billing subscription. Throws when the answer
+ * is not one we can read, so a changed response shape never passes for "no plan".
+ */
+export function activePlanKeys(subscription: unknown): string[] {
+  const items = (subscription as { subscriptionItems?: unknown } | null | undefined)?.subscriptionItems;
+  if (!Array.isArray(items)) throw new Error("Clerk subscription has no item list");
+  const active = (items as Array<{ status?: unknown; plan?: { slug?: unknown } | null }>).filter((item) =>
+    ["active", "upcoming", "past_due"].includes(String(item?.status).toLowerCase()));
+  return active.map((item) => {
+    const slug = typeof item.plan?.slug === "string" ? item.plan.slug.trim() : "";
+    if (!slug) throw new Error("Active Clerk subscription item has no plan slug");
+    return slug;
+  });
+}
+
+/** A Clerk API error that says the user does not exist. */
+export const isClerkNotFound = (error: unknown): boolean =>
+  (error as { status?: unknown } | null | undefined)?.status === 404;
 
 /**
  * One purge run. Throws when the candidate list, the user docs or the Clerk user

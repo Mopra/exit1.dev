@@ -1,13 +1,13 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { createClerkClient } from "@clerk/backend";
-import { fetchTierFromClerkStrict, firestore, getUserTier, PLAN_KEY_TO_TIER } from "./init";
+import { firestore, getUserTier, PLAN_KEY_TO_TIER } from "./init";
 import { CONFIG } from "./config";
 import { clampStatsRange } from "./stats-range";
 import { Website } from "./types";
 import { BigQueryCheckHistoryRow, listAccountsWithOldHistory, purgeOldCheckHistory } from "./bigquery";
 import { CLERK_LIST_CHUNK } from "./clerk-users";
-import { runHistoryPurge, type ClerkAccount } from "./history-retention";
+import { activePlanKeys, isClerkNotFound, runHistoryPurge, type ClerkAccount } from "./history-retention";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { FixedWindowRateLimiter } from "./rate-limit";
 import { createHash } from "crypto";
@@ -836,13 +836,20 @@ async function readStoredTiers(userIds: string[]): Promise<Map<string, unknown>>
 }
 
 /**
- * Production Clerk only: against the dev instance every real account would look
- * deleted. Throws when a batch fails, so absent always means "does not exist".
+ * The purge asks production Clerk only, never the dev instance: there every real
+ * account would look deleted or free.
  */
-async function readClerkAccounts(userIds: string[]): Promise<Map<string, ClerkAccount>> {
+function createPurgeClerkClient() {
   const secretKey = CLERK_SECRET_KEY_PROD.value()?.trim();
   if (!secretKey) throw new Error('CLERK_SECRET_KEY_PROD is not set; cannot confirm plans');
-  const client = createClerkClient({ secretKey });
+  return createClerkClient({ secretKey });
+}
+
+/** Throws when a batch fails, so a partial answer never looks like missing accounts. */
+async function readClerkAccounts(
+  client: ReturnType<typeof createClerkClient>,
+  userIds: string[],
+): Promise<Map<string, ClerkAccount>> {
   const out = new Map<string, ClerkAccount>();
   for (let i = 0; i < userIds.length; i += CLERK_LIST_CHUNK) {
     const chunk = userIds.slice(i, i + CLERK_LIST_CHUNK);
@@ -859,13 +866,24 @@ async function readClerkAccounts(userIds: string[]): Promise<Map<string, ClerkAc
 /** Nightly: delete check history past each account's plan retention. Rules in history-retention.ts. */
 export async function runBigQueryHistoryPurge(): Promise<void> {
   try {
+    const clerk = createPurgeClerkClient();
     const outcome = await runHistoryPurge({
       now: Date.now(),
-      knownPlanKeys: new Set(Object.keys(PLAN_KEY_TO_TIER)),
+      planTiers: PLAN_KEY_TO_TIER,
       listCandidates: listAccountsWithOldHistory,
       readStoredTiers,
-      readClerkAccounts,
-      fetchPaidTier: fetchTierFromClerkStrict,
+      readClerkAccounts: (userIds) => readClerkAccounts(clerk, userIds),
+      fetchActivePlanKeys: async (userId) =>
+        activePlanKeys(await clerk.billing.getUserBillingSubscription(userId)),
+      isMissingInClerk: async (userId) => {
+        try {
+          await clerk.users.getUser(userId);
+          return false;
+        } catch (error) {
+          if (isClerkNotFound(error)) return true;
+          throw error;
+        }
+      },
       ownsChecks: async (userId) =>
         !(await firestore.collection('checks').where('userId', '==', userId).limit(1).get()).empty,
       deleteRows: purgeOldCheckHistory,
