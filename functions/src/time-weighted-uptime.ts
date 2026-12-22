@@ -1,7 +1,8 @@
 // ============================================================================
 // TIME-WEIGHTED UPTIME (read only)
 //
-// The uptime % behind badges, status pages and the public API's uptime30d.
+// The uptime % behind badges, status pages and the public API's uptime30d, and
+// the durations of its /stats?ranges=.
 // Reads check_sla_daily, which the VPS cron (sla-rollup.ts) fills for every
 // check at 02:10, 08:10, 14:10 and 20:10 UTC. See time-weighted-uptime-sql.ts
 // for the rules.
@@ -11,13 +12,19 @@ import * as logger from "firebase-functions/logger";
 import { firestore } from "./init";
 import { createBigQuery } from "./bigquery-client";
 import { carryMsForFrequency, SLA_DEFAULT_CARRY_MS, type CarryEntry } from "./sla-rollup-sql";
+import { SLA_ROLLUP_SETTINGS_DOC } from "./sla-types";
 import { capWebsiteIds, chunkIds, MAX_SUMMARY_WEBSITES, rawFallbackStart, SUMMARY_QUERY_CHUNK } from "./summary-batching";
 import {
   buildDailyUptimeSql,
   buildRawUptimeSql,
+  buildSegmentRowsSql,
   buildUptimeTotalsSql,
+  planUptimeRead,
+  rawRowToDailyRows,
   rawUptimeParams,
   splitRawUptimeByDay,
+  sumUptimeWindow,
+  toSlaDailyRow,
   toTimeWeightedUptime,
   unknownUptime,
   uptimeTableParams,
@@ -99,6 +106,47 @@ export async function getDailyTimeWeightedUptime(
     if (days.size > 0) out.set(String(row.website_id), days);
   }
   return { days: out, incomplete };
+}
+
+/**
+ * Uptime of one check over [start, endMs) for each start, to the millisecond.
+ * Closed days come from check_sla_daily, the rest from raw history.
+ *
+ * Throws when a query fails: the caller must answer with an error, not with a
+ * figure that misses part of the window.
+ */
+export async function measureUptimeWindows(
+  websiteId: string,
+  userId: string,
+  windowStarts: number[],
+  endMs: number,
+): Promise<TimeWeightedUptime[]> {
+  const { table, raw } = planUptimeRead(windowStarts, endMs, Date.now(), await readCompleteThrough());
+  const [tableDays, rawDays] = await Promise.all([
+    table
+      ? bigquery
+        // The last day is inclusive and the end is not: a midnight belongs to the day before it.
+        .query({ query: buildSegmentRowsSql(), ...uptimeTableParams([websiteId], userId, table.startMs, table.endMs - 1) })
+        .then(([rows]) => (rows as Row[]).map(toSlaDailyRow))
+      : [],
+    raw
+      ? readRawRows([websiteId], userId, raw.startMs, raw.endMs)
+        .then((rows) => rows.flatMap((row) => rawRowToDailyRows(row, raw.startMs)))
+      : [],
+  ]);
+  const days = [...tableDays, ...rawDays];
+  return windowStarts.map((start) => sumUptimeWindow(websiteId, days, start, endMs));
+}
+
+/** The last UTC day the rollup closed. Null when unknown: the reader then assumes the day before yesterday. */
+async function readCompleteThrough(): Promise<string | null> {
+  try {
+    const day: unknown = (await firestore.doc(SLA_ROLLUP_SETTINGS_DOC).get()).get("completeThrough");
+    return typeof day === "string" ? day : null;
+  } catch (error) {
+    logger.warn("[time-weighted-uptime] Could not read the rollup state", { error: (error as Error)?.message ?? String(error) });
+    return null;
+  }
 }
 
 /** One table read, plus one raw read for the checks the table has no row for. */

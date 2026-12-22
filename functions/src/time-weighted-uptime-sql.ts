@@ -12,8 +12,8 @@
 // Kept free of the BigQuery client so it can be unit-tested and dry-run.
 // ============================================================================
 
-import { buildRollupSelectSql, reportRowsParams, rollupParams, SLA_TABLE, type CarryEntry } from "./sla-rollup-sql";
-import { windowFromRow, type SlaSegment, type SlaSegmentState } from "./sla-math";
+import { buildReportRowsSql, buildRollupSelectSql, reportRowsParams, rollupParams, SLA_TABLE, type CarryEntry } from "./sla-rollup-sql";
+import { windowFromRow, type SlaDailyRow, type SlaSegmentState } from "./sla-math";
 import { utcDay, utcDayStart } from "./sla-time";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -143,23 +143,102 @@ export function rawUptimeParams(ids: string[], userId: string, startMs: number, 
   };
 }
 
+/** One row of buildSegmentRowsSql() as the SLA math reads it. */
+export function toSlaDailyRow(row: Record<string, unknown>): SlaDailyRow {
+  return {
+    checkId: String(row.website_id),
+    day: String(row.day),
+    coveredToMs: Number(row.covered_to_ms),
+    segments: ((row.segments as Array<Record<string, unknown>> | null) ?? []).map((s) => ({
+      state: String(s.state) as SlaSegmentState,
+      startMs: Number(s.start_ms),
+      endMs: Number(s.end_ms),
+    })),
+  };
+}
+
+/** One raw row, which covers every day from startMs to its covered_to_ms, as one row per UTC day. */
+export function rawRowToDailyRows(row: Record<string, unknown>, startMs: number): SlaDailyRow[] {
+  const whole = toSlaDailyRow(row);
+  const out: SlaDailyRow[] = [];
+  for (let dayStart = utcDayStart(utcDay(startMs)); dayStart < whole.coveredToMs; dayStart += DAY_MS) {
+    // windowFromRow clips segments and coverage to the day.
+    out.push({ ...whole, day: utcDay(dayStart) });
+  }
+  return out;
+}
+
 /**
  * Splits one raw fallback row, which covers the whole fallback window, into UTC
  * days ('YYYY-MM-DD'). Days without any observation are left out, as the rollup
  * writes no row for them.
  */
 export function splitRawUptimeByDay(row: Record<string, unknown>, startMs: number): Map<string, DailyUptime> {
-  const coveredToMs = Number(row.covered_to_ms);
-  const segments: SlaSegment[] = ((row.segments as Array<Record<string, unknown>> | null) ?? []).map((s) => ({
-    state: String(s.state) as SlaSegmentState,
-    startMs: Number(s.start_ms),
-    endMs: Number(s.end_ms),
-  }));
   const out = new Map<string, DailyUptime>();
-  for (let dayStart = utcDayStart(utcDay(startMs)); dayStart < coveredToMs; dayStart += DAY_MS) {
-    const day = utcDay(dayStart);
-    const part = windowFromRow({ checkId: String(row.website_id), day, coveredToMs, segments }, dayStart, dayStart + DAY_MS);
-    if (part.noDataMs < part.coveredMs) out.set(day, { upMs: part.upMs, downMs: part.downMs });
+  for (const day of rawRowToDailyRows(row, startMs)) {
+    const dayStart = utcDayStart(day.day);
+    const part = windowFromRow(day, dayStart, dayStart + DAY_MS);
+    if (part.noDataMs < part.coveredMs) out.set(day.day, { upMs: part.upMs, downMs: part.downMs });
   }
   return out;
+}
+
+// ----------------------------------------------------------------------------
+// Exact windows (public API /stats?ranges=): any start and end, not whole days.
+// ----------------------------------------------------------------------------
+
+/** Day rows with their segments, so a window can start or end inside a day. Params: uptimeTableParams. */
+export function buildSegmentRowsSql(): string {
+  return `${buildReportRowsSql()}
+  AND user_id = @userId`;
+}
+
+/** [startMs, endMs). */
+export interface UptimeSpan {
+  startMs: number;
+  endMs: number;
+}
+
+/**
+ * Which part of a set of windows, all ending at endMs, is read from
+ * check_sla_daily and which from raw history. The two meet at one UTC midnight,
+ * so no moment is counted twice or skipped.
+ *
+ * Raw history covers the days the rollup has not closed yet: today, and before
+ * 02:10 UTC yesterday too. A window of a day or less is always read from raw
+ * history, which costs no more and is trimmed to the owner's plan.
+ *
+ * completeThrough is the rollup's last closed day; null when not known.
+ */
+export function planUptimeRead(
+  windowStarts: number[],
+  endMs: number,
+  nowMs: number,
+  completeThrough: string | null,
+): { table: UptimeSpan | null; raw: UptimeSpan | null } {
+  const midnight = (ms: number) => utcDayStart(utcDay(ms));
+  const end = Math.min(endMs, nowMs);
+  const first = midnight(Math.min(...windowStarts));
+  const firstOpenDay = completeThrough ? utcDayStart(completeThrough) + DAY_MS : midnight(nowMs) - DAY_MS;
+  const shortWindows = windowStarts.filter((start) => endMs - start <= DAY_MS).map(midnight);
+  const rawStart = Math.max(first, Math.min(firstOpenDay, ...shortWindows));
+  const tableEnd = Math.min(rawStart, end);
+  return {
+    table: first < tableEnd ? { startMs: first, endMs: tableEnd } : null,
+    raw: rawStart < end ? { startMs: rawStart, endMs: end } : null,
+  };
+}
+
+/** Totals of one check over [startMs, endMs). Days without a row count as no data. */
+export function sumUptimeWindow(websiteId: string, days: SlaDailyRow[], startMs: number, endMs: number): TimeWeightedUptime {
+  const total = unknownUptime(websiteId);
+  for (const day of days) {
+    const part = windowFromRow(day, startMs, endMs);
+    total.upMs += part.upMs;
+    total.downMs += part.downMs;
+    total.maintenanceMs += part.maintenanceMs;
+    total.blockedMs += part.blockedMs;
+    total.noDataMs += part.noDataMs;
+  }
+  return { ...total, uptimePercentage: uptimePercentage(total.upMs, total.downMs) };
 }

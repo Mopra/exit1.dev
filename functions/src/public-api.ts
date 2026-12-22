@@ -87,7 +87,7 @@ const apiKeyUsageCache = new Map<string, { lastWriteAt: number }>();
 const CHECKS_TOTAL_CACHE_TTL_MS = 10 * 60 * 1000;
 const CHECKS_TOTAL_CACHE_MAX = 5000;
 const checksTotalCache = new Map<string, { count: number; expiresAt: number }>();
-// Multi-range stats cache - keyed by checkId::sortedRanges, TTL 1 hour
+// Multi-range stats cache - keyed by checkId::free|full::sortedRanges, TTL 1 hour
 // Aggregated averages (uptime %, avg response time) shift negligibly over an hour
 const STATS_MULTI_CACHE_TTL_MS = 60 * 60 * 1000;
 const STATS_MULTI_CACHE_MAX = 2000;
@@ -3220,7 +3220,16 @@ export const publicApi = onRequest({
 
         const endDate = req.query.to ? parseDateParam(String(req.query.to)) : undefined;
 
-        const cacheKey = `${checkId}::${[...requested].sort().join(',')}`;
+        // Uptime comes from a table that keeps three years for everyone, so Free
+        // is held to its own retention. Paid plans get no limit, and neither
+        // does an account whose lookup failed: that 'free' is only a guess, as
+        // in the history route.
+        const statsTier = await rateLimitTierCache.get(userId);
+        const knownFree = statsTier === 'free' && !tierLookupFailed.has(userId);
+        const historyFloorMs = knownFree ? Date.now() - CONFIG.getHistoryRetentionDaysForTier('free') * 24 * 60 * 60 * 1000 : 0;
+
+        // Limited answers are cached apart, so an upgrade is not served one.
+        const cacheKey = `${checkId}::${knownFree ? 'free' : 'full'}::${[...requested].sort().join(',')}`;
         // Only "up to now" results are cached, so a request with `to` must skip the lookup too.
         const cached = req.query.to ? undefined : statsMultiCache.get(cacheKey);
         if (cached && cached.expiresAt > Date.now()) {
@@ -3228,7 +3237,7 @@ export const publicApi = onRequest({
           return;
         }
 
-        const stats = await getCheckStatsMultiRange(checkId, userId, requested, endDate);
+        const stats = await getCheckStatsMultiRange(checkId, userId, requested, endDate, historyFloorMs);
 
         if (!req.query.to) {
           statsMultiCache.set(cacheKey, { data: stats, expiresAt: Date.now() + STATS_MULTI_CACHE_TTL_MS });

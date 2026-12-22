@@ -2,6 +2,7 @@ import { createBigQuery } from './bigquery-client';
 import * as logger from 'firebase-functions/logger';
 import { CONFIG } from './config';
 import { chunkIds, capWebsiteIds, rawFallbackStart, SUMMARY_QUERY_CHUNK, MAX_SUMMARY_WEBSITES } from './summary-batching';
+import { measureUptimeWindows } from './time-weighted-uptime';
 
 const bigquery = createBigQuery();
 
@@ -1548,26 +1549,29 @@ export const parseRangeToStartDate = (range: string, endDate: number): number | 
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
-// Multi-range stats orchestrator.
+// Multi-range stats orchestrator. Two independent halves:
 //
-// Ranges longer than a day (7d / 30d / 60d / 90d) are served by a hybrid:
-// `check_daily_summaries` for whole UTC days strictly before today (~12 MB
-// regardless of range length) plus a focused `check_history_new` scan over
-// today's partial slice. Shorter ranges (1h / 6h / 1d) stay on the raw
-// scan, which already only touches ≤24h of data. Falls back to a pure raw
-// scan on any failure or when the daily-summary table is empty for the
-// requested window (newly-created check, aggregation not run yet).
+// - Uptime % and durations: time up / (time up + confirmed downtime) over
+//   exactly [endDate - range, endDate), under the SLA rules for every range
+//   (time-weighted-uptime.ts). Maintenance, blocked and no-data time are in
+//   none of the durations. Nothing measured reads as 0 of 0 ms.
+// - Check counts and response times: ranges longer than a day come from
+//   `check_daily_summaries` for the whole UTC days before today (~16 MB
+//   regardless of range length) plus a `check_history_new` scan over today.
+//   Shorter ranges scan `check_history_new` only. Falls back to a pure raw scan
+//   when the summary query fails or has no rows for the window (new check).
+//   Daily summaries snap the start to a UTC midnight, so the counts of long
+//   ranges include the rest of that first day.
 //
-// Daily summaries snap the range start to the nearest UTC midnight, so
-// long ranges include a small extra slice of the boundary day — at worst
-// the hours-into-today of `endDate`. The relative error is bounded by
-// `endDateHourUtc / rangeDurationHours`: ≤12% for 7d, ≤3% for 30d, ≤1%
-// for 90d. Negligible for uptime monitoring.
+// `historyFloorMs`: no uptime from before this moment, 0 for no limit.
+// check_sla_daily keeps three years for everyone, so the caller passes the Free
+// retention for a Free account.
 export const getCheckStatsMultiRange = async (
   websiteId: string,
   userId: string,
   ranges: string[],
-  endDate?: number
+  endDate: number | undefined,
+  historyFloorMs: number,
 ): Promise<Record<string, CheckStatsResult>> => {
   const effectiveEndDate = typeof endDate === 'number' && endDate > 0 ? endDate : Date.now();
   const validRanges = ranges.filter(r => RANGE_DURATIONS_MS[r]).slice(0, MAX_RANGES);
@@ -1582,6 +1586,37 @@ export const getCheckStatsMultiRange = async (
     durationMs: RANGE_DURATIONS_MS[name],
   }));
 
+  // A failed uptime read fails the request: a figure that misses part of the
+  // window must not be answered, nor cached.
+  const [counts, uptime] = await Promise.all([
+    _getMultiRangeCounts(websiteId, userId, rangeEntries, effectiveEndDate),
+    measureUptimeWindows(websiteId, userId, rangeEntries.map(r => Math.max(r.startDate, historyFloorMs)), effectiveEndDate),
+  ]);
+
+  const result: Record<string, CheckStatsResult> = {};
+  rangeEntries.forEach((r, i) => {
+    const { upMs, downMs, uptimePercentage } = uptime[i];
+    result[r.name] = {
+      ...counts[r.name],
+      // The response has no "unknown": 0 with a totalDurationMs of 0 means no data.
+      uptimePercentage: uptimePercentage ?? 0,
+      totalDurationMs: upMs + downMs,
+      onlineDurationMs: upMs,
+      offlineDurationMs: downMs,
+    };
+  });
+  return result;
+};
+
+type RangeEntry = { name: string; startDate: number; durationMs: number };
+type RangeCounts = Omit<CheckStatsResult, 'uptimePercentage' | 'totalDurationMs' | 'onlineDurationMs' | 'offlineDurationMs'>;
+
+const _getMultiRangeCounts = async (
+  websiteId: string,
+  userId: string,
+  rangeEntries: RangeEntry[],
+  effectiveEndDate: number,
+): Promise<Record<string, RangeCounts>> => {
   // Daily summaries cover whole UTC days strictly before endDate's UTC day.
   const endDateObj = new Date(effectiveEndDate);
   const todayUtcStart = Date.UTC(
@@ -1591,7 +1626,7 @@ export const getCheckStatsMultiRange = async (
   );
 
   // Only route ranges strictly longer than a day through daily summaries.
-  // 1d (and shorter) are kept on the raw scan path — the daily-summary
+  // 1d (and shorter) are kept on the raw scan path: the daily-summary
   // boundary error would be too high relative to the range duration.
   const multiDayRanges = rangeEntries.filter(r => r.durationMs > ONE_DAY_MS);
 
@@ -1619,17 +1654,16 @@ export const getCheckStatsMultiRange = async (
   return _runMultiRangeRawScan(websiteId, userId, rangeEntries, effectiveEndDate);
 };
 
-// Original implementation, retained as the fallback path. Scans
-// `check_history_new` over the widest requested range with conditional
-// aggregation per sub-range. Used directly when every requested range
-// fits within today's UTC day, and as a safety net when the hybrid path
-// can't produce a result (daily summaries empty, query error, etc.).
+// Counts and response times straight from `check_history_new`, over the widest
+// requested range with conditional aggregation per sub-range. Used directly
+// when every requested range is a day or less, and as a safety net when the
+// hybrid path can't produce a result (daily summaries empty, query error, etc.).
 const _runMultiRangeRawScan = async (
   websiteId: string,
   userId: string,
-  rangeEntries: Array<{ name: string; startDate: number; durationMs: number }>,
+  rangeEntries: RangeEntry[],
   effectiveEndDate: number,
-): Promise<Record<string, CheckStatsResult>> => {
+): Promise<Record<string, RangeCounts>> => {
   const widestStartDate = Math.min(...rangeEntries.map(r => r.startDate));
 
   // Build conditional aggregation columns for each range
@@ -1647,70 +1681,13 @@ const _runMultiRangeRawScan = async (
     ];
   });
 
-  const durationCols = rangeEntries.flatMap(r => {
-    const s = r.name.replace(/[^a-z0-9]/g, '');
-    // Clip each duration segment to the sub-range window [start, endDate]
-    const clip = `GREATEST(0, UNIX_MILLIS(LEAST(seg_end, @endDate)) - UNIX_MILLIS(GREATEST(seg_start, @start_${s})))`;
-    const overlap = `seg_end > @start_${s} AND seg_start < @endDate`;
-    return [
-      `SUM(IF(${overlap}, ${clip}, 0)) AS totalDurationMs_${s}`,
-      `SUM(IF(${overlap} AND is_offline = 0, ${clip}, 0)) AS onlineDurationMs_${s}`,
-      `SUM(IF(${overlap} AND is_offline = 1, ${clip}, 0)) AS offlineDurationMs_${s}`,
-    ];
-  });
-
   const query = `
-    WITH range_rows AS (
-      SELECT timestamp, status, response_time, confirmed, maintenance
-      FROM \`exit1-dev.checks.${TABLE_ID}\`
-      WHERE website_id = @websiteId
-        AND user_id = @userId
-        AND timestamp >= @widestStartDate
-        AND timestamp <= @endDate
-    ),
-    prior_row AS (
-      SELECT timestamp, status, confirmed, maintenance
-      FROM \`exit1-dev.checks.${TABLE_ID}\`
-      WHERE website_id = @websiteId
-        AND user_id = @userId
-        AND timestamp < @widestStartDate
-        AND timestamp >= TIMESTAMP_SUB(@widestStartDate, INTERVAL 7 DAY)
-      ORDER BY timestamp DESC
-      LIMIT 1
-    ),
-    seeded AS (
-      SELECT timestamp, status, confirmed, maintenance FROM range_rows
-      UNION ALL
-      SELECT @widestStartDate AS timestamp, status, confirmed, maintenance FROM prior_row
-    ),
-    ordered AS (
-      SELECT
-        timestamp,
-        CASE
-          WHEN (UPPER(status) IN ('OFFLINE', 'DOWN', 'REACHABLE_WITH_ERROR') AND COALESCE(confirmed, TRUE) = TRUE AND COALESCE(maintenance, FALSE) = FALSE) THEN 1
-          ELSE 0
-        END AS is_offline,
-        LEAD(timestamp) OVER (ORDER BY timestamp) AS next_timestamp
-      FROM seeded
-      WHERE timestamp <= @endDate
-    ),
-    durations AS (
-      SELECT
-        timestamp AS seg_start,
-        is_offline,
-        COALESCE(next_timestamp, @endDate) AS seg_end
-      FROM ordered
-      WHERE timestamp < @endDate
-    ),
-    agg_counts AS (
-      SELECT ${countCols.join(',\n        ')}
-      FROM range_rows
-    ),
-    agg_durations AS (
-      SELECT ${durationCols.join(',\n        ')}
-      FROM durations
-    )
-    SELECT * FROM agg_counts CROSS JOIN agg_durations
+    SELECT ${countCols.join(',\n      ')}
+    FROM \`exit1-dev.checks.${TABLE_ID}\`
+    WHERE website_id = @websiteId
+      AND user_id = @userId
+      AND timestamp >= @widestStartDate
+      AND timestamp <= @endDate
   `;
 
   // Build params: widestStartDate, endDate, websiteId, userId, plus per-range start dates
@@ -1729,20 +1706,13 @@ const _runMultiRangeRawScan = async (
     const [rows] = await bigquery.query({ query, params });
     const row = rows[0];
 
-    const result: Record<string, CheckStatsResult> = {};
+    const result: Record<string, RangeCounts> = {};
     for (const r of rangeEntries) {
       const s = r.name.replace(/[^a-z0-9]/g, '');
-      const totalDurationMs = Number(row[`totalDurationMs_${s}`]) || 0;
-      const onlineDurationMs = Number(row[`onlineDurationMs_${s}`]) || 0;
-      const offlineDurationMs = Number(row[`offlineDurationMs_${s}`]) || 0;
       result[r.name] = {
         totalChecks: Number(row[`totalChecks_${s}`]) || 0,
         onlineChecks: Number(row[`onlineChecks_${s}`]) || 0,
         offlineChecks: Number(row[`offlineChecks_${s}`]) || 0,
-        uptimePercentage: totalDurationMs > 0 ? (onlineDurationMs / totalDurationMs) * 100 : 0,
-        totalDurationMs,
-        onlineDurationMs,
-        offlineDurationMs,
         responseSampleCount: Number(row[`responseSampleCount_${s}`]) || 0,
         avgResponseTime: Number(row[`avgResponseTime_${s}`]) || 0,
         minResponseTime: Number(row[`minResponseTime_${s}`]) || 0,
@@ -1756,22 +1726,19 @@ const _runMultiRangeRawScan = async (
   }
 };
 
-// Hybrid path for multi-range stats. Splits each multi-day range into
-// (a) a pre-today portion served by `check_daily_summaries` and (b) a
+// Hybrid path for multi-range counts and response times. Splits each multi-day
+// range into (a) a pre-today portion served by `check_daily_summaries` and (b) a
 // today portion served by a focused `check_history_new` scan over the
 // last ≤24h. Returns null when daily summaries hold no data for the
 // requested window (caller falls back to a pure raw scan).
-//
-// Bytes scanned: ~12 MB (daily summaries) + ~16 MB (today slice) vs
-// ~478 MB for a 30-day raw scan.
 const _runMultiRangeHybrid = async (
   websiteId: string,
   userId: string,
-  rangeEntries: Array<{ name: string; startDate: number; durationMs: number }>,
-  multiDayRanges: Array<{ name: string; startDate: number; durationMs: number }>,
+  rangeEntries: RangeEntry[],
+  multiDayRanges: RangeEntry[],
   effectiveEndDate: number,
   todayUtcStart: number,
-): Promise<Record<string, CheckStatsResult> | null> => {
+): Promise<Record<string, RangeCounts> | null> => {
   await ensureDailySummaryTableSchema();
 
   // Daily-summary aggregation: pre-today portion of every multi-day range,
@@ -1846,7 +1813,7 @@ const _runMultiRangeHybrid = async (
   }
 
   const todaySlice = todayScanResult['__today__'];
-  const result: Record<string, CheckStatsResult> = {};
+  const result: Record<string, RangeCounts> = {};
 
   // Sub-day ranges: pass-through from the today-slice scan.
   for (const r of subDayRanges) {
@@ -1884,32 +1851,10 @@ const _runMultiRangeHybrid = async (
     );
     const maxResponseTime = Math.max(dailyMaxRt ?? 0, todayMaxRt ?? 0);
 
-    // Durations: today's slice carries exact segment-derived durations;
-    // the daily portion is approximated from counts (daily summaries
-    // don't carry segment data). The approximation matches the raw scan
-    // within rounding for continuously-monitored checks.
-    const multiDayPortionMs = Math.max(0, todayUtcStart - r.startDate);
-    const dailyTotalCounted = dailyOnline + dailyOffline;
-    const dailyTotalDurationMs = dailyTotal > 0 ? multiDayPortionMs : 0;
-    const dailyOnlineDurationMs = dailyTotalCounted > 0
-      ? Math.round(multiDayPortionMs * dailyOnline / dailyTotalCounted)
-      : 0;
-    const dailyOfflineDurationMs = dailyTotalCounted > 0
-      ? Math.round(multiDayPortionMs * dailyOffline / dailyTotalCounted)
-      : 0;
-
-    const totalDurationMs = dailyTotalDurationMs + todaySlice.totalDurationMs;
-    const onlineDurationMs = dailyOnlineDurationMs + todaySlice.onlineDurationMs;
-    const offlineDurationMs = dailyOfflineDurationMs + todaySlice.offlineDurationMs;
-
     result[r.name] = {
       totalChecks,
       onlineChecks,
       offlineChecks,
-      uptimePercentage: totalDurationMs > 0 ? (onlineDurationMs / totalDurationMs) * 100 : 0,
-      totalDurationMs,
-      onlineDurationMs,
-      offlineDurationMs,
       // `check_daily_summaries` doesn't track sample count separately;
       // total_checks is a tight upper bound since virtually every row
       // has a non-null response_time.

@@ -37,6 +37,42 @@ export function timeWeightedUptime(days: readonly MeasuredDay[]): number | null 
   return up + down > 0 ? (100 * up) / (up + down) : null;
 }
 
+/** Confirmed downtime over the days, in ms. Null when nothing was measured. */
+export function measuredDowntimeMs(days: readonly MeasuredDay[]): number | null {
+  let up = 0;
+  let down = 0;
+  for (const day of days) {
+    up += measuredMs(day.upMs);
+    down += measuredMs(day.downMs);
+  }
+  return up + down > 0 ? down : null;
+}
+
+/** Downtime over several checks, in ms. Unknown checks are skipped; null when all are unknown. */
+export function combinedDowntimeMs(
+  checks: readonly (readonly MeasuredDay[])[],
+  mode: 'total' | 'average',
+): number | null {
+  const known = checks.map(measuredDowntimeMs).filter((ms): ms is number => ms !== null);
+  if (known.length === 0) return null;
+  const total = known.reduce((sum, ms) => sum + ms, 0);
+  return mode === 'average' ? total / known.length : total;
+}
+
+/** "1d 2h", "3h 5m", "5m", "42s". "0h" only for a true 0, "--" when unknown. */
+export function formatDowntime(ms: number | null): string {
+  if (ms === null) return '--';
+  if (ms <= 0) return '0h';
+  if (ms < 60_000) return `${Math.max(1, Math.floor(ms / 1000))}s`;
+
+  const totalMinutes = Math.round(ms / 60_000);
+  const days = Math.floor(totalMinutes / (24 * 60));
+  const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) return `${days}d ${hours}h`;
+  return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
+}
+
 /** The period the backend's own uptime number covers. */
 export const BACKEND_UPTIME_DAYS = 30;
 

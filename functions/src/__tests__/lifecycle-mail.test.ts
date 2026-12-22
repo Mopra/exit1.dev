@@ -2,15 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  accountUptimePercent,
   allSwitchesOff,
   calendarDaysBetween,
+  day30UptimeStart,
   decideDay30,
   decideOneCheck,
   decidePostTrial,
   decideWelcome,
   decideZeroCheck,
   dueSweepMail,
-  formatUptime,
   parseMailSwitches,
   recommendPlan,
   toMillis,
@@ -335,13 +336,47 @@ test("the recommended plan is the cheapest that gives back what was used", () =>
   assert.equal(recommendPlan({ ...base, checkCount: 101 }), "nano");
 });
 
-test("uptime never rounds an outage up to 100", () => {
-  assert.equal(formatUptime(1000, 1000), "100");
-  assert.equal(formatUptime(99999, 100000), "99.99");
-  assert.equal(formatUptime(9995, 10000), "99.95");
-  assert.equal(formatUptime(1, 2), "50.00");
-  assert.equal(formatUptime(0, 0), null);
-  assert.equal(formatUptime(5, Number.NaN), null);
+/** What getTimeWeightedUptime answers for monitors with these [up, down] times. */
+const measured = (times: Array<[number, number]>, incomplete: string[] = []) => ({
+  uptime: new Map(times.map(([upMs, downMs], i) => [`check${i}`, { upMs, downMs }])),
+  incomplete: new Set(incomplete),
+});
+
+test("day 30 uptime starts at signup, for a mail on time and for a late one", () => {
+  const signup = SWITCHED_ON + 7 * HOUR;
+  const onTime = signup + DAY30_AFTER_MS;
+  const latest = onTime + LIFECYCLE_MAIL_LATE_MS;
+  assert.deepEqual(decideDay30(userOf(signup, { tier: "free", trial: endedFree(signup, signup + 7 * DAY), checkCount: 1, enabledCheckCount: 1 }), latest, ON), { send: true });
+  assert.equal(day30UptimeStart(signup, onTime), signup);
+  assert.equal(day30UptimeStart(signup, latest), signup, "the first days are not lost");
+});
+
+test("day 30 uptime never reads further back than the sweep looks", () => {
+  const now = SWITCHED_ON + 400 * DAY;
+  for (const signup of [0, SWITCHED_ON, Number.NaN, -Infinity]) {
+    assert.equal(day30UptimeStart(signup, now), now - LIFECYCLE_MAIL_LOOKBACK_MS);
+  }
+});
+
+test("account uptime is time up over measured time, summed over the monitors", () => {
+  assert.equal(accountUptimePercent(measured([[30 * DAY, 0], [29 * DAY, DAY]])), "98.33");
+  // A monitor added yesterday weighs by its time, not as half the account.
+  assert.equal(accountUptimePercent(measured([[30 * DAY, 0], [0, HOUR]])), "99.86");
+  // Nothing measured on one monitor does not pull the others down.
+  assert.equal(accountUptimePercent(measured([[30 * DAY, 0], [0, 0]])), "100");
+  assert.equal(accountUptimePercent(measured([[0, DAY]])), "0.00", "measured and always down is a real 0");
+});
+
+test("account uptime never rounds an outage up to 100", () => {
+  assert.equal(accountUptimePercent(measured([[30 * DAY, 0]])), "100");
+  assert.equal(accountUptimePercent(measured(Array.from({ length: 500 }, (_, i) => [31 * DAY, i === 0 ? 1 : 0]))), "99.99");
+  assert.equal(accountUptimePercent(measured([[99_999, 1]])), "99.99");
+});
+
+test("account uptime is unknown, not 0, when nothing was measured or a monitor could not be read", () => {
+  assert.equal(accountUptimePercent(measured([[0, 0], [0, 0]])), null);
+  assert.equal(accountUptimePercent(measured([])), null);
+  assert.equal(accountUptimePercent(measured([[30 * DAY, 0], [0, 0]], ["check1"])), null);
 });
 
 // ── copy ────────────────────────────────────────────────────────────────────

@@ -1,6 +1,7 @@
 import React from 'react';
 import { Clock } from 'lucide-react';
 import { GlowCard } from '../ui';
+import { combinedDowntimeMs, formatDowntime } from '../../lib/uptime-format';
 import type { CustomLayoutWidget } from '../../types';
 
 interface BadgeData {
@@ -17,6 +18,8 @@ interface HeartbeatDay {
   issueCount: number;
   onlineChecks: number;
   offlineChecks: number;
+  upMs?: number;
+  downMs?: number;
 }
 
 interface DowntimeWidgetProps {
@@ -26,54 +29,19 @@ interface DowntimeWidgetProps {
   editMode: boolean;
 }
 
-// Estimate downtime hours for a single check using per-day issue ratios
-const calculateDowntimeHours = (heartbeat: HeartbeatDay[]): number => {
-  let totalHours = 0;
-  for (const day of heartbeat) {
-    if (day.totalChecks > 0 && day.offlineChecks > 0) {
-      totalHours += (day.offlineChecks / day.totalChecks) * 24;
-    }
-  }
-  return totalHours;
-};
+const WARNING_LIMIT_MS = 48 * 60 * 60 * 1000; // Up to 2 days
 
-const countTotalDowntimeHours = (heartbeats: HeartbeatDay[][]): number => {
-  return heartbeats.reduce((total, hb) => total + calculateDowntimeHours(hb), 0);
-};
-
-const calculateAverageDowntimeHours = (heartbeats: HeartbeatDay[][]): number => {
-  if (heartbeats.length === 0) return 0;
-  const total = countTotalDowntimeHours(heartbeats);
-  return total / heartbeats.length;
-};
-
-const getDowntimeColor = (hours: number): string => {
-  if (hours === 0) return 'text-success';
-  if (hours <= 48) return 'text-warning'; // Up to 2 days
+const getDowntimeColor = (ms: number | null): string => {
+  if (ms === null) return 'text-muted-foreground';
+  if (ms === 0) return 'text-success';
+  if (ms <= WARNING_LIMIT_MS) return 'text-warning';
   return 'text-destructive';
 };
 
-const getDowntimeBg = (hours: number): string => {
-  if (hours === 0) return '';
-  if (hours <= 48) return 'bg-warning/5 border-warning/20';
+const getDowntimeBg = (ms: number | null): string => {
+  if (ms === null || ms === 0) return '';
+  if (ms <= WARNING_LIMIT_MS) return 'bg-warning/5 border-warning/20';
   return 'bg-destructive/5 border-destructive/20';
-};
-
-const formatDowntime = (hours: number): string => {
-  if (hours === 0) return '0h';
-
-  const totalMinutes = Math.round(hours * 60);
-  const days = Math.floor(totalMinutes / (24 * 60));
-  const remainingAfterDays = totalMinutes % (24 * 60);
-  const hoursLeft = Math.floor(remainingAfterDays / 60);
-  const minutes = remainingAfterDays % 60;
-
-  if (days > 0) {
-    // Show as "Xd Yh"
-    return `${days}d ${hoursLeft}h`;
-  }
-  // Show as "Xh Ym"
-  return `${hoursLeft}h ${minutes}m`;
 };
 
 export const DowntimeWidget: React.FC<DowntimeWidgetProps> = ({
@@ -85,9 +53,7 @@ export const DowntimeWidget: React.FC<DowntimeWidgetProps> = ({
   const isMultiCheck = checks.length > 1;
   const mode = widget.downtimeMode ?? 'total';
   const isAverage = mode === 'average';
-  const downtimeHours = isAverage
-    ? calculateAverageDowntimeHours(heartbeats)
-    : countTotalDowntimeHours(heartbeats);
+  const downtimeMs = combinedDowntimeMs(heartbeats, mode);
 
   // Show check name only for single check and when enabled (default true for single, false for multi)
   const shouldShowCheckName = !isMultiCheck && (widget.showCheckName ?? true);
@@ -107,10 +73,10 @@ export const DowntimeWidget: React.FC<DowntimeWidgetProps> = ({
   }
 
   return (
-    <GlowCard className={`p-5 h-full flex flex-col min-w-0 ${getDowntimeBg(downtimeHours)}`}>
+    <GlowCard className={`p-5 h-full flex flex-col min-w-0 ${getDowntimeBg(downtimeMs)}`}>
       <div className="flex-1 flex flex-col items-center justify-center gap-1">
-        <div className={`text-4xl font-bold tabular-nums ${getDowntimeColor(downtimeHours)}`}>
-          {formatDowntime(downtimeHours)}
+        <div className={`text-4xl font-bold tabular-nums ${getDowntimeColor(downtimeMs)}`}>
+          {formatDowntime(downtimeMs)}
         </div>
         <div className="text-xs text-muted-foreground uppercase tracking-wide font-medium">
           {isAverage ? 'Avg Downtime' : 'Downtime'}

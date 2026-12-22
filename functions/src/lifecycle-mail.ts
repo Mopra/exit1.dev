@@ -22,8 +22,10 @@
  *   per email sent (about 5 a night, capped at 25): 1 suppression read, the
  *   user's check docs (1 to 3 reads for most accounts), 1 stamp write
  *   zero-check only: 1 teamMembers read (a query with limit 1) per due user
- *   day 30 only: one BigQuery query on check_daily_summaries bounded to the
- *   last 31 days, 8.8 MB scanned (dry run), billed as 10 MB, about 1.5 a day
+ *   day 30 only: one BigQuery query on check_sla_daily from signup to now, 30 to
+ *   34 days and never more than 36, 18.7 MB scanned at 36 (dry run 2026-12-22),
+ *   about 1.5 a day. A monitor with no row there yet adds one read of the raw
+ *   history of the last two days, 36 MB
  * With every switch off the run costs the 1 switch read and nothing else.
  * The welcome costs 4 reads and 1 write per signup, about 1.5 signups a day.
  * With its switch off it costs 1 read per signup.
@@ -33,7 +35,7 @@ import { FieldValue } from "firebase-admin/firestore";
 import { firestore, fetchTierFromClerkStrict } from "./init";
 import { TIER_LIMITS } from "./config";
 import { getClerkSecretKey, getDay3ApiKey } from "./env";
-import { createBigQuery } from "./bigquery-client";
+import { getTimeWeightedUptime } from "./time-weighted-uptime";
 import { sendTransactionalEmail } from "./email-send";
 import { getDay3Contact } from "./day3-sync";
 import { getActiveSuppressions } from "./email-suppression";
@@ -45,18 +47,18 @@ import { pastSoftDeadline } from "./lifecycle-policy";
 import { TEAM_MEMBERS_COLLECTION } from "./team-access";
 import { isReverseTrialActive, readReverseTrial, reverseTrialDaysLeft } from "./reverse-trial-policy";
 import {
+  accountUptimePercent,
   allSwitchesOff,
   calendarDaysBetween,
+  day30UptimeStart,
   decideWelcome,
   dueSweepMail,
-  formatUptime,
   parseMailSwitches,
   recommendPlan,
   LIFECYCLE_MAIL_LOOKBACK_MS,
   LIFECYCLE_MAIL_STAMP,
   LIFECYCLE_MAIL_SWITCH_DOC,
   SWEEP_MAIL_KINDS,
-  DAY30_AFTER_MS,
   type LifecycleMailKind,
   type MailSwitches,
   type SweepMailKind,
@@ -72,8 +74,6 @@ import {
   type LifecycleMail,
   type PlanFacts,
 } from "./lifecycle-mail-copy";
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 const planFacts = (): PlanFacts => ({
   freeMaxChecks: TIER_LIMITS.free.maxChecks,
@@ -155,6 +155,7 @@ async function mailGate(day3Key: string, email: string): Promise<Gate> {
 }
 
 interface MailCheck {
+  id: string;
   host: string | null;
   disabled: boolean;
   downtimeCount: number;
@@ -172,6 +173,7 @@ async function loadMailChecks(uid: string): Promise<MailCheck[]> {
   return snap.docs.map((d) => {
     const name = ((d.get("name") as string | undefined) ?? "").trim();
     return {
+      id: d.id,
       host: hostnameOf(d.get("url") as string | undefined) ?? (name || null),
       disabled: d.get("disabled") === true,
       downtimeCount: Math.max(0, Number(d.get("downtimeCount")) || 0),
@@ -192,37 +194,13 @@ async function isTeamMember(uid: string): Promise<boolean> {
 
 const hostsOf = (checks: MailCheck[]) => checks.map((c) => c.host).filter((h): h is string => Boolean(h));
 
-let bq: ReturnType<typeof createBigQuery> | null = null;
-
 /**
- * Online and total samples for one user from the pre-aggregated daily table.
- * Bounded below by `startMs`, as every query here must be: 8.8 MB scanned for
- * a 31-day window (dry run 2026-12-05). Null on any failure, and the email
- * then leaves the uptime line out.
+ * Uptime over all the user's monitors, from the same measured time as badges
+ * and status pages. Null when nothing was measured or a read failed, and the
+ * email then leaves the uptime line out.
  */
-async function loadUptime(uid: string, startMs: number, endMs: number): Promise<{ online: number; total: number } | null> {
-  try {
-    bq = bq ?? createBigQuery();
-    const [rows] = await bq.query({
-      query: `
-        SELECT SUM(online_checks) AS online_checks, SUM(total_checks) AS total_checks
-        FROM \`${bq.projectId}.checks.check_daily_summaries\`
-        WHERE user_id = @userId
-          AND day >= DATE(@startDate)
-          AND day <= DATE(@endDate)
-      `,
-      params: { userId: uid, startDate: new Date(startMs), endDate: new Date(endMs) },
-    });
-    const row = (rows as Array<Record<string, unknown>>)[0];
-    if (!row) return null;
-    return { online: Number(row.online_checks) || 0, total: Number(row.total_checks) || 0 };
-  } catch (e) {
-    logger.warn("[lifecycle-mail] uptime lookup failed; sending without it", {
-      userId: uid,
-      error: (e as Error)?.message ?? String(e),
-    });
-    return null;
-  }
+async function loadUptime(uid: string, checks: MailCheck[], startMs: number, endMs: number): Promise<string | null> {
+  return accountUptimePercent(await getTimeWeightedUptime(checks.map((c) => c.id), uid, startMs, endMs));
 }
 
 /**
@@ -656,14 +634,14 @@ async function buildSweepMail(opts: {
   // day30
   if (live.length < 1) return null;
   const latest = [...checks].sort((a, b) => b.lastDowntime - a.lastDowntime)[0];
-  const uptime = await loadUptime(uid, now - DAY30_AFTER_MS - DAY_MS, now);
+  const uptimePercent = await loadUptime(uid, checks, day30UptimeStart(user.signupAt, now), now);
   return buildDay30Summary({
     firstName,
     enabledCheckCount: live.length,
     hostnames: hostsOf(live),
     incidents: checks.reduce((n, c) => n + c.downtimeCount, 0),
     lastIncidentHost: latest && latest.lastDowntime > 0 ? latest.host : null,
-    uptimePercent: uptime ? formatUptime(uptime.online, uptime.total) : null,
+    uptimePercent,
     plan,
   });
 }

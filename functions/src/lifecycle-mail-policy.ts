@@ -20,7 +20,9 @@
  * Each email goes once per user, ever, recorded as a `lifecycle.*At` stamp on
  * the user doc.
  */
+import { floorUptime } from "./badge-svg";
 import { isReverseTrialActive, type ReverseTrialState } from "./reverse-trial-policy";
+import { uptimePercentage } from "./time-weighted-uptime-sql";
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -352,11 +354,35 @@ export function calendarDaysBetween(fromMs: number, toMs: number): number {
   return Math.max(0, day(toMs) - day(fromMs));
 }
 
-/** "99.95" style. Never rounds a real outage up to 100. Null when there is nothing to report. */
-export function formatUptime(onlineChecks: number, totalChecks: number): string | null {
-  if (!Number.isFinite(totalChecks) || totalChecks <= 0) return null;
-  if (!Number.isFinite(onlineChecks) || onlineChecks < 0) return null;
-  if (onlineChecks >= totalChecks) return "100";
-  const pct = Math.min(99.99, Math.floor((onlineChecks / totalChecks) * 10000) / 100);
-  return pct.toFixed(2);
+/**
+ * Where the day 30 email's uptime starts: at signup, so a mail that goes out a
+ * few days late still covers the same time as its outage count. Never further
+ * back than the sweep looks for signups, which bounds the BigQuery read even
+ * when the signup time is missing or wrong.
+ */
+export function day30UptimeStart(signupAt: number, now: number): number {
+  const earliest = now - LIFECYCLE_MAIL_LOOKBACK_MS;
+  return Number.isFinite(signupAt) ? Math.max(signupAt, earliest) : earliest;
+}
+
+/**
+ * Uptime over all monitors of an account, "99.95" style: time up / (time up +
+ * confirmed downtime), summed over the monitors. Rounded down, so only a true
+ * 100 reads "100". Null when nothing was measured, or when a monitor could not
+ * be looked up: a figure without it would not be the account's.
+ */
+export function accountUptimePercent(result: {
+  uptime: ReadonlyMap<string, { upMs: number; downMs: number }>;
+  incomplete: ReadonlySet<string>;
+}): string | null {
+  if (result.incomplete.size > 0) return null;
+  let upMs = 0;
+  let downMs = 0;
+  for (const u of result.uptime.values()) {
+    upMs += u.upMs;
+    downMs += u.downMs;
+  }
+  const pct = floorUptime(uptimePercentage(upMs, downMs));
+  if (pct === null) return null;
+  return pct === 100 ? "100" : pct.toFixed(2);
 }
