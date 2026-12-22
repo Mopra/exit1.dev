@@ -87,7 +87,8 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
                         >
                           {trialEligible ? (
                             <Link to={billingPlansHref("nano")} title={`${TRIAL_DAYS} days free. ${TRIAL_TERMS}`}>
-                              Try free<span className="hidden sm:inline"> for {TRIAL_DAYS} days</span>
+                              <span className="sm:hidden">Try free</span>
+                              <span className="hidden sm:inline">Try free for {TRIAL_DAYS} days</span>
                             </Link>
                           ) : (
                             <Link to="/billing?tab=plans">Upgrade</Link>
