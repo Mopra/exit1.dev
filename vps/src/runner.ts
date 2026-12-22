@@ -62,6 +62,9 @@ const { getInternalFailureSnapshot } = await import('../../functions/lib/check-e
 const { getMemberAccess } = await import('../../functions/lib/team-access.js');
 // @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
 const { CONFIG } = await import('../../functions/lib/config.js');
+// "Up or down" as the public status pages mean it: a refused probe is unknown.
+// @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
+const { publicCurrentStatus } = await import('../../functions/lib/public-monitor-blocked.js');
 import { CheckSchedule } from './check-schedule.js';
 import { InFlightGuard } from './in-flight-guard.js';
 import { FORWARDED_HEADER, createHeartbeatForwarder } from './heartbeat-forward.js';
@@ -72,6 +75,10 @@ import { CheckTimeseries } from './check-timeseries.js';
 import { CheckTimeseriesStore } from './check-timeseries-store.js';
 import { CheckState } from './check-state.js';
 import { CheckStateStore } from './check-state-store.js';
+import { createPublicStatusHandler, isPublicStatusUrl } from './public-status-http.js';
+import { createPublicStatusNotifier, createSender, readSecret } from './public-status-notifier.js';
+import { createStateFile, loadAdminOwners } from './public-status-store.js';
+import { createPublicStatusTracker } from './public-status-tracker.js';
 
 // Region ID is read from env so the same runner code can run on multiple
 // VPSes (Frankfurt, Boston, …). Defaults to vps-eu-1 to preserve existing
@@ -1096,6 +1103,31 @@ type DeployModeSnap = { exists: boolean; data: () => DeployModeDoc | undefined }
 let deployModeSnap: DeployModeSnap | null = null;
 let deployModeSnapAt = 0;
 
+// ── Public status (exit1.dev/status) ───────────────────────────────────
+// The pages read /public/status from this runner's memory, and the notifier
+// tells the website which pages changed. Until publicStatus.start() below, the
+// endpoint answers 503. See public-status.ts for the rules.
+const PUBLIC_STATUS_STATE_FILE = process.env.PUBLIC_STATUS_STATE_FILE || '/var/lib/exit1/public-status-state.json';
+const statusRefresh = readSecret(process.env.STATUS_REFRESH_SECRET);
+const publicStatusFile = createStateFile(PUBLIC_STATUS_STATE_FILE);
+const publicStatus = createPublicStatusTracker({
+  region: REGION,
+  getChecks: () => schedule.allChecks(),
+  currentStatus: publicCurrentStatus,
+  defaultIntervalMinutes: CONFIG.CHECK_INTERVAL_MINUTES,
+  loadAdminOwners: (userIds) => loadAdminOwners(firestore, userIds),
+});
+const publicStatusNotifier = createPublicStatusNotifier({
+  tracker: publicStatus,
+  delivery: statusRefresh.secret
+    ? { file: publicStatusFile, send: createSender(statusRefresh.secret) }
+    : null,
+});
+const handlePublicStatus = createPublicStatusHandler({
+  getSnapshot: publicStatus.getSnapshot,
+  clientIp: proxyClientIp,
+});
+
 // ── Health endpoint ────────────────────────────────────────────────────
 const handleRequest = (req: IncomingMessage, res: ServerResponse) => {
   if (req.method === 'GET' && req.url === '/health') {
@@ -1154,6 +1186,7 @@ const handleRequest = (req: IncomingMessage, res: ServerResponse) => {
         // Pings for tokens this runner does not know, passed to the peer.
         peerForward: heartbeatForwarder.stats(),
       },
+      publicStatus: publicStatusNotifier.stats(),
       peerConfirm: {
         // Incoming requests served by *this* runner.
         requests: peerConfirmRequests,
@@ -1231,6 +1264,19 @@ const handleRequest = (req: IncomingMessage, res: ServerResponse) => {
     console.info('[admin] flags cache invalidated via /admin/refresh-flags');
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true }));
+  } else if (isPublicStatusUrl(req.url)) {
+    // Open to the internet, so an unexpected throw must not reach the process.
+    try {
+      handlePublicStatus(req, res);
+    } catch (err) {
+      console.error('[public-status] request failed:', err);
+      if (res.headersSent) {
+        res.destroy();
+      } else {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'internal_error' }));
+      }
+    }
   } else if (req.url?.startsWith('/heartbeat/')) {
     if (req.method === 'GET' || req.method === 'POST') {
       handleHeartbeatPing(req, res);
@@ -1609,6 +1655,22 @@ schedule.setCheckResyncedCallback((checkId, doc) => {
 });
 
 schedule.startRealtimeSync();
+
+// Public status: serve from the loaded schedule and start telling the website
+// about changes. Not awaited, so a slow admin lookup never delays monitoring.
+if (statusRefresh.secret === null) {
+  console.warn(`[public-status] ${statusRefresh.reason}: /public/status is served, but the website is not told about changes`);
+}
+void (async () => {
+  try {
+    await publicStatus.start(statusRefresh.secret ? await publicStatusFile.load() : null);
+  } catch (err) {
+    console.error('[public-status] start failed, the sweep tries again:', err);
+  } finally {
+    // The sweep refreshes the tracker itself, so it recovers from a bad start.
+    publicStatusNotifier.start();
+  }
+})();
 
 // Initialize the status buffer's periodic flush (already exists in status-buffer.ts)
 initializeStatusFlush();
@@ -2235,6 +2297,7 @@ async function shutdown(signal: string) {
   clearInterval(webhookRetryTimer);
   clearInterval(day3WebhookTimer);
   stopSelfConnectivityMonitor();
+  const publicStatusStopped = publicStatusNotifier.stop();
   stopCronHost();
   clearInterval(budgetFlushTimer);
   clearInterval(heartbeatFlushTimer);
@@ -2300,6 +2363,7 @@ async function shutdown(signal: string) {
     // State-segment store — same end-cleanly contract as the timeseries
     // store. Cheap (segments are rare, tiny writable buffer).
     checkStateStore.close(),
+    publicStatusStopped,
   ]);
   console.info('Shutdown complete.');
   process.exit(0);

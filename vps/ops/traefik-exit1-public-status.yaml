@@ -1,0 +1,23 @@
+# Routes https://vps.exit1.dev/public/status and /public/status/<slug> to the
+# runner on the EU host (plain HTTP on port 3100, reached over the docker0
+# bridge address via host.docker.internal). Open to the internet and read only;
+# the runner does the rate limiting. Callers: exit1.dev/status.
+# Install as /data/coolify/proxy/dynamic/exit1-public-status.yaml.
+# To undo: delete that file. Traefik watches the directory.
+
+http:
+  routers:
+    exit1-public-status-https:
+      entryPoints:
+        - https
+      rule: "Host(`vps.exit1.dev`) && (Path(`/public/status`) || PathPrefix(`/public/status/`))"
+      service: exit1-public-status
+      tls:
+        certResolver: letsencrypt
+
+  services:
+    exit1-public-status:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://host.docker.internal:3100"
