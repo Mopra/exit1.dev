@@ -234,6 +234,7 @@ test("reminder copy: days left, what they used, keep-it link", () => {
     firstName: "Ada",
     daysLeft: 2,
     usage: { checkCount: 3, hostnames: ["a.com", "b.com"], fastChecks: 2, domainIntel: 1, pinnedRegions: 0 },
+    cardTrial: true,
   });
   assert.equal(e.subject, "2 days left of your Nano trial");
   assert.match(e.text, /^Hi Ada,/);
@@ -249,6 +250,7 @@ test("ended copy: says what changed and that nothing was deleted", () => {
   const e = buildReverseTrialEnded({
     firstName: null,
     changes: { slowedChecks: 4, pausedChecks: 1, domainIntelOff: 0, regionsReset: 2, freeMaxChecks: 50 },
+    cardTrial: true,
   });
   assert.equal(e.subject, "Your Nano trial has ended");
   assert.match(e.text, /^Hi,/);
@@ -260,15 +262,37 @@ test("ended copy: says what changed and that nothing was deleted", () => {
   const none = buildReverseTrialEnded({
     firstName: "B",
     changes: { slowedChecks: 0, pausedChecks: 0, domainIntelOff: 0, regionsReset: 0, freeMaxChecks: 50 },
+    cardTrial: false,
   });
   assert.match(none.text, /nothing about them changed/);
 });
 
+// Both mails, with and without Clerk's yes to a card trial.
+const bothMails = (cardTrial: boolean) => [
+  buildReverseTrialReminder({ firstName: "A", daysLeft: 2, usage: { checkCount: 0, hostnames: [], fastChecks: 0, domainIntel: 0, pinnedRegions: 0 }, cardTrial }),
+  buildReverseTrialEnded({ firstName: "A", changes: { slowedChecks: 1, pausedChecks: 1, domainIntelOff: 1, regionsReset: 1, freeMaxChecks: 50 }, cardTrial }),
+];
+
+test("card trial copy: names the 7 days, the card, the price and that nothing is charged today", () => {
+  for (const e of bothMails(true)) {
+    assert.match(e.text, /start the 7-day trial at checkout/);
+    assert.match(e.text, /You need a card, but nothing is charged today/);
+    assert.match(e.text, /\$7\/mo billed yearly, or \$9 monthly/);
+    assert.match(e.text, /Cancel before they end and you pay nothing/);
+    assert.ok(e.text.includes(REVERSE_TRIAL_KEEP_URL));
+  }
+});
+
+test("card trial copy: silent when Clerk said no or the lookup failed, but still quotes the price", () => {
+  for (const e of bothMails(false)) {
+    assert.doesNotMatch(e.text, /trial at checkout|charged today|need a card/);
+    assert.match(e.text, /\(\$7\/mo billed yearly, or \$9 monthly\):/);
+    assert.ok(e.text.includes(REVERSE_TRIAL_KEEP_URL));
+  }
+});
+
 test("no em dashes, en dashes or double hyphens in the copy", () => {
-  const all = [
-    buildReverseTrialReminder({ firstName: "A", daysLeft: 2, usage: { checkCount: 0, hostnames: [], fastChecks: 0, domainIntel: 0, pinnedRegions: 0 } }),
-    buildReverseTrialEnded({ firstName: "A", changes: { slowedChecks: 1, pausedChecks: 1, domainIntelOff: 1, regionsReset: 1, freeMaxChecks: 50 } }),
-  ];
+  const all = [...bothMails(true), ...bothMails(false)];
   for (const e of all) {
     // Em dash, en dash, double hyphen.
     const dashes = new RegExp([0x2014, 0x2013].map((c) => String.fromCharCode(c)).join("|") + "|-{2}");

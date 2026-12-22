@@ -54,6 +54,20 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 
 const SIGN_OFF = ["Morten", "exit1.dev"];
 
+/**
+ * The offer above the link. Clerk's checkout gives these accounts a 7-day card
+ * trial, since the no-card week does not count as one. `cardTrial` is Clerk's
+ * own yes at send time; without it the mail only quotes the price.
+ */
+function nanoOfferLines(lead: string, cardTrial: boolean): string[] {
+  const price = "$7/mo billed yearly, or $9 monthly";
+  if (!cardTrial) return [`${lead} (${price}):`, REVERSE_TRIAL_KEEP_URL];
+  return [
+    `${lead}, start the 7-day trial at checkout. You need a card, but nothing is charged today. The 7 days run from the day you start, and after that it is ${price}. Cancel before they end and you pay nothing:`,
+    REVERSE_TRIAL_KEEP_URL,
+  ];
+}
+
 /** Lines describing what they used. Empty when they used nothing Nano-specific. */
 export function usageLines(u: TrialUsage): string[] {
   const lines: string[] = [];
@@ -74,6 +88,8 @@ export function buildReverseTrialReminder(opts: {
   firstName: string | null;
   daysLeft: number;
   usage: TrialUsage;
+  /** Clerk said this account gets the 7-day card trial. False when unknown. */
+  cardTrial: boolean;
 }): ReverseTrialEmail {
   const d = Math.max(1, opts.daysLeft);
   const left = `${d} day${d === 1 ? "" : "s"} left`;
@@ -92,8 +108,7 @@ export function buildReverseTrialReminder(opts: {
       : ["Nano gives you 30-second checks, up to 250 monitors, domain expiry tracking and a choice of US, EU or Asia for where your checks run from.", ""]),
     `The trial has ${left}. After that the account moves to Free: monitors check every 5 minutes at most, and domain tracking and region choice switch off. Nothing is deleted.`,
     "",
-    "To keep Nano ($7/mo billed yearly, or $9 monthly):",
-    REVERSE_TRIAL_KEEP_URL,
+    ...nanoOfferLines("To keep Nano", opts.cardTrial),
     "",
     "If something is missing or in your way, just reply. This comes straight to me.",
     "",
@@ -124,6 +139,8 @@ export function changeLines(c: DowngradeChanges): string[] {
 export function buildReverseTrialEnded(opts: {
   firstName: string | null;
   changes: DowngradeChanges;
+  /** Clerk said this account gets the 7-day card trial. False when unknown. */
+  cardTrial: boolean;
 }): ReverseTrialEmail {
   const subject = "Your Nano trial has ended";
   const changed = changeLines(opts.changes);
@@ -137,8 +154,7 @@ export function buildReverseTrialEnded(opts: {
       : ["Your monitors already fit within Free, so nothing about them changed.", ""]),
     "Your monitors, settings and history are all still there. Nothing was deleted.",
     "",
-    "If you want Nano back ($7/mo billed yearly, or $9 monthly):",
-    REVERSE_TRIAL_KEEP_URL,
+    ...nanoOfferLines("If you want Nano back", opts.cardTrial),
     "",
     "Questions, or something that did not work for you? Reply and tell me.",
     "",

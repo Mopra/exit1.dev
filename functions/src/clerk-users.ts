@@ -64,6 +64,30 @@ export async function fetchClerkUserFacts(
   return out;
 }
 
+/**
+ * Will Clerk's checkout give this user the 7-day card trial? Clerk grants one
+ * per user, and none after a paid subscription. The no-card Nano week does not
+ * count. False when Clerk says no and when the lookup fails, so copy built on
+ * this never promises a trial the user might not get.
+ */
+export async function isEligibleForCardTrial(
+  userId: string,
+  secretKey: string,
+  scope = "clerk-users",
+): Promise<boolean> {
+  try {
+    const client = createClerkClient({ secretKey });
+    const sub = await client.billing.getUserBillingSubscription(userId);
+    return sub?.eligibleForFreeTrial === true;
+  } catch (e) {
+    logger.warn(`[${scope}] Clerk trial eligibility lookup failed; using copy without a trial`, {
+      userId,
+      error: (e as Error)?.message ?? String(e),
+    });
+    return false;
+  }
+}
+
 /** Convenience for callers that only want addresses. */
 export async function fetchClerkEmails(
   userIds: string[],

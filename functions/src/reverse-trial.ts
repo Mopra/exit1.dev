@@ -25,7 +25,7 @@ import { buildReverseTrialEnded, type DowngradeChanges, type TrialUsage } from "
 import { hostnameOf, TRIAL_INVITE_FROM, TRIAL_INVITE_REPLY_TO } from "./trial-invite-email";
 import { sendTransactionalEmail, isTransactionalEmailConfigured } from "./email-send";
 import { getClerkSecretKey } from "./env";
-import { fetchClerkUserFacts } from "./clerk-users";
+import { fetchClerkUserFacts, isEligibleForCardTrial } from "./clerk-users";
 import { getActiveSuppressions } from "./email-suppression";
 
 // ----------------------------------------------------------------------------
@@ -142,7 +142,8 @@ async function sendEndedEmail(uid: string, changes: DowngradeChanges): Promise<"
   const suppressed = await getActiveSuppressions([facts.email]);
   if (suppressed.length > 0) return "skipped";
 
-  const body = buildReverseTrialEnded({ firstName: facts.firstName, changes });
+  const cardTrial = await isEligibleForCardTrial(uid, secretKey, "reverse-trial");
+  const body = buildReverseTrialEnded({ firstName: facts.firstName, changes, cardTrial });
   // Through the seam, so the provider flag decides (Day3 normally, Resend as
   // the fallback). Only a successful return counts as sent.
   try {

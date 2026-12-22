@@ -45,7 +45,7 @@ import { requireAdmin } from "./require-admin";
 import { triggerResendEvent, RESEND_RATE_LIMIT_MS } from "./resend-sync";
 import { syncContactToProviders } from "./contact-sync";
 import { buildPropertiesForUser, formatSignupDate, sleep, type ActivationState } from "./contact-model";
-import { fetchClerkUserFacts, type ClerkUserFacts } from "./clerk-users";
+import { fetchClerkUserFacts, isEligibleForCardTrial, type ClerkUserFacts } from "./clerk-users";
 import {
   loadCoverageRows,
   summarizeCoverage,
@@ -821,10 +821,12 @@ export async function sendReverseTrialReminders(opts: {
 
     let body: { subject: string; text: string };
     try {
+      const secretKey = getClerkSecretKey();
       body = buildReverseTrialReminder({
         firstName: f.firstName,
         daysLeft,
         usage: summarizeUsage(await loadTrialChecks(uid)),
+        cardTrial: secretKey ? await isEligibleForCardTrial(uid, secretKey, "lifecycle") : false,
       });
     } catch (e) {
       result.failed++;
