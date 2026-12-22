@@ -19,7 +19,7 @@ export function TermsLinks() {
   );
 }
 
-const DOUBLE_CLICK_MS = 500;
+const DOUBLE_CLICK_MS = 900;
 
 /**
  * Stands in for a sign-up button that was pressed before the terms box was
