@@ -3,7 +3,7 @@ import { Sparkles } from "lucide-react"
 
 import { Button } from "@/components/ui/Button"
 import { usePlan } from "@/hooks/usePlan"
-import { TRIAL_CTA_LABEL, TRIAL_DAYS } from "@/components/billing/plan-matrix-data"
+import { TRIAL_CTA_LABEL, TRIAL_DAYS, TRIAL_TERMS } from "@/components/billing/plan-matrix-data"
 
 /**
  * Slim app-wide line while a new account runs on the no-card Nano trial.
@@ -21,17 +21,29 @@ export function ReverseTrialBanner() {
   return (
     <div className="mb-3 flex items-center gap-3 rounded-lg border border-tier-nano/30 bg-tier-nano/5 px-3 py-1.5 text-sm">
       <Sparkles className="h-4 w-4 text-tier-nano shrink-0" />
-      <p className="flex-1 min-w-0 truncate">
+      <p className="flex-1 min-w-0">
         <span className="font-medium">Nano trial: {days} day{days === 1 ? "" : "s"} left</span>
-        <span className="hidden sm:inline text-muted-foreground">
-          {trialEligible
-            ? ` · keep it with ${TRIAL_DAYS} free days: card needed, nothing charged today`
-            : " · then your account moves to Free"}
-        </span>
+        {trialEligible ? (
+          <>
+            <span className="hidden sm:inline text-muted-foreground"> · </span>
+            <span className="block sm:inline text-xs sm:text-sm text-muted-foreground">
+              Keep it with a new {TRIAL_DAYS}-day trial from the day you start. {TRIAL_TERMS}
+            </span>
+          </>
+        ) : (
+          <span className="hidden sm:inline text-muted-foreground"> · then your account moves to Free</span>
+        )}
       </p>
       <Button asChild size="sm" variant="outline" className="h-7 shrink-0 cursor-pointer">
         <Link to="/billing?tab=plans&plan=nano&period=annual">
-          {trialEligible ? TRIAL_CTA_LABEL : "Keep Nano"}
+          {trialEligible ? (
+            <>
+              <span className="sm:hidden">Start trial</span>
+              <span className="hidden sm:inline">{TRIAL_CTA_LABEL}</span>
+            </>
+          ) : (
+            "Keep Nano"
+          )}
         </Link>
       </Button>
     </div>

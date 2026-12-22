@@ -1261,7 +1261,7 @@ export default function Onboarding() {
                   You're on Nano free for {reverseTrial.daysLeft} more{' '}
                   {reverseTrial.daysLeft === 1 ? 'day' : 'days'}.{' '}
                   {trialEligible
-                    ? `To keep it, start a ${TRIAL_DAYS}-day trial: card needed, nothing charged today.`
+                    ? `To keep it, start a new ${TRIAL_DAYS}-day trial. It runs from the day you start. Card needed, nothing charged today.`
                     : 'Pick a plan to keep it.'}
                 </p>
               )}

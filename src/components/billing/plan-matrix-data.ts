@@ -139,17 +139,14 @@ export const TIER_RANK: Record<Tier, number> = { free: 0, indie: 1, nano: 2, pro
 export const TRIAL_DAYS = 7
 
 /**
- * Which plans genuinely have a trial configured in Clerk.
+ * Which plans have the trial switched on in Clerk. A hand-kept copy of the
+ * dashboard setting: nothing here checks it against Clerk. If a plan's trial is
+ * switched off there, remove its key here too, or its card promises free days
+ * and the user is charged at once.
  *
- * The trial CTA used to promise a trial on every paid card unconditionally, which
- * is a promise this codebase cannot verify: the Clerk plan objects returned by
- * `usePlans()` carry no trial field, so nothing at runtime can tell whether the
- * dashboard toggle is actually on. If a plan's trial is off, the card lies and the
- * user is charged immediately.
- *
- * Remove a key here and that card falls back to plain "Upgrade to X" copy with no
- * trial claim. It is the one lever that makes the CTA honest without a deploy of
- * new logic.
+ * This is only the plan half of the rule. The account half is Clerk's own answer
+ * per user (`trialEligible` from usePlan()), and `offersTrial` needs both.
+ * Without a key here the card says "Get X" and makes no trial claim.
  */
 export const TRIAL_PLAN_KEYS: PlanKey[] = ["indie", "nano", "pro"]
 
