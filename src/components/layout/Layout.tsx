@@ -15,6 +15,9 @@ import { WhatsNewDialog } from './WhatsNewDialog';
 import Footer from './Footer';
 import { useAuth } from "@clerk/clerk-react";
 import { usePlan } from "@/hooks/usePlan";
+import { TRIAL_DAYS, TRIAL_TERMS } from "@/components/billing/plan-matrix-data";
+import { billingPlansHref } from "@/lib/billing-links";
+import { TrialEligibleContext } from "@/lib/trial-eligible-context";
 import { useAdmin } from "@/hooks/useAdmin";
 import { useChecks } from "@/hooks/useChecks";
 import { useAccountId } from "@/AccountProvider";
@@ -32,7 +35,7 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
   useTierSync()
   const { isSignedIn } = useAuth();
   const accountId = useAccountId();
-  const { tier, isFounders, smsAlerts, isLoading } = usePlan();
+  const { tier, isFounders, smsAlerts, trialEligible, isLoading } = usePlan();
   const { isAdmin } = useAdmin();
   const { checks } = useChecks(accountId, () => {}, { realtime: true });
   const tierVisual = getTierVisual(tier, isFounders);
@@ -82,7 +85,13 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
                           variant="outline"
                           className="btn-upgrade-shine h-6 px-2 text-xs font-medium cursor-pointer bg-tier-nano/15 border-tier-nano/40 text-tier-nano hover:bg-tier-nano/25 hover:border-tier-nano/60 hover:text-tier-nano touch-manipulation whitespace-nowrap inline-flex"
                         >
-                          <Link to="/billing?tab=plans">Upgrade</Link>
+                          {trialEligible ? (
+                            <Link to={billingPlansHref("nano")} title={`${TRIAL_DAYS} days free. ${TRIAL_TERMS}`}>
+                              Try free<span className="hidden sm:inline"> for {TRIAL_DAYS} days</span>
+                            </Link>
+                          ) : (
+                            <Link to="/billing?tab=plans">Upgrade</Link>
+                          )}
                         </Button>
                       </>
                     )}
@@ -121,7 +130,9 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
               {isSignedIn && <PastDueBanner />}
               {isSignedIn && <ReverseTrialBanner />}
               {isSignedIn && <TeamAccountBanner />}
-              {children}
+              <TrialEligibleContext.Provider value={trialEligible}>
+                {children}
+              </TrialEligibleContext.Provider>
             </div>
             <Footer />
           </main>

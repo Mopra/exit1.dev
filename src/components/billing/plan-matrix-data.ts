@@ -186,6 +186,20 @@ export function trialNote(
   return `${TRIAL_DAYS} days free, then $${effectiveMonthlyPrice(entry, period)}/mo. ${TRIAL_TERMS}`
 }
 
+/**
+ * Trial wording for an upgrade prompt outside Billing, or null when this account
+ * gets no trial on the plan it promotes. On null the prompt keeps its own text.
+ */
+export function trialPrompt(
+  target: PlanKey | null,
+  accountEligible: boolean,
+): { label: string; terms: string } | null {
+  if (!target) return null
+  const entry = findPlanEntry(target)
+  if (!offersTrial(entry, accountEligible)) return null
+  return { label: `Try ${entry.name} free for ${TRIAL_DAYS} days`, terms: TRIAL_TERMS }
+}
+
 /** Monthly-equivalent price for a period, matching what `PlanPrice` renders. */
 export function effectiveMonthlyPrice(
   entry: PlanMatrixEntry,

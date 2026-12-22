@@ -8,6 +8,7 @@ import {
   offersTrial,
   paidCtaLabel,
   trialNote,
+  trialPrompt,
 } from "../../components/billing/plan-matrix-data.ts"
 
 test("eligible: a free account Clerk says yes to, in the no-card week or after it", () => {
@@ -48,4 +49,19 @@ test("cards: trial wording only for an eligible account, and it names the card",
   )
   assert.equal(trialNote(nano, "month", false), null)
   assert.equal(trialNote(findPlanEntry("free"), "month", true), null)
+})
+
+test("prompts: an eligible account is offered the trial on the plan the prompt names", () => {
+  assert.deepEqual(trialPrompt("nano", true), {
+    label: "Try Nano free for 7 days",
+    terms: "Card needed, nothing charged today.",
+  })
+  assert.equal(trialPrompt("indie", true)?.label, "Try Indie free for 7 days")
+  assert.equal(trialPrompt("pro", true)?.label, "Try Pro free for 7 days")
+})
+
+test("prompts: no trial wording when not eligible, or when no paid plan is named", () => {
+  for (const key of ["indie", "nano", "pro"] as const) assert.equal(trialPrompt(key, false), null)
+  assert.equal(trialPrompt(null, true), null)
+  assert.equal(trialPrompt("free", true), null)
 })

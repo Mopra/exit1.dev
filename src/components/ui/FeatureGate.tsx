@@ -1,5 +1,7 @@
 import React from "react";
+import { trialPrompt } from "@/components/billing/plan-matrix-data";
 import { billingPlansHref } from "@/lib/billing-links";
+import { useTrialEligible } from "@/lib/trial-eligible-context";
 import { trackUpgradeCtaClick } from "@/lib/analytics";
 import { Link, useLocation } from "react-router-dom";
 import { Sparkles } from "lucide-react";
@@ -64,6 +66,7 @@ export function FeatureGate({
   const { pathname } = useLocation();
   const effectiveRequired: RequiredTier = requiredTier ?? "nano";
   const tierLabel = TIER_LABEL[effectiveRequired];
+  const trial = trialPrompt(effectiveRequired, useTrialEligible());
 
   // Decide gating. An explicit `enabled` is the caller's own entitlement check
   // and wins outright; `currentTier` then only feeds the copy. Without it, fall
@@ -89,7 +92,7 @@ export function FeatureGate({
   const resolvedDescription =
     description ??
     `This feature is available on the ${tierLabel} plan. Upgrade to unlock it.`;
-  const resolvedCtaLabel = ctaLabel ?? `Upgrade to ${tierLabel}`;
+  const resolvedCtaLabel = trial?.label ?? ctaLabel ?? `Upgrade to ${tierLabel}`;
   const resolvedSource = source ?? `feature_gate:${pathname}`;
 
   return (
@@ -122,6 +125,7 @@ export function FeatureGate({
             </Link>
           </Button>
         </div>
+        {trial && <p className="text-xs text-muted-foreground">{trial.terms}</p>}
       </div>
     </div>
   );

@@ -3,7 +3,9 @@ import { Link, useLocation } from 'react-router-dom';
 import { Rocket, Sparkles, X } from 'lucide-react';
 import { Alert, AlertDescription } from './alert';
 import { Button } from './Button';
+import { trialPrompt } from '@/components/billing/plan-matrix-data';
 import { billingPlansHref } from '@/lib/billing-links';
+import { useTrialEligible } from '@/lib/trial-eligible-context';
 import { trackUpgradeCtaClick } from '@/lib/analytics';
 import type { TierKey } from '@/lib/subscription';
 
@@ -44,8 +46,9 @@ export const UpgradeBanner: React.FC<UpgradeBannerProps> = ({
 }) => {
   const { pathname } = useLocation();
   const target: TargetTier | null = targetTier && targetTier !== 'free' ? targetTier : null;
+  const trial = trialPrompt(target, useTrialEligible());
   const resolvedCtaLabel =
-    ctaLabel ?? (target ? `Upgrade to ${TIER_LABEL[target]}` : 'See plans');
+    trial?.label ?? ctaLabel ?? (target ? `Upgrade to ${TIER_LABEL[target]}` : 'See plans');
   const resolvedCtaHref = ctaHref ?? billingPlansHref(target);
   const handleCtaClick = () =>
     trackUpgradeCtaClick(source ?? `upgrade_banner:${pathname}`, target ?? 'none');
@@ -61,6 +64,7 @@ export const UpgradeBanner: React.FC<UpgradeBannerProps> = ({
               {description && (
                 <p className="text-xs text-muted-foreground">{description}</p>
               )}
+              {trial && <p className="text-xs text-muted-foreground">{trial.terms}</p>}
             </div>
           </div>
           <Button asChild size="sm" className="cursor-pointer w-full sm:w-auto shrink-0">
@@ -79,6 +83,7 @@ export const UpgradeBanner: React.FC<UpgradeBannerProps> = ({
         <Button asChild size="sm" className="cursor-pointer w-fit shrink-0">
           <Link to={resolvedCtaHref} onClick={handleCtaClick}>{resolvedCtaLabel}</Link>
         </Button>
+        {trial && <span className="text-xs text-muted-foreground">{trial.terms}</span>}
       </AlertDescription>
       {onDismiss && (
         <button

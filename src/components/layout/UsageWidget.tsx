@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/Button';
 import { Progress } from '@/components/ui/progress';
 import { cn } from '@/lib/utils';
 import { getTierVisual } from '@/lib/tier-visual';
+import { trialPrompt } from '@/components/billing/plan-matrix-data';
 import { billingPlansHref } from '@/lib/billing-links';
 import { nextTierWithMore } from '@/lib/subscription';
 
@@ -14,7 +15,7 @@ export function UsageWidget() {
   const { usage, loading } = useUsage();
   // SMS availability and "should we upsell" are two separate questions: the
   // first is the smsAlerts entitlement, the second is whether they already pay.
-  const { tier, isFounders, paid, smsAlerts, isLoading: nanoLoading } = usePlan();
+  const { tier, isFounders, paid, smsAlerts, trialEligible, isLoading: nanoLoading } = usePlan();
   const tierVisual = getTierVisual(tier, isFounders);
   const [isExpanded, setIsExpanded] = useState(false);
   const [hasAutoExpanded, setHasAutoExpanded] = useState(false);
@@ -65,6 +66,7 @@ export function UsageWidget() {
     ? new Date(emailMonthly.windowEnd).toLocaleString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' })
     : null;
   const emailUpgradeTier = nextTierWithMore(tier, 'emailsPerMonth')?.tier ?? null;
+  const trial = trialPrompt(emailUpgradeTier, trialEligible);
 
   return (
     <div className="usage-widget fixed bottom-16 right-4 z-20 hidden sm:block">
@@ -220,9 +222,14 @@ export function UsageWidget() {
                 <Button asChild size="sm" className="w-full gap-1.5 cursor-pointer h-8 text-xs">
                   <Link to={billingPlansHref(emailUpgradeTier)}>
                     <Sparkles className="w-3 h-3" />
-                    Upgrade for more email alerts
+                    {trial?.label ?? 'Upgrade for more email alerts'}
                   </Link>
                 </Button>
+                {trial && (
+                  <p className="mt-1.5 text-[11px] leading-tight text-center text-muted-foreground">
+                    More email alerts. {trial.terms}
+                  </p>
+                )}
               </div>
             )}
           </div>
