@@ -4,9 +4,12 @@
 // windows come from different sources so a 100-check page stays cheap:
 // - 24h: one raw history scan over the page's ids (duration-weighted, like the
 //   dashboard's 24h figure).
-// - 30d: check_daily_summaries, chunked, so every id is answered.
+// - 30d: time-weighted totals from check_sla_daily (time-weighted-uptime.ts),
+//   null when nothing was measured.
 // Results are cached per check, so a poller re-reading the same page hits
 // BigQuery at most once per TTL.
+
+import { UPTIME_RETRY_TTL_MS } from "./time-weighted-uptime-sql";
 
 export const LIST_INCLUDE_OPTIONS = new Set(['uptime']);
 
@@ -30,11 +33,19 @@ export interface Window24h {
   avgResponseTime: number | null;
 }
 
+export interface Uptime30d {
+  uptime: Map<string, number>;
+  incomplete: ReadonlySet<string>;
+}
+
 export interface UptimeFetchers {
   /** Raw 24h stats for the given ids. Missing ids mean no data. */
   fetch24h: (ids: string[]) => Promise<Map<string, Window24h>>;
-  /** 30d uptime % for the given ids. Missing ids mean no data. */
-  fetch30d: (ids: string[]) => Promise<Map<string, number>>;
+  /**
+   * 30d uptime % for the given ids. Missing ids mean no data, unless they are in
+   * `incomplete`: their lookup failed, so the null is only cached briefly.
+   */
+  fetch30d: (ids: string[]) => Promise<Uptime30d>;
 }
 
 export interface UptimeFields {
@@ -70,16 +81,17 @@ export class UptimeCache {
     const miss24 = ids.filter(id => !fresh(this.h24, id));
     const miss30 = ids.filter(id => !fresh(this.d30, id));
 
-    const [got24, got30] = await Promise.all([
+    const [got24, { uptime: got30, incomplete }] = await Promise.all([
       miss24.length ? fetchers.fetch24h(miss24) : Promise.resolve(new Map<string, Window24h>()),
-      miss30.length ? fetchers.fetch30d(miss30) : Promise.resolve(new Map<string, number>()),
+      miss30.length ? fetchers.fetch30d(miss30) : Promise.resolve<Uptime30d>({ uptime: new Map(), incomplete: new Set() }),
     ]);
 
     for (const id of miss24) {
       this.h24.set(key(id), { value: got24.get(id) ?? { uptime: null, avgResponseTime: null }, expiresAt: now + UPTIME_24H_TTL_MS });
     }
     for (const id of miss30) {
-      this.d30.set(key(id), { value: got30.get(id) ?? null, expiresAt: now + UPTIME_30D_TTL_MS });
+      const ttlMs = incomplete.has(id) ? UPTIME_RETRY_TTL_MS : UPTIME_30D_TTL_MS;
+      this.d30.set(key(id), { value: got30.get(id) ?? null, expiresAt: now + ttlMs });
     }
     if (this.h24.size > CACHE_MAX) this.h24.clear();
     if (this.d30.size > CACHE_MAX) this.d30.clear();
@@ -98,6 +110,12 @@ export class UptimeCache {
   }
 }
 
+/** Three decimals, rounded down, so only a true 100 reads as 100. */
 function roundPct(v: number | null): number | null {
-  return v === null || !Number.isFinite(v) ? null : Math.round(v * 1000) / 1000;
+  if (v === null || !Number.isFinite(v)) return null;
+  if (v >= 100) return 100;
+  // The nudge absorbs floating point error (a value stored just under its third
+  // decimal). It is far below 1 ms of downtime in 30 days, and the cap keeps it
+  // from reaching 100.
+  return Math.min(99_999, Math.floor(v * 1000 + 1e-7)) / 1000;
 }

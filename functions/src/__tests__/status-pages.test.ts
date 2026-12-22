@@ -226,23 +226,31 @@ const day = (extra: Record<string, unknown> = {}) => ({
 
 test("pickHeartbeatBySource returns data computed for the same page checks", () => {
   const data: HeartbeatEntry[] = [{ checkId: "a", days: [day()] }];
-  const entry = { data, expiresAt: NOW + 1000, checkIdsKey: "a", sourceIdsKey: "a|gone" };
+  const entry = { data, expiresAt: NOW + 1000, checkIdsKey: "a", sourceIdsKey: "a|gone", hasUptimeMs: true };
   assert.equal(pickHeartbeatBySource(entry, "a|gone", NOW), data);
 });
 
 test("pickHeartbeatBySource misses on expiry, another check list or no source key", () => {
   const data: HeartbeatEntry[] = [{ checkId: "a", days: [day()] }];
   assert.equal(pickHeartbeatBySource(undefined, "a", NOW), null);
-  assert.equal(pickHeartbeatBySource({ data, expiresAt: NOW, sourceIdsKey: "a" }, "a", NOW), null);
-  assert.equal(pickHeartbeatBySource({ data, expiresAt: NOW + 1000, sourceIdsKey: "a" }, "a|b", NOW), null);
+  assert.equal(pickHeartbeatBySource({ data, expiresAt: NOW, sourceIdsKey: "a", hasUptimeMs: true }, "a", NOW), null);
+  assert.equal(pickHeartbeatBySource({ data, expiresAt: NOW + 1000, sourceIdsKey: "a", hasUptimeMs: true }, "a|b", NOW), null);
   // Written by older code: only the filtered key is present.
-  assert.equal(pickHeartbeatBySource({ data, expiresAt: NOW + 1000, checkIdsKey: "a" }, "a", NOW), null);
-  assert.equal(pickHeartbeatBySource({ data, expiresAt: NOW + 1000, sourceIdsKey: "" }, "", NOW), null);
+  assert.equal(pickHeartbeatBySource({ data, expiresAt: NOW + 1000, checkIdsKey: "a", hasUptimeMs: true }, "a", NOW), null);
+  assert.equal(pickHeartbeatBySource({ data, expiresAt: NOW + 1000, sourceIdsKey: "", hasUptimeMs: true }, "", NOW), null);
 });
 
 test("pickHeartbeatBySource rejects entries from before the per-day counts existed", () => {
   const legacyDay = day();
   delete (legacyDay as { onlineChecks?: number }).onlineChecks;
   const data = [{ checkId: "a", days: [legacyDay] }] as HeartbeatEntry[];
-  assert.equal(pickHeartbeatBySource({ data, expiresAt: NOW + 1000, sourceIdsKey: "a" }, "a", NOW), null);
+  assert.equal(pickHeartbeatBySource({ data, expiresAt: NOW + 1000, sourceIdsKey: "a", hasUptimeMs: true }, "a", NOW), null);
+});
+
+test("pickHeartbeatBySource rejects entries from before the measured time, but not pages without SLA data", () => {
+  const data: HeartbeatEntry[] = [{ checkId: "a", days: [day()] }];
+  const entry = { data, expiresAt: NOW + 1000, sourceIdsKey: "a" };
+  assert.equal(pickHeartbeatBySource(entry, "a", NOW), null);
+  // No day carries upMs, and the entry is still a hit.
+  assert.equal(pickHeartbeatBySource({ ...entry, hasUptimeMs: true }, "a", NOW), data);
 });

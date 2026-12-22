@@ -6,12 +6,12 @@ import { firestore } from "./init";
 import { FixedWindowRateLimiter, applyRateLimitHeaders, getClientIp } from "./rate-limit";
 import { renderBadgeSvg, badgeLabel, type BadgeType, type BadgeData } from "./badge-svg";
 import { trackBadgeView } from "./badge-analytics";
+import { UPTIME_RETRY_TTL_MS } from "./time-weighted-uptime-sql";
 import type { Response } from "express";
 
 const BADGE_RATE_LIMIT_PER_MIN = 60;
 const CACHE_MAX_AGE = 300; // 5 minutes
 const ERROR_CACHE_MAX_AGE = 60; // 1 minute for error badges
-const UPTIME_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
 const MEM_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes — matches CDN s-maxage
 
 /** Tiers that may hide the exit1 branding on badges. Legacy values ('agency', 'scale',
@@ -27,7 +27,9 @@ const badgeRateLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, maxKeys:
 type CacheEntry<T> = { value: T; expiresAt: number };
 
 const checkCache = new Map<string, CacheEntry<FirebaseFirestore.DocumentData | null>>();
-const uptimeCache = new Map<string, CacheEntry<number | undefined>>();
+/** pct null = unknown. complete false = the lookup failed, so keep it only briefly. */
+type UptimeLookup = { pct: number | null; complete: boolean };
+const uptimeCache = new Map<string, CacheEntry<UptimeLookup>>();
 
 function getOrExpire<T>(map: Map<string, CacheEntry<T>>, key: string): T | undefined {
   const entry = map.get(key);
@@ -39,13 +41,13 @@ function getOrExpire<T>(map: Map<string, CacheEntry<T>>, key: string): T | undef
   return entry.value;
 }
 
-function setCache<T>(map: Map<string, CacheEntry<T>>, key: string, value: T): void {
+function setCache<T>(map: Map<string, CacheEntry<T>>, key: string, value: T, ttlMs: number = MEM_CACHE_TTL_MS): void {
   // Cap map size to prevent unbounded memory growth across long-lived instances
   if (map.size >= 2_000) {
     const oldest = map.keys().next().value!;
     map.delete(oldest);
   }
-  map.set(key, { value, expiresAt: Date.now() + MEM_CACHE_TTL_MS });
+  map.set(key, { value, expiresAt: Date.now() + ttlMs });
 }
 
 function sendSvg(res: Response, svg: string, maxAge: number): void {
@@ -121,7 +123,7 @@ export const badge = onRequest({
       'a.rel="noopener";' +
       'var i=document.createElement("img");' +
       'i.src="' + badgeUrl + '";' +
-      'i.alt="exit1 status badge";' +
+      `i.alt="${type === 'uptime' ? 'exit1 uptime badge, last 30 days' : 'exit1 status badge'}";` +
       'i.style.display="block";' +
       'a.appendChild(i);' +
       's.parentNode.insertBefore(a,s);' +
@@ -176,26 +178,26 @@ export const badge = onRequest({
       responseTime: check.responseTime,
     };
 
-    // For uptime badge, fetch 30-day uptime from BigQuery daily summaries (with in-memory cache)
+    // For uptime badge, fetch 30-day time-weighted uptime from BigQuery (with in-memory cache)
+    let maxAge = CACHE_MAX_AGE;
     if (type === 'uptime') {
-      const cachedUptime = getOrExpire(uptimeCache, checkId);
-      if (cachedUptime !== undefined) {
-        badgeData.uptimePercentage = cachedUptime;
-      } else {
+      let lookup = getOrExpire(uptimeCache, checkId);
+      if (!lookup) {
         try {
-          const { getUptimeFromDailySummaries } = await import('./bigquery.js');
-          const startDate = Date.now() - UPTIME_LOOKBACK_MS;
-          const stats = await getUptimeFromDailySummaries([checkId], check.userId, startDate);
-          const pct = stats.length > 0 ? stats[0].uptimePercentage : undefined;
-          setCache(uptimeCache, checkId, pct);
-          badgeData.uptimePercentage = pct;
+          const { getLast30DaysUptime } = await import('./time-weighted-uptime.js');
+          const { uptime, incomplete } = await getLast30DaysUptime([checkId], check.userId);
+          lookup = { pct: uptime.get(checkId)?.uptimePercentage ?? null, complete: !incomplete.has(checkId) };
         } catch (err) {
           logger.warn('Badge: failed to fetch uptime for', checkId, err);
+          lookup = { pct: null, complete: false };
         }
+        setCache(uptimeCache, checkId, lookup, lookup.complete ? MEM_CACHE_TTL_MS : UPTIME_RETRY_TTL_MS);
       }
+      badgeData.uptimePercentage = lookup.pct;
+      if (!lookup.complete) maxAge = ERROR_CACHE_MAX_AGE;
     }
 
-    sendSvg(res, renderBadgeSvg(type, badgeData, branding), CACHE_MAX_AGE);
+    sendSvg(res, renderBadgeSvg(type, badgeData, branding), maxAge);
 
     // Track badge view (fire-and-forget, never blocks response)
     trackBadgeView({

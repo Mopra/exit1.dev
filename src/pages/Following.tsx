@@ -16,6 +16,7 @@ import {
   InputGroupAddon,
   InputGroupInput,
 } from "@/components/ui";
+import { formatUptimePercent } from "@/lib/uptime-format";
 import { cn } from "@/lib/utils";
 import { trackEvent } from "@/lib/analytics";
 
@@ -53,7 +54,8 @@ function StatusDot({ status }: { status: string }) {
 }
 
 function formatUptime(value: number | null) {
-  return value == null ? null : `${value.toFixed(value >= 99.995 ? 0 : 2)}% uptime`;
+  const uptime = formatUptimePercent(value);
+  return uptime && `${uptime} uptime`;
 }
 
 export default function Following() {

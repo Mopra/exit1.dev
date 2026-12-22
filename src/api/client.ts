@@ -371,7 +371,7 @@ export class Exit1ApiClient {
   }
 
   getStatusPageSnapshot(statusPageId: string) {
-    return this.callUnwrap<{ checks: Array<{ checkId: string; name: string; url: string; status: string; lastChecked: number; responseTime?: number | null; uptimePercentage: number }> }>(
+    return this.callUnwrap<{ checks: Array<{ checkId: string; name: string; url: string; status: string; lastChecked: number; responseTime?: number | null; uptimePercentage: number | null }> }>(
       "getStatusPageSnapshot", { statusPageId }, 'Failed to get status page data', Exit1ApiClient.STATUS_ERRORS,
     );
   }
@@ -384,7 +384,7 @@ export class Exit1ApiClient {
   }
 
   getStatusPageHeartbeat(statusPageId: string) {
-    return this.callUnwrap<{ heartbeat: Array<{ checkId: string; days: Array<{ day: number; status: string; totalChecks: number; issueCount: number; onlineChecks?: number; offlineChecks?: number }> }>; days: number; startDate?: number; endDate?: number }>(
+    return this.callUnwrap<{ heartbeat: Array<{ checkId: string; days: Array<{ day: number; status: string; totalChecks: number; issueCount: number; onlineChecks?: number; offlineChecks?: number; upMs?: number; downMs?: number }> }>; days: number; startDate?: number; endDate?: number }>(
       "getStatusPageHeartbeat", { statusPageId }, 'Failed to get status page heartbeat', Exit1ApiClient.STATUS_ERRORS,
     );
   }

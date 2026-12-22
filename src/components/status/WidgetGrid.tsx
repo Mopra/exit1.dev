@@ -24,6 +24,8 @@ interface HeartbeatDay {
   issueCount: number;
   onlineChecks: number;
   offlineChecks: number;
+  upMs?: number;
+  downMs?: number;
 }
 
 interface WidgetGridProps {

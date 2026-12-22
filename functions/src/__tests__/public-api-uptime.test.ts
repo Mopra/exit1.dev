@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { UPTIME_RETRY_TTL_MS } from "../time-weighted-uptime-sql";
 import { parseIncludeParam, UptimeCache, UPTIME_24H_TTL_MS, UPTIME_30D_TTL_MS, type Window24h } from "../public-api-uptime";
 
 test("parseIncludeParam accepts uptime and rejects unknown options", () => {
@@ -26,7 +27,7 @@ function fakeFetchers() {
         calls.d30.push(ids);
         const m = new Map<string, number>();
         if (ids.includes("a")) m.set("a", 100);
-        return m;
+        return { uptime: m, incomplete: new Set<string>() };
       },
     },
   };
@@ -38,7 +39,7 @@ test("UptimeCache rounds, reports missing data as null, and fetches only misses"
   const { calls, fetchers } = fakeFetchers();
 
   const first = await cache.lookup("u1", ["a", "b"], fetchers);
-  assert.deepEqual(first.get("a"), { uptime24h: 99.988, uptime30d: 100, avgResponseTime24h: 124 });
+  assert.deepEqual(first.get("a"), { uptime24h: 99.987, uptime30d: 100, avgResponseTime24h: 124 });
   assert.deepEqual(first.get("b"), { uptime24h: null, uptime30d: null, avgResponseTime24h: null });
 
   // Within both TTLs: no fetch at all, same answers (nulls are cached too).
@@ -58,12 +59,61 @@ test("UptimeCache rounds, reports missing data as null, and fetches only misses"
   assert.deepEqual(calls.d30[2], ["a"]);
 });
 
+test("uptime is rounded down to three decimals, and only a true 100 reads as 100", async () => {
+  const cases: Array<[number, number]> = [
+    [100, 100],
+    [99.9996, 99.999],
+    [100 - 1e-12, 99.999],
+    [99.99657862211032, 99.996],
+    [0, 0],
+  ];
+  // Values that already have three decimals must come back unchanged, whatever
+  // v * 1000 gives in floating point.
+  for (let i = 1; i < 100_000; i += 7) cases.push([i / 1000, i / 1000]);
+  const values = new Map(cases.map(([value], i) => [`c${i}`, value]));
+  const out = await new UptimeCache(() => 0).lookup("u1", [...values.keys()], {
+    fetch24h: async () => new Map([...values].map(([id, uptime]) => [id, { uptime, avgResponseTime: null }])),
+    fetch30d: async () => ({ uptime: values, incomplete: new Set() }),
+  });
+  cases.forEach(([value, expected], i) => {
+    assert.equal(out.get(`c${i}`)?.uptime30d, expected, `uptime30d of ${value}`);
+    assert.equal(out.get(`c${i}`)?.uptime24h, expected, `uptime24h of ${value}`);
+  });
+});
+
 test("UptimeCache keys by user, so one user's figures never answer another's", async () => {
   const cache = new UptimeCache(() => 0);
   const { calls, fetchers } = fakeFetchers();
   await cache.lookup("u1", ["a"], fetchers);
   await cache.lookup("u2", ["a"], fetchers);
   assert.equal(calls.h24.length, 2);
+});
+
+test("a failed 30d lookup is retried after a minute, not after the hour, and only for its checks", async () => {
+  let now = 0;
+  const cache = new UptimeCache(() => now);
+  const { calls, fetchers } = fakeFetchers();
+  let failing = true;
+  const flaky = {
+    ...fetchers,
+    fetch30d: async (ids: string[]) => {
+      calls.d30.push(ids);
+      const known = ids.filter((id) => id === "a" || !failing);
+      return { uptime: new Map(known.map((id) => [id, 99.5])), incomplete: new Set(ids.filter((id) => !known.includes(id))) };
+    },
+  };
+  assert.equal((await cache.lookup("u1", ["a", "b"], flaky)).get("b")?.uptime30d, null);
+  now += UPTIME_RETRY_TTL_MS - 1;
+  await cache.lookup("u1", ["a", "b"], flaky);
+  assert.equal(calls.d30.length, 1);
+
+  failing = false;
+  now += 2;
+  const healed = await cache.lookup("u1", ["a", "b"], flaky);
+  assert.deepEqual(calls.d30[1], ["b"]);
+  assert.equal(healed.get("b")?.uptime30d, 99.5);
+  // The 24h scan is not repeated because of it.
+  assert.equal(calls.h24.length, 1);
 });
 
 test("UptimeCache does not cache a failed fetch", async () => {

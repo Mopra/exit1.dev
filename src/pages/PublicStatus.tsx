@@ -25,12 +25,13 @@ import { useChecks } from '../hooks/useChecks';
 import { getFolderGroupClasses } from '../lib/folder-utils';
 import { Logo } from "@/components/ui/Logo"
 import { customHostFromLocation } from '../lib/app-hosts';
+import { BACKEND_UPTIME_DAYS, formatUptimePercent, windowUptime } from '../lib/uptime-format';
 
 interface BadgeData {
   checkId: string;
   name: string;
   url: string;
-  uptimePercentage: number;
+  uptimePercentage: number | null;
   lastChecked: number;
   responseTime?: number | null;
   status: string;
@@ -47,6 +48,9 @@ type HeartbeatDay = {
   issueCount: number;
   onlineChecks: number;
   offlineChecks: number;
+  /** Measured time up and confirmed downtime. Left out when nothing was measured. */
+  upMs?: number;
+  downMs?: number;
 };
 
 const HEARTBEAT_DAYS = 90;
@@ -153,27 +157,6 @@ const formatRelativeTime = (timestamp: number, now: number) => {
   if (hours < 24) return `${hours}h ago`;
   const days = Math.floor(hours / 24);
   return `${days}d ago`;
-};
-
-// Window uptime % from heartbeat days. Prefers probe counts; falls back to
-// day-status granularity. Returns null when there's no usable signal.
-const computeWindowUptime = (days: HeartbeatDay[]): number | null => {
-  let online = 0;
-  let offline = 0;
-  for (const day of days) {
-    online += day.onlineChecks || 0;
-    offline += day.offlineChecks || 0;
-  }
-  if (online + offline > 0) return (online / (online + offline)) * 100;
-  const known = days.filter((d) => d.status !== 'unknown');
-  if (known.length === 0) return null;
-  const onlineDays = days.filter((d) => d.status === 'online').length;
-  return (onlineDays / known.length) * 100;
-};
-
-const formatUptime = (value: number | null) => {
-  if (value === null) return null;
-  return value >= 100 ? '100' : value.toFixed(2);
 };
 
 const getDayStart = (timestamp: number) => {
@@ -1034,7 +1017,7 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
       .map((c) => c.uptimePercentage)
       .filter((v): v is number => typeof v === 'number' && v >= 0);
     const aggregateUptime = uptimeValues.length
-      ? formatUptime(uptimeValues.reduce((a, b) => a + b, 0) / uptimeValues.length)
+      ? formatUptimePercent(uptimeValues.reduce((a, b) => a + b, 0) / uptimeValues.length)
       : null;
 
     // Days since the most recent incident, derived from the heartbeat history.
@@ -1090,12 +1073,7 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
       const fullSeries = hasHeartbeat ? heartbeatDays : fallbackHeartbeat;
       const daySeries = fullSeries.slice(-historyDays);
       const showPlaceholder = heartbeatLoading && !hasHeartbeat;
-      const windowUptime = hasHeartbeat ? computeWindowUptime(daySeries) : null;
-      const uptime =
-        formatUptime(windowUptime) ??
-        (typeof check.uptimePercentage === 'number' && check.uptimePercentage >= 0
-          ? formatUptime(check.uptimePercentage)
-          : null);
+      const uptime = formatUptimePercent(windowUptime(daySeries, historyDays, check.uptimePercentage));
 
       return (
         <div
@@ -1129,8 +1107,10 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
               </div>
               <div className="flex items-center justify-between text-[11px] text-muted-foreground/70">
                 <span>{historyDays} days ago</span>
-                {uptime !== null && (
-                  <span className="font-medium text-muted-foreground">{uptime}% uptime</span>
+                {!showPlaceholder && (
+                  <span className="font-medium text-muted-foreground">
+                    {uptime !== null ? `${uptime} uptime` : 'Uptime unknown'}
+                  </span>
                 )}
                 <span>Today</span>
               </div>
@@ -1168,10 +1148,10 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
           <div className="grid grid-cols-3 gap-px border-t border-border bg-border text-center">
             <div className="bg-card px-3 py-3">
               <div className="text-sm font-semibold text-foreground">
-                {aggregateUptime !== null ? `${aggregateUptime}%` : '—'}
+                {aggregateUptime ?? '—'}
               </div>
               <div className="mt-0.5 text-[10px] uppercase tracking-wider text-muted-foreground">
-                Uptime · {HEARTBEAT_DAYS}d
+                Uptime · {BACKEND_UPTIME_DAYS}d
               </div>
             </div>
             <div className="bg-card px-3 py-3">
@@ -1553,8 +1533,8 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
                       <div className="py-4">
                         <div className="inline-flex items-center justify-center w-40 h-40 rounded-full border-8 border-primary/20 bg-primary/5">
                           <div className="text-center">
-                            <div className="text-4xl font-bold">
-                              {badgeData.uptimePercentage >= 100 ? '100' : badgeData.uptimePercentage.toFixed(1)}%
+                            <div className="text-3xl font-bold">
+                              {formatUptimePercent(badgeData.uptimePercentage) ?? '--'}
                             </div>
                             <div className="text-md text-muted-foreground mt-1">
                               {badgeData.createdAt ? (

@@ -4,6 +4,9 @@ import * as logger from "firebase-functions/logger";
 import { FieldPath } from "firebase-admin/firestore";
 import { firestore } from "./init";
 import { resolveAccount } from "./team-access";
+import { floorUptime } from "./badge-svg";
+import { measuredUptimeMap, UPTIME_RETRY_TTL_MS, uptimeWindowStart, type DailyUptime, type TimeWeightedUptime } from "./time-weighted-uptime-sql";
+import { utcDay, utcDayStart } from "./sla-time";
 
 // Same placeholder the public API returns for a heartbeat check's url.
 const HEARTBEAT_URL_MASK = 'heartbeat://(hidden)';
@@ -12,13 +15,15 @@ const MAX_CHECKS = 50;
 const HEARTBEAT_DAYS = 90;
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Firestore-based cache TTLs (survives across Cloud Function instances)
-// 1 hour: uptime % is read from the daily summary table, which
-// aggregateDailySummariesScheduled only rebuilds twice a day, so a shorter TTL
-// just re-ran the same BigQuery query for the same answer.
+// 1 hour: uptime % is read from check_sla_daily, which the VPS cron only
+// rebuilds four times a day, so a shorter TTL just re-runs the same BigQuery
+// query for the same answer.
 const UPTIME_CACHE_TTL_MS = 60 * 60 * 1000;
 const HEARTBEAT_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour: daily summaries change once a day
-// Date range for uptime calculation on status pages (limits BigQuery scan)
-const UPTIME_LOOKBACK_MS = 30 * DAY_MS;
+// check_daily_summaries drops partitions after 60 days (set on the live table,
+// not in code), so the oldest bar is 60 days before today. Measured time is read
+// for the same days: a page must not start showing history it did not show before.
+const SUMMARY_RETENTION_DAYS = 60;
 
 // Read cost of a status page poll (Firestore read 3.95 kr per 1M, a write
 // costs 3 reads). An open tab polls the snapshot every 60 s and the heartbeat
@@ -95,6 +100,9 @@ export type HeartbeatDay = {
   issueCount: number;
   onlineChecks: number;
   offlineChecks: number;
+  /** Time measured up and confirmed down that UTC day. Absent without SLA data. */
+  upMs?: number;
+  downMs?: number;
 };
 
 export type HeartbeatEntry = {
@@ -109,6 +117,8 @@ type HeartbeatCacheEntry = {
   checkIdsKey?: string;
   /** Key of the page's check ids before that filtering, so a hit needs no check reads. */
   sourceIdsKey?: string;
+  /** Written by code that looks up upMs/downMs. On the entry, since no day may have them. */
+  hasUptimeMs?: boolean;
 };
 
 /**
@@ -257,7 +267,69 @@ export function pickHeartbeatBySource(
   if (!entry || !Array.isArray(entry.data) || typeof entry.expiresAt !== 'number') return null;
   if (entry.expiresAt <= now) return null;
   if (!entry.sourceIdsKey || entry.sourceIdsKey !== sourceIdsKey) return null;
-  return heartbeatHasCountFields(entry.data) ? entry.data : null;
+  return entry.hasUptimeMs === true && heartbeatHasCountFields(entry.data) ? entry.data : null;
+}
+
+/** What the heartbeat needs from a daily summary row. */
+type DaySummary = {
+  day: Date;
+  hasIssues: boolean;
+  totalChecks: number;
+  issueCount: number;
+  onlineChecks: number;
+  offlineChecks: number;
+};
+
+/**
+ * A day's bar. A day with failures but no confirmed downtime (every failure was
+ * a firewall block, for example) is not red beside a 100% uptime.
+ */
+function dayStatus(summary: DaySummary, totalChecks: number, uptime: DailyUptime | undefined): HeartbeatDay['status'] {
+  if (totalChecks <= 0) return 'unknown';
+  if (!summary.hasIssues) return 'online';
+  if (!uptime || uptime.downMs > 0) return 'offline';
+  return uptime.upMs > 0 ? 'online' : 'unknown';
+}
+
+/**
+ * One check's days: the probe counts from the daily summaries plus the measured
+ * time per UTC day. A day with measured time but no summary is kept, with zero
+ * counts. One with neither (a paused check) stays out, so it cannot grey the bar
+ * of a group.
+ */
+export function buildHeartbeatDays(
+  summaries: DaySummary[],
+  uptimeByDay: ReadonlyMap<string, DailyUptime> | undefined,
+): HeartbeatDay[] {
+  const seen = new Set<string>();
+  const days: HeartbeatDay[] = summaries.map((summary) => {
+    const key = utcDay(summary.day.getTime());
+    seen.add(key);
+    const totalChecks = Number(summary.totalChecks ?? 0);
+    const uptime = uptimeByDay?.get(key);
+    return {
+      day: summary.day.getTime(),
+      status: dayStatus(summary, totalChecks, uptime),
+      totalChecks,
+      issueCount: Number(summary.issueCount ?? 0),
+      onlineChecks: Number(summary.onlineChecks ?? 0),
+      offlineChecks: Number(summary.offlineChecks ?? 0),
+      ...uptime,
+    };
+  });
+  for (const [key, uptime] of uptimeByDay ?? []) {
+    if (seen.has(key) || uptime.upMs + uptime.downMs <= 0) continue;
+    days.push({
+      day: utcDayStart(key),
+      status: uptime.downMs > 0 ? 'offline' : 'online',
+      totalChecks: 0,
+      issueCount: 0,
+      onlineChecks: 0,
+      offlineChecks: 0,
+      ...uptime,
+    });
+  }
+  return days.sort((a, b) => a.day - b.day);
 }
 
 async function getFirestoreCache(statusPageId: string): Promise<FirestoreCacheDoc | null> {
@@ -281,11 +353,26 @@ async function setFirestoreCache(statusPageId: string, field: keyof FirestoreCac
 }
 
 /**
- * Get uptime map from Firestore cache or compute via BigQuery (with 30-day lookback).
- * Returns Map<checkId, uptimePercentage>. Pass the cache doc when the caller
- * has already read it, so it is not read twice.
+ * The uptime figures a page shows: two decimals, rounded down like the badge,
+ * so any downtime never reads as 100. Checks whose uptime is unknown are left
+ * out, never reported as 0.
  */
-async function getCachedUptimeMap(
+export function toUptimeEntries(results: Iterable<TimeWeightedUptime>): UptimeEntry[] {
+  const entries: UptimeEntry[] = [];
+  for (const [checkId, pct] of measuredUptimeMap(results)) {
+    const uptimePercentage = floorUptime(pct);
+    if (uptimePercentage !== null) entries.push({ checkId, uptimePercentage });
+  }
+  return entries;
+}
+
+/**
+ * Get uptime map from Firestore cache or compute via BigQuery (with 30-day lookback).
+ * Returns Map<checkId, uptimePercentage>; a check missing from it has an
+ * unknown uptime. Pass the cache doc when the caller has already read it, so it
+ * is not read twice. Exported for tests.
+ */
+export async function getCachedUptimeMap(
   statusPageId: string,
   checkIds: string[],
   userId: string,
@@ -301,24 +388,15 @@ async function getCachedUptimeMap(
     return map;
   }
 
-  // Cache miss: use pre-aggregated daily summaries (12 MB scan vs 92 MB)
-  const { getUptimeFromDailySummaries } = await import('./bigquery.js');
-  const startDate = Date.now() - UPTIME_LOOKBACK_MS;
-  const batchStats = await getUptimeFromDailySummaries(checkIds, userId, startDate);
-
-  const uptimeEntries: UptimeEntry[] = [];
-  const map = new Map<string, number>();
-  for (const stats of batchStats) {
-    const pct = Number(stats.uptimePercentage);
-    if (Number.isFinite(pct)) {
-      const rounded = Math.round(pct * 100) / 100;
-      map.set(stats.websiteId, rounded);
-      uptimeEntries.push({ checkId: stats.websiteId, uptimePercentage: rounded });
-    }
-  }
+  // Cache miss: time-weighted totals from check_sla_daily
+  const { getLast30DaysUptime } = await import('./time-weighted-uptime.js');
+  const { uptime, incomplete } = await getLast30DaysUptime(checkIds, userId);
+  const uptimeEntries = toUptimeEntries(uptime.values());
+  const map = new Map(uptimeEntries.map((entry) => [entry.checkId, entry.uptimePercentage]));
 
   // Write to Firestore cache (fire-and-forget)
-  setFirestoreCache(statusPageId, 'uptime', { data: uptimeEntries, expiresAt: Date.now() + UPTIME_CACHE_TTL_MS, checkIdsKey });
+  const ttlMs = incomplete.size > 0 ? UPTIME_RETRY_TTL_MS : UPTIME_CACHE_TTL_MS;
+  setFirestoreCache(statusPageId, 'uptime', { data: uptimeEntries, expiresAt: Date.now() + ttlMs, checkIdsKey });
 
   return map;
 }
@@ -331,8 +409,10 @@ function heartbeatWindow(now: number): { startDate: number; endDate: number } {
  * Get heartbeat data from Firestore cache or compute via BigQuery.
  * Returns HeartbeatEntry[] for all check IDs. `sourceIdsKey` is stored with
  * the entry so the next call can use pickHeartbeatBySource.
+ * A cache miss costs one read each of check_daily_summaries and check_sla_daily.
+ * Exported for tests.
  */
-async function getCachedHeartbeat(
+export async function getCachedHeartbeat(
   statusPageId: string,
   checkIds: string[],
   userId: string,
@@ -346,6 +426,7 @@ async function getCachedHeartbeat(
     cached?.heartbeat &&
     cached.heartbeat.expiresAt > Date.now() &&
     cached.heartbeat.checkIdsKey === checkIdsKey &&
+    cached.heartbeat.hasUptimeMs === true &&
     heartbeatHasCountFields(cached.heartbeat.data)
   ) {
     // Same checks, but the entry does not carry this page setup's key yet
@@ -359,7 +440,11 @@ async function getCachedHeartbeat(
 
   // Cache miss: use pre-aggregated daily summaries (12 MB scan vs 800 MB)
   const { getPreAggregatedDailySummaryBatch, getCheckHistoryDailySummaryBatch } = await import('./bigquery.js');
-  const batchSummaries = await getPreAggregatedDailySummaryBatch(checkIds, userId, startDate, endDate);
+  const { getDailyTimeWeightedUptime } = await import('./time-weighted-uptime.js');
+  const [batchSummaries, { days: uptimeByCheck, incomplete }] = await Promise.all([
+    getPreAggregatedDailySummaryBatch(checkIds, userId, startDate, endDate),
+    getDailyTimeWeightedUptime(checkIds, userId, uptimeWindowStart(SUMMARY_RETENTION_DAYS + 1, endDate), endDate),
+  ]);
 
   // Daily summaries aggregate only twice a day (02:00/14:00 UTC), so a brand-new
   // check has zero rows until the next run and would render a fully blank strip.
@@ -378,25 +463,19 @@ async function getCachedHeartbeat(
     }
   }
 
-  const entries: HeartbeatEntry[] = checkIds.map((checkId) => {
-    const summaries = batchSummaries.get(checkId) || [];
-    const days = summaries.map((summary) => {
-      const totalChecks = Number(summary.totalChecks ?? 0);
-      const issueCount = Number(summary.issueCount ?? 0);
-      const onlineChecks = Number(summary.onlineChecks ?? 0);
-      const offlineChecks = Number(summary.offlineChecks ?? 0);
-      const status = totalChecks > 0 ? (summary.hasIssues ? 'offline' : 'online') : 'unknown';
-      return { day: summary.day.getTime(), status, totalChecks, issueCount, onlineChecks, offlineChecks } as HeartbeatDay;
-    });
-    return { checkId, days } as HeartbeatEntry;
-  });
+  const entries: HeartbeatEntry[] = checkIds.map((checkId) => ({
+    checkId,
+    days: buildHeartbeatDays(batchSummaries.get(checkId) ?? [], uptimeByCheck.get(checkId)),
+  }));
 
-  // Write to Firestore cache (fire-and-forget)
+  // Write to Firestore cache (fire-and-forget). Without all the measured time
+  // the bars are kept only briefly, so the next poll fills it in.
   setFirestoreCache(statusPageId, 'heartbeat', {
     data: entries,
-    expiresAt: Date.now() + HEARTBEAT_CACHE_TTL_MS,
+    expiresAt: Date.now() + (incomplete.size > 0 ? UPTIME_RETRY_TTL_MS : HEARTBEAT_CACHE_TTL_MS),
     checkIdsKey,
     sourceIdsKey,
+    hasUptimeMs: true,
   });
 
   return { entries, startDate, endDate };

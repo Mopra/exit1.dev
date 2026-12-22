@@ -69,6 +69,7 @@ import { canAccessCheck, canCreateInFolder, isKeyExpired, readStoredAccess, type
 import { handleGetSlaReport, handleListSlaReports } from "./public-api-sla";
 import { JSON_PATH_OPERATORS, parseJsonPath, type JsonPathOperator } from "./json-path";
 import { parseIncludeParam, UptimeCache, type Window24h } from "./public-api-uptime";
+import { measuredUptimeMap } from "./time-weighted-uptime-sql";
 import { guardedFetch } from "./guarded-fetch";
 import {
   HISTORY_MAX_WINDOW_DAYS,
@@ -96,18 +97,17 @@ const listUptimeCache = new UptimeCache();
 /** ?include=uptime: adds uptime24h, uptime30d and avgResponseTime24h to each listed check. */
 async function attachUptime(rows: Array<{ id: string; [key: string]: unknown }>, userId: string) {
   if (!rows.length) return rows;
-  const { getListUptime24h, getUptimeFromDailySummaries } = await import('./bigquery.js');
+  const [{ getListUptime24h }, { getLast30DaysUptime }] = await Promise.all([
+    import('./bigquery.js'),
+    import('./time-weighted-uptime.js'),
+  ]);
   let fields: Awaited<ReturnType<UptimeCache['lookup']>>;
   try {
     fields = await listUptimeCache.lookup(userId, rows.map(r => r.id), {
       fetch24h: (ids) => getListUptime24h(ids, userId) as Promise<Map<string, Window24h>>,
       fetch30d: async (ids) => {
-        const stats = await getUptimeFromDailySummaries(ids, userId, Date.now() - 30 * 24 * 60 * 60 * 1000);
-        const out = new Map<string, number>();
-        for (const s of stats) {
-          if (s.totalChecks > 0 || s.totalDurationMs > 0) out.set(s.websiteId, s.uptimePercentage);
-        }
-        return out;
+        const { uptime, incomplete } = await getLast30DaysUptime(ids, userId);
+        return { uptime: measuredUptimeMap(uptime.values()), incomplete };
       },
     });
   } catch (err) {

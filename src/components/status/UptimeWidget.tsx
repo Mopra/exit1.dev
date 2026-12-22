@@ -1,6 +1,7 @@
 import React from 'react';
 import { TrendingUp } from 'lucide-react';
 import { GlowCard } from '../ui';
+import { timeWeightedUptime } from '../../lib/uptime-format';
 import type { CustomLayoutWidget } from '../../types';
 
 interface BadgeData {
@@ -17,6 +18,8 @@ interface HeartbeatDay {
   issueCount: number;
   onlineChecks: number;
   offlineChecks: number;
+  upMs?: number;
+  downMs?: number;
 }
 
 interface UptimeWidgetProps {
@@ -26,20 +29,9 @@ interface UptimeWidgetProps {
   editMode: boolean;
 }
 
-const calculateUptime = (heartbeat: HeartbeatDay[]): number | null => {
-  const daysWithData = heartbeat.filter((d) => d.totalChecks > 0);
-  if (daysWithData.length === 0) return null;
-
-  const totalChecks = daysWithData.reduce((sum, d) => sum + d.totalChecks, 0);
-  const onlineChecks = daysWithData.reduce((sum, d) => sum + d.onlineChecks, 0);
-  if (totalChecks === 0) return null;
-
-  return (onlineChecks / totalChecks) * 100;
-};
-
 const calculateAverageUptime = (heartbeats: HeartbeatDay[][]): number | null => {
   const uptimes = heartbeats
-    .map((hb) => calculateUptime(hb))
+    .map((hb) => timeWeightedUptime(hb))
     .filter((u): u is number => u !== null);
 
   if (uptimes.length === 0) return null;
@@ -78,7 +70,7 @@ export const UptimeWidget: React.FC<UptimeWidgetProps> = ({
   const isMultiCheck = checks.length > 1;
   const uptime = isMultiCheck
     ? calculateAverageUptime(heartbeats)
-    : calculateUptime(heartbeats[0] || []);
+    : timeWeightedUptime(heartbeats[0] || []);
 
   // Show check name only for single check and when enabled (default true for single, false for multi)
   const shouldShowCheckName = !isMultiCheck && (widget.showCheckName ?? true);

@@ -27,14 +27,19 @@ function getBadgeUrl(checkId: string, variant: BadgeVariant, hideBranding: boole
   return hideBranding ? `${base}&branding=false` : base;
 }
 
+/** Alt text for the snippets. The uptime badge names its period, like the image does. */
+function getBadgeAlt(checkName: string, variant: BadgeVariant): string {
+  return variant === 'uptime' ? `${checkName} uptime, last 30 days` : `${checkName} ${variant}`;
+}
+
 function getMarkdownSnippet(checkId: string, variant: BadgeVariant, checkName: string, hideBranding: boolean): string {
   const url = getBadgeUrl(checkId, variant, hideBranding);
-  return `[![${checkName} ${variant}](${url})](${LINK_URL})`;
+  return `[![${getBadgeAlt(checkName, variant)}](${url})](${LINK_URL})`;
 }
 
 function getHtmlSnippet(checkId: string, variant: BadgeVariant, checkName: string, hideBranding: boolean): string {
   const url = getBadgeUrl(checkId, variant, hideBranding);
-  return `<a href="${LINK_URL.replace(/&/g, '&amp;')}"><img src="${url}" alt="${checkName} ${variant}"></a>`;
+  return `<a href="${LINK_URL.replace(/&/g, '&amp;')}"><img src="${url}" alt="${getBadgeAlt(checkName, variant)}"></a>`;
 }
 
 function getScriptSnippet(checkId: string, variant: BadgeVariant, hideBranding: boolean): string {

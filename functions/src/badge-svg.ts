@@ -36,7 +36,8 @@ export function renderBadge(
   label: string,
   value: string,
   valueColors: BadgeColors,
-  branding = true
+  branding = true,
+  accessibleText = `${label}: ${value}`
 ): string {
   const labelWidth = measureText(label) + PADDING_H * 2;
   const valueWidth = measureText(value) + PADDING_H * 2;
@@ -56,7 +57,7 @@ export function renderBadge(
     const labelPath = `M${R},0 H${labelWidth} V${H} H${R} A${R},${R},0,0,1,0,${H - R} V${R} A${R},${R},0,0,1,${R},0Z`;
     const valuePath = `M0,0 H${valueWidth - R} A${R},${R},0,0,1,${valueWidth},${R} V${H - R} A${R},${R},0,0,1,${valueWidth - R},${H} H0Z`;
 
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${H}" role="img" aria-label="${escapeXml(label)}: ${escapeXml(value)}">
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${H}" role="img" aria-label="${escapeXml(accessibleText)}">
   <defs>
     <linearGradient id="lg${u}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${labelColors.top}"/><stop offset="1" stop-color="${labelColors.bottom}"/></linearGradient>
     <linearGradient id="vg${u}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${valueColors.top}"/><stop offset="1" stop-color="${valueColors.bottom}"/></linearGradient>
@@ -90,7 +91,7 @@ export function renderBadge(
   const textCenterX = contentX + iconW + iconGap + brandTextW / 2;
   const footerCenterY = fY + fH / 2;
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${totalH}" role="img" aria-label="${escapeXml(label)}: ${escapeXml(value)}">
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${totalH}" role="img" aria-label="${escapeXml(accessibleText)}">
   <defs>
     <linearGradient id="lg${u}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${labelColors.top}"/><stop offset="1" stop-color="${labelColors.bottom}"/></linearGradient>
     <linearGradient id="vg${u}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${valueColors.top}"/><stop offset="1" stop-color="${valueColors.bottom}"/></linearGradient>
@@ -139,7 +140,7 @@ export interface BadgeData {
   maintenanceMode?: boolean;
   disabled?: boolean;
   responseTime?: number;
-  uptimePercentage?: number;
+  uptimePercentage?: number | null;
 }
 
 export function renderStatusBadge(data: BadgeData, branding = true): string {
@@ -151,13 +152,31 @@ export function renderStatusBadge(data: BadgeData, branding = true): string {
   return renderBadge(label, 'unknown', COLORS.gray, branding);
 }
 
+/** Uptime rounded DOWN to two decimals. Null when there is no usable value. */
+export function floorUptime(pct: number | null | undefined): number | null {
+  if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0) return null;
+  if (pct >= 100) return 100;
+  // The nudge absorbs floating point error (99.99 stored as 99.98999...). It is
+  // far below 1 ms of downtime in 30 days, and the cap keeps it from reaching 100.
+  return Math.min(9999, Math.floor(pct * 100 + 1e-7)) / 100;
+}
+
+/** "99.99%", "100%" only for a true 100, null when unknown. */
+export function formatUptimePercent(pct: number | null | undefined): string | null {
+  const floored = floorUptime(pct);
+  if (floored === null) return null;
+  return floored === 100 ? '100%' : `${floored.toFixed(2)}%`;
+}
+
 export function renderUptimeBadge(data: BadgeData, branding = true): string {
-  const label = data.name;
-  const pct = data.uptimePercentage;
-  if (pct == null) return renderBadge(label, 'N/A', COLORS.gray, branding);
-  const display = pct >= 99.95 ? '100%' : `${pct.toFixed(1)}%`;
+  const label = `${data.name} \u00b7 30d`;
+  const pct = floorUptime(data.uptimePercentage);
+  const display = formatUptimePercent(pct);
+  if (pct === null || display === null) {
+    return renderBadge(label, 'N/A', COLORS.gray, branding, `${data.name}: 30-day uptime unknown`);
+  }
   const color = pct >= 99 ? COLORS.green : pct >= 95 ? COLORS.amber : COLORS.red;
-  return renderBadge(label, display, color, branding);
+  return renderBadge(label, display, color, branding, `${data.name}: ${display} uptime over 30 days`);
 }
 
 export function renderResponseBadge(data: BadgeData, branding = true): string {
