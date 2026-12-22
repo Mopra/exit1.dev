@@ -63,7 +63,7 @@ function nanoOfferLines(lead: string, cardTrial: boolean): string[] {
   const price = "$7/mo billed yearly, or $9 monthly";
   if (!cardTrial) return [`${lead} (${price}):`, REVERSE_TRIAL_KEEP_URL];
   return [
-    `${lead}, start the 7-day trial at checkout. You need a card, but nothing is charged today. The 7 days run from the day you start, and after that it is ${price}. Cancel before they end and you pay nothing:`,
+    `${lead}, start a new 7-day trial at checkout. You need a card, but nothing is charged today. It runs for 7 days from the day you start, and after that it is ${price}. Cancel before they end and you pay nothing:`,
     REVERSE_TRIAL_KEEP_URL,
   ];
 }

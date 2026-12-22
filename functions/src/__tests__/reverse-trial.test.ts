@@ -275,7 +275,8 @@ const bothMails = (cardTrial: boolean) => [
 
 test("card trial copy: names the 7 days, the card, the price and that nothing is charged today", () => {
   for (const e of bothMails(true)) {
-    assert.match(e.text, /start the 7-day trial at checkout/);
+    assert.match(e.text, /start a new 7-day trial at checkout/);
+    assert.match(e.text, /runs for 7 days from the day you start/);
     assert.match(e.text, /You need a card, but nothing is charged today/);
     assert.match(e.text, /\$7\/mo billed yearly, or \$9 monthly/);
     assert.match(e.text, /Cancel before they end and you pay nothing/);
