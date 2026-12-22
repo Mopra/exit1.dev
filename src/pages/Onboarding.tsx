@@ -64,6 +64,7 @@ import { DEFAULT_NOTIFICATION_EVENTS, coversNewChecks, type GateSettings } from 
 import { getMinCheckIntervalSecondsForTier } from '@/lib/subscription';
 import { cn } from '@/lib/utils';
 import { safeRedirectPath } from '@/lib/safe-redirect';
+import { chosenPlanFromNext } from '@/lib/plan-link';
 import {
   trackBeginCheckout,
   trackCheckCreated,
@@ -588,9 +589,13 @@ export default function Onboarding() {
     }
   }, [alertEmail]);
 
-  // Onboarding always shows annual by default (matches the best per-month
-  // price), but users can switch to monthly before checkout.
-  const [billingPeriod, setBillingPeriod] = useState<BillingPeriod>('annual');
+  // Someone who clicked a plan on the pricing page before signing up has already
+  // chosen. The plan step then marks that plan instead of our own recommendation.
+  const chosen = useMemo(() => chosenPlanFromNext(nextDestination), [nextDestination]);
+
+  // Annual by default (matches the best per-month price), unless they clicked a
+  // plan with a period. Users can switch before checkout either way.
+  const [billingPeriod, setBillingPeriod] = useState<BillingPeriod>(chosen?.period ?? 'annual');
 
   const toggleMulti = (key: 'sources' | 'useCases', value: string) => {
     setAnswers((prev) => {
@@ -865,6 +870,21 @@ export default function Onboarding() {
     useCases: answers.useCases,
     teamSize: answers.teamSize,
   });
+  const chosenEntry = chosen ? findPlanEntry(chosen.plan) : null;
+  const highlightedPlan = chosen?.plan ?? recommendation.recommended;
+
+  const planCta = (entry: PlanMatrixEntry) =>
+    renderOnboardingCta({
+      entry,
+      billingPeriod,
+      clerkPlans: plans,
+      submitting,
+      trialEligible,
+      onContinueFree: handleContinueFree,
+      onBeginCheckout: handleBeginCheckout,
+      onCheckoutComplete: handlePaidCheckoutComplete,
+      onFallback: handlePaidFallback,
+    });
 
   return (
     <div className="flex flex-col items-center px-4 py-6 sm:py-10 overflow-y-auto">
@@ -897,7 +917,11 @@ export default function Onboarding() {
         {step === STEP_USE_CASES && (
           <StepShell
             title="What will you be using this for?"
-            subtitle="Select everything that fits. We use this to pick the right plan for you next."
+            subtitle={
+              chosen
+                ? 'Select everything that fits. It helps us see what people monitor.'
+                : 'Select everything that fits. We use this to pick the right plan for you next.'
+            }
           >
             <OptionGrid
               options={USE_CASE_OPTIONS}
@@ -911,7 +935,11 @@ export default function Onboarding() {
         {step === STEP_TEAM_SIZE && (
           <StepShell
             title="Are you an individual or a team?"
-            subtitle="This stays between us. It decides which plan we recommend on the last step."
+            subtitle={
+              chosen
+                ? 'This stays between us. It helps us see who we are building for.'
+                : 'This stays between us. It decides which plan we recommend on the last step.'
+            }
           >
             <OptionGrid
               options={TEAM_SIZE_OPTIONS}
@@ -1266,7 +1294,14 @@ export default function Onboarding() {
                 </p>
               )}
               <p className="text-muted-foreground text-base">
-                {recommendation.reason} You can change this anytime.
+                {chosenEntry
+                  ? `You chose ${chosenEntry.name}, billed at ${
+                      billingPeriod === 'annual'
+                        ? `$${chosenEntry.priceAnnual}/year`
+                        : `$${chosenEntry.priceMonthly}/month`
+                    }.`
+                  : recommendation.reason}{' '}
+                You can change this anytime.
               </p>
             </div>
 
@@ -1281,26 +1316,28 @@ export default function Onboarding() {
               </div>
             )}
 
+            {/* Where the cards stack, the chosen one can be several screens down.
+                Its button is repeated here rather than scrolling to the card, which
+                would push Free out of view. */}
+            {chosenEntry && (
+              <div className="mb-8 mx-auto max-w-md xl:hidden">
+                {planCta(chosenEntry)}
+                <p className="mt-1.5 text-[11px] leading-tight text-center text-muted-foreground">
+                  {trialNote(chosenEntry, billingPeriod, trialEligible)}
+                </p>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 gap-4 w-full md:grid-cols-2 xl:grid-cols-4">
               {PLAN_MATRIX.map((entry) => (
                 <PlanCard
                   key={entry.key}
                   entry={entry}
                   billingPeriod={billingPeriod}
-                  highlighted={entry.key === recommendation.recommended}
-                  highlightLabel="Recommended"
+                  highlighted={entry.key === highlightedPlan}
+                  highlightLabel={chosen ? 'Your pick' : 'Recommended'}
                   ctaNote={trialNote(entry, billingPeriod, trialEligible)}
-                  cta={renderOnboardingCta({
-                    entry,
-                    billingPeriod,
-                    clerkPlans: plans,
-                    submitting,
-                    trialEligible,
-                    onContinueFree: handleContinueFree,
-                    onBeginCheckout: handleBeginCheckout,
-                    onCheckoutComplete: handlePaidCheckoutComplete,
-                    onFallback: handlePaidFallback,
-                  })}
+                  cta={planCta(entry)}
                   footer={entry.key === 'pro' ? <ProTestimonial /> : undefined}
                 />
               ))}

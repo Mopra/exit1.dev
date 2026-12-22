@@ -81,6 +81,7 @@ import { downloadPaymentReceipt, buildOrganizationAddressLines } from "@/lib/pdf
 import type { BillingRecipient } from "@/lib/pdf-receipt"
 import { parseOrganizationBillingProfile } from "@/lib/billing-profile"
 import { TAB_TRIGGER_CLASS } from "@/lib/tab-styles"
+import { parsePlanLink } from "@/lib/plan-link"
 import { cn } from "@/lib/utils"
 
 // Founders card copy. Founders users are on the legacy `nano` plan key and
@@ -97,11 +98,6 @@ const PAID_TABS = ["overview", "plans", "payment-methods", "history", "organizat
 // way to fetch an old invoice or remove their card.
 const FORMER_PAID_TABS = ["plans", "payment-methods", "history", "organization"]
 const FREE_TABS = ["plans"]
-
-/** `?plan=` values a deep link may preselect. */
-const SELECTABLE_PLAN_KEYS: string[] = PLAN_MATRIX.filter((p) => p.priceMonthly > 0).map(
-  (p) => p.key,
-)
 
 /**
  * A plan change that needs the user to confirm something Clerk's checkout
@@ -310,23 +306,14 @@ export default function Billing() {
   // for free users since annual is the recommended/discounted option.
   // A `?period=` from the pricing page wins, so the price the visitor clicked
   // on is the price they see here.
-  const requestedPeriod = searchParams.get("period")
+  const { plan: selectedPlanKey, period: requestedPeriod } = parsePlanLink(searchParams)
   const currentPeriod: BillingPeriod =
-    requestedPeriod === "monthly" || requestedPeriod === "month"
-      ? "month"
-      : requestedPeriod === "annual"
-        ? "annual"
-        : nanoItem?.planPeriod === "month"
-          ? "month"
-          : "annual"
+    requestedPeriod ?? (nanoItem?.planPeriod === "month" ? "month" : "annual")
   const [billingPeriod, setBillingPeriod] = useState<BillingPeriod>(currentPeriod)
 
   // `?plan=nano` marks the card the user came here for (from an upgrade prompt
   // or the pricing page) and scrolls it into view, so on a phone they don't
   // land on Free and have to hunt for it.
-  const requestedPlan = searchParams.get("plan")
-  const selectedPlanKey =
-    requestedPlan && SELECTABLE_PLAN_KEYS.includes(requestedPlan) ? requestedPlan : null
   useEffect(() => {
     if (activeTab !== "plans" || !selectedPlanKey) return
     const timer = window.setTimeout(() => {
