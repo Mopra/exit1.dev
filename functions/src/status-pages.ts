@@ -20,10 +20,10 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 // query for the same answer.
 const UPTIME_CACHE_TTL_MS = 60 * 60 * 1000;
 const HEARTBEAT_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour: daily summaries change once a day
-// check_daily_summaries drops partitions after 60 days (set on the live table,
-// not in code), so the oldest bar is 60 days before today. Measured time is read
-// for the same days: a page must not start showing history it did not show before.
-const SUMMARY_RETENTION_DAYS = 60;
+// The oldest bar is 60 days before today, on every plan. The daily tables hold
+// more than that, but a page must not start showing older incidents to the
+// public unasked, so both reads are bounded here.
+const PAGE_HISTORY_DAYS = 60;
 
 // Read cost of a status page poll (Firestore read 3.95 kr per 1M, a write
 // costs 3 reads). An open tab polls the snapshot every 60 s and the heartbeat
@@ -441,9 +441,10 @@ export async function getCachedHeartbeat(
   // Cache miss: use pre-aggregated daily summaries (12 MB scan vs 800 MB)
   const { getPreAggregatedDailySummaryBatch, getCheckHistoryDailySummaryBatch } = await import('./bigquery.js');
   const { getDailyTimeWeightedUptime } = await import('./time-weighted-uptime.js');
+  const historyStart = Math.max(startDate, uptimeWindowStart(PAGE_HISTORY_DAYS + 1, endDate));
   const [batchSummaries, { days: uptimeByCheck, incomplete }] = await Promise.all([
-    getPreAggregatedDailySummaryBatch(checkIds, userId, startDate, endDate),
-    getDailyTimeWeightedUptime(checkIds, userId, uptimeWindowStart(SUMMARY_RETENTION_DAYS + 1, endDate), endDate),
+    getPreAggregatedDailySummaryBatch(checkIds, userId, historyStart, endDate),
+    getDailyTimeWeightedUptime(checkIds, userId, historyStart, endDate),
   ]);
 
   // Daily summaries aggregate only twice a day (02:00/14:00 UTC), so a brand-new

@@ -4,6 +4,8 @@ import { CONFIG } from './config';
 import { chunkIds, capWebsiteIds, rawFallbackStart, SUMMARY_QUERY_CHUNK, MAX_SUMMARY_WEBSITES } from './summary-batching';
 import { measureUptimeWindows } from './time-weighted-uptime';
 import { buildPurgeStatement, type PurgeCandidate, type PurgeRequest } from './history-retention';
+import { buildDailySummaryMergeSql } from './daily-summary-sql';
+import { ensurePartitionExpiry } from './partition-expiry';
 
 const bigquery = createBigQuery();
 
@@ -30,7 +32,8 @@ const BACKOFF_MAX_MS = 5 * 60 * 1000;
 const MAX_FAILURES_BEFORE_DROP = 10;
 const FAILURE_TIMEOUT_MS = 10 * 60 * 1000;
 // Retention: partition expiration is the widest tier retention. Each plan's own
-// retention is applied nightly: rules in history-retention.ts, delete in purgeOldCheckHistory().
+// retention is applied nightly: rules in history-retention.ts, deletes in purgeOldCheckHistory()
+// and purgeOldDailySummaries().
 const HISTORY_RETENTION_DAYS = CONFIG.getMaxHistoryRetentionDays();
 const HISTORY_RETENTION_MS = HISTORY_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
@@ -497,21 +500,7 @@ async function ensureCheckHistoryTableSchema(): Promise<void> {
 
     try {
       const [meta] = await table.getMetadata();
-      const timePartitioning = meta?.timePartitioning as { field?: string; expirationMs?: number | string; type?: string } | undefined;
-      const currentExpirationMs = typeof timePartitioning?.expirationMs === 'string' 
-        ? parseInt(timePartitioning.expirationMs, 10) 
-        : timePartitioning?.expirationMs;
-      if (timePartitioning?.field && currentExpirationMs !== HISTORY_RETENTION_MS) {
-        await table.setMetadata({
-          timePartitioning: {
-            ...timePartitioning,
-            expirationMs: String(HISTORY_RETENTION_MS),
-          },
-        });
-        logger.info(`BigQuery retention updated: ${DATASET_ID}.${TABLE_ID} now expires after ${HISTORY_RETENTION_DAYS} days`);
-      } else if (!timePartitioning?.field) {
-        logger.warn(`BigQuery table ${DATASET_ID}.${TABLE_ID} is not partitioned; retention relies on scheduled cleanup.`);
-      }
+      await ensurePartitionExpiry(table, meta, HISTORY_RETENTION_MS);
       const existingFields: SchemaField[] = Array.isArray(meta?.schema?.fields)
         ? (meta.schema.fields as SchemaField[])
         : [];
@@ -1348,7 +1337,7 @@ export const getCheckHistoryCount = async (
   }
 };
 
-// Maximum lookback for stats queries to prevent full-table scans
+// Maximum lookback for raw-history stats queries to prevent full-table scans
 const MAX_STATS_LOOKBACK_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 
 // Lookback cap for the RAW-table fallback (getCheckStatsBatch). This path only fires for
@@ -1564,9 +1553,9 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 //   Daily summaries snap the start to a UTC midnight, so the counts of long
 //   ranges include the rest of that first day.
 //
-// `historyFloorMs`: no uptime from before this moment, 0 for no limit.
-// check_sla_daily keeps three years for everyone, so the caller passes the Free
-// retention for a Free account.
+// `historyFloorMs`: nothing from before this moment, 0 for no limit. Both daily
+// tables keep three years for everyone, so the caller passes the Free retention
+// for a Free account.
 export const getCheckStatsMultiRange = async (
   websiteId: string,
   userId: string,
@@ -1583,7 +1572,7 @@ export const getCheckStatsMultiRange = async (
 
   const rangeEntries = validRanges.map(name => ({
     name,
-    startDate: effectiveEndDate - RANGE_DURATIONS_MS[name],
+    startDate: Math.max(effectiveEndDate - RANGE_DURATIONS_MS[name], historyFloorMs),
     durationMs: RANGE_DURATIONS_MS[name],
   }));
 
@@ -1591,7 +1580,7 @@ export const getCheckStatsMultiRange = async (
   // window must not be answered, nor cached.
   const [counts, uptime] = await Promise.all([
     _getMultiRangeCounts(websiteId, userId, rangeEntries, effectiveEndDate),
-    measureUptimeWindows(websiteId, userId, rangeEntries.map(r => Math.max(r.startDate, historyFloorMs)), effectiveEndDate),
+    measureUptimeWindows(websiteId, userId, rangeEntries.map(r => r.startDate), effectiveEndDate),
   ]);
 
   const result: Record<string, CheckStatsResult> = {};
@@ -1793,7 +1782,8 @@ const _runMultiRangeHybrid = async (
   const todaySliceDurationMs = Math.max(0, effectiveEndDate - todayUtcStart);
   const todayScanRanges = [
     ...subDayRanges,
-    { name: '__today__', startDate: todayUtcStart, durationMs: todaySliceDurationMs },
+    // Later than midnight only when the plan's limit falls inside this last day.
+    { name: '__today__', startDate: Math.max(todayUtcStart, widestMultiDayStart), durationMs: todaySliceDurationMs },
   ];
 
   const [[dailyRows], todayScanResult] = await Promise.all([
@@ -2726,16 +2716,42 @@ export const listAccountsWithOldHistory = async (
     .map((r) => ({ userId: r.user_id as string, oldestMs: Number(r.oldest_ms) }));
 };
 
+/** The same for check_daily_summaries, in whole UTC days. */
+export const listAccountsWithOldSummaries = async (
+  olderThanMs: number,
+  floorMs: number,
+): Promise<PurgeCandidate[]> => {
+  const [rows] = await bigquery.query({
+    query: `
+      SELECT user_id, UNIX_MILLIS(TIMESTAMP(MIN(day))) AS oldest_ms
+      FROM \`${bigquery.projectId}.${DATASET_ID}.${DAILY_SUMMARY_TABLE_ID}\`
+      WHERE day >= DATE(@floor)
+        AND day < DATE(@olderThan)
+      GROUP BY user_id
+    `,
+    params: { floor: new Date(floorMs), olderThan: new Date(olderThanMs) },
+  });
+  return (rows as Array<{ user_id: string; oldest_ms: number }>)
+    .map((r) => ({ userId: r.user_id, oldestMs: Number(r.oldest_ms) }));
+};
+
 /**
  * Delete the rows a purge request names and nothing else. Deciding who is in the
  * request is history-retention.ts. Returns the number of rows deleted.
  */
 export const purgeOldCheckHistory = async (request: PurgeRequest): Promise<number> => {
   await ensureCheckHistoryTableSchema();
-  const [job] = await bigquery.createQueryJob({
-    ...buildPurgeStatement(`${bigquery.projectId}.${DATASET_ID}.${TABLE_ID}`, request),
-    maximumBytesBilled: PURGE_MAX_BYTES_BILLED,
-  });
+  return runPurgeStatement(buildPurgeStatement(`${bigquery.projectId}.${DATASET_ID}.${TABLE_ID}`, request));
+};
+
+/** The same for check_daily_summaries. */
+export const purgeOldDailySummaries = async (request: PurgeRequest): Promise<number> => {
+  await ensureDailySummaryTableSchema();
+  return runPurgeStatement(buildPurgeStatement(`${bigquery.projectId}.${DATASET_ID}.${DAILY_SUMMARY_TABLE_ID}`, request, 'day'));
+};
+
+const runPurgeStatement = async (statement: ReturnType<typeof buildPurgeStatement>): Promise<number> => {
+  const [job] = await bigquery.createQueryJob({ ...statement, maximumBytesBilled: PURGE_MAX_BYTES_BILLED });
   await job.getQueryResults();
   const [metadata] = await job.getMetadata();
   return Number(metadata?.statistics?.query?.numDmlAffectedRows ?? 0);
@@ -3028,10 +3044,15 @@ const DAILY_SUMMARY_SCHEMA: SchemaField[] = [
   { name: "aggregated_at", type: "TIMESTAMP", mode: "REQUIRED" },
 ];
 
+// Partitions live for the longest plan's retention and the nightly purge cuts each account at
+// its own plan. The purge keeps rows it is unsure about, so readers do not rely on it: each
+// takes a start inside the account's plan (planHistoryFloorMs), and a customer status page
+// never reads past PAGE_HISTORY_DAYS. A new reader must do the same.
 let dailySummarySchemaReady = false;
 
 /**
- * Ensures the daily summaries table exists with the correct schema
+ * Ensures the daily summaries table exists with the correct schema, and that its
+ * partitions live as long as the longest plan promises.
  */
 async function ensureDailySummaryTableSchema(): Promise<void> {
   if (dailySummarySchemaReady) return;
@@ -3054,10 +3075,13 @@ async function ensureDailySummaryTableSchema(): Promise<void> {
         },
       });
       logger.info(`Created daily summaries table: ${DATASET_ID}.${DAILY_SUMMARY_TABLE_ID}`);
+    } else {
+      const [meta] = await table.getMetadata();
+      await ensurePartitionExpiry(table, meta, HISTORY_RETENTION_MS);
     }
     dailySummarySchemaReady = true;
   } catch (e) {
-    logger.warn("Daily summary table creation failed (continuing best-effort)", { 
+    logger.warn("Daily summary table ensure failed (continuing best-effort)", { 
       error: (e as Error)?.message ?? String(e) 
     });
   }
@@ -3094,119 +3118,13 @@ export const aggregateDailySummaries = async (targetDate?: Date): Promise<number
   const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
 
   try {
-    // Use MERGE to upsert - this allows re-running for the same day without duplicates
-    const query = `
-      MERGE INTO \`${bigquery.projectId}.${DATASET_ID}.${DAILY_SUMMARY_TABLE_ID}\` AS target
-      USING (
-        WITH daily_data AS (
-          SELECT
-            website_id,
-            user_id,
-            DATE(timestamp) AS day,
-            COUNT(*) AS total_checks,
-            COUNTIF(status IN ('online', 'UP', 'REDIRECT')) AS online_checks,
-            COUNTIF((status IN ('offline', 'DOWN', 'REACHABLE_WITH_ERROR') AND COALESCE(confirmed, TRUE) = TRUE AND COALESCE(maintenance, FALSE) = FALSE)) AS offline_checks,
-            AVG(IF(response_time > 0, response_time, NULL)) AS avg_response_time,
-            MIN(IF(response_time > 0, response_time, NULL)) AS min_response_time,
-            MAX(IF(response_time > 0, response_time, NULL)) AS max_response_time
-          FROM \`${bigquery.projectId}.${DATASET_ID}.${TABLE_ID}\`
-          WHERE timestamp >= @dayStart
-            AND timestamp < @dayEnd
-          GROUP BY website_id, user_id, day
-        ),
-        -- Calculate issue_count using segment analysis (same logic as getCheckHistoryDailySummary)
-        range_rows AS (
-          SELECT website_id, user_id, timestamp, status, confirmed, maintenance
-          FROM \`${bigquery.projectId}.${DATASET_ID}.${TABLE_ID}\`
-          WHERE timestamp >= @dayStart
-            AND timestamp < @dayEnd
-        ),
-        prior_rows AS (
-          SELECT website_id, user_id, timestamp, status, confirmed, maintenance
-          FROM \`${bigquery.projectId}.${DATASET_ID}.${TABLE_ID}\`
-          WHERE timestamp >= TIMESTAMP_SUB(@dayStart, INTERVAL 2 DAY)
-            AND timestamp < @dayStart
-          QUALIFY ROW_NUMBER() OVER (PARTITION BY website_id, user_id ORDER BY timestamp DESC) = 1
-        ),
-        seeded AS (
-          SELECT website_id, user_id, timestamp, status, confirmed, maintenance FROM range_rows
-          UNION ALL
-          SELECT website_id, user_id, @dayStart AS timestamp, status, confirmed, maintenance FROM prior_rows
-        ),
-        ordered AS (
-          SELECT
-            website_id,
-            user_id,
-            timestamp,
-            CASE WHEN (UPPER(status) IN ('OFFLINE', 'DOWN', 'REACHABLE_WITH_ERROR') AND COALESCE(confirmed, TRUE) = TRUE AND COALESCE(maintenance, FALSE) = FALSE) THEN 1 ELSE 0 END AS is_offline,
-            LEAD(timestamp) OVER (PARTITION BY website_id, user_id ORDER BY timestamp) AS next_timestamp
-          FROM seeded
-          WHERE timestamp <= @dayEnd
-        ),
-        segments AS (
-          SELECT
-            website_id,
-            user_id,
-            timestamp AS start_time,
-            COALESCE(next_timestamp, @dayEnd) AS end_time,
-            is_offline
-          FROM ordered
-          WHERE timestamp < @dayEnd
-        ),
-        issue_counts AS (
-          SELECT
-            website_id,
-            user_id,
-            COUNTIF(is_offline = 1 AND start_time < @dayEnd AND end_time > @dayStart) AS issue_count
-          FROM segments
-          GROUP BY website_id, user_id
-        )
-        SELECT
-          daily_data.website_id,
-          daily_data.user_id,
-          daily_data.day,
-          daily_data.total_checks,
-          daily_data.online_checks,
-          daily_data.offline_checks,
-          COALESCE(issue_counts.issue_count, 0) AS issue_count,
-          COALESCE(issue_counts.issue_count, 0) > 0 AS has_issues,
-          daily_data.avg_response_time,
-          daily_data.min_response_time,
-          daily_data.max_response_time,
-          CURRENT_TIMESTAMP() AS aggregated_at
-        FROM daily_data
-        LEFT JOIN issue_counts 
-          ON daily_data.website_id = issue_counts.website_id 
-          AND daily_data.user_id = issue_counts.user_id
-      ) AS source
-      ON target.website_id = source.website_id 
-        AND target.user_id = source.user_id 
-        AND target.day = source.day
-      WHEN MATCHED THEN
-        UPDATE SET
-          total_checks = source.total_checks,
-          online_checks = source.online_checks,
-          offline_checks = source.offline_checks,
-          issue_count = source.issue_count,
-          has_issues = source.has_issues,
-          avg_response_time = source.avg_response_time,
-          min_response_time = source.min_response_time,
-          max_response_time = source.max_response_time,
-          aggregated_at = source.aggregated_at
-      WHEN NOT MATCHED THEN
-        INSERT (website_id, user_id, day, total_checks, online_checks, offline_checks, 
-                issue_count, has_issues, avg_response_time, min_response_time, max_response_time, aggregated_at)
-        VALUES (source.website_id, source.user_id, source.day, source.total_checks, source.online_checks, 
-                source.offline_checks, source.issue_count, source.has_issues, source.avg_response_time,
-                source.min_response_time, source.max_response_time, source.aggregated_at)
-    `;
-
     const params = {
       dayStart,
       dayEnd,
     };
 
-    const [job] = await bigquery.createQueryJob({ query, params });
+    // An upsert, so re-running for the same day adds no duplicates.
+    const [job] = await bigquery.createQueryJob({ query: buildDailySummaryMergeSql(), params });
     // Wait for the job to finish before reading stats. createQueryJob resolves as
     // soon as the job is *created* (still RUNNING), so numDmlAffectedRows isn't
     // populated yet — reading it immediately reports 0 even on a successful MERGE.
@@ -3313,6 +3231,7 @@ export const getPreAggregatedDailySummary = async (
  * Get uptime % from pre-aggregated daily summaries (check_daily_summaries).
  * Scans ~12 MB instead of ~92 MB compared to getCheckStatsBatch on check_history_new.
  * Returns the same BatchCheckStats shape for drop-in replacement.
+ * The caller holds startDate inside the account's plan (planHistoryFloorMs).
  */
 export const getUptimeFromDailySummaries = async (
   websiteIds: string[],
@@ -3323,8 +3242,7 @@ export const getUptimeFromDailySummaries = async (
   if (!websiteIds.length) return [];
 
   const limitedIds = truncateWebsiteIds(websiteIds, MAX_SUMMARY_WEBSITES, 'getUptimeFromDailySummaries');
-  const minStartDate = Date.now() - MAX_STATS_LOOKBACK_MS;
-  const effectiveStart = Math.max(startDate > 0 ? startDate : 0, minStartDate);
+  const effectiveStart = resolveHistoryStart(startDate, endDate);
   const effectiveEnd = typeof endDate === 'number' && endDate > 0 ? endDate : Date.now();
 
   try {
@@ -3544,15 +3462,30 @@ const BACKFILL_DELAY_MS = 3000; // 3 seconds between days
  * Backfill pre-aggregated daily summaries for a date range.
  * Useful for initial setup or when re-aggregating historical data.
  * 
+ * Works in whole UTC days, both ends included. `message` says which days were left out.
+ *
  * @param startDate - Start date for backfill
  * @param endDate - End date for backfill (defaults to yesterday)
  */
 export const backfillDailySummaries = async (
   startDate: Date,
   endDate?: Date
-): Promise<{ daysProcessed: number; totalRows: number }> => {
-  const end = endDate || new Date(Date.now() - 24 * 60 * 60 * 1000);
-  let currentDate = new Date(startDate);
+): Promise<{ daysProcessed: number; totalRows: number; message?: string }> => {
+  const utcMidnight = (ms: number) => Math.floor(ms / ONE_DAY_MS) * ONE_DAY_MS;
+  const isoDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  const firstAsked = utcMidnight(startDate.getTime());
+  const end = new Date(utcMidnight(endDate?.getTime() ?? Date.now() - ONE_DAY_MS));
+  // Past the shortest plan retention some raw history is purged, and this upsert would
+  // replace a good row with one built from what is left. Those days are never rebuilt here.
+  const oldestWholeDay = utcMidnight(Date.now() - CONFIG.getHistoryRetentionDaysForTier('free') * ONE_DAY_MS) + ONE_DAY_MS;
+  let message: string | undefined;
+  if (firstAsked < oldestWholeDay) {
+    message = end.getTime() < oldestWholeDay
+      ? `Nothing rebuilt: ${isoDay(firstAsked)} to ${isoDay(end.getTime())} is too old. Raw history is only whole for every plan from ${isoDay(oldestWholeDay)}.`
+      : `Days before ${isoDay(oldestWholeDay)} were left alone: raw history from then is not whole for every plan.`;
+    logger.warn(`Backfill: ${message}`);
+  }
+  let currentDate = new Date(Math.max(firstAsked, oldestWholeDay));
   let daysProcessed = 0;
   let totalRows = 0;
   let consecutiveErrors = 0;
@@ -3587,5 +3520,5 @@ export const backfillDailySummaries = async (
   }
 
   logger.info(`Backfill completed: ${daysProcessed} days, ${totalRows} total rows`);
-  return { daysProcessed, totalRows };
+  return { daysProcessed, totalRows, ...(message ? { message } : {}) };
 };

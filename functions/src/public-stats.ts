@@ -28,6 +28,9 @@ const computeStats = async (previousTotal: number): Promise<PublicChecksStats> =
         SUM(IF(day < CURRENT_DATE(), total_checks, 0)) AS lifetime,
         SUM(IF(day BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY), total_checks, 0)) AS last7
       FROM \`${DATASET_ID}.${DAILY_SUMMARY_TABLE_ID}\`
+      -- The table used to hold 60 days. It now holds three years, which would make
+      -- the public counter jump and this hourly read grow every day.
+      WHERE day >= DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY)
     `,
   });
   const lifetime = Number(rows[0]?.lifetime ?? 0);

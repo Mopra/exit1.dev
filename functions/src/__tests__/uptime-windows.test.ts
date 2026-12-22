@@ -214,6 +214,35 @@ test("uptime never reaches further back than the floor", async () => {
   assert.equal(queries.some((q) => isTable(q) || isRaw(q)), false);
 });
 
+test("check counts and response times stop at the same floor as the uptime", async () => {
+  table = upDays();
+  raw = rawUp;
+  // The summary table answers here; offline, its reader falls back to raw history.
+  BigQuery.prototype.dataset = (() => ({ table: () => ({ exists: async () => [true], getMetadata: async () => [{}] }) })) as never;
+  const isSummary = (q: Query) => q.query.includes("check_daily_summaries");
+  const isCounts = (q: Query) => !isTable(q) && !isRaw(q) && !isSummary(q);
+  const floor = Date.now() - 60 * DAY;
+
+  await getCheckStatsMultiRange("a", "u1", ["90d", "7d", "1d"], undefined, floor);
+  const limited = queries.find(isSummary)!.params;
+  assert.deepEqual([limited.widestStart, limited.start_90d], [new Date(floor), new Date(floor)]);
+  assert.ok((limited.start_7d as Date).getTime() > floor);
+
+  // A paid plan keeps the whole 90 days.
+  queries = [];
+  const before = Date.now();
+  await getCheckStatsMultiRange("a", "u1", ["90d"], undefined, 0);
+  const start = (queries.find(isSummary)!.params.widestStart as Date).getTime();
+  assert.ok(start >= before - 90 * DAY && start < before - 90 * DAY + MIN);
+
+  // A window from before the floor: no read of either table starts before it.
+  queries = [];
+  await getCheckStatsMultiRange("a", "u1", ["7d", "1h"], floor - DAY, floor);
+  assert.equal((queries.find(isSummary)!.params.widestStart as Date).getTime(), floor);
+  assert.ok(queries.filter(isCounts).length > 0);
+  for (const q of queries.filter(isCounts)) assert.ok((q.params.widestStartDate as Date).getTime() >= floor);
+});
+
 for (const source of ["table", "raw"]) test(`a failed ${source} read fails the request instead of answering a wrong figure`, async () => {
   table = upDays();
   raw = rawUp;

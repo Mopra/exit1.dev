@@ -1,13 +1,20 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { createClerkClient } from "@clerk/backend";
-import { firestore, getUserTier, PLAN_KEY_TO_TIER } from "./init";
+import { firestore, getUserTier, getUserTierDetailed, PLAN_KEY_TO_TIER } from "./init";
 import { CONFIG } from "./config";
 import { clampStatsRange } from "./stats-range";
 import { Website } from "./types";
-import { BigQueryCheckHistoryRow, listAccountsWithOldHistory, purgeOldCheckHistory } from "./bigquery";
+import {
+  BigQueryCheckHistoryRow,
+  listAccountsWithOldHistory,
+  listAccountsWithOldSummaries,
+  purgeOldCheckHistory,
+  purgeOldDailySummaries,
+  resolveHistoryStart,
+} from "./bigquery";
 import { CLERK_LIST_CHUNK } from "./clerk-users";
-import { activePlanKeys, isClerkNotFound, runHistoryPurge, type ClerkAccount } from "./history-retention";
+import { activePlanKeys, isClerkNotFound, planHistoryFloorMs, runHistoryPurge, type ClerkAccount } from "./history-retention";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { FixedWindowRateLimiter } from "./rate-limit";
 import { createHash } from "crypto";
@@ -61,6 +68,11 @@ function setStatsCache(key: string, data: unknown): void {
   } satisfies StatsCacheDoc).catch((e) => {
     logger.warn(`[stats-cache] Failed to write cache for ${key}:`, e);
   });
+}
+
+/** Oldest moment the account's plan lets it read from the daily summaries. One Firestore read. */
+async function summaryFloorMs(uid: string): Promise<number> {
+  return planHistoryFloorMs(await getUserTierDetailed(uid), Date.now());
 }
 
 const bigQueryHistoryLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, maxKeys: 50_000 });
@@ -411,11 +423,10 @@ export const getCheckStatsBigQuery = onCall({
     // batch variant that powers Reports has never been gated, and the plan
     // matrix sells no such line. Until 2026-09-07 this refused everything below
     // Nano, which would have blocked Indie, a paid tier. Ownership is checked
-    // above; the tier only bounds how far back the data goes, which the
-    // retention window handles.
+    // above; the tier only bounds how far back the data goes.
 
-    const requestedStart = Number.isFinite(startDate) ? Number(startDate) : 0;
     const requestedEnd = Number.isFinite(endDate) ? Number(endDate) : Date.now();
+    const requestedStart = Math.max(resolveHistoryStart(startDate, requestedEnd), await summaryFloorMs(uid));
     const createdAt = typeof websiteData.createdAt === "number" ? websiteData.createdAt : 0;
     const effectiveStart = createdAt > 0 ? Math.max(requestedStart, createdAt) : requestedStart;
     const effectiveEnd = requestedEnd > 0 ? requestedEnd : Date.now();
@@ -498,8 +509,10 @@ export const getCheckStatsBatchBigQuery = onCall({
       return { success: true, data: [] };
     }
 
-    const requestedStart = Number.isFinite(startDate) ? Number(startDate) : 0;
+    // The table keeps every account's rows for three years, so the plan's own
+    // limit is applied here. The cache key holds the limited start.
     const requestedEnd = Number.isFinite(endDate) ? Number(endDate) : Date.now();
+    const requestedStart = Math.max(resolveHistoryStart(startDate, requestedEnd), await summaryFloorMs(uid));
 
     // Check Firestore cache before hitting BigQuery
     const cacheKey = statsCacheKey(uid, validIds, requestedStart, requestedEnd);
@@ -580,7 +593,9 @@ export const getCheckHistoryDailySummary = onCall({
 
     // No tier gate; see getCheckStatsBigQuery. Daily summaries of the user's
     // own checks are not a plan feature, and the old Nano-only check would have
-    // refused Indie.
+    // refused Indie. The plan only limits how far back they go; older days come
+    // back as "unknown".
+    const start = Math.max(startDateObj.getTime(), await summaryFloorMs(uid));
 
     logger.debug(`[getCheckHistoryDailySummary] Calling BigQuery for website ${websiteId}`);
 
@@ -589,7 +604,9 @@ export const getCheckHistoryDailySummary = onCall({
 
     // Get daily summaries (uses pre-aggregated table with fallback to real-time)
     // Pre-aggregated data reduces query costs by 80-90%
-    const summaries = await getPreAggregatedDailySummary(websiteId, uid, startDate, endDate);
+    const summaries = start < endDateObj.getTime()
+      ? await getPreAggregatedDailySummary(websiteId, uid, start, endDateObj.getTime())
+      : [];
 
     logger.debug(`[getCheckHistoryDailySummary] BigQuery returned ${summaries.length} daily summaries`);
 
@@ -863,14 +880,17 @@ async function readClerkAccounts(
   return out;
 }
 
-/** Nightly: delete check history past each account's plan retention. Rules in history-retention.ts. */
+/** Nightly: delete check history and daily summaries past each account's plan retention. Rules in history-retention.ts. */
 export async function runBigQueryHistoryPurge(): Promise<void> {
   try {
     const clerk = createPurgeClerkClient();
     const outcome = await runHistoryPurge({
       now: Date.now(),
       planTiers: PLAN_KEY_TO_TIER,
-      listCandidates: listAccountsWithOldHistory,
+      tables: [
+        { name: 'history', wholeDays: false, listCandidates: listAccountsWithOldHistory, deleteRows: purgeOldCheckHistory },
+        { name: 'summaries', wholeDays: true, listCandidates: listAccountsWithOldSummaries, deleteRows: purgeOldDailySummaries },
+      ],
       readStoredTiers,
       readClerkAccounts: (userIds) => readClerkAccounts(clerk, userIds),
       fetchActivePlanKeys: async (userId) =>
@@ -886,7 +906,6 @@ export async function runBigQueryHistoryPurge(): Promise<void> {
       },
       ownsChecks: async (userId) =>
         !(await firestore.collection('checks').where('userId', '==', userId).limit(1).get()).empty,
-      deleteRows: purgeOldCheckHistory,
     });
 
     if (outcome.status === 'skipped') {
@@ -902,10 +921,11 @@ export async function runBigQueryHistoryPurge(): Promise<void> {
         sample: outcome.kept.slice(0, 10),
       });
     }
-    logger.info('BigQuery retention purge completed', {
-      deletedRows: outcome.deletedRows,
-      accounts: Object.fromEntries((outcome.request?.groups ?? []).map((g) => [g.tier, g.userIds.length])),
-    });
+    for (const { table, deletedRows, request, error } of outcome.tables) {
+      const accounts = Object.fromEntries((request?.groups ?? []).map((g) => [g.tier, g.userIds.length]));
+      if (error !== undefined) logger.error(`BigQuery retention purge failed for ${table}`, { error, accounts });
+      else logger.info(`BigQuery retention purge completed for ${table}`, { deletedRows, accounts });
+    }
   } catch (error) {
     logger.error("BigQuery retention purge failed:", error);
   }

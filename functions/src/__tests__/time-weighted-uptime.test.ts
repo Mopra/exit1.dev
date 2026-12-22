@@ -398,9 +398,31 @@ test("badge, status page, uptime30d and the last 30 heartbeat days cover the sam
     const last30 = entries[0].days.slice(-30);
     const sum = (key: "upMs" | "downMs") => last30.reduce((n, d) => n + (d[key] ?? 0), 0);
     assert.equal(uptimePercentage(sum("upMs"), sum("downMs")), expected);
-    // Nothing older than the summary table keeps: today and 60 days back.
+    // Nothing older than a page shows: today and 60 days back.
     assert.equal(entries[0].days[0].day, utcToday() - 60 * DAY);
   }, { name: "Site", status: "online", userId: "agree" });
+});
+
+test("a status page shows today and 60 days back, however much the daily tables hold", async () => {
+  const sla = slaTable("w3", { 61: DAY, 75: DAY });
+  const summaries = Array.from({ length: 95 }, (_, ago) => ({
+    website_id: "w3", day: { value: isoDay(utcToday() - ago * DAY) }, total_checks: 24, online_checks: 24, issue_count: ago > 60 ? 1 : 0, has_issues: ago > 60,
+  }));
+  answer = (q) => {
+    if (!q.query.includes("check_daily_summaries")) return sla(q);
+    const { startDate, endDate } = q.params as unknown as Record<string, Date>;
+    return summaries.filter((r) => r.day.value >= isoDay(startDate.getTime()) && r.day.value <= isoDay(endDate.getTime()));
+  };
+  await withStatusPageStubs(async () => {
+    // The summary table answers here; offline, its reader falls back to raw history.
+    BigQuery.prototype.dataset = (() => ({ table: () => ({ exists: async () => [true], getMetadata: async () => [{}] }) })) as never;
+    const { days } = (await getCachedHeartbeat("page", ["w3"], "long", null, "w3")).entries[0];
+    assert.equal(days.length, 61);
+    assert.equal(days[0].day, utcToday() - 60 * DAY);
+    assert.ok(days.every((d) => d.status === "online"));
+    const read = queries.find((q) => q.query.includes("check_daily_summaries"))!;
+    assert.equal((read.params.startDate as Date).getTime(), utcToday() - 60 * DAY);
+  });
 });
 
 test("a badge whose lookup failed is N/A for a minute at every cache, then for 5 minutes when it works", async () => {

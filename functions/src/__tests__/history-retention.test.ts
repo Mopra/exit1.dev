@@ -6,12 +6,14 @@ import {
   activePlanKeys,
   buildPurgeStatement,
   isClerkNotFound,
+  planHistoryFloorMs,
   resolveRetentionTier,
   runHistoryPurge,
   type ClerkAccount,
   type PurgeDeps,
   type PurgeOutcome,
   type PurgeRequest,
+  type PurgeTable,
 } from "../history-retention";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -21,7 +23,10 @@ const PLAN_KEYS: Record<string, string> = { free: "free_user", indie: "indie", n
 
 interface Account {
   id: string;
+  /** Age of the oldest raw row. */
   oldestDays: number;
+  /** Age in UTC days of the oldest daily summary. Leave out for none. */
+  summaryDays?: number;
   /** User doc `tier`. Leave out for no doc. */
   doc?: { tier: unknown };
   /** null: not in Clerk. */
@@ -39,19 +44,44 @@ const known = (id: string, tier: string, oldestDays: number, over: Partial<Accou
 // A paid account that loses nothing, so the plausibility check passes.
 const anchor = known("anchor", "pro", 100);
 
-async function run(accounts: Account[], over: Partial<PurgeDeps> = {}) {
+const TODAY = Math.floor(NOW / DAY) * DAY;
+
+async function run(
+  accounts: Account[],
+  over: Partial<PurgeDeps> = {},
+  overTable: { history?: Partial<PurgeTable>; summaries?: Partial<PurgeTable> } = {},
+) {
   const deletes: PurgeRequest[] = [];
+  const summaryDeletes: PurgeRequest[] = [];
+  const judged: string[] = [];
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const outcome = await runHistoryPurge({
     now: NOW,
     planTiers: { free_user: "free", indie: "indie", nano: "pro", nanov2: "nano", pro: "pro", agency: "pro" },
-    listCandidates: async () => accounts.map((a) => ({ userId: a.id, oldestMs: NOW - a.oldestDays * DAY })),
+    tables: [
+      {
+        name: "history", wholeDays: false,
+        // As the query does: accounts with nothing older than the shortest retention are not listed.
+        listCandidates: async (olderThan) => accounts
+          .map((a) => ({ userId: a.id, oldestMs: NOW - a.oldestDays * DAY })).filter((c) => c.oldestMs < olderThan),
+        deleteRows: async (r) => { deletes.push(r); return 1; },
+        ...overTable.history,
+      },
+      {
+        name: "summaries", wholeDays: true,
+        listCandidates: async (olderThan) => accounts.filter((a) => a.summaryDays !== undefined)
+          .map((a) => ({ userId: a.id, oldestMs: TODAY - a.summaryDays! * DAY })).filter((c) => c.oldestMs < olderThan),
+        deleteRows: async (r) => { summaryDeletes.push(r); return 1; },
+        ...overTable.summaries,
+      },
+    ],
     readStoredTiers: async () =>
       new Map(accounts.flatMap((a) => (a.doc ? [[a.id, a.doc.tier] as [string, unknown]] : []))),
     readClerkAccounts: async () =>
       new Map(accounts.flatMap((a) =>
         a.clerk === null ? [] : [[a.id, a.clerk ?? { hasProGrant: false }] as [string, ClerkAccount]])),
     fetchActivePlanKeys: async (id) => {
+      judged.push(id);
       const plans = byId.get(id)?.plans;
       if (!plans || plans === "fails") throw new Error("Clerk unavailable");
       return plans;
@@ -62,7 +92,6 @@ async function run(accounts: Account[], over: Partial<PurgeDeps> = {}) {
       return missing;
     },
     ownsChecks: async (id) => byId.get(id)?.ownsChecks === true,
-    deleteRows: async (r) => { deletes.push(r); return 1; },
     ...over,
   });
   /** Days of history the account is left with, or null when it loses nothing. */
@@ -70,11 +99,27 @@ async function run(accounts: Account[], over: Partial<PurgeDeps> = {}) {
     const g = deletes[0]?.groups.find((x) => x.userIds.includes(id));
     return g ? (NOW - g.cutoffMs) / DAY : null;
   };
-  return { outcome, deletes, cutDays };
+  /** The oldest UTC day of summaries the account is left with, counted back from today, or null when it loses none. */
+  const summaryDaysLeft = (id: string) => {
+    const g = summaryDeletes[0]?.groups.find((x) => x.userIds.includes(id));
+    return g ? (TODAY - g.cutoffMs) / DAY : null;
+  };
+  return { outcome, deletes, cutDays, summaryDeletes, summaryDaysLeft, judged };
 }
+
+const tableResult = (o: PurgeOutcome, name: string) =>
+  o.status === "done" ? o.tables.find((t) => t.table === name) : undefined;
 
 const keptReason = (o: PurgeOutcome, id: string) =>
   o.status === "done" ? o.kept.find((k) => k.userId === id)?.reason : undefined;
+
+test("each plan reads the daily tables as far back as it is sold, and a failed lookup hides nothing", () => {
+  for (const t of TIERS) {
+    assert.equal((NOW - planHistoryFloorMs({ tier: t, failedOpen: false }, NOW)) / DAY, TIER_LIMITS[t].retentionDays);
+  }
+  const guess = planHistoryFloorMs({ tier: "free", failedOpen: true }, NOW);
+  assert.equal((NOW - guess) / DAY, CONFIG.getMaxHistoryRetentionDays());
+});
 
 test("every tier is cut at its own TIER_LIMITS retention, in one statement", async () => {
   const accounts = TIERS.map((t) => known(`u_${t}`, t, TIER_LIMITS[t].retentionDays + 1));
@@ -170,12 +215,18 @@ test("only a 404 counts as missing from Clerk", () => {
 });
 
 test("a failed bulk lookup aborts the run before any delete", async () => {
+  const fail = async () => { throw new Error("down"); };
   for (const dep of ["listCandidates", "readStoredTiers", "readClerkAccounts"] as const) {
     let deleted = false;
-    await assert.rejects(run([anchor, known("f", "free", 61)], {
-      [dep]: async () => { throw new Error("down"); },
+    const table: Partial<PurgeTable> = {
       deleteRows: async () => { deleted = true; return 0; },
-    }), /down/);
+      ...(dep === "listCandidates" ? { listCandidates: fail } : {}),
+    };
+    await assert.rejects(run(
+      [anchor, known("f", "free", 61, { summaryDays: 61 })],
+      dep === "listCandidates" ? {} : { [dep]: fail },
+      { history: table, summaries: table },
+    ), /down/);
     assert.equal(deleted, false, dep);
   }
 });
@@ -223,6 +274,74 @@ test("no user doc: purged only when Clerk confirms the account is gone and it ow
   assert.equal(keptReason(outcome, "unsure"), "clerk_lookup_failed");
   assert.equal(keptReason(outcome, "checks"), "no_user_doc");
   assert.equal(keptReason(outcome, "doc_only"), "not_in_clerk");
+});
+
+test("summaries: each plan keeps today and its retention in whole days back", async () => {
+  const at = (days: number) => [anchor, ...TIERS.map((t) => known(`u_${t}`, t, 1, { summaryDays: TIER_LIMITS[t].retentionDays + days }))];
+  // The day the cutoff falls in is still shown on status pages and by /stats.
+  assert.equal((await run(at(0))).summaryDeletes.length, 0);
+  const { deletes, summaryDeletes, summaryDaysLeft } = await run(at(1));
+  assert.equal(deletes.length, 0);
+  assert.equal(summaryDeletes.length, 1);
+  for (const t of TIERS) assert.equal(summaryDaysLeft(`u_${t}`), TIER_LIMITS[t].retentionDays, t);
+});
+
+test("an account with old rows in both tables, or in the summaries only, is judged once", async () => {
+  const { judged, cutDays, summaryDaysLeft } = await run([
+    anchor, known("both", "free", 70, { summaryDays: 70 }), known("only", "free", 5, { summaryDays: 70 }),
+    { id: "gone", oldestDays: 5, summaryDays: 70, clerk: null, missing: true },
+  ]);
+  assert.deepEqual(judged.sort(), ["both", "only"]);
+  assert.equal(cutDays("both"), 60);
+  assert.equal(cutDays("only"), null);
+  for (const id of ["both", "only", "gone"]) assert.equal(summaryDaysLeft(id), 60, id);
+});
+
+test("summaries follow the same fail-safe rules: unsure means keep, in both tables", async () => {
+  const old = { summaryDays: 400 };
+  const { outcome, deletes, summaryDeletes } = await run([
+    anchor,
+    { id: "tier", oldestDays: 400, doc: { tier: "enterprise" }, plans: ["free_user"], ...old },
+    known("clerk", "free", 400, { plans: "fails", ...old }),
+    known("plan", "free", 400, { plans: ["enterprise"], ...old }),
+    known("notInClerk", "free", 400, { clerk: null, ...old }),
+    { id: "unsure", oldestDays: 400, clerk: null, missing: "fails", ...old },
+    known("grant", "free", 400, { clerk: { hasProGrant: true }, ...old }),
+    known("paid", "free", 300, { plans: ["nanov2"], summaryDays: 300 }),
+  ]);
+  assert.equal(deletes.length, 0);
+  assert.equal(summaryDeletes.length, 0);
+  // Reported once each, though they are old in two tables.
+  assert.deepEqual(outcome.status === "done" && outcome.kept.map((k) => k.userId).sort(), ["clerk", "notInClerk", "plan", "tier", "unsure"]);
+});
+
+for (const [broken, healthy] of [["history", "summaries"], ["summaries", "history"]] as const) {
+  for (const step of ["listCandidates", "deleteRows"] as const) {
+    test(`a failed ${step} on ${broken} leaves ${healthy} to be purged as usual`, async () => {
+      const accounts = [anchor, known("f", "free", 70, { summaryDays: 70 }), known("i", "indie", 70, { summaryDays: 70 })];
+      const fine = await run(accounts);
+      const { outcome, deletes, summaryDeletes } = await run(accounts, {}, {
+        [broken]: { [step]: async () => { throw new Error("bq down"); } },
+      });
+      assert.match(tableResult(outcome, broken)!.error!, /bq down/);
+      assert.equal(tableResult(outcome, healthy)!.error, undefined);
+      assert.equal(tableResult(outcome, healthy)!.deletedRows, 1);
+      const [got, want] = healthy === "history" ? [deletes, fine.deletes] : [summaryDeletes, fine.summaryDeletes];
+      assert.deepEqual(got, want);
+      assert.deepEqual(got[0].groups.map((g) => [g.tier, g.userIds]), [["free", ["f"]]]);
+    });
+  }
+}
+
+test("the summaries statement compares days, bounded on both sides", () => {
+  const { query, params } = buildPurgeStatement("p.d.s", {
+    floorMs: TODAY - 61 * DAY,
+    groups: [{ tier: "free", cutoffMs: TODAY - 60 * DAY, userIds: ["a"] }],
+  }, "day");
+  assert.match(query, /WHERE day >= DATE\(@floor\)\s+AND day < DATE\(@newestCutoff\)/);
+  assert.match(query, /\(day < DATE\(@cutoff0\) AND user_id IN UNNEST\(@users0\)\)/);
+  assert.doesNotMatch(query, /timestamp/);
+  assert.deepEqual(params.cutoff0, new Date(TODAY - 60 * DAY));
 });
 
 test("partition expiry is never shorter than the longest tier", () => {

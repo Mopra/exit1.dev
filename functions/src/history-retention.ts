@@ -1,5 +1,7 @@
 /**
- * Which check history the nightly purge may delete.
+ * Which check history the nightly purge may delete, from the raw history and
+ * from the daily summaries. An account is judged once and the verdict holds for
+ * every table; the tables are listed and deleted from independently.
  *
  * Deletion cannot be undone, so the rule is an allow list. An account loses rows
  * only when tonight's lookups positively say how long its plan keeps them:
@@ -21,7 +23,7 @@ import { normalizeTierValue } from "./sms-tier";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CLERK_LOOKUP_CONCURRENCY = 4;
 
-/** An account with rows older than the shortest retention. */
+/** An account with rows older than the shortest retention in one table. */
 export interface PurgeCandidate {
   userId: string;
   oldestMs: number;
@@ -37,6 +39,20 @@ export interface PurgeGroup {
   tier: Tier;
   cutoffMs: number;
   userIds: string[];
+}
+
+export type PurgeTableName = "history" | "summaries";
+
+/** One table the purge works on. */
+export interface PurgeTable {
+  name: PurgeTableName;
+  /**
+   * The table holds one row per UTC day. The day a cutoff falls in is kept whole:
+   * status pages and /stats still show it (today and 60 days back on Free).
+   */
+  wholeDays: boolean;
+  listCandidates(olderThanMs: number, floorMs: number): Promise<PurgeCandidate[]>;
+  deleteRows(request: PurgeRequest): Promise<number>;
 }
 
 export interface PurgeRequest {
@@ -56,7 +72,7 @@ export interface PurgeDeps {
   now: number;
   /** Clerk plan slug to tier. A slug missing here keeps the account's rows. */
   planTiers: Readonly<Record<string, Tier>>;
-  listCandidates(olderThanMs: number, floorMs: number): Promise<PurgeCandidate[]>;
+  tables: PurgeTable[];
   /** Raw `tier` per user doc. A user without a doc is absent from the map. */
   readStoredTiers(userIds: string[]): Promise<Map<string, unknown>>;
   /** Must throw when Clerk does not answer; an absent account means "does not exist". */
@@ -66,15 +82,21 @@ export interface PurgeDeps {
   /** True only when Clerk says 404 for this one user. Must throw on any other failure. */
   isMissingInClerk(userId: string): Promise<boolean>;
   ownsChecks(userId: string): Promise<boolean>;
-  deleteRows(request: PurgeRequest): Promise<number>;
+}
+
+/** What happened to one table. `error` set: it was not read, or its delete failed. */
+export interface PurgeTableResult {
+  table: PurgeTableName;
+  deletedRows: number;
+  request: PurgeRequest | null;
+  error?: string;
 }
 
 export type PurgeOutcome =
   | { status: "skipped"; reason: "no_paid_accounts" }
   | {
       status: "done";
-      deletedRows: number;
-      request: PurgeRequest | null;
+      tables: PurgeTableResult[];
       kept: Array<{ userId: string; reason: KeepReason }>;
     };
 
@@ -84,8 +106,25 @@ export function resolveRetentionTier(value: unknown): Tier | null {
   return typeof mapped === "string" && Object.hasOwn(TIER_LIMITS, mapped) ? (mapped as Tier) : null;
 }
 
-const cutoffFor = (tier: Tier, now: number): number =>
-  now - CONFIG.getHistoryRetentionDaysForTier(tier) * DAY_MS;
+/** Rows from before this moment are past the plan. */
+const cutoffFor = (tier: Tier, now: number, table: Pick<PurgeTable, "wholeDays">): number => {
+  const cutoff = now - CONFIG.getHistoryRetentionDaysForTier(tier) * DAY_MS;
+  return table.wholeDays ? Math.floor(cutoff / DAY_MS) * DAY_MS : cutoff;
+};
+
+const messageOf = (error: unknown): string => (error as Error)?.message ?? String(error);
+
+/**
+ * The oldest moment an account may read from a table that keeps every account's
+ * rows for the longest plan (check_daily_summaries, check_sla_daily). A failed
+ * plan lookup answers 'free' as a guess, so it must not hide what a paid plan
+ * is sold: it gets the longest plan's limit.
+ */
+export function planHistoryFloorMs(lookup: { tier: Tier; failedOpen: boolean }, now: number): number {
+  return now - (lookup.failedOpen
+    ? CONFIG.getMaxHistoryRetentionDays()
+    : CONFIG.getHistoryRetentionDaysForTier(lookup.tier)) * DAY_MS;
+}
 
 const longerRetention = (a: Tier, b: Tier): Tier =>
   CONFIG.getHistoryRetentionDaysForTier(b) > CONFIG.getHistoryRetentionDaysForTier(a) ? b : a;
@@ -150,76 +189,122 @@ export const isClerkNotFound = (error: unknown): boolean =>
   (error as { status?: unknown } | null | undefined)?.status === 404;
 
 /**
- * One purge run. Throws when the candidate list, the user docs or the Clerk user
- * list cannot be read, before anything is deleted.
+ * One purge run. Throws when no table can be listed, or when the user docs or the
+ * Clerk user list cannot be read, before anything is deleted. A table that fails
+ * on its own is reported in its result and does not stop the others.
  */
 export async function runHistoryPurge(deps: PurgeDeps): Promise<PurgeOutcome> {
   const { now } = deps;
   const tiers = Object.keys(TIER_LIMITS) as Tier[];
-  const newestCutoff = Math.max(...tiers.map((t) => cutoffFor(t, now)));
   // Partition expiry has already dropped anything older than this.
   const scanFloor = now - (CONFIG.getMaxHistoryRetentionDays() + 31) * DAY_MS;
 
-  const candidates = await deps.listCandidates(newestCutoff, scanFloor);
-  if (candidates.length === 0) return { status: "done", deletedRows: 0, request: null, kept: [] };
+  const lists = await Promise.all(deps.tables.map(async (table) => {
+    try {
+      const rows = await table.listCandidates(Math.max(...tiers.map((t) => cutoffFor(t, now, table))), scanFloor);
+      return { table, oldest: new Map(rows.map((c) => [c.userId, c.oldestMs])), error: undefined };
+    } catch (error) {
+      return { table, oldest: new Map<string, number>(), error: messageOf(error) };
+    }
+  }));
+  if (lists.every((l) => l.error !== undefined)) {
+    throw new Error(`No table could be listed: ${lists.map((l) => `${l.table.name}: ${l.error}`).join("; ")}`);
+  }
 
-  const stored = await deps.readStoredTiers(candidates.map((c) => c.userId));
+  // Deletes what the verdicts allow, table by table.
+  const finish = async (verdicts: Map<string, Tier>): Promise<PurgeTableResult[]> => {
+    const results: PurgeTableResult[] = [];
+    for (const { table, oldest, error } of lists) {
+      if (error !== undefined) {
+        results.push({ table: table.name, deletedRows: 0, request: null, error });
+        continue;
+      }
+      const request = planTablePurge(table, oldest, verdicts, now);
+      try {
+        results.push({ table: table.name, deletedRows: request ? await table.deleteRows(request) : 0, request });
+      } catch (e) {
+        results.push({ table: table.name, deletedRows: 0, request, error: messageOf(e) });
+      }
+    }
+    return results;
+  };
+
+  const candidates = [...new Set(lists.flatMap((l) => [...l.oldest.keys()]))];
+  if (candidates.length === 0) return { status: "done", tables: await finish(new Map()), kept: [] };
+
+  const stored = await deps.readStoredTiers(candidates);
 
   // Paid accounts keep rows past the shortest retention, so some always show up
   // here. None at all means the tier data is wrong, not that everyone left.
-  const isPaid = (c: PurgeCandidate) => {
-    const tier = resolveRetentionTier(stored.get(c.userId));
+  const isPaid = (userId: string) => {
+    const tier = resolveRetentionTier(stored.get(userId));
     return tier !== null && tier !== "free";
   };
   if (!candidates.some(isPaid)) return { status: "skipped", reason: "no_paid_accounts" };
 
   // Lookups can only lengthen retention, so an account with nothing past its
-  // stored tier's cutoff needs none. Unknown tiers go through, to be reported.
-  const due = candidates.filter((c) => {
-    const tier = resolveRetentionTier(stored.get(c.userId));
-    return tier === null || c.oldestMs < cutoffFor(tier, now);
+  // stored tier's cutoff in any table needs none. Unknown tiers go through, to
+  // be reported.
+  const due = candidates.filter((userId) => {
+    const tier = resolveRetentionTier(stored.get(userId));
+    return tier === null || lists.some((l) => (l.oldest.get(userId) ?? Infinity) < cutoffFor(tier, now, l.table));
   });
-  if (due.length === 0) return { status: "done", deletedRows: 0, request: null, kept: [] };
+  if (due.length === 0) return { status: "done", tables: await finish(new Map()), kept: [] };
 
-  const clerk = await deps.readClerkAccounts(due.map((c) => c.userId));
+  const clerk = await deps.readClerkAccounts(due);
 
   const kept: Array<{ userId: string; reason: KeepReason }> = [];
-  const byTier = new Map<Tier, string[]>();
-  let floorMs = Infinity;
+  const verdicts = new Map<string, Tier>();
   const queue = [...due];
   const worker = async () => {
-    for (let c = queue.shift(); c; c = queue.shift()) {
-      const verdict = await judgeAccount(c.userId, stored, clerk, deps);
-      if ("keep" in verdict) {
-        kept.push({ userId: c.userId, reason: verdict.keep });
-      } else if (c.oldestMs < cutoffFor(verdict.tier, now)) {
-        byTier.set(verdict.tier, [...(byTier.get(verdict.tier) ?? []), c.userId]);
-        floorMs = Math.min(floorMs, c.oldestMs);
-      }
+    for (let userId = queue.shift(); userId !== undefined; userId = queue.shift()) {
+      const verdict = await judgeAccount(userId, stored, clerk, deps);
+      if ("keep" in verdict) kept.push({ userId, reason: verdict.keep });
+      else verdicts.set(userId, verdict.tier);
     }
   };
   await Promise.all(Array.from({ length: CLERK_LOOKUP_CONCURRENCY }, worker));
 
-  if (byTier.size === 0) return { status: "done", deletedRows: 0, request: null, kept };
-  const request: PurgeRequest = {
+  return { status: "done", tables: await finish(verdicts), kept };
+}
+
+/** The rows of one table that are past their account's verdict. Accounts without a verdict lose nothing. */
+function planTablePurge(
+  table: PurgeTable,
+  oldest: Map<string, number>,
+  verdicts: Map<string, Tier>,
+  now: number,
+): PurgeRequest | null {
+  const byTier = new Map<Tier, string[]>();
+  let floorMs = Infinity;
+  for (const [userId, oldestMs] of oldest) {
+    const tier = verdicts.get(userId);
+    if (tier === undefined || oldestMs >= cutoffFor(tier, now, table)) continue;
+    byTier.set(tier, [...(byTier.get(tier) ?? []), userId]);
+    floorMs = Math.min(floorMs, oldestMs);
+  }
+  if (byTier.size === 0) return null;
+  return {
     floorMs,
-    groups: [...byTier].map(([tier, userIds]) => ({ tier, cutoffMs: cutoffFor(tier, now), userIds })),
+    groups: [...byTier].map(([tier, userIds]) => ({ tier, cutoffMs: cutoffFor(tier, now, table), userIds })),
   };
-  return { status: "done", deletedRows: await deps.deleteRows(request), request, kept };
 }
 
 /**
  * One DELETE for every tier, so the partitions are read once. Each tier is one
  * array parameter: 600 accounts are about 20 KB of a 10 MB request limit.
+ * `column` is what the table is partitioned by: a TIMESTAMP or a DATE.
  */
 export function buildPurgeStatement(
   table: string,
   request: PurgeRequest,
+  column: "timestamp" | "day" = "timestamp",
 ): { query: string; params: Record<string, Date | string[]> } {
   const { groups, floorMs } = request;
   if (groups.length === 0 || groups.some((g) => g.userIds.length === 0)) {
     throw new Error("History purge needs at least one account per group");
   }
+  const at = (param: string) => (column === "day" ? `DATE(@${param})` : `@${param}`);
   const params: Record<string, Date | string[]> = {
     floor: new Date(floorMs),
     newestCutoff: new Date(Math.max(...groups.map((g) => g.cutoffMs))),
@@ -227,12 +312,12 @@ export function buildPurgeStatement(
   const clauses = groups.map((g, i) => {
     params[`cutoff${i}`] = new Date(g.cutoffMs);
     params[`users${i}`] = g.userIds;
-    return `(timestamp < @cutoff${i} AND user_id IN UNNEST(@users${i}))`;
+    return `(${column} < ${at(`cutoff${i}`)} AND user_id IN UNNEST(@users${i}))`;
   });
   const query = `
     DELETE FROM \`${table}\`
-    WHERE timestamp >= @floor
-      AND timestamp < @newestCutoff
+    WHERE ${column} >= ${at("floor")}
+      AND ${column} < ${at("newestCutoff")}
       AND (${clauses.join("\n        OR ")})
   `;
   return { query, params };
