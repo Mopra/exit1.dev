@@ -429,17 +429,30 @@ export type PublicMonitor = {
   source: PublicSource;
 };
 
+/**
+ * After a boot memory starts from Firestore, whose check times can be a day
+ * old because unchanged checks are not written. Such a time says nothing about
+ * when we last looked, so it stays out until the first probe of this run.
+ */
+function knownCheckTime(obs: Observation, bootAt: number, now: number): number | null {
+  const at = obs.lastChecked;
+  if (at === null || at >= bootAt) return at;
+  return now - at > 3 * obs.intervalSeconds * 1000 ? null : at;
+}
+
 /** The only fields that leave the box. */
 export function toPublicMonitors(
   observations: readonly Observation[],
   states: SlugStates,
+  bootAt: number,
+  now: number,
 ): Map<string, PublicMonitor> {
   const out = new Map<string, PublicMonitor>();
   for (const obs of observations) {
     const state = states.get(obs.slug);
     out.set(obs.slug, {
       status: state?.label ?? obs.label,
-      lastChecked: obs.lastChecked,
+      lastChecked: knownCheckTime(obs, bootAt, now),
       statusChangedAt: state ? state.since : obs.changedAt,
       intervalSeconds: obs.intervalSeconds,
       source: obs.source,

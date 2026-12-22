@@ -110,7 +110,7 @@ export function createPublicStatusTracker(opts: TrackerOptions) {
     );
     states = followStates(states, observations, before, bootAt, t);
     before = new Map(observations.map((o) => [o.slug, o]));
-    snapshot = { generatedAt: t, monitors: toPublicMonitors(observations, states) };
+    snapshot = { generatedAt: t, monitors: toPublicMonitors(observations, states, bootAt, t) };
   }
 
   return {

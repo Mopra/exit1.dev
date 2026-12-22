@@ -22,11 +22,13 @@ import {
   followStates,
   followUpTime,
   markAcked,
+  observe,
   planChanges,
   publicLabel,
   retryDelayMs,
   selectCandidates,
   toBatches,
+  toPublicMonitors,
   type Change,
   type CurrentStatusFn,
   type Observation,
@@ -811,6 +813,20 @@ test('endpoint: 503 before the schedule is loaded, 429 for one hasty sender only
     assert.equal((await fetch(base)).status, 429);
     assert.equal((await fetch(base, { headers: { 'x-test-ip': 'other' } })).status, 503);
   });
+});
+
+test('check time: an old saved one is hidden after a boot until the first probe', () => {
+  const boot = Date.parse('2027-01-01T12:00:00Z');
+  const minute = 60_000;
+  const shown = (lastChecked: number, now: number) => {
+    const obs = observe([check('a', { url: 'https://a.com', checkFrequency: 5, lastChecked })], (s) => s, 5);
+    return toPublicMonitors(obs, new Map(), boot, now).get('a.com')!.lastChecked;
+  };
+  assert.equal(shown(boot - 20 * 60 * minute, boot + minute), null);
+  assert.equal(shown(boot - 2 * minute, boot + minute), boot - 2 * minute);
+  assert.equal(shown(boot + minute, boot + 2 * minute), boot + minute);
+  // Probes that stop during a run keep their real, old time.
+  assert.equal(shown(boot + minute, boot + 60 * minute), boot + minute);
 });
 
 test('routing and tag matching', () => {
