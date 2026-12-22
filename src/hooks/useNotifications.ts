@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { collection, query, where, onSnapshot, orderBy } from 'firebase/firestore';
 import { db } from '@/firebase';
+import { useFirebaseUid } from './useFirebaseUid';
 
 export interface SystemNotification {
   id: string;
@@ -14,6 +15,7 @@ export interface SystemNotification {
 
 export const useNotifications = () => {
   const [notifications, setNotifications] = useState<SystemNotification[]>([]);
+  const firebaseUid = useFirebaseUid();
   const [loading, setLoading] = useState(true);
   const [isVisible, setIsVisible] = useState<boolean>(() => {
     if (typeof document === 'undefined') return true;
@@ -30,6 +32,14 @@ export const useNotifications = () => {
   }, []);
 
   useEffect(() => {
+    // The rules need a signed-in user. Layout also renders for signed-out
+    // visitors, where this listen would only be denied.
+    if (!firebaseUid) {
+      setNotifications([]);
+      setLoading(false);
+      return;
+    }
+
     if (!isVisible) {
       setLoading(false);
       return;
@@ -82,7 +92,7 @@ export const useNotifications = () => {
     );
 
     return () => unsubscribe();
-  }, [isVisible]);
+  }, [firebaseUid, isVisible]);
 
   return { notifications, loading };
 };

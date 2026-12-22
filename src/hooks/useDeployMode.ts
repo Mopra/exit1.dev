@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '@/firebase';
+import { useFirebaseUid } from './useFirebaseUid';
 
 export interface DeployMode {
   enabled: boolean;
@@ -14,6 +15,7 @@ export interface DeployMode {
 
 export const useDeployMode = () => {
   const [deployMode, setDeployMode] = useState<DeployMode | null>(null);
+  const firebaseUid = useFirebaseUid();
   const [loading, setLoading] = useState(true);
   const [isVisible, setIsVisible] = useState<boolean>(() => {
     if (typeof document === 'undefined') return true;
@@ -30,6 +32,14 @@ export const useDeployMode = () => {
   }, []);
 
   useEffect(() => {
+    // The rules need a signed-in user. Layout also renders for signed-out
+    // visitors, where this listen would only be denied.
+    if (!firebaseUid) {
+      setDeployMode(null);
+      setLoading(false);
+      return;
+    }
+
     if (!isVisible) {
       setLoading(false);
       return;
@@ -57,7 +67,7 @@ export const useDeployMode = () => {
     );
 
     return () => unsubscribe();
-  }, [isVisible]);
+  }, [firebaseUid, isVisible]);
 
   // Minutes remaining (updates when deployMode changes)
   const timeRemaining = deployMode
