@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { useSignUp } from '@clerk/clerk-react';
 import { useNavigate, Link, useLocation } from 'react-router-dom';
 import { cn } from "@/lib/utils"
@@ -14,6 +14,7 @@ import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/Label"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Spinner } from '../ui';
+import { TermsLinks, TermsPrompt } from './TermsPrompt';
 import { db } from '../../firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import { resolvePostAuthDestination, fromLocationState } from '@/hooks/useOnboardingStatus';
@@ -21,11 +22,21 @@ import {
   signUpMethodFromStrategy,
   trackSignUpError,
   trackSignUpSubmit,
+  trackSignUpTermsAgreed,
   trackSignUpVerifyShown,
 } from '@/lib/analytics';
 import { CAPTCHA_ERROR_MESSAGE, CLERK_CAPTCHA_PROPS, clerkErrorCode, isCaptchaError } from '@/lib/clerk-errors';
 
 type Phase = 'initial' | 'verifying';
+
+const OAUTH_OPTIONS = [
+  { strategy: 'oauth_google', label: 'Google' },
+  { strategy: 'oauth_github', label: 'GitHub' },
+  { strategy: 'oauth_discord', label: 'Discord' },
+] as const;
+
+type OAuthStrategy = (typeof OAUTH_OPTIONS)[number]['strategy'];
+type SignUpButton = OAuthStrategy | 'email';
 
 // Bumped whenever Terms or Privacy are materially revised — represents the
 // "Last updated" date of the most recently changed of the two. Stored on
@@ -50,19 +61,34 @@ export function SignUpForm({
   const [emailError, setEmailError] = useState<string | undefined>(undefined);
   const [passwordError, setPasswordError] = useState<string | undefined>(undefined);
   const [agreed, setAgreed] = useState(false);
-  const [agreedError, setAgreedError] = useState<string | undefined>(undefined);
-  const agreementRowRef = useRef<HTMLDivElement>(null);
+  // The button that was pressed without the tick. The terms prompt takes its place.
+  const [termsPromptFor, setTermsPromptFor] = useState<SignUpButton | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const cancelledRef = useRef<SignUpButton | null>(null);
 
-  const validateAgreement = (): boolean => {
-    if (!agreed) {
-      setAgreedError('Please agree to the Terms and Privacy Policy to continue.');
-      // OAuth buttons live above the checkbox now — bring it into view so the
-      // user can see what's blocking them rather than just a silent no-op.
-      agreementRowRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return false;
+  // After a cancel the pressed button is back, and so is the keyboard focus.
+  useEffect(() => {
+    if (termsPromptFor || !cancelledRef.current) return;
+    formRef.current?.querySelector<HTMLElement>(`[data-sign-up="${cancelledRef.current}"]`)?.focus();
+    cancelledRef.current = null;
+  }, [termsPromptFor]);
+
+  const cancelTermsPrompt = () => {
+    cancelledRef.current = termsPromptFor;
+    setTermsPromptFor(null);
+  };
+
+  const handleFormKeyDown = (e: React.KeyboardEvent<HTMLFormElement>) => {
+    if (!termsPromptFor) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      cancelTermsPrompt();
+    } else if (e.key === 'Enter' && termsPromptFor === 'email' && e.target instanceof HTMLInputElement) {
+      // The submit button is away while the prompt is open. Enter in a field is
+      // not consent, so it only leads back to the prompt.
+      e.preventDefault();
+      formRef.current?.querySelector<HTMLElement>('[role="group"]')?.focus();
     }
-    setAgreedError(undefined);
-    return true;
   };
 
   const validateEmail = (value: string): string | undefined => {
@@ -76,14 +102,13 @@ export function SignUpForm({
     return undefined;
   };
 
-  const handleSignUp = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const signUpWithEmail = async (termsAccepted: boolean) => {
+    if (loading || oauthLoading) return;
     setError(null);
     trackSignUpSubmit('email');
 
-    if (!validateAgreement()) {
+    if (!termsAccepted) {
       trackSignUpError('email', 'client_terms_not_accepted', 'validate');
-      return;
     }
 
     const emailErr = validateEmail(email);
@@ -92,10 +117,19 @@ export function SignUpForm({
     setPasswordError(passwordErr);
 
     if (emailErr || passwordErr) {
-      trackSignUpError('email', emailErr ? 'client_invalid_email' : 'client_missing_password', 'validate');
+      setTermsPromptFor(null);
+      if (termsAccepted) {
+        trackSignUpError('email', emailErr ? 'client_invalid_email' : 'client_missing_password', 'validate');
+      }
       return;
     }
 
+    if (!termsAccepted) {
+      setTermsPromptFor('email');
+      return;
+    }
+
+    setTermsPromptFor(null);
     setLoading(true);
 
     try {
@@ -198,8 +232,13 @@ export function SignUpForm({
     }
   };
 
+  const handleSignUp = (e: React.FormEvent) => {
+    e.preventDefault();
+    void signUpWithEmail(agreed);
+  };
+
   // Protected OAuth handlers with rate limiting protection
-  const handleOAuthSignUp = useCallback(async (strategy: 'oauth_google' | 'oauth_github' | 'oauth_discord') => {
+  const handleOAuthSignUp = useCallback(async (strategy: OAuthStrategy, termsAccepted: boolean) => {
     if (oauthLoading || loading) {
       return;
     }
@@ -207,11 +246,14 @@ export function SignUpForm({
     const method = signUpMethodFromStrategy(strategy);
     trackSignUpSubmit(method);
 
-    if (!validateAgreement()) {
+    if (!termsAccepted) {
       trackSignUpError(method, 'client_terms_not_accepted', 'validate');
+      setError(null);
+      setTermsPromptFor(strategy);
       return;
     }
 
+    setTermsPromptFor(null);
     setOauthLoading(strategy);
     setError(null);
 
@@ -246,7 +288,19 @@ export function SignUpForm({
 
       setOauthLoading(null);
     }
-  }, [signUp, location.state, oauthLoading, loading, agreed]);
+  }, [signUp, location.state, oauthLoading, loading]);
+
+  // Ticks the box and goes on with the method that was pressed, in the same
+  // click, so the browser still sees the redirect as the person's own action.
+  const agreeAndContinue = (button: SignUpButton) => {
+    trackSignUpTermsAgreed(button === 'email' ? 'email' : signUpMethodFromStrategy(button));
+    setAgreed(true);
+    if (button === 'email') {
+      void signUpWithEmail(true);
+    } else {
+      void handleOAuthSignUp(button, true);
+    }
+  };
 
   const isButtonDisabled = loading || !!oauthLoading;
 
@@ -272,59 +326,38 @@ export function SignUpForm({
         </CardHeader>
         <CardContent className="pt-0 px-3 sm:px-6 pb-3 sm:pb-6">
           {phase === 'initial' ? (
-            <form onSubmit={handleSignUp} noValidate>
+            <form ref={formRef} onSubmit={handleSignUp} onKeyDown={handleFormKeyDown} noValidate>
               <div className="grid gap-3 sm:gap-6">
                 <div className="flex flex-col gap-3 sm:gap-4">
-                  <Button
-                    variant="outline"
-                    className="w-full"
-                    type="button"
-                    onClick={() => handleOAuthSignUp('oauth_google')}
-                    disabled={isButtonDisabled}
-                  >
-                    {oauthLoading === 'oauth_google' ? (
-                      <div className="flex items-center justify-center w-full">
-                        <Spinner size="sm" className="mr-2" />
-                        <span>Signing Up...</span>
-                      </div>
+                  {OAUTH_OPTIONS.map(({ strategy, label }) =>
+                    termsPromptFor === strategy ? (
+                      <TermsPrompt
+                        key={strategy}
+                        methodLabel={label}
+                        onAgree={() => agreeAndContinue(strategy)}
+                        onCancel={cancelTermsPrompt}
+                      />
                     ) : (
-                      'Sign up with Google'
-                    )}
-                  </Button>
-                  
-                  <Button 
-                    variant="outline" 
-                    className="w-full" 
-                    type="button"
-                    onClick={() => handleOAuthSignUp('oauth_github')}
-                    disabled={isButtonDisabled}
-                  >
-                    {oauthLoading === 'oauth_github' ? (
-                      <div className="flex items-center justify-center w-full">
-                        <Spinner size="sm" className="mr-2" />
-                        <span>Signing Up...</span>
-                      </div>
-                    ) : (
-                      'Sign up with GitHub'
-                    )}
-                  </Button>
-
-                  <Button 
-                    variant="outline" 
-                    className="w-full" 
-                    type="button"
-                    onClick={() => handleOAuthSignUp('oauth_discord')}
-                    disabled={isButtonDisabled}
-                  >
-                    {oauthLoading === 'oauth_discord' ? (
-                      <div className="flex items-center justify-center w-full">
-                        <Spinner size="sm" className="mr-2" />
-                        <span>Signing Up...</span>
-                      </div>
-                    ) : (
-                      'Sign up with Discord'
-                    )}
-                  </Button>
+                      <Button
+                        key={strategy}
+                        variant="outline"
+                        className="w-full"
+                        type="button"
+                        data-sign-up={strategy}
+                        onClick={() => handleOAuthSignUp(strategy, agreed)}
+                        disabled={isButtonDisabled}
+                      >
+                        {oauthLoading === strategy ? (
+                          <div className="flex items-center justify-center w-full">
+                            <Spinner size="sm" className="mr-2" />
+                            <span>Signing Up...</span>
+                          </div>
+                        ) : (
+                          `Sign up with ${label}`
+                        )}
+                      </Button>
+                    )
+                  )}
                 </div>
                 
                 <div className="relative text-center text-sm after:absolute after:inset-0 after:top-1/2 after:z-0 after:flex after:items-center after:border-t after:border-border">
@@ -389,47 +422,23 @@ export function SignUpForm({
                     )}
                   </div>
                   
-                  <div ref={agreementRowRef} className="flex flex-col gap-1.5">
-                    <div className="flex items-start gap-2.5">
-                      <Checkbox
-                        id="legal-agreement"
-                        checked={agreed}
-                        onCheckedChange={(checked) => {
-                          const next = checked === true;
-                          setAgreed(next);
-                          if (next && agreedError) setAgreedError(undefined);
-                        }}
-                        aria-invalid={agreedError ? true : undefined}
-                        className="mt-0.5"
-                      />
-                      <label
-                        htmlFor="legal-agreement"
-                        className="text-xs text-muted-foreground leading-relaxed cursor-pointer select-none"
-                      >
-                        I agree to the{' '}
-                        <Link
-                          to="/terms"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="underline underline-offset-2 hover:text-foreground"
-                        >
-                          Terms of Service
-                        </Link>
-                        {' '}and{' '}
-                        <Link
-                          to="/privacy"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="underline underline-offset-2 hover:text-foreground"
-                        >
-                          Privacy Policy
-                        </Link>
-                        .
-                      </label>
-                    </div>
-                    {agreedError && (
-                      <p className="text-destructive text-xs">{agreedError}</p>
-                    )}
+                  <div className="flex items-start gap-2.5">
+                    <Checkbox
+                      id="legal-agreement"
+                      checked={agreed}
+                      onCheckedChange={(checked) => {
+                        const next = checked === true;
+                        setAgreed(next);
+                        if (next) setTermsPromptFor(null);
+                      }}
+                      className="mt-0.5"
+                    />
+                    <label
+                      htmlFor="legal-agreement"
+                      className="text-xs text-muted-foreground leading-relaxed cursor-pointer select-none"
+                    >
+                      I agree to the <TermsLinks />.
+                    </label>
                   </div>
 
                   {error && <p role="alert" className="text-destructive text-sm">{error}</p>}
@@ -439,16 +448,24 @@ export function SignUpForm({
                       email path and the OAuth buttons alike. */}
                   <div className="flex flex-col">
                     <div {...CLERK_CAPTCHA_PROPS} className="w-full overflow-hidden rounded-md" />
-                    <Button type="submit" className="w-full" disabled={isButtonDisabled}>
-                      {loading ? (
-                        <div className="flex items-center justify-center w-full">
-                          <Spinner size="sm" className="mr-2" />
-                          <span>Signing Up...</span>
-                        </div>
-                      ) : (
-                        'Sign Up'
-                      )}
-                    </Button>
+                    {termsPromptFor === 'email' ? (
+                      <TermsPrompt
+                        methodLabel="email"
+                        onAgree={() => agreeAndContinue('email')}
+                        onCancel={cancelTermsPrompt}
+                      />
+                    ) : (
+                      <Button type="submit" className="w-full" data-sign-up="email" disabled={isButtonDisabled}>
+                        {loading ? (
+                          <div className="flex items-center justify-center w-full">
+                            <Spinner size="sm" className="mr-2" />
+                            <span>Signing Up...</span>
+                          </div>
+                        ) : (
+                          'Sign Up'
+                        )}
+                      </Button>
+                    )}
                   </div>
                 </div>
                 

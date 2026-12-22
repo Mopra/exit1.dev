@@ -128,6 +128,15 @@ export function trackSignUpError(
   trackEvent('sign_up_error', { method, error_code: safeErrorCode(code), step, surface });
 }
 
+/**
+ * The visitor was stopped by `client_terms_not_accepted` and then pressed
+ * "Agree and continue". A normal `sign_up_submit` follows, as it does when
+ * someone ticks the box and presses the button again.
+ */
+export function trackSignUpTermsAgreed(method: SignUpMethod, surface: SignUpSurface = 'sign_up'): void {
+  trackEvent('sign_up_terms_agreed', { method, surface });
+}
+
 /** The email code step appeared. */
 export function trackSignUpVerifyShown(surface: SignUpSurface = 'sign_up'): void {
   trackEvent('sign_up_verify_shown', { method: 'email', surface });
