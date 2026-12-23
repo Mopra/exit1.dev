@@ -15,6 +15,7 @@ const env = await initializeTestEnvironment({
 const OWNER = 'user_owner';
 const VIEWER = 'user_viewer';
 const GUEST = 'user_guest';
+const STRANGER = 'user_stranger';
 
 // path of a doc in the owner's account, for every collection a full member can read
 const SEED = {
@@ -80,12 +81,17 @@ await t('guest cannot read the owner', getDoc(doc(as(GUEST), 'users', OWNER)), f
 await t('guest cannot read the team', getDocs(query(collection(as(GUEST), 'teamMembers'), where('ownerUid', '==', OWNER))), false);
 
 // The final catch-all closes the two new collections to everyone.
-for (const [who, uid] of [['guest', GUEST], ['owner', OWNER], ['member', VIEWER]]) {
+for (const [who, uid] of [['guest', GUEST], ['owner', OWNER], ['member', VIEWER], ['stranger', STRANGER]]) {
   for (const path of [GRANT, INVITE]) {
     const name = path.split('/')[0];
     await t(`${who} cannot read ${name}`, getDoc(doc(as(uid), path)), false);
     await t(`${who} cannot write ${name}`, setDoc(doc(as(uid), path), { ownerUid: OWNER, memberUid: uid, folders: ['B'] }), false);
     await t(`${who} cannot delete ${name}`, deleteDoc(doc(as(uid), path)), false);
+    await t(`${who} cannot create in ${name}`, setDoc(doc(as(uid), name, `${OWNER}_${uid}_new`), { ownerUid: uid, memberUid: uid, email: 'g@example.com', folders: ['B'] }), false);
+    await t(`${who} cannot list ${name}`, getDocs(collection(as(uid), name)), false);
+    for (const [field, value] of [['ownerUid', OWNER], ['memberUid', uid], ['email', 'g@example.com']]) {
+      await t(`${who} cannot list ${name} by ${field}`, getDocs(query(collection(as(uid), name), where(field, '==', value))), false);
+    }
   }
 }
 await t('guest cannot list own grants', getDocs(query(collection(as(GUEST), 'teamFolderMembers'), where('memberUid', '==', GUEST))), false);
