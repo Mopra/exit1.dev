@@ -7,6 +7,7 @@ import {
   buildPublicDay,
   publicCurrentStatus,
 } from "./public-monitor-blocked";
+import { visibleOutages } from "./public-monitor-blocked-periods";
 
 /**
  * Public monitors — powers the curated uptime landing pages on the marketing
@@ -833,6 +834,10 @@ export const getPublicMonitor = onRequest(
       // doc's own updatedAt/lastChecked can be hours old. The index doc is
       // written every run and holds the current values.
       let monitor = doc.data() as MonitorPage;
+      // Hidden here and not in the refresh, so the stored list stays complete.
+      if (Array.isArray(monitor.incidents)) {
+        monitor = { ...monitor, incidents: visibleOutages(monitor.checkId, monitor.incidents) };
+      }
       try {
         const index = await loadIndex(now, INDEX_FRESHNESS_TTL_MS);
         if (index) monitor = applyIndexFreshness(monitor, index.bySlug.get(slug), index.updatedAt);

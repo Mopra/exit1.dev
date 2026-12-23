@@ -5,9 +5,10 @@
  * Uptime = up / (up + down), as on badges and customer status pages, built by
  * the same classifier (buildRollupSelectSql). The one difference: a 4xx answer
  * is a refused probe here (public-monitor-blocked.ts), so its time is blocked,
- * not down. check_sla_daily only knows the firewall blocks, and its segments
- * do not say why a check was down, so these pages cannot read their figures
- * from it: homebrew.sh (429) would be published as down.
+ * not down. So is a failure in a listed period (public-monitor-blocked-periods.ts).
+ * check_sla_daily only knows the firewall blocks, and its segments do not say
+ * why a check was down, so these pages cannot read their figures from it:
+ * homebrew.sh (429) would be published as down.
  *
  * Time is measured up to the moment the daily summaries were last built (02:00
  * and 14:00 UTC), not up to now. The bars and check counts move at that moment
@@ -16,6 +17,7 @@
  */
 import { floorUptime } from "./badge-svg";
 import { WAF_BLOCK_ERROR_PREFIXES, type PublicDay } from "./public-monitor-blocked";
+import { PUBLIC_BLOCKED_PERIODS } from "./public-monitor-blocked-periods";
 import { buildRollupSelectSql, SLA_HISTORY_TABLE, type CarryEntry } from "./sla-rollup-sql";
 import { SLA_DAY_COMPLETE_MARGIN_MS } from "./sla-rollup-plan";
 import { utcDay, utcDayStart } from "./sla-time";
@@ -83,7 +85,7 @@ export function pageOutageWindow(stored: StoredOutage[], readStartMs: number, no
 
 /** What one check measured on one UTC day. */
 export interface PublicDayMeasure extends DailyUptime {
-  /** Refused probes (firewall block or 4xx), as rows. They leave the bar's check count. */
+  /** Refused probes (firewall block, 4xx or a listed period), as rows. They leave the bar's check count. */
   refused: number;
 }
 
@@ -91,12 +93,19 @@ export type PublicDayMeasures = Map<string, PublicDayMeasure>;
 
 export const measureKey = (websiteId: string, day: string): string => `${websiteId}|${day}`;
 
-// The classifier knows a block by its error text, so a 4xx row gets one. Which
+// The row was measured in a listed period of its check, both ends included.
+const IN_BLOCKED_PERIOD = `EXISTS(SELECT 1 FROM UNNEST(@blockedPeriods) b
+          WHERE b.check_id = website_id AND UNIX_MILLIS(timestamp) BETWEEN b.start_ms AND b.end_ms)`;
+
+// The classifier knows a block by its error text, so a 4xx row gets one, and so
+// does a row in a listed period. It reads the text on failed rows only, so a
+// probe that got through stays up. A row keeps its state until the next row,
+// so the last failure in a period is blocked past the end, not down. Which
 // rows count as failures at all stays the classifier's call. The time bounds
 // are in the rollup SQL around this and still prune partitions.
 const PUBLIC_HISTORY = `(
       SELECT website_id, user_id, timestamp, status, confirmed, maintenance,
-        IF(status_code BETWEEN 400 AND 499, @refusedError, error) AS error
+        IF(status_code BETWEEN 400 AND 499 OR ${IN_BLOCKED_PERIOD}, @refusedError, error) AS error
       FROM ${SLA_HISTORY_TABLE}
       WHERE user_id = @userId AND website_id IN UNNEST(@ids)
     )`;
@@ -116,6 +125,7 @@ LEFT JOIN (
       AND timestamp >= @dayStart AND timestamp < @cut
       AND status = 'offline'
       AND (status_code BETWEEN 400 AND 499
+        OR ${IN_BLOCKED_PERIOD}
         OR EXISTS(SELECT 1 FROM UNNEST(@wafPrefixes) p WHERE STARTS_WITH(error, p)))
     GROUP BY website_id, day
   )
@@ -126,8 +136,16 @@ LEFT JOIN (
 export function publicUptimeParams(ids: string[], userId: string, startMs: number, cutMs: number, carry: CarryEntry[]) {
   const { params, types } = rawUptimeParams(ids, userId, startMs, cutMs, carry);
   return {
-    params: { ...params, refusedError: WAF_BLOCK_ERROR_PREFIXES[0] },
-    types: { ...types, refusedError: "STRING" },
+    params: {
+      ...params,
+      refusedError: WAF_BLOCK_ERROR_PREFIXES[0],
+      blockedPeriods: PUBLIC_BLOCKED_PERIODS.map((p) => ({ check_id: p.checkId, start_ms: p.startMs, end_ms: p.endMs })),
+    },
+    types: {
+      ...types,
+      refusedError: "STRING",
+      blockedPeriods: [{ check_id: "STRING", start_ms: "INT64", end_ms: "INT64" }],
+    },
   };
 }
 

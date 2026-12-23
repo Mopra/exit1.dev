@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { WAF_BLOCK_ERROR_PREFIXES, isWafBlockError, type PublicDay } from "../public-monitor-blocked";
+import { PUBLIC_BLOCKED_PERIODS } from "../public-monitor-blocked-periods";
 import {
   buildPublicSummarySql,
   buildPublicUptimeSql,
@@ -19,7 +20,7 @@ import {
   uptimeSince,
   type MeasuredDay,
 } from "../public-monitor-uptime";
-import { SLA_HISTORY_TABLE } from "../sla-rollup-sql";
+import { buildRollupSelectSql, SLA_HISTORY_TABLE } from "../sla-rollup-sql";
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -35,7 +36,7 @@ const measured = (day: number, upMs: number, downMs: number, status?: PublicDay[
 
 test("both history reads of the classifier go through the 4xx rule and keep their bounds", () => {
   const sql = buildPublicUptimeSql();
-  const wrapped = sql.match(/IF\(status_code BETWEEN 400 AND 499, @refusedError, error\) AS error/g) ?? [];
+  const wrapped = sql.match(/IF\(status_code BETWEEN 400 AND 499 OR EXISTS\([^,]+?\), @refusedError, error\) AS error/g) ?? [];
   assert.equal(wrapped.length, 2);
   // Those two plus the refused-probe count: no read is left unwrapped.
   assert.equal(sql.split(SLA_HISTORY_TABLE).length - 1, 3);
@@ -51,6 +52,21 @@ test("the text given to a 4xx row is one the classifier reads as blocked", () =>
   assert.equal(types.refusedError, "STRING");
   assert.equal(params.dayStart.getTime(), D1);
   assert.equal(params.cut.getTime(), D2 + HOUR);
+});
+
+test("listed periods reach both classifier reads and the refused count, as parameters", () => {
+  const sql = buildPublicUptimeSql();
+  const uses = sql.match(/UNNEST\(@blockedPeriods\) b\s+WHERE b\.check_id = website_id AND UNIX_MILLIS\(timestamp\) BETWEEN b\.start_ms AND b\.end_ms/g) ?? [];
+  assert.equal(uses.length, 3);
+  const { params, types } = publicUptimeParams(["a"], "u", D1, D2, []);
+  assert.deepEqual(
+    params.blockedPeriods,
+    PUBLIC_BLOCKED_PERIODS.map((p) => ({ check_id: p.checkId, start_ms: p.startMs, end_ms: p.endMs })),
+  );
+  assert.deepEqual(types.blockedPeriods, [{ check_id: "STRING", start_ms: "INT64", end_ms: "INT64" }]);
+  for (const p of PUBLIC_BLOCKED_PERIODS) assert.equal(sql.includes(p.checkId), false);
+  // Customers' figures come from the bare classifier, which never sees the list.
+  assert.equal(buildRollupSelectSql().includes("blockedPeriods"), false);
 });
 
 test("rows split into days: down is down, blocked time and refused probes are kept apart", () => {
