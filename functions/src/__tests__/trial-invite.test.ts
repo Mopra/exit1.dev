@@ -149,7 +149,7 @@ test("invite 1 names their monitors, both plans, the trial and the link", () => 
   assert.match(e.text, /3 monitors, including a\.com and b\.com/);
   assert.match(e.text, /Indie, \$4\/mo: 1-minute checks, up to 100 monitors and a branded status page/);
   assert.match(e.text, /Nano, \$9\/mo: 30-second checks, domain expiry tracking/);
-  assert.match(e.text, /US, EU or Asia/);
+  assert.match(e.text, /US or EU/);
   assert.match(e.text, /7-day free trial/);
   assert.ok(e.text.includes(TRIAL_INVITE_URL));
   assert.match(e.text, /reply/i);

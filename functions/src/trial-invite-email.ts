@@ -68,7 +68,7 @@ export function buildTrialInvite1(opts: {
     "On Free, each monitor is checked every 5 minutes. If you need more than that, here is what the paid plans add:",
     "",
     "Indie, $4/mo: 1-minute checks, up to 100 monitors and a branded status page.",
-    "Nano, $9/mo: 30-second checks, domain expiry tracking, and a choice of US, EU or Asia for where your checks run from.",
+    "Nano, $9/mo: 30-second checks, domain expiry tracking, and a choice of US or EU for where your checks run from.",
     "",
     "Every paid plan starts with a 7-day free trial, so you can try it on your own sites first:",
     TRIAL_INVITE_URL,

@@ -105,7 +105,7 @@ export function buildReverseTrialReminder(opts: {
     "",
     ...(used.length > 0
       ? ["So far you are using:", ...used, ""]
-      : ["Nano gives you 30-second checks, up to 250 monitors, domain expiry tracking and a choice of US, EU or Asia for where your checks run from.", ""]),
+      : ["Nano gives you 30-second checks, up to 250 monitors, domain expiry tracking and a choice of US or EU for where your checks run from.", ""]),
     `The trial has ${left}. After that the account moves to Free: monitors check every 5 minutes at most, and domain tracking and region choice switch off. Nothing is deleted.`,
     "",
     ...nanoOfferLines("To keep Nano", opts.cardTrial),

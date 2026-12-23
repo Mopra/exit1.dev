@@ -36,6 +36,15 @@ test("no plan we sell: nothing was chosen, whatever the period says", () => {
   }
 })
 
+test("the domain checker link keeps its plan next to the domain it carries", () => {
+  assert.deepEqual(
+    chosenPlanFromNext(
+      "/billing?tab=plans&plan=nano&period=monthly&ref=tool&ref_c=domain_expiry&website=https%3A%2F%2Fexample.com",
+    ),
+    { plan: "nano", period: "month" },
+  )
+})
+
 test("only the Billing page counts, not another page with a plan in its query", () => {
   assert.equal(chosenPlanFromNext("/checks?plan=indie"), null)
   assert.equal(chosenPlanFromNext("/billing-old?plan=indie"), null)
