@@ -107,6 +107,7 @@ export function createPublicStatusTracker(opts: TrackerOptions) {
       candidates.filter((c) => admins.has(c.userId as string)),
       opts.currentStatus,
       opts.defaultIntervalMinutes,
+      t,
     );
     states = followStates(states, observations, before, bootAt, t);
     before = new Map(observations.map((o) => [o.slug, o]));

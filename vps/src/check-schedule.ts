@@ -7,10 +7,14 @@
  *   2. Status buffer callback — picks up `nextCheckAt` updates after each check runs
  *   3. Periodic full resync (every 12h, see RESYNC_INTERVAL_MS in runner.ts)
  *      — safety net for any missed events
+ *
+ * A check also wakes when one of its maintenance windows opens or closes, if
+ * that is before its next regular run (see maintenance-wake.ts).
  */
 
 import type { Firestore, Query, DocumentData } from '@google-cloud/firestore';
 import { LIVE_FIELD_NAMES, type LiveFields } from './ws-protocol.js';
+import { MISSED_BOUNDARY_RETRY_MS, maintenanceWakeAt } from './maintenance-wake.js';
 
 // Website type mirrors functions/src/types.ts. We use a lightweight alias here
 // to avoid importing from the compiled functions/lib/ at module level (the VPS
@@ -21,6 +25,7 @@ type CheckRegion = 'us-central1' | 'europe-west1' | 'asia-southeast1' | 'vps-eu-
 
 interface ScheduleEntry {
   id: string;
+  /** When to run: the check's own nextCheckAt, or an earlier maintenance boundary. */
   nextCheckAt: number;
 }
 
@@ -310,8 +315,9 @@ export class CheckSchedule {
       this.checks.set(doc.id, data);
       this.indexUserAdd(data.userId, doc.id);
       if (!data.disabled && data.nextCheckAt != null) {
-        if (data.nextCheckAt <= now) overdue.push(data);
-        else this.schedule.push({ id: doc.id, nextCheckAt: data.nextCheckAt });
+        const wakeAt = maintenanceWakeAt(data, data.nextCheckAt, now, 0);
+        if (wakeAt <= now) overdue.push(data);
+        else this.schedule.push({ id: doc.id, nextCheckAt: wakeAt });
       }
     }
 
@@ -319,7 +325,7 @@ export class CheckSchedule {
     const spread = overdue.length > RESYNC_SPREAD_THRESHOLD;
     for (const data of overdue) {
       if (spread) data.nextCheckAt = now + resyncSpreadDelayMs(data, random);
-      this.schedule.push({ id: data.id, nextCheckAt: data.nextCheckAt });
+      this.schedule.push({ id: data.id, nextCheckAt: spread ? data.nextCheckAt : Math.min(data.nextCheckAt, now) });
     }
 
     this.schedule.sort((a, b) => a.nextCheckAt - b.nextCheckAt);
@@ -524,11 +530,11 @@ export class CheckSchedule {
         if (wasScheduled && !shouldBeScheduled) {
           this.removeFromSchedule(checkId);
         } else if (!wasScheduled && shouldBeScheduled) {
-          this.insertIntoSchedule(checkId, data.nextCheckAt);
+          this.insertIntoSchedule(checkId, maintenanceWakeAt(data, data.nextCheckAt, Date.now(), 0));
         } else if (shouldBeScheduled) {
           // Always reposition on edit — user may have changed frequency, URL, etc.
           this.removeFromSchedule(checkId);
-          this.insertIntoSchedule(checkId, data.nextCheckAt);
+          this.insertIntoSchedule(checkId, maintenanceWakeAt(data, data.nextCheckAt, Date.now(), 0));
         }
 
         console.info(`[CheckSchedule] Check ${action}: ${checkId}`);
@@ -554,7 +560,8 @@ export class CheckSchedule {
   // ── Due check retrieval ────────────────────────────────────────────────
 
   /**
-   * Return all checks with `nextCheckAt <= now`.
+   * Return all checks that are due: `nextCheckAt <= now`, or a maintenance
+   * window that has opened or closed.
    * Returns full Website objects for passing to `processCheckBatches`.
    */
   getDueChecks(now: number): Website[] {
@@ -565,6 +572,11 @@ export class CheckSchedule {
       if (entry.nextCheckAt > now) break;
       const check = this.checks.get(entry.id);
       if (check && !check.disabled) {
+        // Woken by a maintenance boundary before its regular time. From here
+        // on it is an ordinary overdue check. The runner only backs off a run
+        // that failed without rescheduling when nextCheckAt has passed, so a
+        // time still ahead would make it run again on every tick.
+        if (check.nextCheckAt > entry.nextCheckAt) check.nextCheckAt = entry.nextCheckAt;
         due.push(check);
       }
     }
@@ -575,16 +587,17 @@ export class CheckSchedule {
 
   /**
    * Update the nextCheckAt for a check in the in-memory schedule.
-   * Called by the status buffer hook after each check execution.
+   * Called by the status buffer hook after each check execution. A run that
+   * left a maintenance window unhandled comes back after a pause, not at once.
    */
-  updateNextCheckAt(checkId: string, nextCheckAt: number): void {
+  updateNextCheckAt(checkId: string, nextCheckAt: number, now: number = Date.now()): void {
     const check = this.checks.get(checkId);
     if (!check) return;
 
     check.nextCheckAt = nextCheckAt;
     this.removeFromSchedule(checkId);
     if (!check.disabled) {
-      this.insertIntoSchedule(checkId, nextCheckAt);
+      this.insertIntoSchedule(checkId, maintenanceWakeAt(check, nextCheckAt, now, MISSED_BOUNDARY_RETRY_MS));
     }
   }
 
@@ -623,7 +636,7 @@ export class CheckSchedule {
       this.removeFromSchedule(checkId);
     } else if (wasDisabled && !check.disabled && check.nextCheckAt != null) {
       this.removeFromSchedule(checkId); // defensive: remove first to prevent duplicates
-      this.insertIntoSchedule(checkId, check.nextCheckAt);
+      this.insertIntoSchedule(checkId, maintenanceWakeAt(check, check.nextCheckAt, Date.now(), 0));
     }
   }
 
@@ -679,8 +692,9 @@ export class CheckSchedule {
         set.add(doc.id);
       }
       if (!data.disabled && data.nextCheckAt != null) {
-        if (!merged.kept && data.nextCheckAt <= now) overdueFromDoc.push(data);
-        else newSchedule.push({ id: doc.id, nextCheckAt: data.nextCheckAt });
+        const wakeAt = maintenanceWakeAt(data, data.nextCheckAt, now, 0);
+        if (!merged.kept && wakeAt <= now) overdueFromDoc.push(data);
+        else newSchedule.push({ id: doc.id, nextCheckAt: wakeAt });
       }
     }
 
@@ -690,7 +704,7 @@ export class CheckSchedule {
     const spread = overdueFromDoc.length > RESYNC_SPREAD_THRESHOLD;
     for (const data of overdueFromDoc) {
       if (spread) data.nextCheckAt = now + resyncSpreadDelayMs(data, random);
-      newSchedule.push({ id: data.id, nextCheckAt: data.nextCheckAt });
+      newSchedule.push({ id: data.id, nextCheckAt: spread ? data.nextCheckAt : Math.min(data.nextCheckAt, now) });
     }
 
     newSchedule.sort((a, b) => a.nextCheckAt - b.nextCheckAt);

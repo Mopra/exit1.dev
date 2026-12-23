@@ -7,6 +7,7 @@
  *  - public-status-notifier.ts  tells the website about changes (command)
  *  - public-status-store.ts     state file and the admin lookup
  */
+import { inMaintenance } from './maintenance-wake.js';
 
 /** The four states a public page can be in. */
 export type PublicLabel = 'online' | 'offline' | 'unknown' | 'maintenance';
@@ -39,6 +40,11 @@ export type PublicCheck = {
   consecutiveFailures?: number;
   maintenanceMode?: boolean;
   maintenanceStartedAt?: number | null;
+  maintenanceExpiresAt?: number | null;
+  maintenanceScheduledStart?: number | null;
+  maintenanceScheduledDuration?: number | null;
+  maintenanceRecurring?: unknown;
+  maintenanceRecurringActiveUntil?: number | null;
 };
 
 /** One page as the runner's memory has it right now. */
@@ -194,9 +200,12 @@ export function assignSlugs(checks: readonly PublicCheck[]): Array<{ slug: strin
  * confirmed (checks.ts keeps it online until then). A site that refuses our
  * probes is the exception: its status is offline all along, so one timeout
  * would read as an outage here. `nextState` holds that back.
+ *
+ * Maintenance follows the window's own times, not `maintenanceMode`, which
+ * only changes when the check runs.
  */
-export function publicLabel(check: PublicCheck, currentStatus: CurrentStatusFn): PublicLabel {
-  if (check.maintenanceMode === true) return 'maintenance';
+export function publicLabel(check: PublicCheck, currentStatus: CurrentStatusFn, now: number): PublicLabel {
+  if (inMaintenance(check, now)) return 'maintenance';
   const status = currentStatus(
     typeof check.status === 'string' ? check.status : 'unknown',
     check.lastError,
@@ -215,9 +224,10 @@ export function observe(
   checks: readonly PublicCheck[],
   currentStatus: CurrentStatusFn,
   defaultIntervalMinutes: number,
+  now: number,
 ): Observation[] {
   return assignSlugs(checks).map(({ slug, check }) => {
-    const label = publicLabel(check, currentStatus);
+    const label = publicLabel(check, currentStatus, now);
     return {
       slug,
       label,

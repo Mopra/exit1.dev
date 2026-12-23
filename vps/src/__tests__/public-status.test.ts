@@ -117,7 +117,7 @@ const OBS: Observation = {
 // ── Labels and slugs ───────────────────────────────────────────────────────
 
 test('label: refused probes are unknown, maintenance wins, degraded is unknown', () => {
-  const label = (over: Partial<PublicCheck>) => publicLabel(check('a', over), publicCurrentStatus);
+  const label = (over: Partial<PublicCheck>) => publicLabel(check('a', over), publicCurrentStatus, T0);
   assert.equal(label({}), 'online');
   assert.equal(label({ status: 'offline', lastStatusCode: 503 }), 'offline');
   assert.equal(label({ status: 'offline', lastStatusCode: 429 }), 'unknown');
@@ -268,6 +268,26 @@ test('maintenance is caught without any alert', async () => {
   Object.assign(w.checks[0], { maintenanceMode: true, maintenanceStartedAt: w.t });
   await notifier.sweep();
   assert.deepEqual(w.take(), [{ slug: 'a.com', hub: false }]);
+});
+
+test('maintenance follows the window times, not the flag of a check that runs once a day', async () => {
+  const HOUR = 60 * MIN;
+  const w = world([
+    // The flag is still on, but the window ends at T0 + 1h.
+    check('late', { checkFrequency: 1440, maintenanceMode: true, maintenanceStartedAt: T0 - HOUR, maintenanceExpiresAt: T0 + HOUR }),
+    // The flag never came on for a window from T0 + 1h to T0 + 2h.
+    check('missed', { checkFrequency: 1440, maintenanceScheduledStart: T0 + HOUR, maintenanceScheduledDuration: HOUR }),
+  ]);
+  const { tracker } = await boot(w);
+  const seen = (t: number) => {
+    w.t = t;
+    tracker.refresh();
+    return ['late.com', 'missed.com'].map((slug) => tracker.getSnapshot()!.monitors.get(slug)!.status);
+  };
+  assert.deepEqual(seen(T0 + HOUR - 1), ['maintenance', 'online']);
+  assert.deepEqual(seen(T0 + HOUR), ['online', 'maintenance']);
+  assert.equal(tracker.getSnapshot()!.monitors.get('late.com')!.statusChangedAt, T0 + HOUR);
+  assert.deepEqual(seen(T0 + 2 * HOUR), ['online', 'online']);
 });
 
 test('not confirmed: retried with a growing wait, then once more and quiet', async () => {
@@ -819,7 +839,7 @@ test('check time: an old saved one is hidden after a boot until the first probe'
   const boot = Date.parse('2027-01-01T12:00:00Z');
   const minute = 60_000;
   const shown = (lastChecked: number, now: number) => {
-    const obs = observe([check('a', { url: 'https://a.com', checkFrequency: 5, lastChecked })], (s) => s, 5);
+    const obs = observe([check('a', { url: 'https://a.com', checkFrequency: 5, lastChecked })], (s) => s, 5, T0);
     return toPublicMonitors(obs, new Map(), boot, now).get('a.com')!.lastChecked;
   };
   assert.equal(shown(boot - 20 * 60 * minute, boot + minute), null);
