@@ -14,10 +14,12 @@ import {
 import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/Label"
 import { Spinner } from '../ui';
+import { EmailCodeStep } from './EmailCodeStep';
 import { db } from '../../firebase';
 import { doc, getDoc } from 'firebase/firestore';
-import { resolvePostAuthDestination, fromLocationState } from '@/hooks/useOnboardingStatus';
+import { postAuthFrom, resolvePostAuthDestination } from '@/lib/post-auth';
 import { trackSignUpError, trackSignUpSubmit, trackSignUpVerifyShown } from '@/lib/analytics';
+import { awaitsEmailCode } from '@/lib/email-code';
 import { CAPTCHA_ERROR_MESSAGE, CLERK_CAPTCHA_PROPS, clerkErrorCode, isCaptchaError } from '@/lib/clerk-errors';
 
 type Phase = 'sign-in' | 'verifying' | 'second-factor';
@@ -36,6 +38,7 @@ export function LoginForm({
 }: React.ComponentProps<"div">) {
   const navigate = useNavigate();
   const location = useLocation();
+  const destination = resolvePostAuthDestination(postAuthFrom(location));
   const { isLoaded: isSignInLoaded, signIn, setActive } = useSignIn();
   const { isLoaded: isSignUpLoaded, signUp } = useSignUp();
   const [email, setEmail] = useState('');
@@ -73,7 +76,7 @@ export function LoginForm({
     setError(null);
 
     try {
-      const from = resolvePostAuthDestination(fromLocationState(location.state));
+      const from = destination;
       log('Starting OAuth redirect', { strategy, from });
       
       // Add strategy and redirect URL as query parameters for better tracking
@@ -105,12 +108,35 @@ export function LoginForm({
 
       setOauthLoading(null);
     }
-  }, [signIn, location.state, oauthLoading, loading]);
+  }, [signIn, destination, oauthLoading, loading]);
 
   useEffect(() => {
+    if (phase !== 'sign-in') return;
     log('Focusing email input');
     emailRef.current?.focus();
-  }, []);
+  }, [phase]);
+
+  // Back from Google, GitHub or Discord without a sign-in (see SSOCallback).
+  const ssoCheckedRef = useRef(false);
+  useEffect(() => {
+    if (!isSignInLoaded || ssoCheckedRef.current) return;
+    ssoCheckedRef.current = true;
+    if (new URLSearchParams(location.search).get('sso') !== 'failed') return;
+    setError(
+      signIn.firstFactorVerification.error?.longMessage ||
+        'That sign-in was not finished. Please try again.',
+    );
+  }, [isSignInLoaded, signIn, location.search]);
+
+  const resumeCheckedRef = useRef(false);
+  useEffect(() => {
+    if (!isSignUpLoaded || resumeCheckedRef.current) return;
+    resumeCheckedRef.current = true;
+    if (location.state?.emailCode && awaitsEmailCode(signUp)) {
+      setEmail(signUp.emailAddress ?? '');
+      setPhase('verifying');
+    }
+  }, [isSignUpLoaded, signUp, location.state]);
 
   const validatePassword = (value: string): string | undefined => {
     if (!value) return 'Password is required';
@@ -150,12 +176,12 @@ export function LoginForm({
       if (result.status === 'complete') {
         log('Sign-up fallback complete, setting active session');
         await setActive?.({ session: result.createdSessionId });
-        navigate(resolvePostAuthDestination(fromLocationState(location.state)), { replace: true });
+        navigate(destination, { replace: true });
       } else if (result.status === 'missing_requirements') {
         log('Sign-up requires email verification - preparing code');
         await signUp.prepareEmailAddressVerification({ strategy: 'email_code' });
         setPhase('verifying');
-        setMessage('We created your account. Enter the code sent to your email.');
+        markCodeStep(true);
         trackSignUpVerifyShown('login');
       } else {
         log('Sign-up incomplete', { status: result.status });
@@ -238,7 +264,7 @@ export function LoginForm({
           // /onboarding self-redirects to `?next` (or /checks) if the user has
           // already onboarded, so we don't need to branch on onboarding state
           // here — and doing so pre-auth read the wrong user's cache.
-          const from = resolvePostAuthDestination(fromLocationState(location.state));
+          const from = destination;
           log('Navigating after successful sign in', { from });
           navigate(from, { replace: true });
         } else if (result.status === 'needs_second_factor') {
@@ -339,29 +365,16 @@ export function LoginForm({
     }
   };
 
-  const handleVerify = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!signUp) return;
+  // Marks this history entry, so a reload comes back to the code step. Not done
+  // for every open sign-up: the sign-up page links here for people who would
+  // rather sign in.
+  const markCodeStep = (emailCode: boolean) => {
+    navigate(location.pathname, { replace: true, state: { ...location.state, emailCode } });
+  };
 
-    setLoading(true);
-    setError(null);
-
-    try {
-      const result = await signUp.attemptEmailAddressVerification({ code });
-      if (result.status === 'complete') {
-        await setActive?.({ session: result.createdSessionId });
-        navigate(resolvePostAuthDestination(fromLocationState(location.state)), { replace: true });
-      } else {
-        setError('Verification failed. Please try again.');
-        trackSignUpError('email', 'client_incomplete', 'verify', 'login');
-      }
-    } catch (err: unknown) {
-      const e = err as { errors?: Array<{ message: string }> };
-      trackSignUpError('email', clerkErrorCode(err), 'verify', 'login');
-      setError(e?.errors?.[0]?.message || 'An error occurred during verification.');
-    } finally {
-      setLoading(false);
-    }
+  const finishSignUp = async (sessionId: string | null) => {
+    await setActive?.({ session: sessionId });
+    navigate(destination, { replace: true });
   };
 
   const handleSecondFactor = async (e: React.FormEvent) => {
@@ -389,7 +402,7 @@ export function LoginForm({
       if (result.status === 'complete') {
         log('Second factor complete, setting active session');
         await setActive({ session: result.createdSessionId });
-        const from = resolvePostAuthDestination(fromLocationState(location.state));
+        const from = destination;
         log('Navigating after successful second factor', { from });
         navigate(from, { replace: true });
       } else {
@@ -413,13 +426,13 @@ export function LoginForm({
       <Card className="mx-0 sm:mx-0">
         <CardHeader className="text-center pb-2 sm:pb-6 px-3 sm:px-6 pt-4 sm:pt-6">
           <CardTitle className="text-lg sm:text-xl">
-            {phase === 'sign-in' ? 'Welcome back' : phase === 'verifying' ? 'Verify your email' : 'Two-factor authentication'}
+            {phase === 'sign-in' ? 'Welcome back' : phase === 'verifying' ? 'Check your email' : 'Two-factor authentication'}
           </CardTitle>
-          <CardDescription className="text-sm">
+          <CardDescription className="text-sm wrap-anywhere">
             {phase === 'sign-in' 
               ? 'Sign in with your Google, GitHub, or Discord account' 
               : phase === 'verifying' 
-              ? 'Enter the verification code sent to your email'
+              ? `No account used this address yet. We sent a code to ${email.trim()} to make one.`
               : 'Enter your verification code to complete sign in'}
           </CardDescription>
         </CardHeader>
@@ -704,35 +717,17 @@ export function LoginForm({
               </div>
             </form>
           ) : (
-            <form onSubmit={handleVerify} noValidate>
-              <div className="grid gap-3 sm:gap-6">
-                <div className="grid gap-2 sm:gap-3">
-                  <Label htmlFor="code">Verification Code</Label>
-                  <Input
-                    id="code"
-                    type="text"
-                    placeholder="Enter the code sent to your email"
-                    required
-                    value={code}
-                    onChange={(e) => setCode(e.target.value)}
-                  />
-                </div>
-                
-                {error && <p className="text-destructive text-sm">{error}</p>}
-                {message && <p className="text-success text-sm">{message}</p>}
-                
-                <Button type="submit" className="w-full cursor-pointer" disabled={loading}>
-                  {loading ? (
-                    <div className="flex items-center justify-center w-full">
-                      <Spinner size="sm" className="mr-2" />
-                      <span>Verifying...</span>
-                    </div>
-                  ) : (
-                    'Verify'
-                  )}
-                </Button>
-              </div>
-            </form>
+            signUp && (
+              <EmailCodeStep
+                signUp={signUp}
+                surface="login"
+                onComplete={finishSignUp}
+                onChangeEmail={() => {
+                  markCodeStep(false);
+                  setPhase('sign-in');
+                }}
+              />
+            )
           )}
         </CardContent>
       </Card>

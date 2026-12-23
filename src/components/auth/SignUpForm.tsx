@@ -15,10 +15,11 @@ import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/Label"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Spinner } from '../ui';
+import { EmailCodeStep } from './EmailCodeStep';
 import { TermsLinks, TermsPrompt } from './TermsPrompt';
 import { db } from '../../firebase';
 import { doc, getDoc } from 'firebase/firestore';
-import { resolvePostAuthDestination, fromLocationState } from '@/hooks/useOnboardingStatus';
+import { postAuthFrom, resolvePostAuthDestination } from '@/lib/post-auth';
 import {
   signUpMethodFromStrategy,
   trackSignUpError,
@@ -26,6 +27,7 @@ import {
   trackSignUpTermsAgreed,
   trackSignUpVerifyShown,
 } from '@/lib/analytics';
+import { awaitsEmailCode } from '@/lib/email-code';
 import { CAPTCHA_ERROR_MESSAGE, CLERK_CAPTCHA_PROPS, clerkErrorCode, isCaptchaError } from '@/lib/clerk-errors';
 
 type Phase = 'initial' | 'verifying';
@@ -51,10 +53,11 @@ export function SignUpForm({
 }: React.ComponentProps<"div">) {
   const navigate = useNavigate();
   const location = useLocation();
+  const destination = resolvePostAuthDestination(postAuthFrom(location));
   const { isLoaded, signUp, setActive } = useSignUp();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [code, setCode] = useState('');
+  const [changingEmail, setChangingEmail] = useState(false);
   const [phase, setPhase] = useState<Phase>('initial');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -65,6 +68,23 @@ export function SignUpForm({
   // The button that was pressed without the tick. The terms prompt takes its place.
   const [termsPromptFor, setTermsPromptFor] = useState<SignUpButton | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
+  const resumedRef = useRef(false);
+
+  // What a reload or the way back from Google left behind. A phone often drops
+  // this page while the person reads the mail, and the code is still good then.
+  useEffect(() => {
+    if (!isLoaded || resumedRef.current) return;
+    resumedRef.current = true;
+    if (awaitsEmailCode(signUp)) {
+      setEmail(signUp.emailAddress ?? '');
+      setPhase('verifying');
+    } else if (new URLSearchParams(location.search).get('sso') === 'failed') {
+      setError(
+        signUp.verifications.externalAccount.error?.longMessage ||
+          'That sign-up was not finished. Try again, or use your email address.',
+      );
+    }
+  }, [isLoaded, signUp, location.search]);
   const cancelledRef = useRef<SignUpButton | null>(null);
 
   // After a cancel the pressed button is back, and so is the keyboard focus.
@@ -162,7 +182,7 @@ export function SignUpForm({
 
       if (result.status === 'complete') {
         await setActive!({ session: result.createdSessionId });
-        navigate(resolvePostAuthDestination(fromLocationState(location.state)), { replace: true });
+        navigate(destination, { replace: true });
       } else if (result.status === 'missing_requirements') {
         await signUp!.prepareEmailAddressVerification({ strategy: 'email_code' });
         setPhase('verifying');
@@ -204,27 +224,9 @@ export function SignUpForm({
     }
   };
 
-  const handleVerify = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoading(true);
-    setError(null);
-
-    try {
-      const result = await signUp!.attemptEmailAddressVerification({ code });
-      if (result.status === 'complete') {
-        await setActive!({ session: result.createdSessionId });
-        navigate(resolvePostAuthDestination(fromLocationState(location.state)), { replace: true });
-      } else {
-        setError('Verification failed. Please try again.');
-        trackSignUpError('email', 'client_incomplete', 'verify');
-      }
-    } catch (err: unknown) {
-      const error = err as { errors?: Array<{ message: string }> };
-      trackSignUpError('email', clerkErrorCode(err), 'verify');
-      setError(error.errors?.[0]?.message || 'An error occurred during verification.');
-    } finally {
-      setLoading(false);
-    }
+  const finishSignUp = async (sessionId: string | null) => {
+    await setActive!({ session: sessionId });
+    navigate(destination, { replace: true });
   };
 
   const handleSignUp = (e: React.FormEvent) => {
@@ -253,7 +255,7 @@ export function SignUpForm({
     setError(null);
 
     try {
-      const from = resolvePostAuthDestination(fromLocationState(location.state));
+      const from = destination;
 
       const redirectUrl = new URL(`${window.location.origin}/sso-callback`);
       redirectUrl.searchParams.set('__clerk_strategy', strategy);
@@ -283,7 +285,7 @@ export function SignUpForm({
 
       setOauthLoading(null);
     }
-  }, [signUp, location.state, oauthLoading, loading]);
+  }, [signUp, destination, oauthLoading, loading]);
 
   // Ticks the box and goes on with the method that was pressed, in the same
   // click, so the browser still sees the redirect as the person's own action.
@@ -311,12 +313,13 @@ export function SignUpForm({
     <div className={cn("flex flex-col gap-2 sm:gap-6", className)} {...props}>
       <Card className="mx-0 sm:mx-0">
         <CardHeader className="text-center pb-2 sm:pb-6 px-3 sm:px-6 pt-4 sm:pt-6">
-          <CardTitle className="text-lg sm:text-xl">Create an account</CardTitle>
-          <CardDescription className="text-sm">
-            {phase === 'initial' 
+          <CardTitle className="text-lg sm:text-xl">
+            {phase === 'initial' ? 'Create an account' : 'Check your email'}
+          </CardTitle>
+          <CardDescription className="text-sm wrap-anywhere">
+            {phase === 'initial'
               ? 'Sign up with your Google, GitHub, or Discord account'
-              : 'Enter the verification code sent to your email'
-            }
+              : `We sent a code to ${email.trim()}`}
           </CardDescription>
         </CardHeader>
         <CardContent className="pt-0 px-3 sm:px-6 pb-3 sm:pb-6">
@@ -369,6 +372,7 @@ export function SignUpForm({
                       type="email"
                       placeholder="m@example.com"
                       required
+                      autoFocus={changingEmail}
                       value={email}
                       onChange={(e) => {
                         setEmail(e.target.value);
@@ -473,41 +477,22 @@ export function SignUpForm({
               </div>
             </form>
           ) : (
-            <form onSubmit={handleVerify} noValidate>
-              <div className="grid gap-3 sm:gap-6">
-                <div className="grid gap-2 sm:gap-3">
-                  <Label htmlFor="code">Verification Code</Label>
-                  <Input
-                    id="code"
-                    type="text"
-                    placeholder="Enter the code sent to your email"
-                    required
-                    value={code}
-                    onChange={(e) => setCode(e.target.value)}
-                  />
-                </div>
-                
-                {error && <p className="text-destructive text-sm">{error}</p>}
-                
-                <Button type="submit" className="w-full" disabled={loading}>
-                  {loading ? (
-                    <div className="flex items-center justify-center w-full">
-                      <Spinner size="sm" className="mr-2" />
-                      <span>Verifying...</span>
-                    </div>
-                  ) : (
-                    'Verify'
-                  )}
-                </Button>
-                
-                <div className="text-center text-sm">
-                  Already have an account?{" "}
-                  <Link to="/login" state={location.state} className="underline underline-offset-4">
-                    Sign In
-                  </Link>
-                </div>
+            <EmailCodeStep
+              signUp={signUp}
+              surface="sign_up"
+              onComplete={finishSignUp}
+              onChangeEmail={() => {
+                setChangingEmail(true);
+                setPhase('initial');
+              }}
+            >
+              <div className="text-center text-sm">
+                Already have an account?{" "}
+                <Link to="/login" state={location.state} className="underline underline-offset-4">
+                  Sign In
+                </Link>
               </div>
-            </form>
+            </EmailCodeStep>
           )}
         </CardContent>
       </Card>

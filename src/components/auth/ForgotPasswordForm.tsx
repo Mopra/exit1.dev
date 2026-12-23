@@ -14,7 +14,7 @@ import {
 import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/Label"
 import { Spinner } from '../ui';
-import { resolvePostAuthDestination, fromLocationState } from '@/hooks/useOnboardingStatus';
+import { postAuthFrom, resolvePostAuthDestination } from '@/lib/post-auth';
 
 export function ForgotPasswordForm({
   className,
@@ -287,7 +287,7 @@ export function ForgotPasswordForm({
       {/* A full page load, not a router link: Clerk picks the new session up
           when it starts. Without a session it leads to the sign-in page. */}
       <a
-        href={resolvePostAuthDestination(fromLocationState(location.state))}
+        href={resolvePostAuthDestination(postAuthFrom(location))}
         className="text-sm underline underline-offset-4"
       >
         {signInFailed ? 'Continue to your account' : 'Taking too long? Continue here'}

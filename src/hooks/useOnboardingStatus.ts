@@ -64,49 +64,6 @@ export function markOnboardingCompleteLocally(userId: string) {
   }
 }
 
-/**
- * Destinations that must never be interrupted by the onboarding wizard.
- *
- * The OAuth consent screen is the middle of a handshake with an external AI
- * tool that is sitting blocked on its callback. Dropping a five-step survey in
- * front of it strands both the agent and the user — the whole promise of
- * agent-native onboarding is sign up, approve, and you're back in your editor.
- * These users still see onboarding the next time they open the dashboard.
- *
- * Anchored patterns only: `from` is a router pathname, but this decides whether
- * to skip a gate, so it gets matched exactly rather than by prefix.
- */
-const ONBOARDING_BYPASS_PATTERNS: RegExp[] = [
-  /^\/authorize\/[A-Za-z0-9_-]{1,128}$/,
-  // An agent-created account is claimed instead of onboarded.
-  /^\/claim$/,
-];
-
-// Auth handlers run before `useAuth().userId` updates, so they can't consult
-// the per-user cache synchronously. Route every post-auth redirect through
-// /onboarding; the page hydrates server state and forwards to `next` (or
-// /checks) if the user is already onboarded.
-export function resolvePostAuthDestination(from?: string | null): string {
-  if (!from) return '/onboarding';
-  const pathname = from.split(/[?#]/, 1)[0];
-  if (ONBOARDING_BYPASS_PATTERNS.some((pattern) => pattern.test(pathname))) {
-    return from;
-  }
-  return `/onboarding?next=${encodeURIComponent(from)}`;
-}
-
-/**
- * The page AuthGuard bounced a signed-out visitor away from, with its query
- * string. Keeping the query matters for links like
- * `/billing?tab=plans&plan=nano` from the pricing page: dropping it sends the
- * user back to a generic page after sign-in instead of the plan they picked.
- */
-export function fromLocationState(state: unknown): string | undefined {
-  const from = (state as { from?: { pathname?: string; search?: string } } | null)?.from;
-  if (!from?.pathname) return undefined;
-  return `${from.pathname}${from.search ?? ''}`;
-}
-
 // Retry the server hydration aggressively before falling back to the per-user
 // cache. On a fresh browser the cache is empty, so a single transient failure
 // (cold start, token refresh, flaky network) used to drop the user straight

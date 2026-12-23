@@ -12,7 +12,8 @@ import { AccountProvider } from './AccountProvider';
 import { AuthReadyProvider } from './AuthReadyProvider';
 import { LoadingScreen, TooltipProvider, Toaster } from './components/ui';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { fromLocationState, resolvePostAuthDestination, useOnboardingStatus } from './hooks/useOnboardingStatus';
+import { useOnboardingStatus } from './hooks/useOnboardingStatus';
+import { forgetPlanLink, postAuthFrom, startsOver, resolvePostAuthDestination } from './lib/post-auth';
 import { PendingFollow, PENDING_FOLLOW_STORAGE_KEY } from './components/follow/PendingFollow';
 import { AcquisitionCapture } from './components/AcquisitionCapture';
 import { StatusViewerContext } from './components/status/StatusViewerContext';
@@ -85,7 +86,13 @@ function ClerkStatusViewerProvider({ children }: { children: React.ReactNode }) 
 function GuestRoute({ children, redirectTo }: { children: React.ReactNode; redirectTo?: string }) {
   const { isSignedIn, isLoaded } = useAuth();
   const { hydrated, completed } = useOnboardingStatus();
-  const from = fromLocationState(useLocation().state);
+  const location = useLocation();
+  const from = postAuthFrom(location);
+  // Dropped for the pages after this one too, which no longer carry the tag.
+  const fresh = startsOver(location);
+  React.useEffect(() => {
+    if (fresh) forgetPlanLink();
+  }, [fresh]);
   if (!isLoaded) return null;
   if (isSignedIn) {
     if (!redirectTo && !hydrated) return null;

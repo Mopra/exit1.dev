@@ -1,3 +1,8 @@
+/** Whether a link carries the tag the website puts on its links to the app. */
+export function isFromWebsite(params: URLSearchParams): boolean {
+  return params.has("ref") || params.has("utm_source")
+}
+
 /**
  * Where to send a visitor who opened a protected page, or null when they are
  * signed in and may stay.
@@ -17,6 +22,5 @@ export function authRedirect(opts: {
   if (opts.isSignedIn) return null
   if (opts.fallbackPath !== "/login") return opts.fallbackPath
   const params = new URLSearchParams(opts.search)
-  const fromWebsite = params.has("ref") || params.has("utm_source")
-  return params.has("plan") && fromWebsite ? "/sign-up" : "/login"
+  return params.has("plan") && isFromWebsite(params) ? "/sign-up" : "/login"
 }
