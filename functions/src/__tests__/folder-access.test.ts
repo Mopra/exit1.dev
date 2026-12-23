@@ -77,6 +77,46 @@ test("addresses lose logins, query strings, fragments and tokens", () => {
   }
 });
 
+test("shorter and wrapped secrets in a path are hidden too", () => {
+  for (const [url, secret] of [
+    ["https://hooks.zapier.com/hooks/catch/123456/o1abcde/", "o1abcde"],
+    ["https://x.webhook.office.com/webhookb2/3f2504e0-4f89-11d3-9a0c-0305e82c3301@9f2504e0-4f89-11d3-9a0c-0305e82c3302/Incoming", "3f2504e0"],
+    ["https://example.com/ping/job-3f2504e0-4f89-11d3-9a0c-0305e82c3301", "3f2504e0"],
+    ["https://example.com/cron/abc123def456", "abc123def456"],
+    ["https://example.com/token/hunter", "hunter"],
+    ["https://example.com/token-hunter2", "hunter2"],
+    ["https://example.com/key:hunter2/run", "hunter2"],
+    ["https://proxy.example.com/https://bob:hunter@inner.example.com/x", "hunter"],
+    ["https://example.com/a%252Ftoken%252Fhunter2", "hunter2"],
+    ["https://discord.com/api/webhooks/123456789012345678/x", "123456789012345678"],
+    ["https://job-3f2504e0-4f89-11d3-9a0c-0305e82c3301.example.com/", "3f2504e0"],
+  ]) {
+    assert.ok(!(safeUrl(url) ?? "").includes(secret), `${url} gave ${safeUrl(url)}`);
+  }
+  for (const url of [
+    "https://example.com/api/v2/users/42", "https://example.com/index.html", "https://example.com/.well-known/security.txt",
+    "https://example.com/2026/12/23/launch-day", "https://example.com/en-US/page2", "https://example.com/auth/login",
+    "https://example.com/token/refresh", "https://example.com/caf%C3%A9/men%C3%BC",
+  ]) {
+    assert.equal(safeUrl(url), url);
+  }
+});
+
+test("a secret in a name is hidden when it is wrapped or labelled", () => {
+  for (const name of [
+    "Shop (https://bob:MARKER@example.com/a)", "site:https://bob:MARKER@example.com", "token=MARKER", "Shop key:MARKER",
+    "(3f2504e0-4f89-11d3-9a0c-MARKER000000)".replace("MARKER", "abcdef"),
+  ]) {
+    assert.doesNotMatch(safeName(name), /MARKER|3f2504e0/, `${name} gave ${safeName(name)}`);
+  }
+  assert.equal(safeName("Shop (https://example.com/a)"), "Shop (https://example.com/a)");
+  assert.equal(safeName("API v2: checkout 10:30"), "API v2: checkout 10:30");
+});
+
+test("a folder that would be stored but never match is refused", () => {
+  assert.throws(() => parseGrantFolders(["/ A"]));
+});
+
 test("names are cleaned the same way when they hold an address", () => {
   assert.equal(safeName("Shop front"), "Shop front");
   assert.equal(safeName("Shop / checkout?"), "Shop / checkout?");

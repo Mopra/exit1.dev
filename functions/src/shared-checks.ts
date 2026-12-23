@@ -11,6 +11,9 @@
 //
 // The caller is always request.auth.uid. An accountId in the payload is ignored.
 //
+// A guest never sees a check id, only a ref made for them (shared-check-ref.ts):
+// the id alone opens the public badge, also after the guest was removed.
+//
 // The use cases take their reads as `deps`, so the tests run the same code
 // against plain data.
 // ============================================================================
@@ -24,6 +27,7 @@ import { createBigQuery } from "./bigquery-client";
 import { enforceCallableRateLimit } from "./callable-rate-limit";
 import { FixedWindowRateLimiter } from "./rate-limit";
 import { compareByOrder, folderRange } from "./public-api-folder";
+import { openCheckRef, sealCheckRef, type SharedCheckTarget } from "./shared-check-ref";
 import { membershipId } from "./team-access";
 import {
   FOLDER_MEMBERS_COLLECTION,
@@ -48,7 +52,10 @@ export interface SharedChecksDeps {
   ownerHasTeamPlan(ownerUid: string): Promise<boolean>;
   /** The owner's checks in this folder range. May return neighbours: callers filter. */
   loadChecksInFolder(ownerUid: string, folder: string): Promise<Array<{ id: string; data: Doc }>>;
+  /** At least userId and folder. */
   loadCheck(checkId: string): Promise<Doc | null>;
+  sealRef(guestUid: string, target: SharedCheckTarget): string;
+  openRef(guestUid: string, ref: unknown): SharedCheckTarget | null;
   loadHistory(ownerUid: string, checkId: string, startMs: number, endMs: number): Promise<Doc[]>;
 }
 
@@ -90,7 +97,7 @@ export async function readSharedAccounts(deps: SharedChecksDeps, uid: string): P
     const checks = [...found]
       .map(([id, data]) => ({ id, data, orderIndex: typeof data.orderIndex === "number" ? data.orderIndex : 0 }))
       .sort(compareByOrder)
-      .map(({ id, data }) => toSharedCheck(id, data));
+      .map(({ id, data }) => toSharedCheck(deps.sealRef(uid, { ownerUid, checkId: id }), data));
     return { ...base, state: "active", folders, checks };
   }));
 
@@ -100,17 +107,18 @@ export async function readSharedAccounts(deps: SharedChecksDeps, uid: string): P
 export async function readSharedHistory(
   deps: SharedChecksDeps,
   uid: string,
-  checkId: unknown,
+  checkRef: unknown,
   now: number,
 ): Promise<SharedHistoryHour[]> {
-  if (typeof checkId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(checkId)) throw notFound();
+  // A ref says which check is meant, never that it may be read.
+  const target = deps.openRef(uid, checkRef);
+  if (!target) throw notFound();
+  const { ownerUid, checkId } = target;
 
-  const check = await deps.loadCheck(checkId);
-  const ownerUid = check?.userId;
-  if (!check || typeof ownerUid !== "string" || !ownerUid) throw notFound();
-
-  const folders = grantedFolders(await deps.loadGrant(ownerUid, uid), ownerUid, uid);
-  if (!folderIsGranted(folders, check.folder)) throw notFound();
+  // Together, so a missing check takes as long as one outside the folders.
+  const [check, grant] = await Promise.all([deps.loadCheck(checkId), deps.loadGrant(ownerUid, uid)]);
+  if (!check || check.userId !== ownerUid) throw notFound();
+  if (!folderIsGranted(grantedFolders(grant, ownerUid, uid), check.folder)) throw notFound();
 
   let active: boolean;
   try {
@@ -150,6 +158,11 @@ const HISTORY_SQL = `
 
 let bigquery: ReturnType<typeof createBigQuery> | null = null;
 
+// The refs only have to last as long as an open page, so a key made from a
+// secret both callables already hold will do. After a rotation the next refresh
+// brings new ones.
+const refSecret = (): string => CLERK_SECRET_KEY_PROD.value() || CLERK_SECRET_KEY_DEV.value();
+
 const liveDeps: SharedChecksDeps = {
   async loadGrants(memberUid) {
     const snap = await firestore.collection(FOLDER_MEMBERS_COLLECTION).where("memberUid", "==", memberUid).get();
@@ -166,20 +179,21 @@ const liveDeps: SharedChecksDeps = {
     const { tier } = await fetchTierFromClerkStrict(ownerUid);
     return CONFIG.getTierLimits(tier).teamSeats > 0;
   },
+  // Two queries, so that "A-old" is not read, and paid for, on behalf of "A".
   async loadChecksInFolder(ownerUid, folder) {
-    const range = folderRange(folder);
-    const snap = await firestore.collection("checks")
-      .where("userId", "==", ownerUid)
-      .where("folder", ">=", range.start)
-      .where("folder", "<", range.end)
-      .select(...SHARED_CHECK_SOURCE_FIELDS)
-      .get();
-    return snap.docs.map((d) => ({ id: d.id, data: d.data() }));
+    const owned = firestore.collection("checks").where("userId", "==", ownerUid);
+    const snaps = await Promise.all([
+      owned.where("folder", "==", folder),
+      owned.where("folder", ">=", `${folder}/`).where("folder", "<", folderRange(folder).end),
+    ].map((query) => query.select(...SHARED_CHECK_SOURCE_FIELDS).get()));
+    return snaps.flatMap((snap) => snap.docs.map((d) => ({ id: d.id, data: d.data() })));
   },
   async loadCheck(checkId) {
-    const snap = await firestore.collection("checks").doc(checkId).get();
+    const [snap] = await firestore.getAll(firestore.collection("checks").doc(checkId), { fieldMask: ["userId", "folder"] });
     return snap.exists ? snap.data() ?? null : null;
   },
+  sealRef: (guestUid, target) => sealCheckRef(refSecret(), guestUid, target),
+  openRef: (guestUid, ref) => openCheckRef(refSecret(), guestUid, ref),
   async loadHistory(ownerUid, checkId, startMs, endMs) {
     bigquery ??= createBigQuery();
     const [rows] = await bigquery.query({
@@ -194,14 +208,18 @@ const liveDeps: SharedChecksDeps = {
 
 const CLERK_SECRETS = [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV];
 
-// The page asks once a minute per open tab.
+// The page asks every 5 minutes per open tab, every 15 for a long list, and when
+// Refresh is pressed. The second limit counts Firestore reads: what a script
+// that calls all day costs is set by the reads, not the calls.
 const listLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, maxKeys: 10_000 });
-const LIST_CALLS_PER_MINUTE = 12;
+const LIST_CALLS_PER_MINUTE = 6;
+const readLimiter = new FixedWindowRateLimiter({ windowMs: 60 * 60_000, maxKeys: 10_000 });
+const LIST_READS_PER_HOUR = 12_000;
 
 // Each call scans about 7 days of BigQuery, so this limit is shared by all instances.
 const HISTORY_CALLS_PER_HOUR = 60;
 
-/** Cost per call: 1 read per grant, 1 read per shared check, 2 Clerk requests per owner. */
+/** Cost per call: 1 read per grant, 1 read per shared check (at least 2 per folder), 2 Clerk requests per owner. */
 export const listSharedChecks = onCall({
   cors: true,
   maxInstances: 20,
@@ -209,10 +227,12 @@ export const listSharedChecks = onCall({
 }, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Authentication required");
-  if (!listLimiter.consume(uid, LIST_CALLS_PER_MINUTE).allowed) {
-    throw new HttpsError("resource-exhausted", "Too many requests. Try again in a minute.");
+  if (!listLimiter.consume(uid, LIST_CALLS_PER_MINUTE).allowed || !readLimiter.consume(uid, LIST_READS_PER_HOUR).allowed) {
+    throw new HttpsError("resource-exhausted", "Too many requests. Please try again later.");
   }
-  return { success: true, data: { accounts: await readSharedAccounts(liveDeps, uid) } };
+  const accounts = await readSharedAccounts(liveDeps, uid);
+  readLimiter.consume(uid, LIST_READS_PER_HOUR, Date.now(), accounts.reduce((sum, a) => sum + 1 + a.checks.length, 0));
+  return { success: true, data: { accounts } };
 });
 
 /** Cost per call: 3 reads, 1 write, 2 Clerk requests and one BigQuery scan of 7 days. */
@@ -231,9 +251,9 @@ export const getSharedCheckHistory = onCall({
     message: "You have opened a lot of history in the last hour. Please try again later.",
   });
 
-  const checkId = (request.data as { checkId?: unknown } | null)?.checkId;
+  const checkRef = (request.data as { checkId?: unknown } | null)?.checkId;
   try {
-    return { success: true, data: { hours: await readSharedHistory(liveDeps, uid, checkId, Date.now()) } };
+    return { success: true, data: { hours: await readSharedHistory(liveDeps, uid, checkRef, Date.now()) } };
   } catch (error) {
     if (error instanceof HttpsError) throw error;
     logger.error("Shared check history failed", { uid, error });

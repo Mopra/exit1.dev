@@ -62,7 +62,10 @@ export function parseGrantFolders(raw: unknown): string[] {
     const error = folderPathError(folder);
     if (error) throw new KeyAccessError(error);
   }
-  return withoutCovered(access.folders);
+  // Stored as the reader will accept it, or not at all: "/ A" would open nothing.
+  const folders = readGrantFolders(access.folders);
+  if (folders.length === 0) throw new KeyAccessError("One of the folder names can't be used");
+  return folders;
 }
 
 /**
@@ -101,6 +104,7 @@ export const SHARED_CHECK_SOURCE_FIELDS = [
 ] as const;
 
 export interface SharedCheck {
+  /** Not the check id: a ref only this guest can use (shared-check-ref.ts). */
   id: string;
   name: string;
   url: string | null;
@@ -114,10 +118,18 @@ export interface SharedCheck {
 export type SharedStatus = "online" | "offline" | "degraded" | "unknown" | "disabled" | "maintenance";
 
 const MASK = "[hidden]";
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SECRET_LABEL = /^(?:bot|token|tokens|key|keys|apikey|api[-_]key|secret|secrets|auth|password|pass|hook|hooks|webhook|webhooks)$/i;
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+/** What follows one of these is a secret, unless it is a plain word like "refresh". */
+const SECRET_WORDS = "bot|tokens?|keys?|apikeys?|api[-_]key|secrets?|password|pass";
+/** What follows one of these can be a name too, so it is only hidden when it holds a digit. */
+const MAYBE_WORDS = "auth|hooks?|webhooks?";
+const SECRET_LABEL = new RegExp(`^(?:${SECRET_WORDS})$`, "i");
+const MAYBE_LABEL = new RegExp(`^(?:${MAYBE_WORDS})$`, "i");
+const LABEL_AND_DIGIT = new RegExp(`(?:^|[^a-z])(?:${SECRET_WORDS}|${MAYBE_WORDS})[^a-z0-9].*\\d`, "i");
+const LABELLED_VALUE = new RegExp(`(?:^|[^a-z])(?:${SECRET_WORDS}|${MAYBE_WORDS})[=:].`, "i");
+const PLAIN_AFTER_LABEL = /^(?:v\d+|new|list|info|login|logout|refresh|reset|forgot|validate|verify|status|health)$/i;
 
-/** Does this piece of a URL look like a credential and not like a word? */
+/** Does this word or host name part look like a credential? For paths, see isPlainSegment. */
 function looksSecret(piece: string): boolean {
   if (UUID.test(piece)) return true;
   const mixed = /[a-z]/.test(piece) && /[A-Z]/.test(piece);
@@ -132,12 +144,42 @@ function looksSecret(piece: string): boolean {
   });
 }
 
+/** Decoded until nothing changes, so a secret can't hide behind a second layer of %25. */
 function decode(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
+  let text = value;
+  for (let i = 0; i < 5; i++) {
+    let next: string;
+    try {
+      next = decodeURIComponent(text);
+    } catch {
+      return text;
+    }
+    if (next === text) return text;
+    text = next;
   }
+  return text;
+}
+
+/** A word, a short number, or a word with a short number: "launch", "2026", "page2", "v2". */
+function isPlainChunk(chunk: string): boolean {
+  if (chunk.length <= 3) return true;
+  if (/^\d+$/.test(chunk)) return chunk.length <= 8;
+  if (/^[\p{L}\p{M}]+$/u.test(chunk)) {
+    if (chunk.length >= 32) return false;
+    const capitals = chunk.match(/\p{Lu}/gu)?.length ?? 0;
+    // "IncomingWebhook" is words, "aXbQzRtY" is not. All capitals is a word.
+    return capitals === chunk.length || (capitals * 3 <= chunk.length && !(chunk.length >= 20 && capitals > 0));
+  }
+  return /^\p{L}{1,10}\d{1,3}$/u.test(chunk) || /^\d{1,2}\p{L}{1,3}$/u.test(chunk);
+}
+
+/**
+ * Path parts are shown only when they read as words. Tokens come in too many
+ * shapes to list, and hiding a harmless part costs little.
+ */
+function isPlainSegment(segment: string): boolean {
+  if (/[^\p{L}\p{M}\p{N}\-_.~+ ]/u.test(segment) || LABEL_AND_DIGIT.test(segment)) return false;
+  return segment.split(/[^\p{L}\p{M}\p{N}]+/u).every(isPlainChunk);
 }
 
 function safePath(pathname: string): string {
@@ -145,10 +187,11 @@ function safePath(pathname: string): string {
   return segments.map((segment, i) => {
     if (!segment) return segment;
     const plain = decode(segment);
-    if (/[=;]/.test(plain) || looksSecret(plain)) return MASK;
+    if (!isPlainSegment(plain)) return MASK;
     // /token/abc123: a short secret given away by the word before it.
     const before = i > 0 ? decode(segments[i - 1]) : "";
-    if (SECRET_LABEL.test(before) && /\d/.test(plain) && !/^v\d+$/i.test(plain)) return MASK;
+    if (PLAIN_AFTER_LABEL.test(plain)) return segment;
+    if (SECRET_LABEL.test(before) || (MAYBE_LABEL.test(before) && /\d/.test(plain))) return MASK;
     return segment;
   }).join("/");
 }
@@ -181,9 +224,17 @@ export function safeName(raw: unknown): string {
   if (!text) return "Unnamed check";
   const words = text.split(/\s+/).map((word) => {
     if (/heartbeat:\/\//i.test(word)) return "Heartbeat";
+    // The address can start inside the word: "(https://user:pass@example.com)".
+    const at = word.search(/[a-z][a-z0-9+.-]*:\/\//i);
+    if (at >= 0) {
+      const before = word.slice(0, at);
+      const after = word.match(/[)\]}>"',.;]*$/)?.[0] ?? "";
+      const address = word.slice(at, word.length - after.length);
+      return `${/^[([{<"']*$/.test(before) ? before : MASK}${safeUrl(address) ?? MASK}${after}`;
+    }
     const isUrl = word.includes("://") || /^[^/?#@]+\.[^/?#@]+[/?#]/.test(word) || /^[^/\s]+:[^/\s]+@/.test(word);
     if (isUrl) return safeUrl(word) ?? MASK;
-    return looksSecret(word) ? MASK : word;
+    return looksSecret(word) || LABELLED_VALUE.test(word) ? MASK : word;
   });
   return words.join(" ");
 }
@@ -226,10 +277,10 @@ function sharedStatus(doc: Record<string, unknown>): SharedStatus {
 }
 
 /** One check as a guest sees it. Built field by field: a new field on the check doc never shows up here by itself. */
-export function toSharedCheck(id: string, doc: Record<string, unknown>): SharedCheck {
+export function toSharedCheck(ref: string, doc: Record<string, unknown>): SharedCheck {
   const status = sharedStatus(doc);
   return {
-    id,
+    id: ref,
     name: safeName(doc.name ?? doc.url),
     url: safeUrl(doc.url),
     folder: normalizeFolderParam(typeof doc.folder === "string" ? doc.folder : null) ?? "",

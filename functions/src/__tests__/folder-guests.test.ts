@@ -21,7 +21,7 @@ const MARKER = "MARKERSECRET";
 // Both must be in place before the modules load.
 process.env.CLERK_SECRET_KEY_PROD = "sk_test_prod";
 process.env.CLERK_SECRET_KEY_DEV = "";
-const clerk = { pro: new Set<string>(), down: false };
+const clerk = { pro: new Set<string>(), down: false, billingDown: false, unverified: new Set<string>() };
 globalThis.fetch = (async (input: string | URL | Request) => {
   const url = new URL(input instanceof Request ? input.url : String(input));
   assert.equal(url.hostname, "api.clerk.com", `no network in tests: ${url}`);
@@ -30,6 +30,7 @@ globalThis.fetch = (async (input: string | URL | Request) => {
   if (clerk.down) return reply({ errors: [{ code: "oops", message: "down" }] }, 500);
   const uid = url.pathname.match(/\/users\/([^/]+)/)?.[1] ?? "";
   if (url.pathname.includes("/billing/")) {
+    if (clerk.billingDown) return reply({ errors: [{ code: "oops", message: "down" }] }, 500);
     return reply({
       object: "commerce_subscription", id: "sub", status: "active",
       subscription_items: [{ object: "commerce_subscription_item", id: "item", status: "active", plan: { id: "p", slug: clerk.pro.has(uid) ? "pro" : "nanov2", name: "x" } }],
@@ -37,7 +38,7 @@ globalThis.fetch = (async (input: string | URL | Request) => {
   }
   return reply({
     object: "user", id: uid, first_name: uid, last_name: null, primary_email_address_id: "e1", public_metadata: {},
-    email_addresses: [{ object: "email_address", id: "e1", email_address: `${uid}@example.com`, verification: { status: "verified", strategy: "x" }, linked_to: [] }],
+    email_addresses: [{ object: "email_address", id: "e1", email_address: `${uid}@example.com`, verification: { status: clerk.unverified.has(uid) ? "unverified" : "verified", strategy: "x" }, linked_to: [] }],
     phone_numbers: [], web3_wallets: [], external_accounts: [],
   });
 }) as typeof fetch;
@@ -49,6 +50,7 @@ const team = require("../team") as typeof import("../team");
 const shared = require("../shared-checks") as typeof import("../shared-checks");
 const access = require("../team-access") as typeof import("../team-access");
 const users = require("../users") as typeof import("../users");
+const { openCheckRef, sealCheckRef } = require("../shared-check-ref") as typeof import("../shared-check-ref");
 /* eslint-enable @typescript-eslint/no-require-imports */
 
 const db = new FakeFirestore();
@@ -80,8 +82,13 @@ const list = async (uid = GUEST) => {
   const res = await callAs(shared.listSharedChecks, uid) as { data: { accounts: ListedAccount[] } };
   return res.data.accounts;
 };
-const listedIds = async () => (await list()).flatMap((a) => a.checks.map((c) => c.id)).sort();
-const history = (checkId: unknown) => callAs(shared.getSharedCheckHistory, GUEST, { checkId });
+const listedIds = async () =>
+  (await list()).flatMap((a) => a.checks.map((c) => openCheckRef("sk_test_prod", GUEST, c.id)?.checkId)).sort();
+/** The ref a guest would hold for a check, also for one they were never given. */
+const refFor = (checkId: string, guestUid = GUEST, ownerUid = checkId === "others" ? OTHER : OWNER) =>
+  sealCheckRef("sk_test_prod", guestUid, { ownerUid, checkId });
+const rawHistory = (checkId: unknown) => callAs(shared.getSharedCheckHistory, GUEST, { checkId });
+const history = (checkId: string) => rawHistory(refFor(checkId));
 const NOT_FOUND = { code: "not-found", message: "Check not found" };
 
 const check = (userId: string, folder: string | null, extra: object = {}) => ({
@@ -100,6 +107,8 @@ beforeEach(() => {
   historyRows = [];
   clerk.pro = new Set([OWNER, OTHER]);
   clerk.down = false;
+  clerk.billingDown = false;
+  clerk.unverified.clear();
   db.put("users", OWNER, { tier: "pro" });
   db.put("users", OTHER, { tier: "pro" });
   db.put("teamFolderMembers", `${OWNER}_${GUEST}`, {
@@ -153,9 +162,16 @@ test("history works in the folder, bounded to 7 days and capped", async () => {
 });
 
 test("forbidden, missing and malformed check ids give one and the same answer", async () => {
-  for (const id of ["inB", "inOld", "noFolder", "others", "missing", "", "a/b", "../x", null, undefined, 7, { id: "inA" }, ["inA"]]) {
-    assert.deepEqual(await refusal(history(id)), NOT_FOUND, JSON.stringify(id));
+  for (const id of ["inB", "inOld", "noFolder", "others", "missing"]) {
+    assert.deepEqual(await refusal(history(id)), NOT_FOUND, id);
   }
+  const mine = refFor("inA");
+  const wrong = [
+    "inA", "inB", "", "a/b", "../x", null, undefined, 7, { id: "inA" }, ["inA"], [mine],
+    refFor("inA", "user_stranger"), refFor("inA", GUEST, OTHER), refFor("others", GUEST, OWNER),
+    `${mine}A`, mine.slice(0, -2), `${mine[0] === "A" ? "B" : "A"}${mine.slice(1)}`, "A".repeat(80),
+  ];
+  for (const id of wrong) assert.deepEqual(await refusal(rawHistory(id)), NOT_FOUND, JSON.stringify(id));
   assert.equal(queries.length, 0, "BigQuery was asked for a check the guest may not see");
 });
 
@@ -173,6 +189,34 @@ test("secrets on the check never reach a response", async () => {
   const everything = JSON.stringify([await list(), await history("inA"), await history("inSub")]);
   assert.doesNotMatch(everything, new RegExp(MARKER));
   assert.match(everything, /https:\/\/example\.com\/a/);
+});
+
+test("a guest never learns the real check id, which opens the public badge for good", async () => {
+  const text = JSON.stringify(await list());
+  assert.doesNotMatch(text, /"id":"in(A|Sub)"/);
+  assert.equal(JSON.stringify(await list()), text, "the refs must stay the same between refreshes");
+  assert.notEqual(refFor("inA"), refFor("inA", "user_stranger"));
+});
+
+test("a missing check, a check elsewhere and a made-up id take the same reads", async () => {
+  const readsFor = async (id: unknown) => {
+    db.reads.length = 0;
+    assert.deepEqual(await refusal(rawHistory(id)), NOT_FOUND);
+    return db.reads.filter((c) => c !== "callable_rate_limits").sort();
+  };
+  for (const id of ["missing", "inB", "inA", "others", "a/b"]) assert.deepEqual(await readsFor(id), [], id);
+  // A ref from before the check was deleted or moved: the check and the grant are read either way.
+  for (const id of ["missing", "inB", "noFolder", "others"]) {
+    assert.deepEqual(await readsFor(refFor(id)), ["checks", "teamFolderMembers"], id);
+  }
+});
+
+test("the list does not load checks from a folder that only starts with the same letters", async () => {
+  const seen: string[] = [];
+  const peek = db.peek.bind(db);
+  db.peek = (c, id) => { if (c === "checks") seen.push(id); return peek(c, id); };
+  try { await list(); } finally { db.peek = peek; }
+  assert.deepEqual([...new Set(seen)].sort(), ["inA", "inSub"]);
 });
 
 // ── When access stops ───────────────────────────────────────────────────────
@@ -244,6 +288,20 @@ test("an invite can only be accepted with the invited, verified address", async 
   assert.deepEqual(db.ids("teamFolderInvites"), []);
 });
 
+test("an address that is not verified accepts and declines nothing, for both kinds of invite", async () => {
+  clerk.unverified.add("user_new");
+  db.put("teamFolderInvites", "i1", folderInvite("user_new@example.com"));
+  db.put("teamInvites", "i2", { ...folderInvite("user_new@example.com"), role: "editor" });
+  for (const [fn, inviteId] of [
+    [team.acceptFolderInvite, "i1"], [team.declineFolderInvite, "i1"], [team.acceptTeamInvite, "i2"], [team.declineTeamInvite, "i2"],
+  ] as const) {
+    assert.equal((await refusal(callAs(fn, "user_new", { inviteId }))).code, "permission-denied");
+  }
+  const { data } = await callAs(team.getTeamContext, "user_new") as { data: { invites: unknown[]; folderInvites: unknown[] } };
+  assert.deepEqual([data.invites, data.folderInvites], [[], []]);
+  assert.deepEqual([db.ids("teamInvites"), db.ids("teamFolderInvites")], [["i2"], ["i1"]]);
+});
+
 test("an expired or broken invite gives nothing", async () => {
   db.put("teamFolderInvites", "old", { ...folderInvite("user_new@example.com"), expiresAt: 1 });
   db.put("teamFolderInvites", "empty", folderInvite("user_new@example.com", []));
@@ -297,6 +355,128 @@ test("deleting an account removes its guests, its invites and what others shared
   await users.deleteAllUserData(OWNER);
   assert.deepEqual(db.ids("teamFolderMembers"), [`${OTHER}_${GUEST}`]);
   assert.deepEqual(db.ids("teamFolderInvites"), []);
+});
+
+test("resending an invite while it is being accepted leaves no open invite behind", async () => {
+  // A left-over invite would let the person back in after the owner removes them.
+  db.put("teamInvites", "i1", { ...folderInvite("user_new@example.com"), role: "editor" });
+  db.beforeNextCommitTo("teamInvites", () => callAs(team.acceptTeamInvite, "user_new", { inviteId: "i1" }));
+  assert.equal((await refusal(callAs(team.inviteTeamMember, OWNER, { email: "user_new@example.com", role: "editor" }))).code, "already-exists");
+  assert.ok(db.peek("teamMembers", `${OWNER}_user_new`));
+  assert.deepEqual(db.ids("teamInvites"), []);
+
+  db.put("teamFolderInvites", "i2", folderInvite("user_g2@example.com"));
+  db.beforeNextCommitTo("teamFolderInvites", () => callAs(team.acceptFolderInvite, "user_g2", { inviteId: "i2" }));
+  assert.equal((await refusal(callAs(team.inviteFolderGuest, OWNER, { email: "user_g2@example.com", folders: ["B"] }))).code, "already-exists");
+  assert.deepEqual(db.ids("teamFolderInvites"), []);
+});
+
+test("two invites to one address at the same moment leave one", async () => {
+  db.beforeNextCommitTo("teamFolderInvites", () => callAs(team.inviteTeamMember, OWNER, { email: "user_new@example.com", role: "editor" }));
+  await callAs(team.inviteFolderGuest, OWNER, { email: "user_new@example.com", folders: ["A"] });
+  assert.equal(db.ids("teamInvites").length + db.ids("teamFolderInvites").length, 1);
+});
+
+test("a role lowered while the invite is being accepted is the role that counts", async () => {
+  db.put("teamInvites", "i1", { ...folderInvite("user_new@example.com"), role: "editor" });
+  db.beforeNextCommitTo("teamMembers", () => callAs(team.inviteTeamMember, OWNER, { email: "user_new@example.com", role: "viewer" }));
+  const res = await callAs(team.acceptTeamInvite, "user_new", { inviteId: "i1" }) as { data: { role: string } };
+  assert.equal(db.peek("teamMembers", `${OWNER}_user_new`)?.role, "viewer");
+  assert.equal(res.data.role, "viewer");
+});
+
+test("an invite cancelled while it is being accepted gives nothing", async () => {
+  db.put("teamFolderInvites", "i1", folderInvite("user_new@example.com"));
+  db.beforeNextCommitTo("teamFolderMembers", () => callAs(team.revokeFolderInvite, OWNER, { inviteId: "i1" }));
+  assert.equal((await refusal(callAs(team.acceptFolderInvite, "user_new", { inviteId: "i1" }))).code, "not-found");
+  assert.equal(db.peek("teamFolderMembers", `${OWNER}_user_new`), undefined);
+});
+
+test("the last seat goes to one of two people, and one person gets one kind of access", async () => {
+  for (let i = 0; i < 8; i++) {
+    db.put("teamMembers", `${OWNER}_m${i}`, { ownerUid: OWNER, memberUid: `m${i}`, role: "viewer", email: `m${i}@example.com` });
+  }
+  db.put("teamInvites", "i1", { ...folderInvite("user_a@example.com"), role: "viewer" });
+  db.put("teamFolderInvites", "i2", folderInvite("user_b@example.com"));
+  const seats = await Promise.all([
+    refusal(callAs(team.acceptTeamInvite, "user_a", { inviteId: "i1" })),
+    refusal(callAs(team.acceptFolderInvite, "user_b", { inviteId: "i2" })),
+  ]);
+  assert.deepEqual(seats.map((r) => r.code).sort(), ["none", "resource-exhausted"]);
+
+  db.put("teamInvites", "o1", { ...folderInvite("user_c@example.com"), ownerUid: OTHER, role: "viewer" });
+  db.put("teamFolderInvites", "o2", { ...folderInvite("user_c@example.com"), ownerUid: OTHER });
+  const kinds = await Promise.all([
+    refusal(callAs(team.acceptTeamInvite, "user_c", { inviteId: "o1" })),
+    refusal(callAs(team.acceptFolderInvite, "user_c", { inviteId: "o2" })),
+  ]);
+  assert.deepEqual(kinds.map((r) => r.code).sort(), ["failed-precondition", "none"]);
+});
+
+test("a used invite link does nothing the second time, and the owner can't join their own account", async () => {
+  db.put("teamFolderInvites", "i1", folderInvite("user_new@example.com"));
+  await callAs(team.acceptFolderInvite, "user_new", { inviteId: "i1" });
+  await callAs(team.removeFolderGuest, OWNER, { memberUid: "user_new" });
+  assert.equal((await refusal(callAs(team.acceptFolderInvite, "user_new", { inviteId: "i1" }))).code, "not-found");
+  assert.equal((await refusal(callAs(team.inviteFolderGuest, OWNER, { email: `${OWNER}@example.com`, folders: ["A"] }))).code, "invalid-argument");
+  db.put("teamFolderInvites", "i2", folderInvite(`${OWNER}@example.com`));
+  assert.equal((await refusal(callAs(team.acceptFolderInvite, OWNER, { inviteId: "i2" }))).code, "invalid-argument");
+});
+
+test("accepting a folder invite never writes the owner's plan", async () => {
+  db.put("teamFolderInvites", "i1", folderInvite("user_new@example.com"));
+  clerk.billingDown = true;
+  assert.equal((await refusal(callAs(team.acceptFolderInvite, "user_new", { inviteId: "i1" }))).code, "unavailable");
+  assert.deepEqual(db.peek("users", OWNER), { tier: "pro" });
+  clerk.billingDown = false;
+  clerk.pro.delete(OWNER);
+  assert.equal((await refusal(callAs(team.acceptFolderInvite, "user_new", { inviteId: "i1" }))).code, "failed-precondition");
+});
+
+test("accepting a team invite during a Clerk billing outage does not cut off the team that is there", async () => {
+  db.put("teamInvites", "i1", { ...folderInvite("user_new@example.com"), role: "viewer" });
+  clerk.billingDown = true;
+  assert.equal((await refusal(callAs(team.acceptTeamInvite, "user_new", { inviteId: "i1" }))).code, "unavailable");
+  assert.deepEqual(db.peek("users", OWNER), { tier: "pro" });
+
+  // Our copy of the plan is behind Clerk: accepting brings it up to date, or the new member could not get in.
+  clerk.billingDown = false;
+  db.put("users", OWNER, { tier: "free" });
+  await callAs(team.acceptTeamInvite, "user_new", { inviteId: "i1" });
+  assert.equal(db.peek("users", OWNER)?.tier, "pro");
+  assert.equal((await access.getMemberAccess(OWNER, "user_new")).active, true);
+});
+
+test("one address gets at most five invite mails a day from an owner, both kinds together", async () => {
+  const invite = (kind: number) => (kind % 2
+    ? callAs(team.inviteTeamMember, OWNER, { email: "victim@example.com", role: "viewer" })
+    : callAs(team.inviteFolderGuest, OWNER, { email: "Victim@example.com", folders: ["A"] }));
+  for (let i = 0; i < 5; i++) await invite(i);
+  clockOffset += 2 * 60 * 60_000;
+  assert.equal((await refusal(invite(1))).code, "resource-exhausted");
+  await callAs(team.inviteFolderGuest, OWNER, { email: "someone@example.com", folders: ["A"] });
+});
+
+test("the name in an invite mail can't carry an address or a second line", () => {
+  const ownerEmail = "owner@example.com";
+  for (const ownerName of ["Pay now https://evil.example", "Account locked: evil.example", "x".repeat(61), " ", null]) {
+    assert.equal(team.inviterOf({ ownerName, ownerEmail }), ownerEmail, String(ownerName));
+  }
+  assert.equal(team.inviterOf({ ownerName: "Ann\r\nBcc: x", ownerEmail }), "Ann Bcc: x");
+  assert.equal(team.inviterOf({ ownerName: "J.R. Smith", ownerEmail }), "J.R. Smith");
+});
+
+test("a script that keeps asking for the list is stopped by the reads it causes", async () => {
+  for (let i = 0; i < 1000; i++) db.put("checks", `c${i}`, check(OWNER, "A"));
+  let calls = 0;
+  while ((await refusal(list())).code === "none") {
+    calls++;
+    clockOffset += 61_000;
+    assert.ok(calls < 60, "never stopped");
+  }
+  assert.ok(calls >= 4 && calls <= 12, `${calls} calls`);
+  clockOffset += 61 * 60_000;
+  assert.equal((await refusal(list())).code, "none");
 });
 
 // ── Everything else refuses a guest ─────────────────────────────────────────

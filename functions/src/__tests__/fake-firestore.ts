@@ -12,10 +12,23 @@ export class FakeFirestore {
   /** select() field lists, by collection. */
   readonly selects: Array<{ collection: string; fields: string[] }> = [];
   private nextId = 1;
+  /** Bumped on every write, so a transaction can see that what it read has changed. */
+  private readonly versions = new Map<string, number>();
+  private interruption: { collection: string; run: () => Promise<unknown> } | null = null;
+
+  /** Run something once, right before the next commit that touches this collection: someone else gets there first. */
+  beforeNextCommitTo(collection: string, run: () => Promise<unknown>): void {
+    this.interruption = { collection, run };
+  }
+
+  private touch(collection: string): void {
+    this.versions.set(collection, (this.versions.get(collection) ?? 0) + 1);
+  }
 
   put(collection: string, id: string, doc: Doc): void {
     if (!this.data.has(collection)) this.data.set(collection, new Map());
     this.data.get(collection)!.set(id, structuredClone(doc));
+    this.touch(collection);
   }
 
   peek(collection: string, id: string): Doc | undefined {
@@ -30,36 +43,68 @@ export class FakeFirestore {
     this.data.clear();
     this.reads.length = 0;
     this.selects.length = 0;
+    this.interruption = null;
   }
 
   /** Replace the methods of the real client, which every module shares. */
   install(target: object): void {
     Object.assign(target, {
       collection: (name: string) => this.collection(name),
-      getAll: (...refs: Array<{ get(): unknown }>) => Promise.all(refs.map((r) => r.get())),
+      getAll: (...args: Array<{ get(fields?: string[]): unknown } | { fieldMask: string[] }>) => {
+        const options = args.find((a): a is { fieldMask: string[] } => "fieldMask" in a);
+        return Promise.all(args.flatMap((a) => ("get" in a ? [a.get(options?.fieldMask)] : [])));
+      },
       batch: () => this.batch(),
+      // Like the real one: when something the transaction read was changed before it commits, it runs again.
       runTransaction: async (fn: (tx: unknown) => Promise<unknown>) => {
-        const writes = this.batch();
-        const tx = {
-          get: (source: { get(): unknown }) => source.get(),
-          set: writes.set, update: writes.update, delete: writes.delete,
-        };
-        const result = await fn(tx);
-        await writes.commit();
-        return result;
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const writes = this.batch();
+          const seen = new Map<string, number>();
+          const result = await fn({
+            get: (source: { collectionName: string; get(): unknown }) => {
+              seen.set(source.collectionName, this.versions.get(source.collectionName) ?? 0);
+              return source.get();
+            },
+            set: writes.set, update: writes.update, delete: writes.delete,
+          });
+          await writes.interrupt();
+          if ([...seen].some(([name, version]) => (this.versions.get(name) ?? 0) !== version)) continue;
+          writes.apply();
+          return result;
+        }
+        throw new Error("fake firestore: transaction kept conflicting");
       },
     });
   }
 
   private batch() {
-    type Ref = { set(d: Doc, o?: unknown): unknown; update(d: Doc): unknown; delete(): unknown };
-    const ops: Array<() => unknown> = [];
-    return {
-      set: (ref: Ref, doc: Doc, options?: unknown) => { ops.push(() => ref.set(doc, options)); },
-      update: (ref: Ref, doc: Doc) => { ops.push(() => ref.update(doc)); },
-      delete: (ref: Ref) => { ops.push(() => ref.delete()); },
-      commit: async () => { for (const op of ops) await op(); },
+    interface Ref { collectionName: string; id: string }
+    const ops: Array<{ collection: string; run: () => void }> = [];
+    const add = (ref: Ref, run: () => void) => { ops.push({ collection: ref.collectionName, run }); };
+    const interrupt = async () => {
+      const hook = this.interruption;
+      if (!hook || !ops.some((op) => op.collection === hook.collection)) return;
+      this.interruption = null;
+      await hook.run();
     };
+    const apply = () => ops.forEach((op) => op.run());
+    return {
+      set: (ref: Ref, doc: Doc, options?: { merge?: boolean }) => add(ref, () => this.write(ref.collectionName, ref.id, doc, options?.merge)),
+      update: (ref: Ref, doc: Doc) => add(ref, () => this.write(ref.collectionName, ref.id, doc, true)),
+      delete: (ref: Ref) => add(ref, () => this.remove(ref.collectionName, ref.id)),
+      interrupt,
+      apply,
+      commit: async () => { await interrupt(); apply(); },
+    };
+  }
+
+  private write(collection: string, id: string, doc: Doc, merge?: boolean): void {
+    this.put(collection, id, merge ? { ...this.peek(collection, id), ...doc } : doc);
+  }
+
+  private remove(collection: string, id: string): void {
+    this.data.get(collection)?.delete(id);
+    this.touch(collection);
   }
 
   private snapshot(collection: string, id: string, fields?: string[]) {
@@ -71,15 +116,15 @@ export class FakeFirestore {
   private doc(collection: string, id: string) {
     return {
       id,
+      collectionName: collection,
       collection: (sub: string) => this.collection(`${collection}/${id}/${sub}`),
-      get: async () => {
+      get: async (fields?: string[]) => {
         this.reads.push(collection);
-        return this.snapshot(collection, id);
+        return this.snapshot(collection, id, fields);
       },
-      set: async (doc: Doc, options?: { merge?: boolean }) =>
-        this.put(collection, id, options?.merge ? { ...this.peek(collection, id), ...doc } : doc),
-      update: async (doc: Doc) => this.put(collection, id, { ...this.peek(collection, id), ...doc }),
-      delete: async () => { this.data.get(collection)?.delete(id); },
+      set: async (doc: Doc, options?: { merge?: boolean }) => this.write(collection, id, doc, options?.merge),
+      update: async (doc: Doc) => this.write(collection, id, doc, true),
+      delete: async () => this.remove(collection, id),
     };
   }
 
@@ -101,6 +146,7 @@ export class FakeFirestore {
       throw new Error(`fake firestore: operator ${op} is not supported`);
     });
     return {
+      collectionName: name,
       where: (field: unknown, op: string, value: unknown) => this.query(name, [...filters, [field, op, value]], fields),
       select: (...names: string[]) => {
         this.selects.push({ collection: name, fields: names });
