@@ -35,6 +35,7 @@ import { pushPublicMonitorTransition } from './public-monitor-freshness';
 import { eventAllowedForCheck } from './email-gate';
 import { DOWN_REMINDER_BUDGET_SHARE } from './down-reminder';
 import { abandonedAlertResult } from './abandoned-invocation';
+import { maintenanceHoldsAlerts } from './maintenance-flag';
 
 /**
  * Hard ceiling on the numbers one alert texts, SMS and WhatsApp together. The
@@ -379,7 +380,7 @@ async function verifyAlertable(
       logger.info(`Alert suppressed for ${website.name} (${website.id}): disabled in Firestore, in-memory copy was stale`);
       return 'check_disabled';
     }
-    if (fresh?.maintenanceMode === true) return 'maintenance_mode';
+    if (fresh && maintenanceHoldsAlerts(fresh, Date.now())) return 'maintenance_mode';
     // Read fresh, not from the in-memory copy: a claim clears the flag and
     // the very next alert must go out even if check_edits hasn't landed yet.
     if (fresh?.agentUnclaimed === true) return 'account_unclaimed';

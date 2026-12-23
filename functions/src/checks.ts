@@ -1207,7 +1207,11 @@ async function runOneCheck(
     const maintNow = Date.now();
     if (check.maintenanceExpiresAt && maintNow >= check.maintenanceExpiresAt) {
       const maintDuration = maintNow - (check.maintenanceStartedAt || maintNow);
+      // Failures counted before the window say nothing about now. Left in place,
+      // one failed probe would confirm a DOWN without the usual rechecks.
+      const freshStart = check.status === "offline" ? {} : { consecutiveFailures: 0, lastFailureTime: null };
       await addStatusUpdate(check.id, {
+        ...freshStart,
         maintenanceMode: false,
         maintenanceStartedAt: null,
         maintenanceExpiresAt: null,
@@ -1227,6 +1231,7 @@ async function runOneCheck(
       check.maintenanceExpiresAt = undefined;
       check.maintenanceDuration = undefined;
       check.maintenanceReason = undefined;
+      Object.assign(check, freshStart);
       // Fall through to normal check processing
     } else {
       // Still in maintenance window — run check but suppress state changes
