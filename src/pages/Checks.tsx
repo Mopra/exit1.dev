@@ -171,7 +171,11 @@ const Checks: React.FC = () => {
   const turnOnEmailFor = (ids: Iterable<string>) => {
     const wanted = new Set(ids);
     return alerts.turnOnEmail(
-      firestoreChecks.filter((c) => wanted.has(c.id)).map((c) => ({ id: c.id, folder: c.folder?.trim() || null })),
+      checks.filter((c) => wanted.has(c.id)).map((c) => ({
+        id: c.id,
+        folder: c.folder?.trim() || null,
+        down: c.status === 'offline' && !c.maintenanceMode,
+      })),
     );
   };
 
@@ -733,6 +737,7 @@ const Checks: React.FC = () => {
             watchedCount={alerts.watchedCount}
             downCount={silentDownCount}
             emailTo={alerts.emailTo}
+            bouncedTo={alerts.bouncedTo}
             onTurnOn={alerts.canTurnOn ? () => { void turnOnEmailFor(alerts.warnIds); } : undefined}
             turningOn={alerts.turningOn}
             onLeaveOff={() => alerts.leaveOff([...alerts.warnIds])}
@@ -802,7 +807,7 @@ const Checks: React.FC = () => {
                 silentIds={alerts.ready ? alerts.silentIds : undefined}
                 warnIds={alerts.ready ? alerts.warnIds : undefined}
                 onTurnOnEmail={alerts.canTurnOn ? (id) => { void turnOnEmailFor([id]); } : undefined}
-                bulkEmailTo={alerts.canTurnOn ? alerts.emailTo : undefined}
+                bulkEmailTo={alerts.canTurnOn && !alerts.bouncedTo ? alerts.emailTo : undefined}
                 onDelete={deleteCheck}
                 onBulkDelete={bulkDeleteChecks}
                 onReorderAndCommit={reorderAndCommit}
@@ -901,7 +906,7 @@ const Checks: React.FC = () => {
           setDuplicatingCheck(null);
         }}
         prefillWebsiteUrl={websiteUrl}
-        newCheckAlerts={alerts.ready ? { channels: alerts.newCheck, emailTo: alerts.emailTo, canTurnOn: alerts.canTurnOn } : undefined}
+        newCheckAlerts={alerts.ready ? { channels: alerts.newCheck, emailTo: alerts.emailTo, bouncedTo: alerts.bouncedTo, canTurnOn: alerts.canTurnOn } : undefined}
       />
 
       {/* Error Modal */}

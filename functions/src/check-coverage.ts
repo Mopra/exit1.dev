@@ -14,6 +14,7 @@ import {
   collectRecipients,
   eventAllowedForCheck,
   getGlobalRecipients,
+  resolveFolderEntry,
   type GateCheck,
   type GateSettings,
 } from "./email-gate";
@@ -74,15 +75,15 @@ export function filterWebhooksForEvent<T extends WebhookGate>(
 }
 
 /** Only the numbers a text would really go to: allowed countries, plus opted-in WhatsApp. */
-function reachableTextSettings(sms: TextGateSettings): GateSettings {
-  return {
-    ...sms,
-    recipient: undefined,
-    recipients: [
-      ...getGlobalRecipients(sms).filter(isSmsDestinationAllowed),
-      ...getWhatsAppRecipients(sms),
-    ],
-  };
+const reachableNumbers = (sms: TextGateSettings): string[] => [
+  ...getGlobalRecipients(sms).filter(isSmsDestinationAllowed),
+  ...getWhatsAppRecipients(sms),
+];
+
+function textReaches(sms: TextGateSettings, check: GateCheck, event: WebhookEvent): boolean {
+  const recipients = reachableNumbers(sms);
+  // Texts go to the account's numbers only, so numbers on an override do not count.
+  return recipients.length > 0 && eventAllowedForCheck({ ...sms, recipients }, check, event);
 }
 
 export function channelsForCheck(
@@ -92,8 +93,7 @@ export function channelsForCheck(
 ): CheckChannels {
   return {
     email: eventAllowedForCheck(sources.email, check, event),
-    text: sources.smsAllowed && !!sources.sms
-      && eventAllowedForCheck(reachableTextSettings(sources.sms), check, event),
+    text: sources.smsAllowed && !!sources.sms && textReaches(sources.sms, check, event),
     webhook: filterWebhooksForEvent(sources.webhooks, event, check.id, check.folder).length > 0,
   };
 }
@@ -127,8 +127,11 @@ export interface EmailAlertsPlan {
     events: WebhookEvent[];
     checkFilter?: { mode: "all" | "include"; defaultEvents: WebhookEvent[] };
   } | null;
-  /** Payload rows for bulkUpdateEmailPerCheck. */
-  perCheck: Array<{ checkId: string; enabled: true; events?: WebhookEvent[] }>;
+  /**
+   * Payload rows for bulkUpdateEmailPerCheck. Send these BEFORE `save`: until the
+   * account's email is on they do nothing, so a half-finished click mails no one.
+   */
+  perCheck: Array<{ checkId: string; enabled: boolean; events?: WebhookEvent[] }>;
 }
 
 const withDown = (events: WebhookEvent[] | undefined, defaults: WebhookEvent[]): WebhookEvent[] => {
@@ -136,9 +139,20 @@ const withDown = (events: WebhookEvent[] | undefined, defaults: WebhookEvent[]):
   return events.includes("website_down") ? events : ["website_down", ...events];
 };
 
+/** The events a check would email about once it is on, before it has a list of its own. */
+function inheritedEvents(settings: GateSettings, check: GateCheck): WebhookEvent[] | undefined {
+  const own = settings.perCheck?.[check.id];
+  if (own) return own.events ?? settings.events;
+  const folder = resolveFolderEntry(settings, check.folder);
+  if (folder) return folder.events ?? settings.events;
+  if (settings.checkFilter?.mode === "all") return settings.checkFilter.defaultEvents ?? settings.events;
+  return settings.events;
+}
+
 /**
  * The smallest settings change after which every target emails someone on down.
- * Only the targets are switched on: a check left off on purpose stays off.
+ * Only the targets are switched on: a check left off on purpose stays off, and so
+ * does one that was ticked while the account's email was off as a whole.
  *
  * Returns null when there is no address to send to.
  */
@@ -149,8 +163,11 @@ export function planEmailAlertsOn(
     /** Used only when the settings hold no address for a target. */
     fallbackRecipient: string;
     defaultEvents: WebhookEvent[];
-    /** The targets are every check the account runs, so checks added later should be on too. */
-    isEveryCheck: boolean;
+    /**
+     * The account's other checks, which must send no more than they do now. Empty
+     * means the targets are all there is, so checks added later should be on too.
+     */
+    others: GateCheck[];
   },
 ): EmailAlertsPlan | null {
   const isOn = (s: GateSettings | null, c: GateCheck) => eventAllowedForCheck(s, c, "website_down");
@@ -159,6 +176,9 @@ export function planEmailAlertsOn(
 
   const off = !settings || settings.enabled === false;
   const noAddress = missing.some((c) => collectRecipients(settings ?? {}, c).length === 0);
+
+  // Someone who chose "selected checks only" keeps that choice.
+  const coverLater = opts.others.length === 0 && settings?.checkFilter?.mode !== "include";
 
   let save: EmailAlertsPlan["save"] = null;
   if (off || noAddress) {
@@ -171,21 +191,35 @@ export function planEmailAlertsOn(
       enabled: true,
       events,
       // Settings that were off must not come back on for checks nobody asked about.
-      ...(off ? { checkFilter: { mode: opts.isEveryCheck ? "all" : "include", defaultEvents: events } } : {}),
+      ...(off ? { checkFilter: { mode: coverLater ? "all" : "include", defaultEvents: events } } : {}),
     };
   }
 
   const next: GateSettings = { ...settings, ...save };
-  const perCheck = missing
+  const perCheck: EmailAlertsPlan["perCheck"] = missing
     .filter((c) => !isOn(next, c))
     .map((c) => {
-      const own = next.perCheck?.[c.id]?.events;
-      const events = withDown(own ?? next.events, opts.defaultEvents);
-      // Sent only when the list in force leaves Down out.
-      return (own ?? next.events ?? []).includes("website_down")
-        ? { checkId: c.id, enabled: true as const }
-        : { checkId: c.id, enabled: true as const, events };
+      const events = withDown(inheritedEvents(settings ?? {}, c), opts.defaultEvents);
+      // With no list on its row the check gets the account's, so a list is sent
+      // only when that would differ from what the check should have.
+      const without = next.perCheck?.[c.id]?.events ?? next.events ?? [];
+      const same = without.length === events.length && events.every((e) => without.includes(e));
+      return { checkId: c.id, enabled: true, ...(same ? {} : { events }) };
     });
+
+  // Turning the account's email on, or giving it an address, would also wake
+  // checks nobody asked about: ones ticked before there was an address.
+  if (save) {
+    const events = [...new Set([
+      ...save.events,
+      ...Object.values(settings?.perCheck ?? {}).flatMap((e) => e.events ?? []),
+      ...Object.values(settings?.perFolder ?? {}).flatMap((e) => e.events ?? []),
+    ])];
+    for (const c of opts.others) {
+      const woken = events.some((e) => !eventAllowedForCheck(settings, c, e) && eventAllowedForCheck(next, c, e));
+      if (woken) perCheck.push({ checkId: c.id, enabled: false });
+    }
+  }
 
   return { save, perCheck };
 }

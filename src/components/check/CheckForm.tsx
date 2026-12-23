@@ -418,6 +418,7 @@ interface CheckFormProps {
   newCheckAlerts?: {
     channels: CheckChannels;
     emailTo: string;
+    bouncedTo: string;
     canTurnOn: boolean;
   };
 }

@@ -8,7 +8,7 @@ import {
   type CoverageSources,
   type TextGateSettings,
 } from "../check-coverage";
-import { eventAllowedForCheck, type GateCheck, type GateSettings } from "../email-gate";
+import { eventAllowedForCheck, stripSuppressedRecipients, type GateCheck, type GateSettings } from "../email-gate";
 import type { WebhookEvent, WebhookSettings } from "../types";
 
 const DEFAULTS: WebhookEvent[] = ["website_down", "website_up", "ssl_error"];
@@ -82,13 +82,14 @@ test("texts need a plan with SMS and a number we really send to", () => {
 /** Apply a plan the way saveEmailSettings and bulkUpdateEmailPerCheck do. */
 function apply(settings: GateSettings | null, plan: ReturnType<typeof planEmailAlertsOn>): GateSettings {
   assert.ok(plan);
-  const next: GateSettings = { ...settings, ...plan.save, perCheck: { ...settings?.perCheck } };
+  const { save } = plan;
+  const next: GateSettings = { ...settings, ...save, perCheck: { ...settings?.perCheck } };
   for (const { checkId, ...patch } of plan.perCheck) {
     next.perCheck![checkId] = { ...next.perCheck![checkId], ...patch };
   }
   return next;
 }
-const opts = { fallbackRecipient: "me@example.com", defaultEvents: DEFAULTS, isEveryCheck: false };
+const opts = { fallbackRecipient: "me@example.com", defaultEvents: DEFAULTS, others: [b] };
 const down = (s: GateSettings, c: GateCheck) => eventAllowedForCheck(s, c, "website_down");
 
 test("every way to be silent is fixed for the target and leaves the other check alone", () => {
@@ -129,10 +130,67 @@ test("saved addresses and chosen events are kept", () => {
 });
 
 test("first time, for every check: later checks are covered too", () => {
-  const plan = planEmailAlertsOn(null, [a, b], { ...opts, isEveryCheck: true });
+  const plan = planEmailAlertsOn(null, [a, b], { ...opts, others: [] });
   assert.equal(plan?.save?.checkFilter?.mode, "all");
   assert.deepEqual(plan?.perCheck, []);
   assert.equal(down(apply(null, plan), { id: "later" }), true);
+});
+
+test("a check ticked while email was off as a whole is not woken", () => {
+  const off: GateSettings = { ...selectedOnly(["b"]), enabled: false };
+  const plan = planEmailAlertsOn(off, [a], opts);
+  const next = apply(off, plan);
+  assert.equal(down(next, a), true);
+  assert.equal(down(next, b), false);
+
+  // The same through a folder rule, and for an account that only lacked an address.
+  const folder: GateSettings = { ...off, perCheck: {}, perFolder: { Clients: { enabled: true } } };
+  assert.equal(down(apply(folder, planEmailAlertsOn(folder, [a], opts)), b), false);
+  const noAddress: GateSettings = { ...selectedOnly(["b"]), recipients: [] };
+  assert.equal(down(apply(noAddress, planEmailAlertsOn(noAddress, [a], opts)), b), false);
+});
+
+test("another check that already mails is not touched", () => {
+  const settings = selectedOnly(["b"]);
+  assert.deepEqual(planEmailAlertsOn(settings, [a], opts), { save: null, perCheck: [{ checkId: "a", enabled: true }] });
+});
+
+test("'selected checks only' stays that way, also when every check is turned on", () => {
+  const settings: GateSettings = { ...selectedOnly([]), enabled: false };
+  const plan = planEmailAlertsOn(settings, [a, b], { ...opts, others: [] });
+  assert.equal(plan?.save?.checkFilter?.mode, "include");
+  const next = apply(settings, plan);
+  assert.equal(down(next, a) && down(next, b), true);
+  assert.equal(down(next, { id: "later" }), false);
+});
+
+test("Down is added to the events a check already mails about, which stay", () => {
+  const mails = (s: GateSettings, e: WebhookEvent) => eventAllowedForCheck(s, b, e);
+  const cases: Record<string, GateSettings> = {
+    "from its folder": {
+      ...selectedOnly([]), events: ["website_down"], perFolder: { Clients: { enabled: true, events: ["ssl_error"] } },
+    },
+    "from 'all checks'": {
+      ...selectedOnly([]), events: ["website_down"], checkFilter: { mode: "all", defaultEvents: ["ssl_error"] },
+    },
+  };
+  for (const [name, settings] of Object.entries(cases)) {
+    const next = apply(settings, planEmailAlertsOn(settings, [b], { ...opts, others: [a] }));
+    assert.equal(mails(next, "website_down"), true, name);
+    assert.equal(mails(next, "ssl_error"), true, name);
+  }
+});
+
+test("a number on an override is not texted, so it does not cover", () => {
+  const sms: TextGateSettings = {
+    enabled: true, events: DEFAULTS, recipients: [], perCheck: { a: { enabled: true, recipients: ["+4512345678"] } },
+  };
+  assert.equal(channelsForCheck(a, { ...none, sms }).text, false);
+});
+
+test("an address that bounces does not cover", () => {
+  const email = stripSuppressedRecipients(selectedOnly(["a"]), (e) => e === "ops@example.com");
+  assert.deepEqual(silentCheckIds([a], { ...none, email }), ["a"]);
 });
 
 test("nothing to do and no address", () => {

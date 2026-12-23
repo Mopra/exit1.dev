@@ -1,4 +1,5 @@
 import { memo } from 'react';
+import { Link } from 'react-router-dom';
 import { BellOff } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '../ui/alert';
 import { Button } from '../ui/Button';
@@ -14,6 +15,8 @@ interface SilentChecksBannerProps {
   single?: boolean;
   /** Address the mail would go to. */
   emailTo: string;
+  /** Mail to this address came back, so it is paused. Replaces "turn on" with a way to fix it. */
+  bouncedTo?: string;
   /** Left out for people who may not change settings. */
   onTurnOn?: () => void;
   turningOn?: boolean;
@@ -34,6 +37,7 @@ export const SilentChecksBanner = memo(function SilentChecksBanner({
   downCount,
   single = false,
   emailTo,
+  bouncedTo,
   onTurnOn,
   turningOn = false,
   onLeaveOff,
@@ -57,11 +61,18 @@ export const SilentChecksBanner = memo(function SilentChecksBanner({
       <AlertDescription>
         <p>
           {downNow && <span className="font-medium text-destructive">{downNow} </span>}
-          Email, text and webhook alerts are all off for {one ? 'it' : 'them'}.
-          {onTurnOn && emailTo && <> Email would go to <span className="break-all">{emailTo}</span>.</>}
+          {bouncedTo
+            ? <>Mail to <span className="break-all">{bouncedTo}</span> came back, so it is paused.</>
+            : <>No email, text or webhook is set to go out when {one ? 'it goes' : 'they go'} down.</>}
+          {!bouncedTo && onTurnOn && emailTo && <> Email would go to <span className="break-all">{emailTo}</span>.</>}
         </p>
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          {onTurnOn && (
+          {onTurnOn && bouncedTo && (
+            <Button asChild size="sm" className="cursor-pointer">
+              <Link to="/emails">Fix the address</Link>
+            </Button>
+          )}
+          {onTurnOn && !bouncedTo && (
             <Button size="sm" className="cursor-pointer" onClick={onTurnOn} disabled={turningOn}>
               {turningOn ? 'Turning on...' : single || one ? 'Turn on email alerts' : `Turn on email for these ${silentCount}`}
             </Button>

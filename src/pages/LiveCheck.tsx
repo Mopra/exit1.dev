@@ -97,7 +97,7 @@ const LiveCheck: React.FC = () => {
 
   const alerts = useSilentChecks(firestoreChecks);
   const turnOnEmail = check && alerts.canTurnOn
-    ? () => { void alerts.turnOnEmail([{ id: check.id, folder: check.folder?.trim() || null }]); }
+    ? () => { void alerts.turnOnEmail([{ id: check.id, folder: check.folder?.trim() || null, down: check.status === 'offline' && !check.maintenanceMode }]); }
     : undefined;
 
   // Remember the last check the user opened so the sidebar's "Live"
@@ -391,6 +391,7 @@ const LiveCheck: React.FC = () => {
               watchedCount={alerts.watchedCount}
               downCount={check.status === 'offline' && !check.maintenanceMode ? 1 : 0}
               emailTo={alerts.emailTo}
+              bouncedTo={alerts.bouncedTo}
               onTurnOn={turnOnEmail}
               turningOn={alerts.turningOn}
               onLeaveOff={() => alerts.leaveOff([check.id])}

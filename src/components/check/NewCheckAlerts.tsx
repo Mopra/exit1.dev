@@ -4,9 +4,10 @@ import { Checkbox } from '../ui/checkbox';
 import { Label } from '../ui/Label';
 
 /** In the New Check form: says whether anyone is told, before the check exists. */
-export function NewCheckAlerts({ channels, emailTo, canTurnOn, emailMe, onEmailMeChange }: {
+export function NewCheckAlerts({ channels, emailTo, bouncedTo, canTurnOn, emailMe, onEmailMeChange }: {
   channels: CheckChannels;
   emailTo: string;
+  bouncedTo: string;
   canTurnOn: boolean;
   emailMe: boolean;
   onEmailMeChange: (on: boolean) => void;
@@ -30,7 +31,12 @@ export function NewCheckAlerts({ channels, emailTo, canTurnOn, emailMe, onEmailM
     <div className="space-y-3 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm">
       <p className="flex items-start gap-2">
         <BellOff className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
-        <span>No one is told if this check goes down. Alerts are off for new checks.</span>
+        <span className="min-w-0">
+          No one is told if this check goes down.{' '}
+          {bouncedTo
+            ? <>Mail to <span className="break-all">{bouncedTo}</span> came back, so it is paused. Fix it on the Emails page.</>
+            : 'Down alerts are off for new checks.'}
+        </span>
       </p>
       {canTurnOn && emailTo && (
         <div className="flex items-start gap-2 pl-6">

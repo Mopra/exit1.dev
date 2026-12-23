@@ -20,7 +20,7 @@ export function SilentCheckLabel({ state, onTurnOn, className }: {
     >
       <span className="inline-flex items-center gap-1.5">
         <BellOff className="h-3 w-3 shrink-0" />
-        {state === 'warn' ? 'No one is told if this goes down' : 'Alerts are off'}
+        {state === 'warn' ? 'No one is told if this goes down' : 'Down alerts are off'}
       </span>
       {onTurnOn && (
         <button
