@@ -67,6 +67,8 @@ import {
   type PlanFeatureRow,
   type PlanMatrixEntry,
 } from "@/components/billing/plan-matrix-data"
+import { NewYearOffer } from "@/components/billing/NewYearOffer"
+import { useOptionalAccount } from "@/AccountProvider"
 import { usePlan, type Tier } from "@/hooks/usePlan"
 import { useOpenPaymentSettings } from "@/hooks/usePaymentSettings"
 import { getActivePaidSubscriptionItem, getNextPaidSubscriptionItem } from "@/lib/subscription"
@@ -90,6 +92,7 @@ import { downloadPaymentReceipt, buildOrganizationAddressLines } from "@/lib/pdf
 import type { BillingRecipient } from "@/lib/pdf-receipt"
 import { parseOrganizationBillingProfile } from "@/lib/billing-profile"
 import { TAB_TRIGGER_CLASS } from "@/lib/tab-styles"
+import { showNewYearOffer } from "@/lib/new-year-offer"
 import { parsePlanLink } from "@/lib/plan-link"
 import { cn } from "@/lib/utils"
 
@@ -241,6 +244,7 @@ export default function Billing() {
     subscription, tier, realTier, isFounders, lifetime, isLoading, isFetching, error, revalidate,
     onReverseTrial, reverseTrial, trialEligible,
   } = usePlan()
+  const inTeamAccount = useOptionalAccount()?.isMember === true
   const realNano = realTier !== "free"
   const nanoItem = getActivePaidSubscriptionItem(subscription ?? null)
   const { data: paymentMethods, isLoading: isPaymentMethodsLoading } =
@@ -885,6 +889,9 @@ export default function Billing() {
                           You need a card, but nothing is charged today.
                         </span>
                       </p>
+                    )}
+                    {showNewYearOffer({ subscription, realTier, inTeamAccount, now: Date.now() }) && (
+                      <NewYearOffer />
                     )}
                     <BillingPeriodToggle value={billingPeriod} onChange={setBillingPeriod} />
 
