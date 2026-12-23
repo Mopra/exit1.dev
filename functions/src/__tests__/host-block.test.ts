@@ -48,6 +48,21 @@ test("the 403 may come from a site the peer still reaches, or from the peer regi
   assert.equal(fromPeer("a", RESET, peer(REFUSED_403), 0), HOST);
 });
 
+test("a restart in the middle of a block: the forgotten 403 is not held against the sites", () => {
+  const judge = setup();
+  for (const [i, site] of ["a", "b", "c"].entries()) {
+    assert.equal(judge(site, RESET, peer(RESET), i), HOST);
+    assert.equal(judge(site, RESET, peer(RESET), i + 0.5), HOST);
+  }
+  // Only for as long as a 403 from before the restart could have counted.
+  const known = HOST_BLOCK_REFUSAL_WINDOW_MS / MIN;
+  assert.equal(judge("a", RESET, peer(RESET), known), HOST);
+  assert.equal(judge("a", RESET, peer(RESET), known + 0.1), null);
+  // Another failure is an outage from the first minute.
+  const other = setup();
+  assert.equal(other("a", CONNECT_TIMEOUT, peer(CONNECT_TIMEOUT), 0), null);
+});
+
 test("resets in one region only are left to the peer gate", () => {
   const judge = setup();
   judge("a", REFUSED_403, peer(OK), 0);
@@ -73,6 +88,7 @@ test("a real outage counts, even right after a 403", () => {
 
 test("a server that resets with no 403 around it counts as down", () => {
   const judge = setup();
+  judge("a", OK, null, -11);
   assert.equal(judge("a", RESET, peer(RESET), 0), null);
 
   // An old 403 is no evidence.

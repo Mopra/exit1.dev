@@ -31,14 +31,15 @@
 /**
  * Longest absence after which a recovery is still sent.
  *
- * Two hours is the longest pause deploy mode allows, so planned work never
- * swallows anything. It is also twice the runner's hourly flush, so the age
- * of the stored docs after a crash (see lastSeenFrom) cannot make a short
- * absence look long. With about 13 recoveries an hour in the whole fleet
- * (week of 2026-12-16) two hours is at most some 26 alerts for all customers
- * together; an outage of a day would be 300.
+ * The longest pause deploy mode allows is two hours, and the runner takes up to
+ * a minute more to notice both ends, so planned work never swallows anything.
+ * It is also twice the runner's hourly flush, so the age of the stored docs
+ * after a crash (see lastSeenFrom) cannot make a short absence look long. With
+ * about 13 recoveries an hour in the whole fleet (week of 2026-12-16) it is at
+ * most some 28 alerts for all customers together; an outage of a day would be
+ * 300.
  */
-export const OLD_NEWS_AFTER_MS = 2 * 60 * 60 * 1000;
+export const OLD_NEWS_AFTER_MS = 130 * 60 * 1000;
 
 /** Which newest doc to believe in lastSeenFrom: skips a few written by others. */
 const LAST_SEEN_RANK = 5;
@@ -78,11 +79,14 @@ export class ResumeTracker {
 
   /**
    * Call when a run starts. A new process, and a new `deployModeDisabledAt`
-   * (a pause ended, with or without a restart), start a new count.
+   * (a pause ended, with or without a restart), start a new count. A value
+   * from before we resumed is an old pause we only now read about (the read at
+   * boot can fail): the count goes on, or a long absence would look short.
    */
   begin(checkId: string, deployModeDisabledAt: number, now: number): ResumeRun {
-    if (this.disabledAt !== deployModeDisabledAt) {
-      this.disabledAt = deployModeDisabledAt;
+    const known = this.disabledAt;
+    this.disabledAt = deployModeDisabledAt;
+    if (known === null || (known !== deployModeDisabledAt && deployModeDisabledAt > this.resumedAt)) {
       this.awayMs = this.lastSeenAt === null ? null : Math.max(0, now - this.lastSeenAt);
       this.resumedAt = now;
       this.settled.clear();

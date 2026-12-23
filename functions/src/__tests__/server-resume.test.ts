@@ -27,9 +27,20 @@ test("tracker: a restart starts a new count, and only a finished run ends 'first
 test("tracker: a deploy pause without a restart counts too (Frankfurt while Boston restarts)", () => {
   const t = new ResumeTracker();
   t.noteLastSeen(T0 - MIN);
-  t.begin("a", 1, T0);
+  t.begin("a", T0 - 5_000, T0);
   t.finish("a", {});
-  assert.deepEqual(t.begin("a", 2, T0 + 3 * MIN), { first: true, awayMs: 3 * MIN, resumedAt: T0 + 3 * MIN });
+  const liftedAt = T0 + 3 * MIN - 5_000;
+  assert.deepEqual(t.begin("a", liftedAt, T0 + 3 * MIN), { first: true, awayMs: 3 * MIN, resumedAt: T0 + 3 * MIN });
+});
+
+test("tracker: reading an old pause late does not make a long absence look short", () => {
+  // The deploy_mode read failed at boot, so the first runs carried 0.
+  const t = new ResumeTracker();
+  t.noteLastSeen(T0 - 20 * HOUR);
+  t.begin("a", 0, T0);
+  t.finish("a", {});
+  assert.deepEqual(t.begin("b", T0 - 3 * 24 * HOUR, T0 + 30_000), { first: true, awayMs: 20 * HOUR, resumedAt: T0 });
+  assert.equal(t.begin("a", T0 - 3 * 24 * HOUR, T0 + 31_000).first, false, "its first run is behind it");
 });
 
 test("tracker: with nothing known about an absence no rule applies", () => {
@@ -50,6 +61,7 @@ test("old recovery: only an UP, only on the first run, only after the limit", ()
   const up = { from: "offline", to: "online", checkFrequencyMinutes: 5, now: T0 + MIN };
   assert.equal(isOldRecovery(run(), up), false);
   assert.equal(isOldRecovery(run({ awayMs: OLD_NEWS_AFTER_MS }), up), false);
+  assert.equal(isOldRecovery(run({ awayMs: 2 * HOUR + MIN }), up), false, "the longest pause deploy mode allows");
   const long = run({ awayMs: OLD_NEWS_AFTER_MS + 1 });
   assert.equal(isOldRecovery(long, up), true);
   assert.equal(isOldRecovery({ ...long, first: false }, up), false);

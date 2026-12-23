@@ -11,7 +11,8 @@
  *  1. the address is on the hand-kept list below,
  *  2. this region got a connection reset or a 403,
  *  3. the peer region was reached and got a reset or a 403 too,
- *  4. the address answered one of us with a 403 in the last 10 minutes,
+ *  4. the address answered one of us with a 403 in the last 10 minutes, or we
+ *     have watched it for less than that and can not know (after a restart),
  *  5. this check has been without a real reading for less than 15 minutes.
  *
  * Timeouts, unreachable and refused connections never qualify. Rule 4 makes an
@@ -72,6 +73,12 @@ export function isPossibleHostBlock(address: string | null | undefined, reading:
 export class HostBlockTracker {
   private readonly lastRefusalAt = new Map<string, number>();
   private readonly noReadingSince = new Map<string, number>();
+  /**
+   * First probe of each address by this process. A restart in the middle of a
+   * block forgets the 403 that started it, and without this every site on the
+   * address would be reported down by the resets that follow.
+   */
+  private readonly watchedSince = new Map<string, number>();
 
   /** The host's name when this failure is a block and must not count, else null. */
   evaluate(input: {
@@ -88,6 +95,9 @@ export class HostBlockTracker {
       return null;
     }
 
+    const watchedSince = this.watchedSince.get(address) ?? now;
+    this.watchedSince.set(address, watchedSince);
+
     if (reading.statusCode === 403 || (peer?.reachable && peer.statusCode === 403)) {
       this.lastRefusalAt.set(address, now);
     }
@@ -100,8 +110,8 @@ export class HostBlockTracker {
 
     if (!isBlockShaped(reading) || !peer?.reachable || !isBlockShaped(peer)) return null;
 
-    const refusedAt = this.lastRefusalAt.get(address);
-    if (refusedAt === undefined || now - refusedAt > HOST_BLOCK_REFUSAL_WINDOW_MS) return null;
+    const refusedAt = this.lastRefusalAt.get(address) ?? watchedSince;
+    if (now - refusedAt > HOST_BLOCK_REFUSAL_WINDOW_MS) return null;
 
     const since = this.noReadingSince.get(checkId) ?? now;
     this.noReadingSince.set(checkId, since);
