@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { ChevronDown, Folder, FolderSymlink, Loader2, LogOut } from 'lucide-react';
+import { ChevronDown, Folder, FolderSymlink, Loader2, LogOut, RefreshCw } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
 import { toast } from 'sonner';
 
@@ -100,7 +100,7 @@ function AccountCard({ account, busy, onLeave }: { account: SharedAccount; busy:
           <p className="text-sm text-muted-foreground">Paused: the owner's plan no longer includes sharing.</p>
         )}
         {account.state === 'unavailable' && (
-          <p className="text-sm text-muted-foreground">These checks can't be loaded right now. We'll try again in a minute.</p>
+          <p className="text-sm text-muted-foreground">These checks can't be loaded right now. We'll try again in a few minutes.</p>
         )}
         {account.state === 'active' && groups.length === 0 && (
           <p className="text-sm text-muted-foreground">There are no checks in the shared folders right now.</p>
@@ -123,7 +123,7 @@ function AccountCard({ account, busy, onLeave }: { account: SharedAccount; busy:
 
 export default function SharedWithMe() {
   const account = useAccount();
-  const { accounts, error, refresh } = useSharedChecks();
+  const { accounts, error, refresh, refreshing, updatedAt } = useSharedChecks();
   const [searchParams, setSearchParams] = useSearchParams();
   const linkInviteId = searchParams.get('invite');
   const [busy, setBusy] = React.useState<string | null>(null);
@@ -170,6 +170,20 @@ export default function SharedWithMe() {
       <PageContainer>
         <PageHeader title="Shared with me" description="Checks other people let you look at" icon={FolderSymlink} />
         <div className="w-full mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-4 sm:py-6 lg:py-8 space-y-6">
+          {(error || (accounts && accounts.length > 0)) && (
+            <div className="flex flex-wrap items-center justify-end gap-3">
+              {updatedAt && (
+                <span className="text-sm text-muted-foreground">
+                  Updated at {new Date(updatedAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}
+                </span>
+              )}
+              <Button variant="outline" size="sm" className="cursor-pointer" disabled={refreshing} onClick={() => void refresh()}>
+                <RefreshCw className={cn('mr-2 h-4 w-4', refreshing && 'animate-spin')} />
+                Refresh
+              </Button>
+            </div>
+          )}
+
           {invites.length > 0 && (
             <Card className={CARD}>
               <CardHeader className={CARD_HEADER}>
@@ -207,7 +221,7 @@ export default function SharedWithMe() {
           {error && (
             <Alert variant="destructive">
               <AlertDescription>
-                {accounts ? 'Could not refresh. You are looking at the last answer we got.' : 'Could not load the shared checks. We\'ll try again in a minute.'}
+                {accounts ? 'Could not refresh. You are looking at the last answer we got.' : 'Could not load the shared checks. We\'ll try again in a few minutes.'}
               </AlertDescription>
             </Alert>
           )}
