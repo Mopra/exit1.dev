@@ -131,28 +131,58 @@ export interface EmailAlertsPlan {
    * Payload rows for bulkUpdateEmailPerCheck. Send these BEFORE `save`: until the
    * account's email is on they do nothing, so a half-finished click mails no one.
    */
-  perCheck: Array<{ checkId: string; enabled: boolean; events?: WebhookEvent[] }>;
+  perCheck: Array<{ checkId: string; enabled: true; events?: WebhookEvent[] }>;
+  /**
+   * Other checks that would start to mail too. When there are any, nothing is
+   * planned: the user has to choose, because either way changes what they set.
+   */
+  wakes: string[];
 }
+
+const DOMAIN_EVENTS: WebhookEvent[] = ["domain_expiring", "domain_expired", "domain_renewed"];
 
 const withDown = (events: WebhookEvent[] | undefined, defaults: WebhookEvent[]): WebhookEvent[] => {
   if (!events?.length) return defaults;
   return events.includes("website_down") ? events : ["website_down", ...events];
 };
 
-/** The events a check would email about once it is on, before it has a list of its own. */
-function inheritedEvents(settings: GateSettings, check: GateCheck): WebhookEvent[] | undefined {
-  const own = settings.perCheck?.[check.id];
-  if (own) return own.events ?? settings.events;
-  const folder = resolveFolderEntry(settings, check.folder);
-  if (folder) return folder.events ?? settings.events;
-  if (settings.checkFilter?.mode === "all") return settings.checkFilter.defaultEvents ?? settings.events;
-  return settings.events;
+/**
+ * The gate alert-domain.ts runs inline. Unlike the main gate it sends by default
+ * when no check filter was ever saved, which is most older documents.
+ */
+export function domainEventAllowedForCheck(
+  settings: GateSettings | null,
+  check: GateCheck,
+  event: WebhookEvent,
+): boolean {
+  if (!settings?.enabled || collectRecipients(settings, check).length === 0) return false;
+  const entry = settings.perCheck?.[check.id] ?? resolveFolderEntry(settings, check.folder);
+  if (entry) return entry.enabled !== false && (entry.events ?? settings.events ?? []).includes(event);
+  const filter = settings.checkFilter;
+  if (!filter) return true;
+  return filter.mode === "all" && (filter.defaultEvents ?? settings.events ?? []).includes(event);
+}
+
+/** Every event the check mails about right now. */
+export function mailedEvents(settings: GateSettings | null, check: GateCheck): WebhookEvent[] {
+  if (!settings) return [];
+  const listed = [
+    ...(settings.events ?? []),
+    ...(settings.checkFilter?.defaultEvents ?? []),
+    ...(settings.perCheck?.[check.id]?.events ?? []),
+    ...(resolveFolderEntry(settings, check.folder)?.events ?? []),
+  ];
+  return [...new Set([...listed, ...DOMAIN_EVENTS])].filter((e) => (DOMAIN_EVENTS.includes(e)
+    ? domainEventAllowedForCheck(settings, check, e)
+    : eventAllowedForCheck(settings, check, e)));
 }
 
 /**
  * The smallest settings change after which every target emails someone on down.
- * Only the targets are switched on: a check left off on purpose stays off, and so
- * does one that was ticked while the account's email was off as a whole.
+ *
+ * It only adds. What a target already mails about stays, every other check mails
+ * exactly what it did, and addresses, rows, folders and an existing check filter
+ * are left as they are.
  *
  * Returns null when there is no address to send to.
  */
@@ -164,21 +194,18 @@ export function planEmailAlertsOn(
     fallbackRecipient: string;
     defaultEvents: WebhookEvent[];
     /**
-     * The account's other checks, which must send no more than they do now. Empty
-     * means the targets are all there is, so checks added later should be on too.
+     * Every other check of the account, paused ones too. Empty means the targets
+     * are all there is, so checks added later should be on too.
      */
     others: GateCheck[];
   },
 ): EmailAlertsPlan | null {
   const isOn = (s: GateSettings | null, c: GateCheck) => eventAllowedForCheck(s, c, "website_down");
   const missing = targets.filter((c) => !isOn(settings, c));
-  if (missing.length === 0) return { save: null, perCheck: [] };
+  if (missing.length === 0) return { save: null, perCheck: [], wakes: [] };
 
   const off = !settings || settings.enabled === false;
   const noAddress = missing.some((c) => collectRecipients(settings ?? {}, c).length === 0);
-
-  // Someone who chose "selected checks only" keeps that choice.
-  const coverLater = opts.others.length === 0 && settings?.checkFilter?.mode !== "include";
 
   let save: EmailAlertsPlan["save"] = null;
   if (off || noAddress) {
@@ -190,36 +217,32 @@ export function planEmailAlertsOn(
       recipients,
       enabled: true,
       events,
-      // Settings that were off must not come back on for checks nobody asked about.
-      ...(off ? { checkFilter: { mode: coverLater ? "all" : "include", defaultEvents: events } } : {}),
+      ...(off && !settings?.checkFilter
+        ? { checkFilter: { mode: opts.others.length === 0 ? "all" : "include", defaultEvents: events } }
+        : {}),
     };
   }
 
   const next: GateSettings = { ...settings, ...save };
+  if (save) {
+    // Mail goes on, or gets an address, for the account as a whole. A check that
+    // was ticked before that would wake with it.
+    const wakes = opts.others.filter((c) => mailedEvents(next, c).length > 0).map((c) => c.id);
+    if (wakes.length > 0) return { save: null, perCheck: [], wakes };
+  }
+
   const perCheck: EmailAlertsPlan["perCheck"] = missing
     .filter((c) => !isOn(next, c))
     .map((c) => {
-      const events = withDown(inheritedEvents(settings ?? {}, c), opts.defaultEvents);
+      const own = next.perCheck?.[c.id]?.events;
+      const wanted = withDown(own ?? resolveFolderEntry(next, c.folder)?.events ?? next.events, opts.defaultEvents);
+      const events = [...new Set([...wanted, ...mailedEvents(settings, c)])];
       // With no list on its row the check gets the account's, so a list is sent
       // only when that would differ from what the check should have.
-      const without = next.perCheck?.[c.id]?.events ?? next.events ?? [];
-      const same = without.length === events.length && events.every((e) => without.includes(e));
-      return { checkId: c.id, enabled: true, ...(same ? {} : { events }) };
+      const without = own ?? next.events ?? [];
+      const same = events.length === new Set(without).size && events.every((e) => without.includes(e));
+      return { checkId: c.id, enabled: true as const, ...(same ? {} : { events }) };
     });
 
-  // Turning the account's email on, or giving it an address, would also wake
-  // checks nobody asked about: ones ticked before there was an address.
-  if (save) {
-    const events = [...new Set([
-      ...save.events,
-      ...Object.values(settings?.perCheck ?? {}).flatMap((e) => e.events ?? []),
-      ...Object.values(settings?.perFolder ?? {}).flatMap((e) => e.events ?? []),
-    ])];
-    for (const c of opts.others) {
-      const woken = events.some((e) => !eventAllowedForCheck(settings, c, e) && eventAllowedForCheck(next, c, e));
-      if (woken) perCheck.push({ checkId: c.id, enabled: false });
-    }
-  }
-
-  return { save, perCheck };
+  return { save, perCheck, wakes: [] };
 }

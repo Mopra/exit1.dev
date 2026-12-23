@@ -74,14 +74,20 @@ export function useSilentChecks(checks: Website[]): SilentChecks {
       const plan = planEmailAlertsOn(settings, targets, {
         fallbackRecipient: ownEmail,
         defaultEvents: DEFAULT_NOTIFICATION_EVENTS,
-        // Paused and domain-only checks do not go down, so they do not count as
-        // "others", unless the user left one off: that has to stay off.
         others: checks
-          .filter((c) => !ids.has(c.id) && ((!c.disabled && c.type !== 'domain') || leftOff?.[c.id]))
+          .filter((c) => !ids.has(c.id))
           .map((c) => ({ id: c.id, folder: c.folder?.trim() || null })),
       });
       if (!plan) {
         toast.error('No email address to send to', { description: 'Add one on the Emails page first.' });
+        return false;
+      }
+      if (plan.wakes.length > 0) {
+        const n = plan.wakes.length;
+        toast.error('Email is off for your whole account', {
+          description: `Turning it on would also start mail for ${n} other ${n === 1 ? 'check' : 'checks'}. Nothing was changed. Choose what to turn on on the Emails page.`,
+          duration: 10000,
+        });
         return false;
       }
       // Checks first, then the account: see EmailAlertsPlan.
@@ -109,7 +115,7 @@ export function useSilentChecks(checks: Website[]): SilentChecks {
     } finally {
       setTurningOn(false);
     }
-  }, [accountId, checks, emailTo, ownEmail, bouncedTo, leftOff]);
+  }, [accountId, checks, emailTo, ownEmail, bouncedTo]);
 
   const leaveOff = useCallback((checkIds: string[]) => {
     const failed = () => toast.error('Could not save that. Please try again.');

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   channelsForCheck,
+  mailedEvents,
   planEmailAlertsOn,
   silentCheckIds,
   type CoverageSources,
@@ -93,10 +94,9 @@ const opts = { fallbackRecipient: "me@example.com", defaultEvents: DEFAULTS, oth
 const down = (s: GateSettings, c: GateCheck) => eventAllowedForCheck(s, c, "website_down");
 
 test("every way to be silent is fixed for the target and leaves the other check alone", () => {
-  const all = { mode: "all" as const };
   const cases: Record<string, GateSettings | null> = {
     "no settings": null,
-    "switched off as a whole": { ...selectedOnly([]), enabled: false, checkFilter: all },
+    "switched off as a whole": { ...selectedOnly([]), enabled: false },
     "only a per-check stub, no address": { recipient: "", enabled: false, events: ["website_down"], perCheck: {} },
     "not ticked": selectedOnly([]),
     "old document without a filter": { ...selectedOnly([]), checkFilter: undefined },
@@ -116,7 +116,7 @@ test("one switched off under 'all checks' comes back on", () => {
     ...selectedOnly([]), checkFilter: { mode: "all" }, perCheck: { a: { enabled: false } },
   };
   const plan = planEmailAlertsOn(settings, [a], opts);
-  assert.deepEqual(plan, { save: null, perCheck: [{ checkId: "a", enabled: true }] });
+  assert.deepEqual(plan, { save: null, perCheck: [{ checkId: "a", enabled: true }], wakes: [] });
   assert.equal(down(apply(settings, plan), a), true);
 });
 
@@ -136,29 +136,93 @@ test("first time, for every check: later checks are covered too", () => {
   assert.equal(down(apply(null, plan), { id: "later" }), true);
 });
 
-test("a check ticked while email was off as a whole is not woken", () => {
+test("when it would wake another check, nothing is changed and the user is told which", () => {
   const off: GateSettings = { ...selectedOnly(["b"]), enabled: false };
-  const plan = planEmailAlertsOn(off, [a], opts);
-  const next = apply(off, plan);
-  assert.equal(down(next, a), true);
-  assert.equal(down(next, b), false);
+  const cases: Record<string, GateSettings> = {
+    "ticked while email was off": off,
+    "on through its folder": { ...off, perCheck: {}, perFolder: { Clients: { enabled: true } } },
+    "all checks": { ...off, perCheck: {}, checkFilter: { mode: "all" } },
+    "ticked, only the address is missing": { ...selectedOnly(["b"]), recipients: [] },
+  };
+  for (const [name, settings] of Object.entries(cases)) {
+    assert.deepEqual(planEmailAlertsOn(settings, [a], opts), { save: null, perCheck: [], wakes: ["b"] }, name);
+    // Asked for together there is nothing to wake.
+    const both = planEmailAlertsOn(settings, [a, b], { ...opts, others: [] });
+    assert.deepEqual(both?.wakes, [], name);
+    const next = apply(settings, both);
+    assert.equal(down(next, a) && down(next, b), true, name);
+  }
+});
 
-  // The same through a folder rule, and for an account that only lacked an address.
-  const folder: GateSettings = { ...off, perCheck: {}, perFolder: { Clients: { enabled: true } } };
-  assert.equal(down(apply(folder, planEmailAlertsOn(folder, [a], opts)), b), false);
-  const noAddress: GateSettings = { ...selectedOnly(["b"]), recipients: [] };
-  assert.equal(down(apply(noAddress, planEmailAlertsOn(noAddress, [a], opts)), b), false);
+test("one click only adds, whatever the account had saved", () => {
+  // Every mix of: switch, address, account events, filter, row, folder rule.
+  const lists: Array<WebhookEvent[] | undefined> = [
+    undefined, [], ["website_down"], ["ssl_error"], ["domain_expiring"], ["website_down", "website_up", "ssl_error"],
+  ];
+  const entries = [undefined, ...[undefined, true, false].flatMap((enabled) =>
+    [undefined, ["ssl_error"] as WebhookEvent[], ["website_down"] as WebhookEvent[]].map((events) => ({
+      ...(enabled === undefined ? {} : { enabled }), ...(events ? { events } : {}), recipients: ["row@example.com"],
+    })))];
+  const filters: Array<GateSettings["checkFilter"]> = [
+    undefined, { mode: "include" }, { mode: "all" }, { mode: "all", defaultEvents: ["ssl_error"] },
+  ];
+  const later: GateCheck = { id: "c", folder: "Clients" };
+  let planned = 0;
+  let stopped = 0;
+  for (const enabled of [true, false]) for (const recipients of [[], ["x@example.com", "y@example.com"]])
+    for (const events of lists) for (const checkFilter of filters)
+      for (const row of entries) for (const folder of entries) for (const other of entries.slice(0, 7)) {
+        const settings: GateSettings = {
+          enabled, recipients, events, ...(checkFilter ? { checkFilter } : {}),
+          perCheck: { ...(row ? { b: row } : {}), ...(other ? { a: other } : {}) },
+          perFolder: folder ? { Clients: folder } : {},
+        };
+        const before = structuredClone(settings);
+        const plan = planEmailAlertsOn(settings, [b], { ...opts, others: [a, later] });
+        const where = JSON.stringify(before);
+        assert.deepEqual(settings, before, where);
+        assert.ok(plan, where);
+        if (plan.wakes.length > 0) {
+          stopped++;
+          assert.deepEqual([plan.save, plan.perCheck], [null, []], where);
+          continue;
+        }
+        planned++;
+        const next = apply(settings, plan);
+        assert.equal(down(next, b), true, where);
+        const had = mailedEvents(before, b);
+        const has = mailedEvents(next, b);
+        assert.ok(had.every((e) => has.includes(e)), `the check lost an event: ${where}`);
+        for (const c of [a, later]) assert.deepEqual(mailedEvents(next, c), mailedEvents(before, c), where);
+        // What was saved is still there.
+        assert.ok(recipients.every((r) => next.recipients?.includes(r)), where);
+        assert.ok((events ?? []).every((e) => next.events?.includes(e)), where);
+        assert.ok((row?.events ?? []).every((e) => next.perCheck?.b?.events?.includes(e)), where);
+        assert.deepEqual(next.perCheck?.b?.recipients, row?.recipients, where);
+        assert.deepEqual(next.perCheck?.a, other, where);
+        assert.deepEqual(next.perFolder, before.perFolder, where);
+        if (checkFilter) assert.deepEqual(next.checkFilter, checkFilter, where);
+      }
+  assert.ok(planned > 1000 && stopped > 1000, `${planned} planned, ${stopped} stopped`);
+});
+
+test("older settings without a filter keep their domain mails", () => {
+  const settings: GateSettings = { ...selectedOnly([]), checkFilter: undefined, events: ["website_down"] };
+  assert.equal(mailedEvents(settings, a).includes("domain_expiring"), true);
+  const next = apply(settings, planEmailAlertsOn(settings, [a], opts));
+  assert.equal(mailedEvents(next, a).includes("domain_expiring"), true);
+  assert.equal(down(next, a), true);
 });
 
 test("another check that already mails is not touched", () => {
   const settings = selectedOnly(["b"]);
-  assert.deepEqual(planEmailAlertsOn(settings, [a], opts), { save: null, perCheck: [{ checkId: "a", enabled: true }] });
+  assert.deepEqual(planEmailAlertsOn(settings, [a], opts), { save: null, perCheck: [{ checkId: "a", enabled: true }], wakes: [] });
 });
 
 test("'selected checks only' stays that way, also when every check is turned on", () => {
   const settings: GateSettings = { ...selectedOnly([]), enabled: false };
   const plan = planEmailAlertsOn(settings, [a, b], { ...opts, others: [] });
-  assert.equal(plan?.save?.checkFilter?.mode, "include");
+  assert.equal(plan?.save?.checkFilter, undefined);
   const next = apply(settings, plan);
   assert.equal(down(next, a) && down(next, b), true);
   assert.equal(down(next, { id: "later" }), false);
@@ -194,6 +258,6 @@ test("an address that bounces does not cover", () => {
 });
 
 test("nothing to do and no address", () => {
-  assert.deepEqual(planEmailAlertsOn(selectedOnly(["a"]), [a], opts), { save: null, perCheck: [] });
+  assert.deepEqual(planEmailAlertsOn(selectedOnly(["a"]), [a], opts), { save: null, perCheck: [], wakes: [] });
   assert.equal(planEmailAlertsOn(null, [a], { ...opts, fallbackRecipient: "" }), null);
 });
