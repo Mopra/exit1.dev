@@ -26,6 +26,13 @@ export function getActiveSubscriptionItems(subscription: SubscriptionLike | null
   })
 }
 
+// Paid plan keys in priority order, first match wins. Highest-entitlement keys
+// first so a user with multiple active items resolves to the best one.
+// 'agency'/'scale' are retired but still map to Pro entitlements.
+const PAID_KEYS = ["agency", "scale", "pro", "nanov2", "nano", "starter", "indie"]
+
+const isUpcoming = (item: SubscriptionItemLike) => (item.status ?? "").toLowerCase() === "upcoming"
+
 /**
  * Exact-key plan resolver. Returns the active paid item's raw plan slug
  * (e.g. 'indie', 'nanov2', 'pro', plus retired 'agency'/'scale'/'starter'), or
@@ -36,10 +43,6 @@ export function getActiveSubscriptionItems(subscription: SubscriptionLike | null
  */
 export function resolvePlanKey(subscription: SubscriptionLike | null | undefined): string | null {
   const items = getActiveSubscriptionItems(subscription)
-  // Paid plan keys in priority order — first match wins. Highest-entitlement
-  // keys first so a user with multiple active items resolves to the best one.
-  // 'agency'/'scale' are retired but still map to Pro entitlements.
-  const PAID_KEYS = ["agency", "scale", "pro", "nanov2", "nano", "starter", "indie"]
   for (const key of PAID_KEYS) {
     if (items.some((item) => item.plan?.slug === key)) return key
   }
@@ -49,12 +52,26 @@ export function resolvePlanKey(subscription: SubscriptionLike | null | undefined
 /**
  * Returns the active paid subscription item for UI purposes (display plan
  * name, billing period, etc.). Falls back to null when only free is active.
+ * A switch between monthly and yearly gives two items of the same plan: the
+ * running one wins over the one that starts later.
  */
 export function getActivePaidSubscriptionItem(subscription: SubscriptionLike | null | undefined) {
   const key = resolvePlanKey(subscription)
   if (!key) return null
-  const items = getActiveSubscriptionItems(subscription)
-  return items.find((item) => item.plan?.slug === key) ?? null
+  const items = getActiveSubscriptionItems(subscription).filter((item) => item.plan?.slug === key)
+  return items.find((item) => !isUpcoming(item)) ?? items[0] ?? null
+}
+
+/**
+ * The paid plan that starts when the current one ends (a downgrade, or a switch
+ * between monthly and yearly). Null when the account moves to Free instead.
+ */
+export function getNextPaidSubscriptionItem(subscription: SubscriptionLike | null | undefined) {
+  const current = getActivePaidSubscriptionItem(subscription)
+  if (!current || isUpcoming(current)) return null
+  return getActiveSubscriptionItems(subscription).find(
+    (item) => item !== current && isUpcoming(item) && PAID_KEYS.includes(item.plan?.slug ?? ""),
+  ) ?? null
 }
 
 /**

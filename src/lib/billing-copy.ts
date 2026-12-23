@@ -30,6 +30,10 @@ export type BillingSituation = {
   period: "month" | "annual"
   /** Formatted end of the current period, or null when Clerk gives none. */
   endsAt: string | null
+  /** The plan is cancelled and runs out at `endsAt`. */
+  cancelled: boolean
+  /** The paid plan that takes over at `endsAt`, or null when that is Free. */
+  nextPlan: string | null
 }
 
 export const FOUNDERS_PRICE = { month: 4, annual: 36 } as const
@@ -75,11 +79,13 @@ export function cancelledPlanCopy(s: BillingSituation): CancelledPlanCopy {
   const founders = s.founders
     ? ` Resubscribe before it ends to keep your Founders price of ${foundersPrice(s.period)}. Once the plan has ended, that price is gone.`
     : ""
+  const next = s.nextPlan
+    ? `${s.nextPlan}.`
+    : `Free: ${getMaxChecksForTier("free")} monitors and ${formatIntervalForTier("free")} intervals.`
   return {
     title,
     body:
-      `You keep everything ${until}. After that your account moves to Free: ` +
-      `${getMaxChecksForTier("free")} monitors and ${formatIntervalForTier("free")} intervals. ` +
+      `You keep everything ${until}. After that your account moves to ${next} ` +
       `Monitors over the cap are paused, never deleted.${founders}`,
     offerResubscribe: true,
   }
@@ -87,7 +93,7 @@ export function cancelledPlanCopy(s: BillingSituation): CancelledPlanCopy {
 
 /** What the Overview tab shows under "Plan ends". */
 export function planEndsLabel(s: BillingSituation): string {
-  const next = s.lifetime ? "then your lifetime deal" : "then Free"
+  const next = s.lifetime ? "then your lifetime deal" : `then ${s.nextPlan ?? "Free"}`
   return s.endsAt ? `${s.endsAt}, ${next}` : `Cancelled, ${next}`
 }
 
@@ -169,6 +175,9 @@ export function foundersPriceNote(s: BillingSituation): string | null {
   if (s.status === "past_due") {
     return `Your last payment failed. If you cancel now, the plan ends right away and your Founders price of ${foundersPrice(s.period)} is gone.`
   }
+  if (s.cancelled) {
+    return `Your plan is cancelled. You can come back at ${foundersPrice(s.period)} as long as it is still running. Once it has ended, your Founders price is gone.`
+  }
   return `If you cancel, you can come back at ${foundersPrice(s.period)} as long as the plan is still running. Once it has ended, your Founders price is gone.`
 }
 
@@ -178,6 +187,11 @@ export function cancelHelp(s: BillingSituation): string {
     return s.status
       ? "Cancel any time here. That stops the payments, and your lifetime deal keeps you on Pro."
       : "There is nothing to cancel. Your lifetime deal gives you Pro with nothing to pay."
+  }
+  if (!s.status) return "There is nothing to cancel. You have no paid plan."
+  if (s.cancelled) {
+    const until = s.endsAt ? `until ${s.endsAt}` : "until it ends"
+    return `Your plan is already cancelled. You keep it ${until}, then move to ${s.nextPlan ?? "Free"}. Your monitors are never deleted.`
   }
   if (s.status === "past_due") {
     return "Cancel any time here. Your last payment failed, so the plan ends right away and you move to Free. Your monitors are never deleted."

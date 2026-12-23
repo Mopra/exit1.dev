@@ -12,6 +12,7 @@ import {
   switchPlanCopy,
   type BillingSituation,
 } from "../billing-copy.ts"
+import { getActivePaidSubscriptionItem, getNextPaidSubscriptionItem } from "../subscription.ts"
 import { PLAN_MATRIX } from "../../components/billing/plan-matrix-data.ts"
 
 const NANO: BillingSituation = {
@@ -22,6 +23,8 @@ const NANO: BillingSituation = {
   planName: "Nano",
   period: "annual",
   endsAt: "Jan 30, 2027",
+  cancelled: false,
+  nextPlan: null,
 }
 const FOUNDER: BillingSituation = { ...NANO, founders: true, planName: "Founders" }
 const LIFETIME: BillingSituation = { ...FOUNDER, lifetime: true }
@@ -109,6 +112,45 @@ test("no end date still reads as a sentence", () => {
   assert.equal(cancelledPlanCopy(s).title, "Your Nano plan is cancelled")
   assert.match(cancelledPlanCopy(s).body, /until it ends/)
   assert.doesNotMatch(cancelDialogCopy(s).body, /\(\)|null/)
+})
+
+test("a plan that makes way for another paid plan is not said to move to Free", () => {
+  for (const base of [NANO, FOUNDER]) {
+    const s = { ...base, cancelled: true, nextPlan: "Indie, paid monthly" }
+    for (const text of [cancelledPlanCopy(s).body, planEndsLabel(s), cancelHelp(s)]) {
+      assert.match(text, /Indie, paid monthly/)
+      assert.doesNotMatch(text, /\bFree\b/)
+    }
+  }
+})
+
+test("a cancelled plan is not told what happens if you cancel", () => {
+  for (const base of [NANO, FOUNDER]) {
+    const s = { ...base, cancelled: true }
+    assert.match(cancelHelp(s), /already cancelled/)
+    assert.doesNotMatch(cancelHelp(s) + (foundersPriceNote(s) ?? ""), /[Ii]f you cancel|Cancel any time/)
+  }
+  assert.match(foundersPriceNote({ ...FOUNDER, cancelled: true }) ?? "", /come back at \$36 a year/)
+})
+
+test("an account on Free has nothing to cancel", () => {
+  assert.match(cancelHelp({ ...NANO, status: null }), /nothing to cancel/)
+})
+
+test("the running plan is shown before the one that starts later", () => {
+  const item = (slug: string, status: string, planPeriod: string) => ({ status, planPeriod, plan: { slug, name: slug } })
+  const yearly = item("nanov2", "active", "annual")
+  const monthly = item("nanov2", "upcoming", "month")
+  const change = { subscriptionItems: [monthly, yearly] }
+  assert.equal(getActivePaidSubscriptionItem(change), yearly)
+  assert.equal(getNextPaidSubscriptionItem(change), monthly)
+
+  const toFree = { subscriptionItems: [yearly, item("free_user", "upcoming", "month")] }
+  assert.equal(getNextPaidSubscriptionItem(toFree), null)
+  const downgrade = { subscriptionItems: [item("pro", "active", "month"), monthly] }
+  assert.equal(getNextPaidSubscriptionItem(downgrade), monthly)
+  // Only a plan that has not started: nothing comes after it.
+  assert.equal(getNextPaidSubscriptionItem({ subscriptionItems: [monthly] }), null)
 })
 
 test("plans only sell the regions that exist", () => {

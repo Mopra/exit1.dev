@@ -69,7 +69,7 @@ import {
 } from "@/components/billing/plan-matrix-data"
 import { usePlan, type Tier } from "@/hooks/usePlan"
 import { useOpenPaymentSettings } from "@/hooks/usePaymentSettings"
-import { getActivePaidSubscriptionItem } from "@/lib/subscription"
+import { getActivePaidSubscriptionItem, getNextPaidSubscriptionItem } from "@/lib/subscription"
 import { trackBeginCheckout, trackEvent, trackTrialStart } from "@/lib/analytics"
 import {
   formatEmailBudgetForTier,
@@ -376,6 +376,7 @@ export default function Billing() {
   // Clerk marks it with `canceledAt` and keeps status "active", so without
   // this the page read as a healthy subscription with no next payment.
   const cancelledItem = realNano && nanoItem?.canceledAt ? nanoItem : null
+  const nextItem = getNextPaidSubscriptionItem(subscription ?? null)
   // Everything the page says about cancelling is decided in lib/billing-copy.
   const situation: BillingSituation = {
     lifetime,
@@ -385,6 +386,10 @@ export default function Billing() {
     planName: isFounders ? "Founders" : (nanoItem?.plan?.name ?? "paid"),
     period: nanoItem?.planPeriod === "annual" ? "annual" : "month",
     endsAt: nanoItem?.periodEnd ? formatDate(nanoItem.periodEnd) : null,
+    cancelled: cancelledItem !== null,
+    nextPlan: nextItem
+      ? `${nextItem.plan?.name ?? "your next plan"}, paid ${nextItem.planPeriod === "annual" ? "yearly" : "monthly"}`
+      : null,
   }
   const foundersNote = foundersPriceNote(situation)
   const paymentMethodSummary = useMemo(() => {
@@ -903,7 +908,7 @@ export default function Billing() {
                       trialEligible={trialEligible}
                       onOpenPaymentSettings={openPaymentSettings}
                       onShowInvoices={showAccountTabs ? () => handleTabChange("history") : null}
-                      onCancel={nanoItem ? () => setPlanAction({ kind: "cancel" }) : null}
+                      onCancel={nanoItem && !cancelledItem ? () => setPlanAction({ kind: "cancel" }) : null}
                     />
 
                     <p className="text-center text-xs text-muted-foreground">
