@@ -1,6 +1,7 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { GlowCard } from '../ui';
 import type { CustomLayoutWidget } from '../../types';
+import { summarizeHealth } from '../../lib/status-page-health';
 import { format } from 'date-fns';
 
 interface BadgeData {
@@ -147,7 +148,7 @@ const getAggregatedCurrentStatus = (checks: BadgeData[]): { tone: string; label:
     return { tone: 'bg-destructive', label: 'All Offline', surface: 'bg-destructive/5 border-destructive/20' };
   } else if (offlineCount > 0) {
     return { tone: 'bg-warning', label: 'Some Issues', surface: 'bg-warning/5 border-warning/20' };
-  } else if (checks.some((c) => c.status === 'maintenance')) {
+  } else if (summarizeHealth(checks).overall === 'maintenance') {
     return { tone: 'bg-warning', label: 'Maintenance', surface: 'bg-warning/5 border-warning/20' };
   }
   return { tone: 'bg-muted-foreground/40', label: 'Unknown', surface: '' };

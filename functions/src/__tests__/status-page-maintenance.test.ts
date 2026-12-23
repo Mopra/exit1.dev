@@ -158,3 +158,14 @@ test("broken data shows nothing instead of failing the page", () => {
   );
   assert.deepEqual(publicMaintenance({ maintenanceRecurring: { daysOfWeek: "x" } }, NOW), { current: null, upcoming: null });
 });
+
+test("a recurring window keeps its local start time when the clocks change", () => {
+  // 03:30 in Copenhagen, before and after the clocks go back on 2026-10-25.
+  const rule = recurring({ startTimeMinutes: 3 * 60 + 30 });
+  const next = (now: number) => publicMaintenance({ maintenanceRecurring: rule }, now).upcoming?.startsAt;
+  assert.equal(next(Date.UTC(2026, 9, 24, 0, 0)), Date.UTC(2026, 9, 24, 1, 30));
+  assert.equal(next(Date.UTC(2026, 9, 25, 0, 0)), Date.UTC(2026, 9, 25, 2, 30));
+  // And across the change to summer time on 2027-03-28.
+  assert.equal(next(Date.UTC(2027, 2, 27, 0, 0)), Date.UTC(2027, 2, 27, 2, 30));
+  assert.equal(next(Date.UTC(2027, 2, 28, 0, 0)), Date.UTC(2027, 2, 28, 1, 30));
+});
