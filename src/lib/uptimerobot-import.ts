@@ -22,6 +22,8 @@ export interface ImportRow {
   /** Seconds between checks here, on this plan. */
   seconds: number
   paused: boolean
+  /** UptimeRobot said so. Neither this nor `paused` means we could not tell. */
+  running: boolean
   /** What is different or missing after the move. */
   notes: string[]
   /** Why it can't come over at all. Then there is no `request`. */
@@ -77,6 +79,12 @@ type Fields = Record<string, unknown>
 const isObject = (v: unknown): v is Fields => typeof v === "object" && v !== null && !Array.isArray(v)
 const text = (v: unknown): string => (typeof v === "string" ? v.trim() : "")
 const upper = (v: unknown): string => text(v).toUpperCase()
+/** A named setting. Left out means their default, anything that is not a name is "?" and never matches. */
+const setting = (v: unknown, whenLeftOut: string): string =>
+  v === null || v === undefined || v === "" ? whenLeftOut : upper(v) || "?"
+
+/** The statuses of a monitor that is being watched. PAUSED is the other one they document. */
+const RUNNING = ["STARTED", "UP", "LOOKS_DOWN", "DOWN"]
 
 /** Same key as getCanonicalUrlKey in functions/src/check-helpers.ts, which finds duplicates on the server. */
 export function addressKey(raw: string): string {
@@ -88,6 +96,12 @@ export function addressKey(raw: string): string {
   } catch {
     return raw.trim().toLowerCase()
   }
+}
+
+/** False when there is a status code rule we would have to guess at. */
+export function canReadStatusCodes(raw: unknown): boolean {
+  if (raw === null || raw === undefined) return true
+  return Array.isArray(raw) && raw.every((c) => /^[1-5](xx|\d\d)$/i.test(String(c).trim()))
 }
 
 /** "2xx" and "404" as they write them, to the plain codes we store. */
@@ -145,9 +159,11 @@ function mapSocket(m: Fields, type: "tcp" | "udp"): Mapped {
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
     return { blocked: "UptimeRobot gave no valid host and port for it." }
   }
-  if (type === "tcp" && upper(m.portAlertCondition) === "OPEN") {
+  const alertWhen = type === "tcp" ? setting(m.portAlertCondition, "CLOSED") : "CLOSED"
+  if (alertWhen === "OPEN") {
     return { blocked: "It alerts when the port is open. We can only alert when a port is closed." }
   }
+  if (alertWhen !== "CLOSED") return { blocked: "We could not read when it alerts. Add it with Add Check." }
   return {
     request: { url: `${type}://${host}:${port}`, type },
     notes: type === "udp" ? ["We send an empty packet and do not measure packet loss."] : [],
@@ -163,14 +179,19 @@ function mapHttp(m: Fields, type: string): Mapped {
 
   const notes: string[] = []
   const headers: Record<string, string> = {}
-  if (isObject(m.customHttpHeaders)) {
-    for (const [name, value] of Object.entries(m.customHttpHeaders)) {
-      if (typeof value === "string" || typeof value === "number") headers[name] = String(value)
+  const theirHeaders = m.customHttpHeaders ?? {}
+  const noHeaders = theirHeaders === "" || (Array.isArray(theirHeaders) && theirHeaders.length === 0)
+  if (!noHeaders) {
+    const entries = isObject(theirHeaders) ? Object.entries(theirHeaders) : null
+    // Without a header it needs, a healthy site can answer with an error.
+    if (!entries || entries.some(([, v]) => typeof v !== "string" && typeof v !== "number")) {
+      return { blocked: "We could not read its custom headers. Add it with Add Check." }
     }
+    for (const [name, value] of entries) headers[name] = String(value)
   }
   if (Object.keys(headers).length > 0) notes.push("Its custom headers are copied too.")
 
-  const auth = upper(m.authType)
+  const auth = setting(m.authType, "NONE")
   if (auth === "HTTP_BASIC") {
     const user = typeof m.httpUsername === "string" ? m.httpUsername : ""
     const password = typeof m.httpPassword === "string" ? m.httpPassword : ""
@@ -178,20 +199,22 @@ function mapHttp(m: Fields, type: string): Mapped {
     for (const name of Object.keys(headers)) if (name.toLowerCase() === "authorization") delete headers[name]
     headers.Authorization = `Basic ${base64(`${user}:${password}`)}`
     notes.push("Its login is copied too, as a header.")
-  } else if (auth && auth !== "NONE") {
+  } else if (auth !== "NONE") {
     return { blocked: "It uses a kind of login we can't copy. Add it with Add Check." }
   }
 
   // They use HEAD by default. We use GET, which more servers answer correctly.
-  const method = upper(m.httpMethodType) || "HEAD"
+  const method = setting(m.httpMethodType, "HEAD")
   const sendsData = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE"
   if (!sendsData && method !== "HEAD" && method !== "GET") {
-    return { blocked: `It uses the ${method} method, which we don't support.` }
+    return { blocked: method === "?" ? "We could not read its request method." : `It uses the ${method} method, which we don't support.` }
   }
 
   let body = ""
   const data = m.postValueData
-  const hasData = typeof data === "string" ? data.trim() !== "" : isObject(data) ? Object.keys(data).length > 0 : Array.isArray(data)
+  const hasData = typeof data === "string"
+    ? data.trim() !== ""
+    : typeof data === "object" && data !== null ? Object.keys(data).length > 0 : data !== null && data !== undefined
   if (sendsData && hasData) {
     if (upper(m.postValueType) === "KEY_VALUE") return { blocked: "It sends form data. We can only send JSON." }
     body = typeof data === "string" ? data : JSON.stringify(data)
@@ -202,6 +225,9 @@ function mapHttp(m: Fields, type: string): Mapped {
     }
   }
 
+  if (!canReadStatusCodes(m.successHttpResponseCodes)) {
+    return { blocked: "We could not read which status codes count as up. Add it with Add Check." }
+  }
   const codes = expandStatusCodes(m.successHttpResponseCodes)
   // They judge the page a redirect ends on. We judge the first answer, so
   // without this a redirecting site would be reported down.
@@ -270,6 +296,10 @@ function mapMonitor(raw: unknown, index: number, minIntervalSeconds: number): Im
   const theirAddress = text(m.url) + ((type === "PORT" || type === "UDP") && port > 0 ? `:${port}` : "")
   const address = request?.url ?? theirAddress
   const name = cleanName(m.friendlyName, address || "Unnamed monitor")
+  const paused = upper(m.status) === "PAUSED"
+  const running = RUNNING.includes(upper(m.status))
+  const notes = "notes" in mapped ? mapped.notes : []
+  if (request && !paused && !running) notes.push("UptimeRobot did not say if it is running. It starts here if you choose it.")
 
   return {
     key: `${typeof m.id === "number" || typeof m.id === "string" ? m.id : "row"}-${index}`,
@@ -278,8 +308,9 @@ function mapMonitor(raw: unknown, index: number, minIntervalSeconds: number): Im
     typeLabel: TYPE_LABELS[type] ?? "Unknown type",
     theirSeconds,
     seconds,
-    paused: upper(m.status) === "PAUSED",
-    notes: "notes" in mapped ? mapped.notes : [],
+    paused,
+    running,
+    notes,
     ...("blocked" in mapped ? { blocked: mapped.blocked } : {}),
     ...(request ? { request: { ...request, name, checkFrequency: seconds / 60 } } : {}),
   }
@@ -298,7 +329,7 @@ export function planUptimeRobotImport(monitors: unknown[], context: ImportContex
     row.notes = []
     delete row.request
   }
-  for (const row of [...rows.filter((r) => !r.paused), ...rows.filter((r) => r.paused)]) {
+  for (const row of [...rows.filter((r) => r.running), ...rows.filter((r) => !r.running)]) {
     if (!row.request) continue
     const key = addressKey(row.request.url)
     if (existing.has(key)) block(row, "You already have a check for this address.")
@@ -315,9 +346,36 @@ export function importRoom(maxChecks: number, checkCount: number): number {
 
 /** Ticked from the start: running monitors, first come, until the plan is full. */
 export function defaultSelection(rows: ImportRow[], room: number): Set<string> {
-  return new Set(rows.filter((r) => r.request && !r.paused).slice(0, room).map((r) => r.key))
+  return new Set(rows.filter((r) => r.request && r.running).slice(0, room).map((r) => r.key))
 }
 
 export function selectedRequests(rows: ImportRow[], selected: ReadonlySet<string>): AddWebsiteRequest[] {
   return rows.flatMap((r) => (r.request && selected.has(r.key) ? [r.request] : []))
+}
+
+/** The column names of their Bulk Upload template, already lower case with underscores. */
+export const isUptimeRobotTemplate = (columns: string[]): boolean => columns.includes("url_ip")
+
+/**
+ * A filled-in Bulk Upload template, one check per usable row.
+ * Their interval is in seconds, ours in a CSV is in minutes, so these rows
+ * take the same way as monitors from the API and never our own CSV rules.
+ * https://help.uptimerobot.com/en/articles/12088840
+ */
+export function requestsFromTemplate(columns: string[], rows: string[][], minIntervalSeconds: number): AddWebsiteRequest[] {
+  return rows.flatMap((fields) => {
+    const cell = (name: string) => fields[columns.indexOf(name)]?.trim() ?? ""
+    const row = mapMonitor(
+      {
+        type: cell("type") || "HTTP",
+        url: cell("url_ip"),
+        interval: cell("interval"),
+        friendlyName: cell("friendly_name"),
+        port: cell("port"),
+      },
+      0,
+      minIntervalSeconds,
+    )
+    return row.request ? [row.request] : []
+  })
 }

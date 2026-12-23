@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useMemo } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -26,6 +26,7 @@ import type { AddWebsiteRequest } from '../../api/types';
 import { trackEvent } from '../../lib/analytics';
 import { ImportedAlerts, type ImportAlerts } from './ImportedAlerts';
 import { UptimeRobotImport, type ImportPlan } from './UptimeRobotImport';
+import { isUptimeRobotTemplate, requestsFromTemplate } from '../../lib/uptimerobot-import';
 
 type CheckType = 'website' | 'rest_endpoint' | 'tcp' | 'udp' | 'ping' | 'websocket' | 'redirect';
 
@@ -117,7 +118,21 @@ const KNOWN_CSV_COLUMNS = new Set([
   'source_url', 'status', 'status_code', 'status_codes', 'check_name',
   'display_name', 'redirect_target', 'target_url', 'target', 'redirect_match',
   'expected_target', 'match_mode', 'frequency', 'interval',
+  // UptimeRobot's Bulk Upload template
+  'url_ip', 'friendly_name',
 ]);
+
+const csvColumns = (line: string): string[] => parseCSVLine(line.toLowerCase())
+  .map(h => h.replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, ''));
+
+/** The checks in a filled-in UptimeRobot template, or null when the content is something else. */
+function parseUptimeRobotTemplate(content: string, minIntervalSeconds: number): ParsedCheck[] | null {
+  const [head, ...lines] = content.trim().split('\n');
+  const columns = csvColumns(head);
+  if (!isUptimeRobotTemplate(columns)) return null;
+  return requestsFromTemplate(columns, lines.map(parseCSVLine), minIntervalSeconds)
+    .map(request => ({ ...request, name: request.name || request.url }));
+}
 
 function looksLikeCSVHeader(line: string): boolean {
   if (!line || !line.includes(',')) return false;
@@ -511,7 +526,13 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
 
   const csvDetectedInUrlsTab = importType === 'urls' && contentLooksLikeCSV(content);
 
+  const templateItems = useMemo(
+    () => parseUptimeRobotTemplate(content, plan.minIntervalSeconds),
+    [content, plan.minIntervalSeconds],
+  );
+
   const parseContent = useCallback((): ParsedCheck[] => {
+    if (templateItems) return templateItems;
     // Auto-route to CSV parser when content clearly has a CSV header, even on
     // the URLs tab. Otherwise plain-text parsing treats `name,url` headers as
     // URLs and turns the URL itself into the check name.
@@ -519,7 +540,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
       return parseCSV(content, checkType);
     }
     return parsePlainText(content).map(item => ({ ...item, type: checkType }));
-  }, [content, importType, checkType]);
+  }, [content, importType, checkType, templateItems]);
 
   const handleFileUpload = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -755,6 +776,12 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
             </Tabs>
 
             {importType !== 'uptimerobot' && <>
+            {templateItems && (
+              <p role="status" className="text-xs text-muted-foreground">
+                This is UptimeRobot's upload template. The type and interval of each row are used, at the fastest your
+                plan allows. Keyword rules and tags are not copied. Rows we can't read are left out.
+              </p>
+            )}
             {parsedItems.length > 0 && (
               <div className="rounded-md bg-muted/50 p-3 text-sm">
                 <p className="font-medium">{parsedItems.length} check{parsedItems.length !== 1 ? 's' : ''} detected</p>

@@ -223,7 +223,8 @@ function Preview({ monitors, plan, onImport, onCancel }: UptimeRobotImportProps 
 
       <p className="text-xs text-muted-foreground">
         Not brought over: history, alert contacts, tags, groups, status pages and maintenance windows.
-        We judge the first answer from an address and do not follow redirects.
+        We judge the first answer from an address and do not follow redirects. A certificate that is not valid
+        counts as down.
       </p>
 
       <DialogFooter>

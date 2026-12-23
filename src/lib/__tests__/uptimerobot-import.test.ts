@@ -8,7 +8,9 @@ import {
   defaultSelection,
   expandStatusCodes,
   importRoom,
+  isUptimeRobotTemplate,
   planUptimeRobotImport,
+  requestsFromTemplate,
   selectedRequests,
 } from "../uptimerobot-import.ts"
 
@@ -181,4 +183,63 @@ test("odd data gives a blocked row or a clean name, never a crash", () => {
   assert.equal(one({ friendlyName: "Two\nlines\u0007" }).request?.name, "https://shop.example.com/")
   assert.equal(one({ friendlyName: "Two\nlines" }).request?.name, "Two lines")
   assert.equal(one({ friendlyName: "x".repeat(300) }).request?.name?.length, 200)
+})
+
+test("a setting we can't read blocks the row, it is never taken as the default", () => {
+  // Their spec gives these fields no type, so a number or a new name can turn up.
+  for (const over of [
+    { authType: 1 },
+    { authType: "OAUTH" },
+    { httpMethodType: 2 },
+    { type: "PORT", url: "db.example.com", port: 22, portAlertCondition: 1 },
+    { type: "PORT", url: "db.example.com", port: 22, portAlertCondition: "SLOW" },
+    { successHttpResponseCodes: ["200", "success"] },
+    { successHttpResponseCodes: "200" },
+    { customHttpHeaders: "X-Token: a" },
+    { customHttpHeaders: { "X-Token": { value: "a" } } },
+    { httpMethodType: "POST", postValueType: "KEY_VALUE", postValueData: 5 },
+  ]) {
+    const row = one(over)
+    assert.ok(row.blocked, JSON.stringify(over))
+    assert.equal(row.request, undefined)
+  }
+  // Left out is their documented default, and that is fine.
+  for (const over of [
+    { authType: null, httpMethodType: null, successHttpResponseCodes: null, customHttpHeaders: null },
+    { customHttpHeaders: [] },
+    { type: "PORT", url: "db.example.com", port: 22, portAlertCondition: null },
+    { successHttpResponseCodes: [200] },
+  ]) assert.equal(one(over).blocked, undefined, JSON.stringify(over))
+  assert.equal(one({ httpMethodType: "POST", postValueType: "RAW_JSON", postValueData: 5 }).request?.requestBody, "5")
+})
+
+test("a monitor with an unknown status is not ticked, and gives way to a running one", () => {
+  for (const status of [0, "ARCHIVED", undefined]) {
+    const rows = plan([monitor({ status }), monitor({ status, url: "https://other.example.com" }), monitor({ status: "DOWN" })])
+    assert.deepEqual(rows.map((r) => Boolean(r.request)), [false, true, true])
+    assert.match(rows[1].notes[0], /did not say/)
+    assert.deepEqual([...defaultSelection(rows, 10)], [rows[2].key])
+  }
+})
+
+test("their Bulk Upload template: seconds stay seconds, and every type gets its address", () => {
+  const columns = ["type", "url_ip", "interval", "friendly_name", "keyword_type", "keyword_value", "port", "tags"]
+  assert.ok(isUptimeRobotTemplate(columns))
+  assert.ok(!isUptimeRobotTemplate(["name", "url", "interval"]))
+  const rows = requestsFromTemplate(columns, [
+    ["HTTP", "https://a.example.com", "600", "Site A", "", "", "", "x;y"],
+    ["", "b.example.com", "", "", "", "", "", ""],
+    ["Ping", "8.8.8.8", "60", "DNS", "", "", "", ""],
+    ["Port", "db.example.com", "300", "Database", "", "", "5432", ""],
+    ["Keyword", "https://k.example.com", "300", "Shop", "exists", "Buy", "", "\r"],
+    ["Port", "db.example.com", "300", "No port", "", "", "", ""],
+    [""],
+  ], 300)
+  assert.deepEqual(rows.map((r) => [r.type, r.url, r.checkFrequency, r.name]), [
+    ["website", "https://a.example.com", 10, "Site A"],
+    ["website", "https://b.example.com", 5, "https://b.example.com"],
+    ["ping", "ping://8.8.8.8", 5, "DNS"],
+    ["tcp", "tcp://db.example.com:5432", 5, "Database"],
+    ["website", "https://k.example.com", 5, "Shop"],
+  ])
 })
