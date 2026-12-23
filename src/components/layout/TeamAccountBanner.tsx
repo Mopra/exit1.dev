@@ -55,5 +55,24 @@ export function TeamAccountBanner() {
     );
   }
 
+  if (account.folderInvites.length > 0 && pathname !== '/shared') {
+    const count = account.folderInvites.length;
+    return (
+      <div className="mb-3 rounded-lg border border-primary/30 bg-primary/10 px-4 py-2 text-sm">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="inline-flex items-center gap-1.5">
+            <Mail className="h-3.5 w-3.5 shrink-0" />
+            {count === 1
+              ? `${teamAccountLabel(account.folderInvites[0])} wants to share checks with you`
+              : `${count} people want to share checks with you`}
+          </span>
+          <Link to="/shared" className="cursor-pointer underline underline-offset-2 opacity-80 hover:opacity-100">
+            View
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
   return null;
 }

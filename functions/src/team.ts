@@ -9,6 +9,12 @@
 // Collections (all writes here, clients only read):
 //   teamInvites/{autoId}                   pending invites, one per owner+email
 //   teamMembers/{ownerUid}_{memberUid}     active memberships
+//   teamFolderInvites/{autoId}             the same two for view-only guests, who
+//   teamFolderMembers/{ownerUid}_{uid}     see chosen folders only (folder-access.ts)
+//
+// Guests are kept out of teamMembers on purpose: a doc there means the whole
+// account. One person is never both; accepting either invite checks the other
+// collection in the same transaction. Both kinds take a seat.
 //
 // Removal and leaving also switch off what the member minted inside the
 // account: API keys (`createdByUid`) and MCP tokens (`memberUid`). The public
@@ -43,6 +49,15 @@ import {
   type TeamRole,
 } from "./team-access";
 import { enforceCallableRateLimit } from "./callable-rate-limit";
+import { KeyAccessError } from "./public-api-access";
+import {
+  FOLDER_INVITES_COLLECTION,
+  FOLDER_MEMBERS_COLLECTION,
+  parseGrantFolders,
+  readGrantFolders,
+  type FolderInviteDoc,
+  type FolderMemberDoc,
+} from "./folder-access";
 
 const INVITE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -111,6 +126,10 @@ function inviteLink(inviteId: string): string {
   return `${appUrl()}/team?invite=${encodeURIComponent(inviteId)}`;
 }
 
+function folderInviteLink(inviteId: string): string {
+  return `${appUrl()}/shared?invite=${encodeURIComponent(inviteId)}`;
+}
+
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
@@ -119,38 +138,84 @@ function escapeHtml(value: string): string {
     .replace(/"/g, "&quot;");
 }
 
-async function sendInviteEmail(invite: TeamInviteDoc, inviteId: string): Promise<boolean> {
-  const inviter = invite.ownerName || invite.ownerEmail || "A teammate";
-  const roleLine = invite.role === "editor"
-    ? "You'll be able to see and change their checks, alerts and status pages."
-    : "You'll be able to see their checks, alerts and status pages.";
-  const link = inviteLink(inviteId);
+interface InviteEmail {
+  to: string;
+  ownerUid: string;
+  subject: string;
+  title: string;
+  /** Trusted HTML: escape every value put into it. */
+  introHtml: string;
+  detailHtml: string;
+  text: string;
+  link: string;
+  kind: "team_invite" | "team_folder_invite";
+}
+
+async function sendInviteEmail(mail: InviteEmail): Promise<boolean> {
   const html = `
     <div style="font-family:Inter,ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;line-height:1.6;padding:16px;background:#0b1220;color:#e2e8f0">
       <div style="max-width:560px;margin:0 auto;background:rgba(2,6,23,0.6);border:1px solid rgba(148,163,184,0.15);border-radius:12px;padding:20px">
-        <h2 style="margin:0 0 8px 0">You're invited to a team on exit1.dev</h2>
-        <p style="margin:0 0 12px 0;color:#e2e8f0"><strong>${escapeHtml(inviter)}</strong> invited you to join their exit1.dev account as ${invite.role === "editor" ? "an editor" : "a viewer"}.</p>
-        <p style="margin:0 0 12px 0;color:#94a3b8">${roleLine} Sign in or create a free account with <strong>${escapeHtml(invite.email)}</strong> to accept.</p>
+        <h2 style="margin:0 0 8px 0">${mail.title}</h2>
+        <p style="margin:0 0 12px 0;color:#e2e8f0">${mail.introHtml}</p>
+        <p style="margin:0 0 12px 0;color:#94a3b8">${mail.detailHtml} Sign in or create a free account with <strong>${escapeHtml(mail.to)}</strong> to accept.</p>
         <div style="margin:16px 0 0 0;text-align:center">
-          <a href="${link}" style="display:inline-block;padding:10px 16px;background:#0ea5e9;color:#fff;text-decoration:none;border-radius:12px;font-weight:500">Accept invite</a>
+          <a href="${mail.link}" style="display:inline-block;padding:10px 16px;background:#0ea5e9;color:#fff;text-decoration:none;border-radius:12px;font-weight:500">Accept invite</a>
         </div>
         <p style="margin:16px 0 0 0;color:#64748b;font-size:12px">This invite expires in 14 days. If you weren't expecting it, you can ignore this email.</p>
       </div>
     </div>`;
   try {
     await sendTransactionalEmail({
-      to: invite.email,
-      subject: `${inviter} invited you to their exit1.dev team`,
+      to: mail.to,
+      subject: mail.subject,
       html,
-      text: `${inviter} invited you to their exit1.dev account. Accept here: ${link}`,
+      text: mail.text,
       category: "account",
-      meta: { kind: "team_invite", ownerUid: invite.ownerUid },
+      meta: { kind: mail.kind, ownerUid: mail.ownerUid },
     });
     return true;
   } catch (error) {
-    logger.error("Team invite email failed", { ownerUid: invite.ownerUid, error });
+    logger.error("Team invite email failed", { kind: mail.kind, ownerUid: mail.ownerUid, error });
     return false;
   }
+}
+
+const inviterOf = (invite: { ownerName?: string | null; ownerEmail?: string | null }): string =>
+  invite.ownerName || invite.ownerEmail || "A teammate";
+
+function sendTeamInviteEmail(invite: TeamInviteDoc, inviteId: string): Promise<boolean> {
+  const inviter = inviterOf(invite);
+  const link = inviteLink(inviteId);
+  return sendInviteEmail({
+    to: invite.email,
+    ownerUid: invite.ownerUid,
+    subject: `${inviter} invited you to their exit1.dev team`,
+    title: "You're invited to a team on exit1.dev",
+    introHtml: `<strong>${escapeHtml(inviter)}</strong> invited you to join their exit1.dev account as ${invite.role === "editor" ? "an editor" : "a viewer"}.`,
+    detailHtml: invite.role === "editor"
+      ? "You'll be able to see and change their checks, alerts and status pages."
+      : "You'll be able to see their checks, alerts and status pages.",
+    text: `${inviter} invited you to their exit1.dev account. Accept here: ${link}`,
+    link,
+    kind: "team_invite",
+  });
+}
+
+function sendFolderInviteEmail(invite: FolderInviteDoc, inviteId: string): Promise<boolean> {
+  const inviter = inviterOf(invite);
+  const link = folderInviteLink(inviteId);
+  const count = invite.folders.length === 1 ? "one folder" : `${invite.folders.length} folders`;
+  return sendInviteEmail({
+    to: invite.email,
+    ownerUid: invite.ownerUid,
+    subject: `${inviter} shared checks with you on exit1.dev`,
+    title: "Checks were shared with you on exit1.dev",
+    introHtml: `<strong>${escapeHtml(inviter)}</strong> invited you to see the checks in ${count}.`,
+    detailHtml: "You can look, but not change anything.",
+    text: `${inviter} invited you to see the checks in ${count} on exit1.dev. Accept here: ${link}`,
+    link,
+    kind: "team_folder_invite",
+  });
 }
 
 /**
@@ -207,6 +272,106 @@ function serializeInvite(id: string, doc: TeamInviteDoc) {
   };
 }
 
+function serializeFolderMember(doc: FolderMemberDoc) {
+  return {
+    memberUid: doc.memberUid,
+    email: doc.email,
+    name: doc.name ?? null,
+    folders: readGrantFolders(doc.folders),
+    joinedAt: doc.joinedAt,
+  };
+}
+
+function serializeFolderInvite(id: string, doc: FolderInviteDoc) {
+  return {
+    id,
+    email: doc.email,
+    folders: readGrantFolders(doc.folders),
+    createdAt: doc.createdAt,
+    expiresAt: doc.expiresAt,
+    link: folderInviteLink(id),
+  };
+}
+
+/** Everyone who takes a seat in the account: teammates, guests and open invites of both kinds. */
+async function loadSeats(ownerUid: string) {
+  const owned = (collection: string) => firestore.collection(collection).where("ownerUid", "==", ownerUid).get();
+  const [members, invites, folderMembers, folderInvites] = await Promise.all([
+    owned(TEAM_MEMBERS_COLLECTION),
+    owned(TEAM_INVITES_COLLECTION),
+    owned(FOLDER_MEMBERS_COLLECTION),
+    owned(FOLDER_INVITES_COLLECTION),
+  ]);
+  return { members, invites, folderMembers, folderInvites };
+}
+
+type Seats = Awaited<ReturnType<typeof loadSeats>>;
+
+/**
+ * May this address be invited? Refuses someone who already has access of
+ * either kind, and a full team. `email`'s own open invites don't count: the
+ * new invite replaces them.
+ */
+function assertCanInvite(seats: Seats, email: string, now: number): void {
+  const has = (snap: Seats["members"]) =>
+    snap.docs.some((d) => normalizeEmail((d.data() as { email?: string }).email || "") === email);
+  if (has(seats.members)) {
+    throw new HttpsError("already-exists", "That person is already on your team.");
+  }
+  if (has(seats.folderMembers)) {
+    throw new HttpsError("already-exists", "That person already has view access to folders. Remove them first, then invite them again.");
+  }
+  const openInvites = [...seats.invites.docs, ...seats.folderInvites.docs].filter((d) => {
+    const invite = d.data() as { email: string; expiresAt: number };
+    return invite.expiresAt > now && invite.email !== email;
+  });
+  const limit = seatLimit();
+  if (seats.members.size + seats.folderMembers.size + openInvites.length + 1 > limit) {
+    throw new HttpsError(
+      "resource-exhausted",
+      `Your plan includes ${limit} team seats and they're all taken. Remove a member or cancel an invite first.`,
+    );
+  }
+}
+
+/** Store the one open invite for an address and drop any other, of either kind. Returns its ref. */
+async function replaceInvite(
+  seats: Seats,
+  collection: typeof TEAM_INVITES_COLLECTION | typeof FOLDER_INVITES_COLLECTION,
+  invite: TeamInviteDoc | FolderInviteDoc,
+) {
+  const sameEmail = (snap: Seats["invites"]) =>
+    snap.docs.filter((d) => (d.data() as { email: string }).email === invite.email);
+  const [same, other] = collection === TEAM_INVITES_COLLECTION
+    ? [sameEmail(seats.invites), sameEmail(seats.folderInvites)]
+    : [sameEmail(seats.folderInvites), sameEmail(seats.invites)];
+  const ref = same[0]?.ref ?? firestore.collection(collection).doc();
+  const batch = firestore.batch();
+  [...same.slice(1), ...other].forEach((d) => batch.delete(d.ref));
+  batch.set(ref, invite);
+  await batch.commit();
+  return { ref, resent: same.length > 0 };
+}
+
+/** Each invite call sends an email, so the owner gets a fixed number an hour, both kinds together. */
+function limitInvites(ownerUid: string): Promise<void> {
+  return enforceCallableRateLimit({
+    action: "inviteTeamMember",
+    key: ownerUid,
+    limit: 20,
+    windowMs: 60 * 60 * 1000,
+    message: "You have sent a lot of invites in the last hour. Please try again later.",
+  });
+}
+
+function readInviteEmail(data: unknown): string {
+  const email = normalizeEmail(readString(data, "email"));
+  if (!EMAIL_RE.test(email) || email.length > 200) {
+    throw new HttpsError("invalid-argument", "Enter a valid email address");
+  }
+  return email;
+}
+
 /**
  * Who am I, team-wise? The accounts the caller can switch into and the invites
  * waiting for them. Personal: ignores any accountId in the payload.
@@ -219,9 +384,10 @@ export const getTeamContext = onCall({
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Authentication required");
 
-  const membershipsSnap = await firestore.collection(TEAM_MEMBERS_COLLECTION)
-    .where("memberUid", "==", uid)
-    .get();
+  const [membershipsSnap, guestSnap] = await Promise.all([
+    firestore.collection(TEAM_MEMBERS_COLLECTION).where("memberUid", "==", uid).get(),
+    firestore.collection(FOLDER_MEMBERS_COLLECTION).where("memberUid", "==", uid).get(),
+  ]);
 
   const memberships = membershipsSnap.docs.map((d) => d.data() as TeamMemberDoc & {
     ownerName?: string | null;
@@ -243,12 +409,14 @@ export const getTeamContext = onCall({
   }));
 
   let invites: Array<{ id: string; ownerName: string | null; ownerEmail: string | null; role: TeamRole; expiresAt: number }> = [];
+  let folderInvites: Array<{ id: string; ownerName: string | null; ownerEmail: string | null; folders: string[]; expiresAt: number }> = [];
   const me = await getClerkUserSummary(uid);
   const emails = (me?.verifiedEmails || []).slice(0, 30);
   if (emails.length > 0) {
-    const inviteSnap = await firestore.collection(TEAM_INVITES_COLLECTION)
-      .where("email", "in", emails)
-      .get();
+    const [inviteSnap, folderInviteSnap] = await Promise.all([
+      firestore.collection(TEAM_INVITES_COLLECTION).where("email", "in", emails).get(),
+      firestore.collection(FOLDER_INVITES_COLLECTION).where("email", "in", emails).get(),
+    ]);
     const now = Date.now();
     invites = inviteSnap.docs
       .map((d) => ({ id: d.id, data: d.data() as TeamInviteDoc }))
@@ -261,9 +429,22 @@ export const getTeamContext = onCall({
         role: data.role,
         expiresAt: data.expiresAt,
       }));
+    folderInvites = folderInviteSnap.docs
+      .map((d) => ({ id: d.id, data: d.data() as FolderInviteDoc }))
+      .filter(({ data }) => data.expiresAt > now && data.ownerUid !== uid)
+      .map(({ id, data }) => ({
+        id,
+        ownerName: data.ownerName ?? null,
+        ownerEmail: data.ownerEmail ?? null,
+        folders: readGrantFolders(data.folders),
+        expiresAt: data.expiresAt,
+      }));
   }
 
-  return { success: true, data: { accounts, invites } };
+  return {
+    success: true,
+    data: { accounts, invites, folderShares: guestSnap.size, folderInvites },
+  };
 });
 
 /**
@@ -277,25 +458,29 @@ export const getTeam = onCall({
   const ctx = await resolveAccount(request, "read");
   const accountId = ctx.accountId;
 
-  const [membersSnap, invitesSnap, ownerSnap] = await Promise.all([
-    firestore.collection(TEAM_MEMBERS_COLLECTION).where("ownerUid", "==", accountId).get(),
-    ctx.isMember
-      ? Promise.resolve(null)
-      : firestore.collection(TEAM_INVITES_COLLECTION).where("ownerUid", "==", accountId).get(),
+  const [seats, ownerSnap] = await Promise.all([
+    loadSeats(accountId),
     firestore.collection("users").doc(accountId).get(),
   ]);
 
   const now = Date.now();
-  const members = membersSnap.docs
+  const members = seats.members.docs
     .map((d) => serializeMember(d.data() as TeamMemberDoc))
     .sort((a, b) => a.joinedAt - b.joinedAt);
-  const invites = invitesSnap
-    ? invitesSnap.docs
-      .map((d) => ({ id: d.id, data: d.data() as TeamInviteDoc }))
-      .filter(({ data }) => data.expiresAt > now)
-      .map(({ id, data }) => serializeInvite(id, data))
-      .sort((a, b) => b.createdAt - a.createdAt)
-    : [];
+  const invites = seats.invites.docs
+    .map((d) => ({ id: d.id, data: d.data() as TeamInviteDoc }))
+    .filter(({ data }) => data.expiresAt > now)
+    .map(({ id, data }) => serializeInvite(id, data))
+    .sort((a, b) => b.createdAt - a.createdAt);
+  const folderMembers = seats.folderMembers.docs
+    .map((d) => serializeFolderMember(d.data() as FolderMemberDoc))
+    .sort((a, b) => a.joinedAt - b.joinedAt);
+  const folderInvites = seats.folderInvites.docs
+    .map((d) => ({ id: d.id, data: d.data() as FolderInviteDoc }))
+    .filter(({ data }) => data.expiresAt > now)
+    .map(({ id, data }) => serializeFolderInvite(id, data))
+    .sort((a, b) => b.createdAt - a.createdAt);
+  const used = members.length + invites.length + folderMembers.length + folderInvites.length;
 
   const tier = ownerSnap.exists ? (ownerSnap.data() || {}).tier : null;
 
@@ -305,12 +490,29 @@ export const getTeam = onCall({
       canManage: !ctx.isMember,
       role: ctx.role,
       ownerTier: typeof tier === "string" ? tier : "free",
-      seats: { used: members.length + invites.length, total: seatLimit() },
+      seats: { used, total: seatLimit() },
       members,
-      invites,
+      // The owner's business only.
+      invites: ctx.isMember ? [] : invites,
+      folderMembers: ctx.isMember ? [] : folderMembers,
+      folderInvites: ctx.isMember ? [] : folderInvites,
     },
   };
 });
+
+/** Everything an invite of either kind has to pass before it is stored. */
+async function prepareInvite(ownerUid: string, email: string) {
+  await requireProOwner(ownerUid);
+  await limitInvites(ownerUid);
+  const owner = await getClerkUserSummary(ownerUid);
+  if (owner?.verifiedEmails.includes(email) || owner?.primaryEmail === email) {
+    throw new HttpsError("invalid-argument", "That's your own email. Invite a teammate instead.");
+  }
+  const now = Date.now();
+  const seats = await loadSeats(ownerUid);
+  assertCanInvite(seats, email, now);
+  return { owner, seats, now };
+}
 
 /** Invite someone by email, or refresh and resend an existing invite to them. */
 export const inviteTeamMember = onCall({
@@ -319,50 +521,10 @@ export const inviteTeamMember = onCall({
   secrets: [...CLERK_SECRETS, ...EMAIL_SECRETS],
 }, async (request) => {
   const ownerUid = await requireAccountOwner(request);
-  const email = normalizeEmail(readString(request.data, "email"));
+  const email = readInviteEmail(request.data);
   const role = readRole((request.data as Record<string, unknown>)?.role ?? "editor");
 
-  if (!EMAIL_RE.test(email) || email.length > 200) {
-    throw new HttpsError("invalid-argument", "Enter a valid email address");
-  }
-
-  await requireProOwner(ownerUid);
-
-  // Each call sends an invite email (a resend for an address already
-  // invited), so the owner gets a fixed number an hour.
-  await enforceCallableRateLimit({
-    action: "inviteTeamMember",
-    key: ownerUid,
-    limit: 20,
-    windowMs: 60 * 60 * 1000,
-    message: "You have sent a lot of invites in the last hour. Please try again later.",
-  });
-
-  const owner = await getClerkUserSummary(ownerUid);
-  if (owner?.verifiedEmails.includes(email) || owner?.primaryEmail === email) {
-    throw new HttpsError("invalid-argument", "That's your own email. Invite a teammate instead.");
-  }
-
-  const [membersSnap, invitesSnap] = await Promise.all([
-    firestore.collection(TEAM_MEMBERS_COLLECTION).where("ownerUid", "==", ownerUid).get(),
-    firestore.collection(TEAM_INVITES_COLLECTION).where("ownerUid", "==", ownerUid).get(),
-  ]);
-
-  if (membersSnap.docs.some((d) => normalizeEmail((d.data() as TeamMemberDoc).email || "") === email)) {
-    throw new HttpsError("already-exists", "That person is already on your team.");
-  }
-
-  const now = Date.now();
-  const existing = invitesSnap.docs.find((d) => (d.data() as TeamInviteDoc).email === email);
-  const activeInvites = invitesSnap.docs.filter((d) => (d.data() as TeamInviteDoc).expiresAt > now && d.id !== existing?.id);
-  const limit = seatLimit();
-  if (membersSnap.size + activeInvites.length + 1 > limit) {
-    throw new HttpsError(
-      "resource-exhausted",
-      `Your plan includes ${limit} team seats and they're all taken. Remove a member or cancel an invite first.`,
-    );
-  }
-
+  const { owner, seats, now } = await prepareInvite(ownerUid, email);
   const invite: TeamInviteDoc = {
     ownerUid,
     email,
@@ -373,35 +535,36 @@ export const inviteTeamMember = onCall({
     createdAt: now,
     expiresAt: now + INVITE_TTL_MS,
   };
+  const { ref, resent } = await replaceInvite(seats, TEAM_INVITES_COLLECTION, invite);
+  const emailSent = await sendTeamInviteEmail(invite, ref.id);
 
-  const ref = existing ? existing.ref : firestore.collection(TEAM_INVITES_COLLECTION).doc();
-  await ref.set(invite);
-  const emailSent = await sendInviteEmail(invite, ref.id);
-
-  logger.info("Team invite sent", { ownerUid, inviteId: ref.id, role, resent: !!existing, emailSent });
+  logger.info("Team invite sent", { ownerUid, inviteId: ref.id, role, resent, emailSent });
   return { success: true, data: { ...serializeInvite(ref.id, invite), emailSent } };
 });
 
-export const revokeTeamInvite = onCall({ cors: true, maxInstances: 10 }, async (request) => {
-  const ownerUid = await requireAccountOwner(request);
-  const inviteId = readString(request.data, "inviteId");
-  const ref = firestore.collection(TEAM_INVITES_COLLECTION).doc(inviteId);
+async function revokeInvite(collection: string, inviteId: string, ownerUid: string): Promise<void> {
+  const ref = firestore.collection(collection).doc(inviteId);
   const snap = await ref.get();
-  if (!snap.exists || (snap.data() as TeamInviteDoc).ownerUid !== ownerUid) {
+  if (!snap.exists || (snap.data() as { ownerUid?: string }).ownerUid !== ownerUid) {
     throw new HttpsError("not-found", "Invite not found");
   }
   await ref.delete();
+}
+
+export const revokeTeamInvite = onCall({ cors: true, maxInstances: 10 }, async (request) => {
+  const ownerUid = await requireAccountOwner(request);
+  await revokeInvite(TEAM_INVITES_COLLECTION, readString(request.data, "inviteId"), ownerUid);
   return { success: true };
 });
 
 /** Load an invite for the signed-in invitee, proving they own the invited address. */
-async function loadInviteForInvitee(inviteId: string, uid: string) {
-  const ref = firestore.collection(TEAM_INVITES_COLLECTION).doc(inviteId);
+async function loadInviteForInvitee<T extends TeamInviteDoc | FolderInviteDoc>(collection: string, inviteId: string, uid: string) {
+  const ref = firestore.collection(collection).doc(inviteId);
   const snap = await ref.get();
   if (!snap.exists) {
     throw new HttpsError("not-found", "This invite was cancelled or already used.");
   }
-  const invite = snap.data() as TeamInviteDoc;
+  const invite = snap.data() as T;
   if (invite.expiresAt <= Date.now()) {
     throw new HttpsError("failed-precondition", "This invite has expired. Ask the account owner to send a new one.");
   }
@@ -418,6 +581,38 @@ async function loadInviteForInvitee(inviteId: string, uid: string) {
   return { ref, invite, me };
 }
 
+/**
+ * Seats and existing access, read inside the accept transaction. Both
+ * collections are read, so two invites accepted at the same moment can't leave
+ * one person with both kinds of access or the team over its seats. The invite
+ * is read again too: one cancelled a moment ago must not be accepted.
+ */
+async function seatsForAccept(
+  tx: FirebaseFirestore.Transaction,
+  ownerUid: string,
+  memberDocId: string,
+  inviteRef: FirebaseFirestore.DocumentReference,
+) {
+  const [members, guests, invite] = await Promise.all([
+    tx.get(firestore.collection(TEAM_MEMBERS_COLLECTION).where("ownerUid", "==", ownerUid)),
+    tx.get(firestore.collection(FOLDER_MEMBERS_COLLECTION).where("ownerUid", "==", ownerUid)),
+    tx.get(inviteRef),
+  ]);
+  if (!invite.exists) {
+    throw new HttpsError("not-found", "This invite was cancelled or already used.");
+  }
+  return {
+    invite: invite.data(),
+    isMember: members.docs.some((d) => d.id === memberDocId),
+    isGuest: guests.docs.some((d) => d.id === memberDocId),
+    assertFree() {
+      if (members.size + guests.size >= seatLimit()) {
+        throw new HttpsError("resource-exhausted", "This team has no free seats left. Ask the account owner to make room.");
+      }
+    },
+  };
+}
+
 export const acceptTeamInvite = onCall({
   cors: true,
   maxInstances: 10,
@@ -427,20 +622,17 @@ export const acceptTeamInvite = onCall({
   if (!uid) throw new HttpsError("unauthenticated", "Authentication required");
   const inviteId = readString(request.data, "inviteId");
 
-  const { ref, invite, me } = await loadInviteForInvitee(inviteId, uid);
+  const { ref, invite, me } = await loadInviteForInvitee<TeamInviteDoc>(TEAM_INVITES_COLLECTION, inviteId, uid);
   await requireProOwner(invite.ownerUid);
 
   const memberRef = firestore.collection(TEAM_MEMBERS_COLLECTION).doc(membershipId(invite.ownerUid, uid));
-  const limit = seatLimit();
 
   await firestore.runTransaction(async (tx) => {
-    const members = await tx.get(
-      firestore.collection(TEAM_MEMBERS_COLLECTION).where("ownerUid", "==", invite.ownerUid),
-    );
-    const already = members.docs.some((d) => d.id === memberRef.id);
-    if (!already && members.size >= limit) {
-      throw new HttpsError("resource-exhausted", "This team has no free seats left. Ask the account owner to make room.");
+    const seats = await seatsForAccept(tx, invite.ownerUid, memberRef.id, ref);
+    if (seats.isGuest) {
+      throw new HttpsError("failed-precondition", "You already have view access to folders in this account. Ask the account owner to remove that first.");
     }
+    if (!seats.isMember) seats.assertFree();
     const now = Date.now();
     tx.set(memberRef, {
       ownerUid: invite.ownerUid,
@@ -470,7 +662,7 @@ export const declineTeamInvite = onCall({
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Authentication required");
   const inviteId = readString(request.data, "inviteId");
-  const { ref } = await loadInviteForInvitee(inviteId, uid);
+  const { ref } = await loadInviteForInvitee<TeamInviteDoc>(TEAM_INVITES_COLLECTION, inviteId, uid);
   await ref.delete();
   return { success: true };
 });
@@ -505,5 +697,132 @@ export const leaveTeam = onCall({ cors: true, maxInstances: 10 }, async (request
   const snap = await firestore.collection(TEAM_MEMBERS_COLLECTION).doc(membershipId(ownerUid, uid)).get();
   if (!snap.exists) throw new HttpsError("not-found", "You're not on that team.");
   await offboardMember(ownerUid, uid);
+  return { success: true };
+});
+
+// ── View-only guests: chosen folders ────────────────────────────────────────
+
+/** Invite someone to see chosen folders, or refresh and resend an existing invite to them. */
+export const inviteFolderGuest = onCall({
+  cors: true,
+  maxInstances: 10,
+  secrets: [...CLERK_SECRETS, ...EMAIL_SECRETS],
+}, async (request) => {
+  const ownerUid = await requireAccountOwner(request);
+  const email = readInviteEmail(request.data);
+  let folders: string[];
+  try {
+    folders = parseGrantFolders((request.data as Record<string, unknown>)?.folders);
+  } catch (error) {
+    if (error instanceof KeyAccessError) throw new HttpsError("invalid-argument", error.message);
+    throw error;
+  }
+
+  const { owner, seats, now } = await prepareInvite(ownerUid, email);
+  const invite: FolderInviteDoc = {
+    ownerUid,
+    email,
+    folders,
+    invitedByUid: ownerUid,
+    ownerName: owner?.name ?? null,
+    ownerEmail: owner?.primaryEmail ?? null,
+    createdAt: now,
+    expiresAt: now + INVITE_TTL_MS,
+  };
+  const { ref, resent } = await replaceInvite(seats, FOLDER_INVITES_COLLECTION, invite);
+  const emailSent = await sendFolderInviteEmail(invite, ref.id);
+
+  logger.info("Folder invite sent", { ownerUid, inviteId: ref.id, folders: folders.length, resent, emailSent });
+  return { success: true, data: { ...serializeFolderInvite(ref.id, invite), emailSent } };
+});
+
+export const revokeFolderInvite = onCall({ cors: true, maxInstances: 10 }, async (request) => {
+  const ownerUid = await requireAccountOwner(request);
+  await revokeInvite(FOLDER_INVITES_COLLECTION, readString(request.data, "inviteId"), ownerUid);
+  return { success: true };
+});
+
+export const acceptFolderInvite = onCall({
+  cors: true,
+  maxInstances: 10,
+  secrets: CLERK_SECRETS,
+}, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Authentication required");
+  const inviteId = readString(request.data, "inviteId");
+
+  const { ref, invite: { ownerUid }, me } = await loadInviteForInvitee<FolderInviteDoc>(FOLDER_INVITES_COLLECTION, inviteId, uid);
+  await requireProOwner(ownerUid);
+
+  const memberRef = firestore.collection(FOLDER_MEMBERS_COLLECTION).doc(membershipId(ownerUid, uid));
+  await firestore.runTransaction(async (tx) => {
+    const seats = await seatsForAccept(tx, ownerUid, memberRef.id, ref);
+    if (seats.isMember) {
+      throw new HttpsError("failed-precondition", "You're already on this team and can see everything in it.");
+    }
+    if (!seats.isGuest) seats.assertFree();
+    // The owner may have changed the folders since the invite was opened.
+    const invite = seats.invite as FolderInviteDoc;
+    const folders = readGrantFolders(invite.folders);
+    if (invite.ownerUid !== ownerUid || !me.verifiedEmails.includes(invite.email) || folders.length === 0) {
+      throw new HttpsError("not-found", "This invite was cancelled or already used.");
+    }
+    const now = Date.now();
+    const member: FolderMemberDoc = {
+      ownerUid,
+      memberUid: uid,
+      folders,
+      email: invite.email,
+      name: me.name,
+      ownerName: invite.ownerName ?? null,
+      ownerEmail: invite.ownerEmail ?? null,
+      invitedByUid: invite.invitedByUid,
+      joinedAt: now,
+      updatedAt: now,
+    };
+    tx.set(memberRef, member);
+    tx.delete(ref);
+  });
+
+  logger.info("Folder invite accepted", { ownerUid, memberUid: uid });
+  return { success: true };
+});
+
+export const declineFolderInvite = onCall({
+  cors: true,
+  maxInstances: 10,
+  secrets: CLERK_SECRETS,
+}, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Authentication required");
+  const inviteId = readString(request.data, "inviteId");
+  const { ref } = await loadInviteForInvitee<FolderInviteDoc>(FOLDER_INVITES_COLLECTION, inviteId, uid);
+  await ref.delete();
+  return { success: true };
+});
+
+/** Guests can't mint keys or tokens, so dropping the grant is all there is to do. */
+async function deleteFolderGrant(ownerUid: string, memberUid: string, missing: string): Promise<void> {
+  const ref = firestore.collection(FOLDER_MEMBERS_COLLECTION).doc(membershipId(ownerUid, memberUid));
+  const snap = await ref.get();
+  const grant = snap.data() as FolderMemberDoc | undefined;
+  if (!grant || grant.ownerUid !== ownerUid || grant.memberUid !== memberUid) {
+    throw new HttpsError("not-found", missing);
+  }
+  await ref.delete();
+  logger.info("Folder access removed", { ownerUid, memberUid });
+}
+
+export const removeFolderGuest = onCall({ cors: true, maxInstances: 10 }, async (request) => {
+  const ownerUid = await requireAccountOwner(request);
+  await deleteFolderGrant(ownerUid, readString(request.data, "memberUid"), "Member not found");
+  return { success: true };
+});
+
+/** A guest gives up what was shared with them. Personal: ignores accountId. */
+export const leaveFolderShare = onCall({ cors: true, maxInstances: 10 }, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError("unauthenticated", "Authentication required");
+  await deleteFolderGrant(readString(request.data, "ownerUid"), uid, "Nothing is shared with you from that account.");
   return { success: true };
 });

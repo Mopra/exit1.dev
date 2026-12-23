@@ -60,6 +60,9 @@ export async function deleteAllUserData(userId: string): Promise<{
     teamOwnedSnap,
     teamJoinedSnap,
     teamInvitesSnap,
+    guestsSnap,
+    guestOfSnap,
+    guestInvitesSnap,
     oauthTokensSnap,
     oauthCodesSnap,
   ] = await Promise.all([
@@ -75,6 +78,10 @@ export async function deleteAllUserData(userId: string): Promise<{
     firestore.collection("teamMembers").where("ownerUid", "==", userId).get(),
     firestore.collection("teamMembers").where("memberUid", "==", userId).get(),
     firestore.collection("teamInvites").where("ownerUid", "==", userId).get(),
+    // The same three for view-only folder guests (folder-access.ts).
+    firestore.collection("teamFolderMembers").where("ownerUid", "==", userId).get(),
+    firestore.collection("teamFolderMembers").where("memberUid", "==", userId).get(),
+    firestore.collection("teamFolderInvites").where("ownerUid", "==", userId).get(),
     // Agent (MCP OAuth) credentials. Without these a deleted account's agent
     // tokens survived the deletion.
     firestore.collection("mcp_oauth_tokens").where("userId", "==", userId).get(),
@@ -97,6 +104,7 @@ export async function deleteAllUserData(userId: string): Promise<{
   teamOwnedSnap.docs.forEach(doc => allRefs.push(doc.ref));
   teamJoinedSnap.docs.forEach(doc => allRefs.push(doc.ref));
   teamInvitesSnap.docs.forEach(doc => allRefs.push(doc.ref));
+  [guestsSnap, guestOfSnap, guestInvitesSnap].forEach(snap => snap.docs.forEach(doc => allRefs.push(doc.ref)));
 
   // Single-doc collections keyed by userId
   allRefs.push(firestore.collection("emailSettings").doc(userId));

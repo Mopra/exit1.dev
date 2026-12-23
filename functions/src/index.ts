@@ -180,7 +180,15 @@ lazy((): typeof import('./team') => require('./team'), [
   'updateTeamMemberRole',
   'removeTeamMember',
   'leaveTeam',
+  'inviteFolderGuest',
+  'revokeFolderInvite',
+  'acceptFolderInvite',
+  'declineFolderInvite',
+  'removeFolderGuest',
+  'leaveFolderShare',
 ]);
+// View-only guests: the checks in the folders shared with them
+lazy((): typeof import('./shared-checks') => require('./shared-checks'), ['listSharedChecks', 'getSharedCheckHistory']);
 
 // Status pages
 // SLA reporting (Pro). The rollup and monthly email run on the VPS cron.

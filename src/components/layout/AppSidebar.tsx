@@ -13,6 +13,7 @@ import {
   DatabaseIcon,
   DiscordIcon,
   FileBadgeIcon,
+  FolderSymlinkIcon,
   GaugeIcon,
   GlobeIcon,
   MailIcon,
@@ -61,7 +62,7 @@ import { Logo } from "@/components/ui/Logo"
 const loadMotionFeatures = () =>
   import("@/components/ui/motion-features").then((mod) => mod.default)
 
-const getNavData = (isAdmin: boolean, smsAlerts: boolean) => ({
+const getNavData = (isAdmin: boolean, smsAlerts: boolean, hasShared: boolean) => ({
   navMain: [
     {
       title: "Checks",
@@ -172,6 +173,14 @@ const getNavData = (isAdmin: boolean, smsAlerts: boolean) => ({
     },
   ] : [],
   navSecondary: [
+    // Only for people someone shared folders with.
+    ...(hasShared ? [
+      {
+        title: "Shared with me",
+        url: "/shared",
+        icon: FolderSymlinkIcon,
+      },
+    ] : []),
     {
       title: "Team",
       url: "/team",
@@ -256,6 +265,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const { user } = useUser();
   const { isAdmin } = useAdmin();
   const { tier, isFounders, smsAlerts } = usePlan()
+  const { folderShares, folderInvites } = useAccount()
 
   const userData = {
     name: user?.fullName || user?.firstName || "User",
@@ -267,7 +277,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
     return null;
   }
 
-  const data = getNavData(isAdmin, smsAlerts);
+  const data = getNavData(isAdmin, smsAlerts, folderShares > 0 || folderInvites.length > 0);
 
   return (
     <LazyMotion features={loadMotionFeatures}>

@@ -26,6 +26,15 @@ export interface TeamInvitation {
   expiresAt: number;
 }
 
+/** An invite to look at the checks in chosen folders. Accepted on /shared, never switched into. */
+export interface FolderInvitation {
+  id: string;
+  ownerName: string | null;
+  ownerEmail: string | null;
+  folders: string[];
+  expiresAt: number;
+}
+
 export interface AccountState {
   /** The signed-in person. Personal things (billing, profile, preferences) use this. */
   actorUid: string | null;
@@ -40,6 +49,9 @@ export interface AccountState {
   activeTeam: TeamAccount | null;
   teams: TeamAccount[];
   invites: TeamInvitation[];
+  /** How many accounts share folders with this person, view only. Not team accounts. */
+  folderShares: number;
+  folderInvites: FolderInvitation[];
   loading: boolean;
   /** Switch account (null = my own) and reload into it. */
   switchAccount: (accountId: string | null) => void;
@@ -62,6 +74,8 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
   const authReady = useAuthReady();
   const [teams, setTeams] = useState<TeamAccount[]>([]);
   const [invites, setInvites] = useState<TeamInvitation[]>([]);
+  const [folderShares, setFolderShares] = useState(0);
+  const [folderInvites, setFolderInvites] = useState<FolderInvitation[]>([]);
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
@@ -70,14 +84,25 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
       // Personal call: the raw callable, never the account-stamping wrapper.
       const fn = httpsCallable(functions, 'getTeamContext');
       const res = await fn({});
-      const data = (res.data as { data?: { accounts?: TeamAccount[]; invites?: TeamInvitation[] } })?.data;
+      const data = (res.data as {
+        data?: {
+          accounts?: TeamAccount[];
+          invites?: TeamInvitation[];
+          folderShares?: number;
+          folderInvites?: FolderInvitation[];
+        };
+      })?.data;
       setTeams(Array.isArray(data?.accounts) ? data!.accounts! : []);
       setInvites(Array.isArray(data?.invites) ? data!.invites! : []);
+      setFolderShares(data?.folderShares ?? 0);
+      setFolderInvites(data?.folderInvites ?? []);
     } catch (error) {
       // Not fatal: the user simply works in their own account.
       console.warn('[AccountProvider] Could not load team context', error);
       setTeams([]);
       setInvites([]);
+      setFolderShares(0);
+      setFolderInvites([]);
     } finally {
       setLoadedFor(userId);
     }
@@ -90,6 +115,8 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
     if (!isSignedIn) {
       setTeams([]);
       setInvites([]);
+      setFolderShares(0);
+      setFolderInvites([]);
       setLoadedFor(null);
     }
   }, [authReady, isSignedIn, userId, loadedFor, refresh]);
@@ -133,11 +160,13 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
       activeTeam,
       teams,
       invites,
+      folderShares,
+      folderInvites,
       loading,
       switchAccount,
       refresh,
     };
-  }, [activeTeam, userId, teams, invites, loading, switchAccount, refresh]);
+  }, [activeTeam, userId, teams, invites, folderShares, folderInvites, loading, switchAccount, refresh]);
 
   // Someone returning into a team account waits for the check, so they never
   // see their own data flash before the team's (or the reverse).

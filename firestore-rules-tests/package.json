@@ -4,7 +4,8 @@
   "type": "module",
   "description": "Firestore rules tests. Run: npm install && npm test (needs Java for the emulator).",
   "scripts": {
-    "test": "firebase emulators:exec --only firestore --project demo-team \"node team.test.mjs ../firestore.rules\""
+    "test": "firebase emulators:exec --only firestore --project demo-team \"node team.test.mjs ../firestore.rules\"",
+    "test:guest": "firebase emulators:exec --only firestore --project demo-folder-guest \"node folder-guest.test.mjs ../firestore.rules\""
   },
   "devDependencies": {
     "@firebase/rules-unit-testing": "^6.0.0",

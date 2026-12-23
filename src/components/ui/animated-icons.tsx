@@ -303,6 +303,18 @@ export const UsersRoundIcon = define("UsersRoundIcon", (p) => (
   </Svg>
 ))
 
+// Shared with me: the arrow slides into the folder, twice.
+const SLIDE_IN: Variants = {
+  normal: { x: 0, transition: OUT },
+  animate: { x: [0, 3, 0, 3, 0], transition: IN },
+}
+export const FolderSymlinkIcon = define("FolderSymlinkIcon", (p) => (
+  <Svg {...p}>
+    <path d="M2 9.35V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h7" />
+    <m.path d="m8 16 3-3-3-3" variants={SLIDE_IN} />
+  </Svg>
+))
+
 // Billing: the card tips forward as the stripe is swiped.
 const CARD: Variants = {
   normal: { rotate: 0, transition: OUT },

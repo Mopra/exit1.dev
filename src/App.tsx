@@ -40,6 +40,7 @@ const Emails = lazy(() => import('./pages/Emails'));
 const Sms = lazy(() => import('./pages/Sms'));
 const Profile = lazy(() => import('./pages/Profile'));
 const Team = lazy(() => import('./pages/Team'));
+const SharedWithMe = lazy(() => import('./pages/SharedWithMe'));
 const SuccessfulChecks = lazy(() => import('./pages/SuccessfulChecks'));
 const LogsBigQuery = lazy(() => import('./pages/LogsBigQuery'));
 const Reports = lazy(() => import('./pages/Reports'));
@@ -342,6 +343,16 @@ function App() {
                   <Layout>
                     <AuthGuard>
                       <Team />
+                    </AuthGuard>
+                  </Layout>
+                }
+              />
+              <Route
+                path="/shared"
+                element={
+                  <Layout>
+                    <AuthGuard>
+                      <SharedWithMe />
                     </AuthGuard>
                   </Layout>
                 }

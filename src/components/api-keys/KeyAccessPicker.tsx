@@ -16,6 +16,8 @@ interface KeyAccessPickerProps {
   excludeTypes?: readonly string[];
   /** Replaces the API key explanation under the list. */
   footnote?: React.ReactNode;
+  /** Offer folders only, for access that is never given per check. */
+  foldersOnly?: boolean;
 }
 
 /**
@@ -24,7 +26,7 @@ interface KeyAccessPickerProps {
  * Mounted only while the create dialog is restricting a key, so the checks
  * fetch doesn't run for everyone who opens the API Keys page.
  */
-export default function KeyAccessPicker({ value, onChange, excludeTypes, footnote }: KeyAccessPickerProps) {
+export default function KeyAccessPicker({ value, onChange, excludeTypes, footnote, foldersOnly = false }: KeyAccessPickerProps) {
   const accountId = useAccountId();
   const { checks: allChecks, loading } = useChecks(accountId, noopLog, { realtime: false });
   const checks = React.useMemo(
@@ -69,13 +71,16 @@ export default function KeyAccessPicker({ value, onChange, excludeTypes, footnot
   if (checks.length === 0) {
     return <div className="text-xs text-muted-foreground">You have no checks yet.</div>;
   }
+  if (foldersOnly && folders.length === 0) {
+    return <div className="text-xs text-muted-foreground">You have no folders with checks in them yet. Put checks in a folder on the Checks page first.</div>;
+  }
 
   return (
     <div className="space-y-3">
       <Input
         value={search}
         onChange={(e) => setSearch(e.target.value)}
-        placeholder="Search checks and folders"
+        placeholder={foldersOnly ? "Search folders" : "Search checks and folders"}
         className="h-8 text-sm"
       />
       <div className="max-h-64 overflow-y-auto rounded-md border border-border/50 divide-y divide-border/50">
@@ -103,35 +108,40 @@ export default function KeyAccessPicker({ value, onChange, excludeTypes, footnot
             })}
           </div>
         )}
-        <div className="p-2 space-y-1">
-          <div className="px-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-            Checks
+        {foldersOnly && visibleFolders.length === 0 && (
+          <div className="px-3 py-2 text-xs text-muted-foreground">No matches.</div>
+        )}
+        {!foldersOnly && (
+          <div className="p-2 space-y-1">
+            <div className="px-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+              Checks
+            </div>
+            {visibleChecks.length === 0 && (
+              <div className="px-1 py-1 text-xs text-muted-foreground">No matches.</div>
+            )}
+            {visibleChecks.map((c) => {
+              const inherited = coveredByFolder(c.folder);
+              return (
+                <label
+                  key={c.id}
+                  className="flex items-center gap-2 rounded px-1 py-1 text-sm cursor-pointer hover:bg-muted/40"
+                >
+                  <Checkbox
+                    checked={inherited || value.checkIds.includes(c.id)}
+                    disabled={inherited}
+                    onCheckedChange={(v) => toggle("checkIds", c.id, !!v)}
+                  />
+                  <span className="truncate min-w-0">{c.name || c.url}</span>
+                  {c.folder && (
+                    <span className="ml-auto shrink-0 truncate max-w-[40%] text-xs text-muted-foreground">
+                      {c.folder}
+                    </span>
+                  )}
+                </label>
+              );
+            })}
           </div>
-          {visibleChecks.length === 0 && (
-            <div className="px-1 py-1 text-xs text-muted-foreground">No matches.</div>
-          )}
-          {visibleChecks.map((c) => {
-            const inherited = coveredByFolder(c.folder);
-            return (
-              <label
-                key={c.id}
-                className="flex items-center gap-2 rounded px-1 py-1 text-sm cursor-pointer hover:bg-muted/40"
-              >
-                <Checkbox
-                  checked={inherited || value.checkIds.includes(c.id)}
-                  disabled={inherited}
-                  onCheckedChange={(v) => toggle("checkIds", c.id, !!v)}
-                />
-                <span className="truncate min-w-0">{c.name || c.url}</span>
-                {c.folder && (
-                  <span className="ml-auto shrink-0 truncate max-w-[40%] text-xs text-muted-foreground">
-                    {c.folder}
-                  </span>
-                )}
-              </label>
-            );
-          })}
-        </div>
+        )}
       </div>
       <p className="text-xs text-muted-foreground">
         {footnote ?? "A folder includes its subfolders and any checks added to it later. The key can only create checks inside a selected folder, and can't change alert settings."}

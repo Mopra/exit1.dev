@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import { billingPlansHref } from '@/lib/billing-links';
 import { toast } from 'sonner';
-import { LogOut, Mail, RefreshCw, Trash2, UserPlus, Users, ArrowRightLeft, Loader2 } from 'lucide-react';
+import { LogOut, Mail, RefreshCw, Folder, Trash2, UserPlus, Users, ArrowRightLeft, Loader2 } from 'lucide-react';
 import {
   Alert,
   AlertDescription,
@@ -15,6 +15,8 @@ import {
   CardTitle,
   Input,
   Label,
+  RadioGroup,
+  RadioGroupItem,
   Select,
   SelectContent,
   SelectItem,
@@ -29,6 +31,7 @@ import { usePlan } from '@/hooks/usePlan';
 import { useAuthReady } from '../AuthReadyProvider';
 import { teamAccountLabel, useAccount, type TeamRole } from '@/AccountProvider';
 import ConfirmationModal from '@/components/ui/ConfirmationModal';
+import KeyAccessPicker from '@/components/api-keys/KeyAccessPicker';
 import { CopyGlyph, useCopiedKey } from "@/components/ui/CopyGlyph"
 
 interface TeamMember {
@@ -48,6 +51,19 @@ interface PendingInvite {
   link: string;
 }
 
+/** Someone who can look at the checks in chosen folders and nothing else. */
+interface FolderGuest {
+  memberUid: string;
+  email: string;
+  name: string | null;
+  folders: string[];
+  joinedAt: number;
+}
+
+interface PendingFolderInvite extends Omit<PendingInvite, 'role'> {
+  folders: string[];
+}
+
 interface TeamData {
   canManage: boolean;
   role: 'owner' | TeamRole;
@@ -55,6 +71,9 @@ interface TeamData {
   seats: { used: number; total: number };
   members: TeamMember[];
   invites: PendingInvite[];
+  /** Missing while the backend is older than the app. */
+  folderMembers?: FolderGuest[];
+  folderInvites?: PendingFolderInvite[];
 }
 
 const ROLE_LABEL: Record<TeamRole, string> = {
@@ -102,6 +121,20 @@ function RoleSelect({ value, onChange, disabled, id, label }: { value: TeamRole;
   );
 }
 
+function FolderList({ folders }: { folders: string[] }) {
+  if (folders.length === 0) return <span className="text-sm text-muted-foreground">No folders</span>;
+  return (
+    <div className="mt-1.5 flex flex-wrap gap-1.5">
+      {folders.map((f) => (
+        <Badge key={f} variant="outline" className="max-w-full gap-1 font-normal">
+          <Folder className="h-3 w-3 shrink-0" />
+          <span className="truncate">{f}</span>
+        </Badge>
+      ))}
+    </div>
+  );
+}
+
 const Team: React.FC = () => {
   const account = useAccount();
   const authReady = useAuthReady();
@@ -115,9 +148,12 @@ const Team: React.FC = () => {
 
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<TeamRole>('editor');
+  const [inviteAccess, setInviteAccess] = useState<'account' | 'folders'>('account');
+  const [inviteFolders, setInviteFolders] = useState<string[]>([]);
   const [inviting, setInviting] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<TeamMember | null>(null);
+  const [confirmRemoveGuest, setConfirmRemoveGuest] = useState<FolderGuest | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
 
   const loadTeam = useCallback(async () => {
@@ -189,16 +225,19 @@ const Team: React.FC = () => {
   const sendInvite = async (event: React.FormEvent) => {
     event.preventDefault();
     const email = inviteEmail.trim();
-    if (!email) return;
+    if (!email || (foldersOnly && inviteFolders.length === 0)) return;
     setInviting(true);
     try {
-      const res = await call<{ data: PendingInvite & { emailSent: boolean } }>('inviteTeamMember', { email, role: inviteRole });
+      const res = foldersOnly
+        ? await call<{ data: { emailSent: boolean } }>('inviteFolderGuest', { email, folders: inviteFolders })
+        : await call<{ data: { emailSent: boolean } }>('inviteTeamMember', { email, role: inviteRole });
       if (res.data.emailSent) {
         toast.success(`Invite sent to ${email}`);
       } else {
         toast.warning("Invite created, but the email didn't go out. Copy the link and send it yourself.");
       }
       setInviteEmail('');
+      setInviteFolders([]);
       await loadTeam();
     } catch (error) {
       toast.error(errorMessage(error, 'Could not send the invite.'));
@@ -207,10 +246,11 @@ const Team: React.FC = () => {
     }
   };
 
-  const resendInvite = async (invite: PendingInvite) => {
+  const resendInvite = async (invite: PendingInvite | PendingFolderInvite) => {
     setBusy(`resend:${invite.id}`);
     try {
-      await call('inviteTeamMember', { email: invite.email, role: invite.role });
+      if ('folders' in invite) await call('inviteFolderGuest', { email: invite.email, folders: invite.folders });
+      else await call('inviteTeamMember', { email: invite.email, role: invite.role });
       toast.success(`Invite sent again to ${invite.email}`);
       await loadTeam();
     } catch (error) {
@@ -220,10 +260,10 @@ const Team: React.FC = () => {
     }
   };
 
-  const revokeInvite = async (invite: PendingInvite) => {
+  const revokeInvite = async (invite: PendingInvite | PendingFolderInvite) => {
     setBusy(`revoke:${invite.id}`);
     try {
-      await call('revokeTeamInvite', { inviteId: invite.id });
+      await call('folders' in invite ? 'revokeFolderInvite' : 'revokeTeamInvite', { inviteId: invite.id });
       toast.success('Invite cancelled');
       await loadTeam();
     } catch (error) {
@@ -272,6 +312,20 @@ const Team: React.FC = () => {
     }
   };
 
+  const removeGuest = async (guest: FolderGuest) => {
+    setBusy(`remove:${guest.memberUid}`);
+    try {
+      await call('removeFolderGuest', { memberUid: guest.memberUid });
+      toast.success(`${guest.name || guest.email} can no longer see your folders`);
+      await loadTeam();
+    } catch (error) {
+      toast.error(errorMessage(error, 'Could not remove the access.'));
+    } finally {
+      setBusy(null);
+      setConfirmRemoveGuest(null);
+    }
+  };
+
   const leaveTeam = async () => {
     if (!account.activeTeam) return;
     setBusy('leave');
@@ -287,6 +341,10 @@ const Team: React.FC = () => {
   };
 
   const isPro = tier === 'pro';
+  const foldersOnly = inviteAccess === 'folders';
+  const guests = team?.folderMembers ?? [];
+  const pendingInvites: Array<PendingInvite | PendingFolderInvite> = [...(team?.invites ?? []), ...(team?.folderInvites ?? [])]
+    .sort((a, b) => b.createdAt - a.createdAt);
   const seatsFull = !!team && team.seats.used >= team.seats.total;
   const otherTeams = account.teams.filter((t) => t.accountId !== account.accountId);
 
@@ -403,35 +461,66 @@ const Team: React.FC = () => {
                   </div>
                 </CardHeader>
                 <CardContent className="pt-0 pb-4 sm:pb-6 lg:pb-8 px-4 sm:px-6 lg:px-8">
-                  <form onSubmit={sendInvite} className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                    <div className="flex-1 space-y-2">
-                      <Label htmlFor="invite-email">Email</Label>
-                      <Input
-                        id="invite-email"
-                        type="email"
-                        placeholder="teammate@company.com"
-                        value={inviteEmail}
-                        onChange={(e) => setInviteEmail(e.target.value)}
+                  <form onSubmit={sendInvite} className="space-y-4">
+                    <div className="space-y-3">
+                      <Label id="invite-access">Access</Label>
+                      <RadioGroup
+                        aria-labelledby="invite-access"
+                        value={inviteAccess}
+                        onValueChange={(v) => setInviteAccess(v as 'account' | 'folders')}
                         disabled={inviting || seatsFull}
-                        required
+                        className="gap-2"
+                      >
+                        <label className="flex items-center gap-3 cursor-pointer text-sm">
+                          <RadioGroupItem value="account" />
+                          Whole account
+                        </label>
+                        <label className="flex items-center gap-3 cursor-pointer text-sm">
+                          <RadioGroupItem value="folders" />
+                          Only these folders, view only
+                        </label>
+                      </RadioGroup>
+                    </div>
+                    {foldersOnly && !seatsFull && (
+                      <KeyAccessPicker
+                        foldersOnly
+                        value={{ checkIds: [], folders: inviteFolders }}
+                        onChange={(next) => setInviteFolders(next.folders)}
+                        footnote="A folder includes its subfolders. If you move a check into a shared folder later, they can see that check and its history from before the move too."
                       />
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="invite-role">Role</Label>
-                      {/* Wrapped so Radix's hidden native select doesn't take a space-y gap and lift the field. */}
-                      <div className="flex h-9 items-start">
-                        <RoleSelect id="invite-role" value={inviteRole} onChange={setInviteRole} disabled={inviting || seatsFull} />
+                    )}
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                      <div className="flex-1 space-y-2">
+                        <Label htmlFor="invite-email">Email</Label>
+                        <Input
+                          id="invite-email"
+                          type="email"
+                          placeholder="teammate@company.com"
+                          value={inviteEmail}
+                          onChange={(e) => setInviteEmail(e.target.value)}
+                          disabled={inviting || seatsFull}
+                          required
+                        />
                       </div>
+                      {!foldersOnly && <div className="space-y-2">
+                        <Label htmlFor="invite-role">Role</Label>
+                        {/* Wrapped so Radix's hidden native select doesn't take a space-y gap and lift the field. */}
+                        <div className="flex h-9 items-start">
+                          <RoleSelect id="invite-role" value={inviteRole} onChange={setInviteRole} disabled={inviting || seatsFull} />
+                        </div>
+                      </div>}
+                      <Button type="submit" className="cursor-pointer" disabled={inviting || seatsFull || !inviteEmail.trim() || (foldersOnly && inviteFolders.length === 0)}>
+                        {inviting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <UserPlus className="w-4 h-4 mr-2" />}
+                        Send invite
+                      </Button>
                     </div>
-                    <Button type="submit" className="cursor-pointer" disabled={inviting || seatsFull || !inviteEmail.trim()}>
-                      {inviting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <UserPlus className="w-4 h-4 mr-2" />}
-                      Send invite
-                    </Button>
                   </form>
                   <p className="mt-3 text-sm text-muted-foreground">
                     {seatsFull
                       ? 'All seats are taken. Remove a member or cancel an invite to make room.'
-                      : `${ROLE_LABEL[inviteRole]}: ${ROLE_HINT[inviteRole].toLowerCase()}.`}
+                      : foldersOnly
+                        ? 'They see the name, address, status, response time and errors of the checks in these folders, and 7 days of history. Logins, query strings and anything that looks like a token are left out of addresses. They can\'t change anything or see the rest of your account.'
+                        : `${ROLE_LABEL[inviteRole]}: ${ROLE_HINT[inviteRole].toLowerCase()}.`}
                   </p>
                 </CardContent>
               </Card>
@@ -459,7 +548,7 @@ const Team: React.FC = () => {
                       <AlertDescription>{teamError}</AlertDescription>
                     </Alert>
                   )}
-                  {team && team.members.length === 0 && (
+                  {team && team.members.length === 0 && guests.length === 0 && (
                     <p className="text-sm text-muted-foreground">No teammates yet.</p>
                   )}
                   {team?.members.map((member) => {
@@ -500,18 +589,42 @@ const Team: React.FC = () => {
                       </div>
                     );
                   })}
+                  {guests.map((guest) => (
+                    <div key={guest.memberUid} className="flex flex-col gap-3 rounded-lg border p-4 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
+                        <div className="font-medium truncate">{guest.name || guest.email}</div>
+                        <div className="text-sm text-muted-foreground truncate">
+                          {guest.name ? `${guest.email} · ` : ''}Joined {formatDate(guest.joinedAt)}
+                        </div>
+                        <FolderList folders={guest.folders} />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 shrink-0">
+                        <Badge variant="secondary">View only</Badge>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="cursor-pointer text-muted-foreground hover:text-destructive"
+                          aria-label={`Remove ${guest.email}`}
+                          disabled={!!busy}
+                          onClick={() => setConfirmRemoveGuest(guest)}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
                 </CardContent>
               </Card>
             )}
 
-            {team?.canManage && team.invites.length > 0 && (
+            {team?.canManage && pendingInvites.length > 0 && (
               <Card className="bg-card border-0 shadow-lg">
                 <CardHeader className="p-4 sm:p-6 lg:p-8">
                   <CardTitle className="text-xl">Pending invites</CardTitle>
                   <CardDescription>Waiting for these people to accept.</CardDescription>
                 </CardHeader>
                 <CardContent className="pt-0 pb-4 sm:pb-6 lg:pb-8 px-4 sm:px-6 lg:px-8 space-y-3">
-                  {team.invites.map((invite) => (
+                  {pendingInvites.map((invite) => (
                     <div key={invite.id} className="flex flex-col gap-3 rounded-lg border p-4 sm:flex-row sm:items-center sm:justify-between">
                       <div className="min-w-0">
                         <div className="font-medium truncate flex items-center gap-2">
@@ -519,8 +632,9 @@ const Team: React.FC = () => {
                           <span className="truncate">{invite.email}</span>
                         </div>
                         <div className="text-sm text-muted-foreground">
-                          {ROLE_LABEL[invite.role]} · Expires {formatDate(invite.expiresAt)}
+                          {'folders' in invite ? 'View only' : ROLE_LABEL[invite.role]} · Expires {formatDate(invite.expiresAt)}
                         </div>
+                        {'folders' in invite && <FolderList folders={invite.folders} />}
                       </div>
                       <div className="flex flex-wrap gap-2 shrink-0">
                         <Button variant="outline" size="sm" className="cursor-pointer" onClick={() => copyLink(invite.link)}>
@@ -584,6 +698,17 @@ const Team: React.FC = () => {
           ? `${confirmRemove.name || confirmRemove.email} will lose access to your account right away. API keys and agent connections they made here stop working.`
           : ''}
         confirmText="Remove"
+        variant="destructive"
+      />
+      <ConfirmationModal
+        isOpen={!!confirmRemoveGuest}
+        onClose={() => setConfirmRemoveGuest(null)}
+        onConfirm={() => confirmRemoveGuest && removeGuest(confirmRemoveGuest)}
+        title="Stop sharing?"
+        message={confirmRemoveGuest
+          ? `${confirmRemoveGuest.name || confirmRemoveGuest.email} will no longer see the checks in your folders. This takes effect right away.`
+          : ''}
+        confirmText="Stop sharing"
         variant="destructive"
       />
       <ConfirmationModal
