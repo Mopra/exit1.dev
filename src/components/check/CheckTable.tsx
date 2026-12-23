@@ -185,7 +185,13 @@ interface CheckTableProps {
   onRefreshMetadata?: (check: Website) => void | Promise<void>;
   onToggleStatus: (id: string, disabled: boolean) => void;
   onBulkToggleStatus: (ids: string[], disabled: boolean) => void;
-  onBulkUpdateSettings?: (ids: string[], settings: BulkEditSettings) => Promise<void>;
+  onBulkUpdateSettings?: (
+    ids: string[],
+    settings: BulkEditSettings,
+    onProgress?: (done: number, total: number) => void,
+  ) => Promise<void>;
+  /** Every check, not only the filtered ones: a selection outlives a search. */
+  allChecks?: Website[];
   onBulkMoveToFolder?: (ids: string[], folder: string | null) => Promise<void>;
   onToggleMaintenance?: (check: Website) => void;
   onCancelScheduledMaintenance?: (check: Website) => void;
@@ -713,6 +719,7 @@ const CheckTable: React.FC<CheckTableProps> = ({
   onToggleStatus,
   onBulkToggleStatus,
   onBulkUpdateSettings,
+  allChecks,
   onBulkMoveToFolder,
   onToggleMaintenance,
   onCancelScheduledMaintenance,
@@ -1895,10 +1902,11 @@ const CheckTable: React.FC<CheckTableProps> = ({
           open={bulkEditModal}
           onOpenChange={setBulkEditModal}
           selectedCount={selectedChecks.size}
+          selectedChecks={bulkEditModal ? (allChecks ?? checks).filter(c => selectedChecks.has(c.id)) : []}
           minIntervalSeconds={minIntervalSeconds}
           isNano={isNano}
-          onApply={async (settings) => {
-            await onBulkUpdateSettings(Array.from(selectedChecks), settings);
+          onApply={async (settings, onProgress) => {
+            await onBulkUpdateSettings(Array.from(selectedChecks), settings, onProgress);
             setSelectedChecks(new Set());
             setSelectAll(false);
           }}

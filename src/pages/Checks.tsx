@@ -36,6 +36,7 @@ import { useUserPreferences } from "../hooks/useUserPreferences";
 import CheckFolderView from "../components/check/CheckFolderView";
 import { getDefaultExpectedStatusCodes, getDefaultHttpMethod } from '../lib/check-defaults';
 import { generateFriendlyName } from '../lib/check-utils';
+import { describeRegionResult, planRegionMove } from '../lib/bulk-region';
 import BulkImportModal from '../components/check/BulkImportModal';
 import { ExportChecksModal, type ExportSubmitParams } from '../components/check/ExportChecksModal';
 import { MaintenanceDialog } from '../components/check/MaintenanceDialog';
@@ -770,11 +771,21 @@ const Checks: React.FC = () => {
                 onEditRecurringMaintenance={handleEditRecurringMaintenance}
                 onDeleteRecurringMaintenance={handleDeleteRecurringMaintenance}
                 onBulkToggleStatus={bulkToggleCheckStatus}
-                onBulkUpdateSettings={async (ids, settings) => {
-                  await bulkUpdateSettings(ids, settings);
+                allChecks={firestoreChecks}
+                onBulkUpdateSettings={async (ids, settings, onProgress) => {
+                  // Planned before the update: afterwards every check is in place.
+                  const region = settings.checkRegionOverride;
+                  const regionResult = region === 'vps-eu-1' || region === 'vps-us-1'
+                    ? describeRegionResult(planRegionMove(firestoreChecks.filter(c => ids.includes(c.id)), region), region)
+                    : null;
+                  await bulkUpdateSettings(ids, settings, onProgress);
+                  if (regionResult && Object.keys(settings).length === 1) {
+                    toast.success('Region changed', { description: regionResult });
+                    return;
+                  }
                   const count = ids.length;
                   toast.success(`Updated ${count} check${count !== 1 ? 's' : ''}`, {
-                    description: 'Settings applied successfully.',
+                    description: regionResult ?? 'Settings applied successfully.',
                   });
                 }}
                 onBulkMoveToFolder={handleBulkMoveToFolder}

@@ -18,6 +18,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { apiClient } from '../api/client';
 import { checksCache, cacheKeys } from '../utils/cache';
 import type { UpdateWebsiteRequest } from '../api/types';
+import { changedSettingsFor, listNames } from '../lib/bulk-region';
 import { normalizeFolder, folderHasPrefix, replaceFolderPrefix, getFolderPathError } from '../lib/folder-utils';
 
 // Development flag for debug logging
@@ -1119,7 +1120,8 @@ export function useChecks(
       domainAlertThresholds?: number[];
       severity?: 1 | 2 | 3 | 4 | 5 | null;
       public?: boolean;
-    }
+    },
+    onProgress?: (done: number, total: number) => void
   ) => {
     if (!userId) throw new Error('Authentication required');
     if (ids.length === 0) return;
@@ -1131,20 +1133,29 @@ export function useChecks(
       throw new Error("One or more checks not found");
     }
 
+    // The settings each check needs. A check that is already in the chosen
+    // region, or cannot change region, gets no region here.
+    const { domainAlertThresholds, ...checkSettings } = settings;
+    const changedById = new Map(
+      checksToUpdate.map(c => [c.id, changedSettingsFor(c, checkSettings)] as const)
+    );
+
     const now = Date.now();
 
     // Optimistically update local state
     setChecks(prevChecks =>
       prevChecks.map(c =>
-        ids.includes(c.id)
+        changedById.has(c.id)
           ? {
               ...c,
               ...(settings.checkFrequency !== undefined && { checkFrequency: settings.checkFrequency }),
               ...(settings.immediateRecheckEnabled !== undefined && { immediateRecheckEnabled: settings.immediateRecheckEnabled }),
               ...(settings.downConfirmationAttempts !== undefined && { downConfirmationAttempts: settings.downConfirmationAttempts }),
               ...(settings.expectedStatusCodes !== undefined && { expectedStatusCodes: settings.expectedStatusCodes }),
-              ...(settings.checkRegionOverride !== undefined && { checkRegionOverride: settings.checkRegionOverride }),
-              ...(settings.checkRegionOverride && { checkRegion: settings.checkRegionOverride }),
+              ...(changedById.get(c.id)?.checkRegionOverride && {
+                checkRegionOverride: settings.checkRegionOverride,
+                checkRegion: settings.checkRegionOverride ?? undefined,
+              }),
               ...(settings.timezone !== undefined && { timezone: settings.timezone ?? undefined }),
               ...(settings.domainAlertThresholds !== undefined && c.domainExpiry?.enabled && {
                 domainExpiry: { ...c.domainExpiry, alertThresholds: settings.domainAlertThresholds }
@@ -1152,7 +1163,7 @@ export function useChecks(
               ...(settings.severity !== undefined && { severity: settings.severity }),
               ...(settings.public !== undefined && { public: settings.public }),
               // Reset nextCheckAt when frequency or region changes so the correct scheduler picks it up
-              ...((settings.checkFrequency !== undefined || settings.checkRegionOverride) && { nextCheckAt: now }),
+              ...((settings.checkFrequency !== undefined || changedById.get(c.id)?.checkRegionOverride) && { nextCheckAt: now }),
               updatedAt: now
             }
           : c
@@ -1167,16 +1178,8 @@ export function useChecks(
     // now: no url, no name. updateCheck keeps the stored values for anything
     // left out and only re-probes when a probe setting really changes, so a
     // bulk severity or timezone change does not fire a probe per check.
-    const { domainAlertThresholds, ...checkSettings } = settings;
-    const sameValue = (a: unknown, b: unknown) =>
-      JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
     const applyToCheck = async (check: Website) => {
-      const stored = check as unknown as Record<string, unknown>;
-      const changed = Object.fromEntries(
-        Object.entries(checkSettings).filter(
-          ([key, value]) => value !== undefined && !sameValue(value, stored[key])
-        )
-      );
+      const changed = changedById.get(check.id) ?? {};
       if (Object.keys(changed).length > 0) {
         const result = await apiClient.updateWebsite({ id: check.id, ...changed });
         if (!result.success) throw new Error(result.error || 'Failed to update check');
@@ -1191,6 +1194,7 @@ export function useChecks(
     // does not stop the others, so each result is kept per check.
     const failures = new Map<string, unknown>();
     const queue = [...checksToUpdate];
+    let done = 0;
     const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
       for (let next = queue.shift(); next; next = queue.shift()) {
         try {
@@ -1198,6 +1202,8 @@ export function useChecks(
         } catch (error) {
           failures.set(next.id, error);
         }
+        done += 1;
+        onProgress?.(done, checksToUpdate.length);
       }
     });
     await Promise.all(workers);
@@ -1225,8 +1231,8 @@ export function useChecks(
     if (succeeded === 0) {
       toast.error(`Could not update ${ids.length === 1 ? 'the check' : 'the checks'}`, { description: reason });
     } else {
-      toast.error(`Updated ${succeeded} of ${ids.length} checks`, {
-        description: `${failures.size} failed: ${reason}`,
+      toast.error(`${failures.size} of ${ids.length} checks were not updated`, {
+        description: `${listNames(checksToUpdate.filter(c => failures.has(c.id)))}: ${reason}`,
       });
     }
     throw new Error(

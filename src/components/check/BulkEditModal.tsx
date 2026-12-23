@@ -24,7 +24,10 @@ import { Badge } from '../ui/Badge';
 import { Slider } from '../ui/slider';
 import { X, Shield } from 'lucide-react';
 import { useAdmin } from '@/hooks/useAdmin';
+import { usePlan } from '@/hooks/usePlan';
 import { SEVERITY_LABELS } from '@/lib/severity';
+import { MOVABLE_REGIONS, describeRegionPlan, planRegionMove, type MovableRegion } from '@/lib/bulk-region';
+import type { Website } from '@/types';
 
 export interface BulkEditSettings {
   checkFrequency?: number;
@@ -45,7 +48,12 @@ interface BulkEditModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   selectedCount: number;
-  onApply: (settings: BulkEditSettings) => Promise<void>;
+  /** The checks behind selectedCount, to say up front which ones can change region. */
+  selectedChecks: Website[];
+  onApply: (
+    settings: BulkEditSettings,
+    onProgress: (done: number, total: number) => void,
+  ) => Promise<void>;
   minIntervalSeconds?: number;
   isNano?: boolean;
 }
@@ -54,15 +62,19 @@ export function BulkEditModal({
   open,
   onOpenChange,
   selectedCount,
+  selectedChecks,
   onApply,
   minIntervalSeconds = 120,
 }: BulkEditModalProps) {
   const { isAdmin } = useAdmin();
+  // Same rule as the single check form. The server enforces it again.
+  const { regionChoice: canPickRegion } = usePlan();
   // Track which fields should be updated
   const [updateInterval, setUpdateInterval] = useState(false);
   const [updateRecheck, setUpdateRecheck] = useState(false);
   const [updateRetries, setUpdateRetries] = useState(false);
   const [updateStatusCodes, setUpdateStatusCodes] = useState(false);
+  const [updateRegion, setUpdateRegion] = useState(false);
   const [updateTimezone, setUpdateTimezone] = useState(false);
   const [updateDomainThresholds, setUpdateDomainThresholds] = useState(false);
   const [updateSeverity, setUpdateSeverity] = useState(false);
@@ -74,6 +86,7 @@ export function BulkEditModal({
   const [recheckEnabled, setRecheckEnabled] = useState(true);
   const [retries, setRetries] = useState<number | ''>(4);
   const [statusCodesInput, setStatusCodesInput] = useState('200, 201, 204, 301, 302');
+  const [region, setRegion] = useState<MovableRegion | ''>('');
   const [timezone, setTimezone] = useState<string>('_utc');
   const [domainThresholds, setDomainThresholds] = useState<number[]>([30, 14, 7, 1]);
   const [newThresholdInput, setNewThresholdInput] = useState('');
@@ -81,6 +94,13 @@ export function BulkEditModal({
   const [severityUseDefault, setSeverityUseDefault] = useState(false);
 
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+
+  const regionPlan = canPickRegion && updateRegion && region ? planRegionMove(selectedChecks, region) : null;
+  // Held while applying: the checks update as they move, so the live plan would
+  // count down to "no checks to move" under the user's eyes.
+  const [runningPlan, setRunningPlan] = useState<typeof regionPlan>(null);
+  const shownPlan = runningPlan ?? regionPlan;
 
   const handleApply = async () => {
     const settings: BulkEditSettings = {};
@@ -103,6 +123,9 @@ export function BulkEditModal({
         settings.expectedStatusCodes = codes;
       }
     }
+    if (regionPlan && region && regionPlan.move.length > 0) {
+      settings.checkRegionOverride = region;
+    }
     if (updateTimezone) {
       settings.timezone = timezone === '_utc' ? null : timezone;
     }
@@ -122,24 +145,37 @@ export function BulkEditModal({
     }
 
     setLoading(true);
+    setRunningPlan(regionPlan);
     try {
-      await onApply(settings);
+      await onApply(settings, (done, total) => setProgress({ done, total }));
       onOpenChange(false);
       // Reset form
       setUpdateInterval(false);
       setUpdateRecheck(false);
       setUpdateRetries(false);
       setUpdateStatusCodes(false);
+      setUpdateRegion(false);
+      setRegion('');
       setUpdateTimezone(false);
       setUpdateDomainThresholds(false);
       setUpdateSeverity(false);
       setUpdatePublic(false);
+    } catch (error) {
+      // The caller shows the message. Stay open with the selection intact:
+      // applying again only touches the checks that are left.
+      console.warn('Bulk edit failed:', error);
     } finally {
       setLoading(false);
+      setProgress(null);
+      setRunningPlan(null);
     }
   };
 
-  const hasChanges = updateInterval || updateRecheck || updateRetries || updateStatusCodes || updateTimezone || updateDomainThresholds || updateSeverity || (updatePublic && isAdmin);
+  const hasOtherChanges = updateInterval || updateRecheck || updateRetries || updateStatusCodes || updateTimezone || updateDomainThresholds || updateSeverity || (updatePublic && isAdmin);
+  // A ticked region needs a choice, and on its own it needs a check to move.
+  const hasChanges = updateRegion && canPickRegion
+    ? regionPlan !== null && (hasOtherChanges || regionPlan.move.length > 0)
+    : hasOtherChanges;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -262,7 +298,50 @@ export function BulkEditModal({
             )}
           </div>
 
-          {/* Check Region - display only, single region */}
+          {/* Region */}
+          {canPickRegion ? (
+            <div className="space-y-2">
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="update-region"
+                  checked={updateRegion}
+                  onCheckedChange={(checked) => setUpdateRegion(checked === true)}
+                />
+                <Label htmlFor="update-region" className="cursor-pointer">
+                  Region
+                </Label>
+              </div>
+              {updateRegion && (
+                <div className="ml-6 space-y-2">
+                  <Select value={region} onValueChange={(value) => setRegion(value as MovableRegion)}>
+                    <SelectTrigger className="w-full" aria-label="Region">
+                      <SelectValue placeholder="Choose a region" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {MOVABLE_REGIONS.map((r) => (
+                        <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  {shownPlan && region && (
+                    <div className="space-y-1 text-xs text-muted-foreground break-words" aria-live="polite">
+                      {describeRegionPlan(shownPlan, region).map((line) => (
+                        <p key={line}>{line}</p>
+                      ))}
+                      {shownPlan.move.length > 0 && (
+                        <p>History is kept. The live chart starts over in the new region.</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-4 text-sm">
+              <span className="font-medium">Region</span>
+              <span className="text-muted-foreground">Europe eu-1, Frankfurt, DE</span>
+            </div>
+          )}
 
           {/* Notification Timezone */}
           <div className="space-y-2">
@@ -489,7 +568,7 @@ export function BulkEditModal({
             disabled={!hasChanges || loading}
             className="cursor-pointer"
           >
-            {loading ? 'Applying...' : 'Apply'}
+            {loading ? (progress ? `Applying ${progress.done} of ${progress.total}` : 'Applying...') : 'Apply'}
           </Button>
         </DialogFooter>
       </DialogContent>

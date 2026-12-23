@@ -157,8 +157,12 @@ const lastWritten = new Map<string, WrittenRecord>();
  * user edit resets lastChecked to 0, for example): the skip only compares
  * against this process's own writes and would otherwise leave the foreign
  * value in place until the refresh floor.
+ *
+ * Also ends the "gone" mark: an edit may mean the check moved here, and the
+ * caller discards again when it turns out it did not.
  */
 export const forgetWrittenState = (checkId: string): void => {
+  goneChecks.delete(checkId);
   lastWritten.delete(checkId);
   // A commit in flight for this check planned against the pre-edit doc. The
   // bump stops it from restoring the record when it resolves.
@@ -167,6 +171,8 @@ export const forgetWrittenState = (checkId: string): void => {
   // transition and writes on the immediate path, not at the hourly flush.
   lastWrittenSnapshot.delete(checkId);
 };
+/** Checks this process no longer owns (see discardPendingStatus). */
+const goneChecks = new Set<string>();
 const forgetGeneration = new Map<string, number>();
 const generationOf = (checkId: string): number => forgetGeneration.get(checkId) ?? 0;
 
@@ -174,10 +180,13 @@ const generationOf = (checkId: string): number => forgetGeneration.get(checkId) 
  * Drop everything buffered for a check this process no longer owns (deleted,
  * or moved to another region). A payload parked before the move would
  * otherwise be written at the next flush, putting this region's checkRegion
- * and status back over the new owner's.
+ * and status back over the new owner's. The same goes for a probe that was
+ * still running when the check moved: its result arrives after this call, so
+ * the check stays marked as gone and addStatusUpdate drops what comes in.
  */
 export const discardPendingStatus = (checkId: string): void => {
   forgetWrittenState(checkId);
+  goneChecks.add(checkId);
   deferredHeartbeatBuffer.delete(checkId);
   statusUpdateBuffer.delete(checkId);
   failureTracker.delete(checkId);
@@ -219,6 +228,7 @@ const docMatchesWritten = (material: MaterialState, doc: Record<string, unknown>
  * state was dropped.
  */
 export const reconcileWrittenState = (checkId: string, doc: Record<string, unknown>): boolean => {
+  goneChecks.delete(checkId); // the resync only reads docs this region owns
   const record = lastWritten.get(checkId);
   if (!record || docMatchesWritten(record.material, doc)) return false;
   forgetWrittenState(checkId);
@@ -597,6 +607,9 @@ export const addStatusUpdate = async (checkId: string, data: StatusUpdateData): 
   // the check from inFlight, so the dispatcher can reschedule it immediately
   // instead of waiting for the buffer flush to complete.
   if (onStatusUpdateHook) onStatusUpdateHook(checkId, data);
+
+  // The check moved to another region (or was deleted) while this probe ran.
+  if (goneChecks.has(checkId)) return;
 
   // Phase 7: route heartbeat-style updates to the deferred buffer when
   // the flag is enabled. Transitions stay on the immediate path so
