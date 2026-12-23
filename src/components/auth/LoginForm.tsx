@@ -17,7 +17,7 @@ import { Spinner } from '../ui';
 import { EmailCodeStep } from './EmailCodeStep';
 import { db } from '../../firebase';
 import { doc, getDoc } from 'firebase/firestore';
-import { postAuthFrom, resolvePostAuthDestination } from '@/lib/post-auth';
+import { isConsentPath, postAuthFrom, resolvePostAuthDestination } from '@/lib/post-auth';
 import { trackSignUpError, trackSignUpSubmit, trackSignUpVerifyShown } from '@/lib/analytics';
 import { awaitsEmailCode } from '@/lib/email-code';
 import { CAPTCHA_ERROR_MESSAGE, CLERK_CAPTCHA_PROPS, clerkErrorCode, isCaptchaError } from '@/lib/clerk-errors';
@@ -38,7 +38,9 @@ export function LoginForm({
 }: React.ComponentProps<"div">) {
   const navigate = useNavigate();
   const location = useLocation();
-  const destination = resolvePostAuthDestination(postAuthFrom(location));
+  const from = postAuthFrom(location);
+  const destination = resolvePostAuthDestination(from);
+  const connecting = isConsentPath(from);
   const { isLoaded: isSignInLoaded, signIn, setActive } = useSignIn();
   const { isLoaded: isSignUpLoaded, signUp } = useSignUp();
   const [email, setEmail] = useState('');
@@ -426,7 +428,7 @@ export function LoginForm({
       <Card className="mx-0 sm:mx-0">
         <CardHeader className="text-center pb-2 sm:pb-6 px-3 sm:px-6 pt-4 sm:pt-6">
           <CardTitle className="text-lg sm:text-xl">
-            {phase === 'sign-in' ? 'Welcome back' : phase === 'verifying' ? 'Check your email' : 'Two-factor authentication'}
+            {phase === 'sign-in' ? (connecting ? 'Sign in to connect your AI tool' : 'Welcome back') : phase === 'verifying' ? 'Check your email' : 'Two-factor authentication'}
           </CardTitle>
           <CardDescription className="text-sm wrap-anywhere">
             {phase === 'sign-in' 

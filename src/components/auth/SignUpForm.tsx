@@ -19,7 +19,7 @@ import { EmailCodeStep } from './EmailCodeStep';
 import { TermsLinks, TermsPrompt } from './TermsPrompt';
 import { db } from '../../firebase';
 import { doc, getDoc } from 'firebase/firestore';
-import { postAuthFrom, resolvePostAuthDestination } from '@/lib/post-auth';
+import { isConsentPath, postAuthFrom, resolvePostAuthDestination } from '@/lib/post-auth';
 import {
   signUpMethodFromStrategy,
   trackSignUpError,
@@ -53,7 +53,9 @@ export function SignUpForm({
 }: React.ComponentProps<"div">) {
   const navigate = useNavigate();
   const location = useLocation();
-  const destination = resolvePostAuthDestination(postAuthFrom(location));
+  const from = postAuthFrom(location);
+  const destination = resolvePostAuthDestination(from);
+  const connecting = isConsentPath(from);
   const { isLoaded, signUp, setActive } = useSignUp();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -314,7 +316,11 @@ export function SignUpForm({
       <Card className="mx-0 sm:mx-0">
         <CardHeader className="text-center pb-2 sm:pb-6 px-3 sm:px-6 pt-4 sm:pt-6">
           <CardTitle className="text-lg sm:text-xl">
-            {phase === 'initial' ? 'Create an account' : 'Check your email'}
+            {phase !== 'initial'
+              ? 'Check your email'
+              : connecting
+                ? 'Create a free account to connect your AI tool'
+                : 'Create an account'}
           </CardTitle>
           <CardDescription className="text-sm wrap-anywhere">
             {phase === 'initial'

@@ -13,7 +13,7 @@ import { AuthReadyProvider } from './AuthReadyProvider';
 import { LoadingScreen, TooltipProvider, Toaster } from './components/ui';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { useOnboardingStatus } from './hooks/useOnboardingStatus';
-import { forgetPlanLink, postAuthFrom, startsOver, resolvePostAuthDestination } from './lib/post-auth';
+import { forgetDestination, postAuthFrom, startsOver, resolvePostAuthDestination } from './lib/post-auth';
 import { PendingFollow, PENDING_FOLLOW_STORAGE_KEY } from './components/follow/PendingFollow';
 import { AcquisitionCapture } from './components/AcquisitionCapture';
 import { StatusViewerContext } from './components/status/StatusViewerContext';
@@ -91,7 +91,7 @@ function GuestRoute({ children, redirectTo }: { children: React.ReactNode; redir
   // Dropped for the pages after this one too, which no longer carry the tag.
   const fresh = startsOver(location);
   React.useEffect(() => {
-    if (fresh) forgetPlanLink();
+    if (fresh) forgetDestination();
   }, [fresh]);
   if (!isLoaded) return null;
   if (isSignedIn) {
