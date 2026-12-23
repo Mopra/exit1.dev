@@ -19,6 +19,15 @@ export const AGENT_SIGNUP_HINT =
 export const AGENT_SIGNUP_PAUSE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 export const AGENT_SIGNUP_DELETE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 
+/** One inbox gets at most this many signups, so at most this many claim emails, a day. */
+export const MAX_SIGNUPS_PER_MAILBOX_PER_DAY = 2;
+
+/** The owner of exit1 gets one email on a day with more signups than this. */
+export const SIGNUP_VOLUME_NOTICE_AFTER = 10;
+
+/** Closes every "limit reached" answer: a person is never held up by the agent limits. */
+export const PERSON_SIGNUP_HINT = "A person can also sign up at https://app.exit1.dev/sign-up at any time.";
+
 /** Stored on `users/{uid}.agentSignup` for every account an agent created. */
 export interface AgentSignupState {
   status: "unclaimed" | "claimed";
@@ -43,19 +52,54 @@ export function normalizeSignupEmail(raw: unknown): string | null {
 }
 
 /**
+ * The inbox an address delivers to, for counting only: "a+x@b.com" and
+ * "a@b.com" are one person's mail. Gmail also ignores dots, and googlemail.com
+ * is the same service. The account keeps the address as it was given.
+ */
+export function baseMailbox(email: string): string {
+  const at = email.lastIndexOf("@");
+  const givenLocal = email.slice(0, at).toLowerCase();
+  const givenDomain = email.slice(at + 1).toLowerCase();
+  const domain = givenDomain === "googlemail.com" ? "gmail.com" : givenDomain;
+  // An address that starts with the plus has no name in front of the tag.
+  const local = givenLocal.split("+")[0] || givenLocal;
+  return `${domain === "gmail.com" ? local.replace(/\./g, "") : local}@${domain}`;
+}
+
+const UNNAMED_AGENT = "An AI agent";
+const AGENT_NAME_MAX_LENGTH = 60;
+/** Read no more than this of what the caller sent. */
+const AGENT_NAME_MAX_INPUT = 300;
+
+/**
  * The agent's own name for itself, shown to the owner in the claim email and
  * on the claim page. It's self-asserted, so it is length-capped and stripped
- * of anything that could break a subject line or pass for markup.
+ * of anything that could break a subject line, pass for markup, or turn into a
+ * link: mail apps make links out of bare domains too, so escaping is not enough.
+ *
+ * Full web addresses are dropped. In a bare domain the dot becomes a space, so
+ * "v0.dev" reads "v0 dev". A dot between two digits stays ("gpt-4.1").
  */
 export function sanitizeAgentName(raw: unknown): string {
-  if (typeof raw !== "string") return "An AI agent";
-  const cleaned = Array.from(raw)
-    .filter((ch) => ch.charCodeAt(0) >= 0x20 && ch.charCodeAt(0) !== 0x7f && ch !== "<" && ch !== ">")
-    .join("")
+  if (typeof raw !== "string") return UNNAMED_AGENT;
+  const cleaned = raw
+    .slice(0, AGENT_NAME_MAX_INPUT)
+    // Fullwidth letters, dots and slashes become the plain ones the rules below look for.
+    .normalize("NFKC")
+    .replace(/\u3002/g, ".")
+    // Line breaks and tabs separate words. Other control and invisible characters just go.
+    .replace(/[\s\u0085]+/g, " ")
+    .replace(/[\p{Cc}\p{Cf}\p{Co}\p{Cs}<>]/gu, "")
+    .split(" ")
+    .filter((word) => !word.includes("://"))
+    .join(" ")
+    // An IP address is the one all-digit form that can still be a link.
+    .replace(/\d+(?:\.\d+){3,}/g, (ip) => ip.replace(/\./g, " "))
+    .replace(/(?<=[^\s.])\.(?=[^\s.])(?!(?<=\d\.)\d)/gu, " ")
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 60);
-  return cleaned || "An AI agent";
+    .trim();
+  const name = Array.from(cleaned).slice(0, AGENT_NAME_MAX_LENGTH).join("").trim();
+  return /[\p{L}\p{N}]/u.test(name) ? name : UNNAMED_AGENT;
 }
 
 /**
@@ -136,4 +180,19 @@ export function buildClaimEmail(args: { agentName: string; email: string; claimU
 <p style="color:#666">No alerts are sent until you claim it. If you didn't ask for this, ignore this email: the account is paused after 7 days and deleted after 30.</p>
 <p style="color:#666">exit1.dev</p>`;
   return { subject, html, text };
+}
+
+/** Tells the owner of exit1 that agent signups are unusually high today. */
+export function buildSignupVolumeEmail(day: string): { subject: string; text: string } {
+  return {
+    subject: `exit1: more than ${SIGNUP_VOLUME_NOTICE_AFTER} agent signups today`,
+    text: [
+      `AI agents have passed ${SIGNUP_VOLUME_NOTICE_AFTER} signups on ${day} (UTC).`,
+      "",
+      "That can be a good day, or one script making accounts. Look at the newest accounts with agentSignup set.",
+      "This is the only email about it today. The daily limits still apply.",
+      "",
+      "Sent by functions/src/agent-signup.ts.",
+    ].join("\n"),
+  };
 }

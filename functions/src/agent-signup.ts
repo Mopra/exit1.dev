@@ -40,10 +40,15 @@ const clerkWebhook = (): typeof import("./clerk-webhook") => require("./clerk-we
 import {
   agentSignupExpiryAction,
   agentTokenAllowed,
+  baseMailbox,
   buildClaimEmail,
+  buildSignupVolumeEmail,
   emailDomain,
+  MAX_SIGNUPS_PER_MAILBOX_PER_DAY,
   normalizeSignupEmail,
+  PERSON_SIGNUP_HINT,
   sanitizeAgentName,
+  SIGNUP_VOLUME_NOTICE_AFTER,
   type AgentSignupState,
 } from "./agent-signup-policy";
 import {
@@ -56,6 +61,7 @@ import {
 } from "./env";
 
 const APP_ORIGIN = "https://app.exit1.dev";
+const SIGNUP_VOLUME_NOTICE_TO = "morten@exit1.dev";
 export const AGENT_SIGNUP_CLIENT_ID = "agent-signup";
 // Matches the 7-day pause. After that the owner signs in with an email code
 // instead, and the app still routes an unclaimed account to /claim.
@@ -148,36 +154,69 @@ function fail(res: HttpRes, status: number, error: string, description: string):
   res.status(status).json({ error, error_description: description });
 }
 
+function failLimit(res: HttpRes, description: string): void {
+  fail(res, 429, "temporarily_unavailable", `${description} ${PERSON_SIGNUP_HINT}`);
+}
+
 /**
- * Count one against a per-UTC-day cap kept in Firestore; false once the cap is
- * reached. Shared with the OAuth endpoints (mcp-oauth.ts), whose in-memory
- * limits reset with every instance.
+ * Count one against a per-UTC-day cap kept in Firestore. Returns which one of
+ * the day this was, or null once the cap is reached. The number has to come
+ * from the write itself: read afterwards, two callers could see the same one.
  */
-export async function consumeSystemDailyCounter(name: string, max: number): Promise<boolean> {
+async function takeDailyNumber(name: string, max: number): Promise<number | null> {
   const day = new Date().toISOString().slice(0, 10);
   const ref = firestore.collection("system_counters").doc(`${name}_${day}`);
   return firestore.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     const count = snap.exists ? Number(snap.data()?.count) || 0 : 0;
-    if (count >= max) return false;
+    if (count >= max) return null;
     tx.set(ref, { count: count + 1, expiresAt: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000) }, { merge: true });
-    return true;
+    return count + 1;
   });
+}
+
+/**
+ * Count one against a per-UTC-day cap; false once the cap is reached. Shared
+ * with the OAuth endpoints (mcp-oauth.ts), whose in-memory limits reset with
+ * every instance.
+ */
+export async function consumeSystemDailyCounter(name: string, max: number): Promise<boolean> {
+  return (await takeDailyNumber(name, max)) !== null;
 }
 
 function consumeDailyCounter(key: string, max: number): Promise<boolean> {
   return consumeSystemDailyCounter(`agent_signup_${key}`, max);
 }
 
+/** Doc-id-safe stand-in for something we count by but don't want to store. */
+function hashedCounterKey(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 24);
+}
+
 /** Doc-id-safe stand-in for a caller's address. */
 export function ipCounterKey(ip: string): string {
-  return createHash("sha256").update(ip).digest("hex").slice(0, 24);
+  return hashedCounterKey(ip);
+}
+
+/** Never throws: a failed notice must not cost anyone their signup. */
+async function sendSignupVolumeNotice(): Promise<void> {
+  const day = new Date().toISOString().slice(0, 10);
+  try {
+    await emailSend().sendTransactionalEmail({
+      to: SIGNUP_VOLUME_NOTICE_TO,
+      ...buildSignupVolumeEmail(day),
+      idempotencyKey: `agent-signup-volume-${day}`,
+      category: "internal",
+    });
+  } catch (error) {
+    logger.error("Agent signup: volume notice failed", { day, error });
+  }
 }
 
 export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens: IssueTokens): Promise<void> {
   const ip = getClientIp(req);
   if (!signupLimiter.consume(`signup:${ip}`, MAX_SIGNUPS_PER_IP_PER_HOUR).allowed) {
-    fail(res, 429, "temporarily_unavailable", "Too many signups from this address. Try again later.");
+    failLimit(res, "Too many signups from this address. Try again later.");
     return;
   }
 
@@ -199,12 +238,12 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
 
   // Before the shared budgets, so this caller runs out before they do.
   if (!(await consumeDailyCounter(`ip_${ipCounterKey(ip)}`, MAX_ATTEMPTS_PER_IP_PER_DAY))) {
-    fail(res, 429, "temporarily_unavailable", "Too many signups from this address today. Try again tomorrow.");
+    failLimit(res, "Too many signups from this address today. Try again tomorrow.");
     return;
   }
 
   if (!(await consumeDailyCounter("lookups", MAX_LOOKUPS_PER_DAY))) {
-    fail(res, 429, "temporarily_unavailable", "Agent signups are at today's limit. Try again tomorrow.");
+    failLimit(res, "Agent signups are at today's limit. Try again tomorrow.");
     return;
   }
 
@@ -224,13 +263,25 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
     return;
   }
 
-  if (
-    !(await consumeDailyCounter(`domain_${emailDomain(email)}`, MAX_SIGNUPS_PER_DOMAIN_PER_DAY)) ||
-    !(await consumeDailyCounter("signups", MAX_SIGNUPS_PER_DAY))
-  ) {
-    fail(res, 429, "temporarily_unavailable", "Agent signups are at today's limit. Try again tomorrow.");
+  // Before the shared budgets, so tagged copies of one address can't use them up.
+  if (!(await consumeDailyCounter(`mailbox_${hashedCounterKey(baseMailbox(email))}`, MAX_SIGNUPS_PER_MAILBOX_PER_DAY))) {
+    failLimit(
+      res,
+      `This mailbox already had ${MAX_SIGNUPS_PER_MAILBOX_PER_DAY} agent signups today, and an address with a +tag ` +
+        "counts as the same mailbox. Use the account you already made, or try again tomorrow."
+    );
     return;
   }
+
+  const signupNumber = (await consumeDailyCounter(`domain_${emailDomain(email)}`, MAX_SIGNUPS_PER_DOMAIN_PER_DAY))
+    ? await takeDailyNumber("agent_signup_signups", MAX_SIGNUPS_PER_DAY)
+    : null;
+  if (signupNumber === null) {
+    failLimit(res, "Agent signups are at today's limit. Try again tomorrow.");
+    return;
+  }
+  // Every number is handed out once a day, so this sends once a day.
+  if (signupNumber === SIGNUP_VOLUME_NOTICE_AFTER + 1) await sendSignupVolumeNotice();
 
   const now = Date.now();
   const user = await clerk.users.createUser({
