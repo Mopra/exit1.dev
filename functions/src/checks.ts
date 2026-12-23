@@ -29,6 +29,7 @@ import { applyPendingRetryFlags } from "./alert-retry-flags";
 import { abandonedAction, alertAnnounced, isBaselineSuperseded, toAlertedStateUpdate } from "./abandoned-invocation";
 import { INTERNAL_CHECK_FAILURE_TAG, announcedExceptionAction, endsInternalFailureStreak, internalFailureLogLine, type InternalFailureRecord, internalFailures, internalRecoveredLogLine, internalStuckLogLine, planCheckException, type CheckStage } from "./check-exception";
 import { isPostDeployBaseline as isPostDeployBaselineProbe } from "./deploy-baseline";
+import { attemptsForDown, isOldRecovery, pingMayBeLost, restartedStreak, serverResume, type ResumeRun } from "./server-resume";
 import { DOWN_REMINDER_INTERVALS_MINUTES, clearDownReminder, getLastDownEmail, isDownReminderDue, noteDownEmail, noteRemindersOff, normalizeDownReminderInterval, remindersKnownOff, resolveDownSince } from "./down-reminder";
 import { triggerDnsRecordAlert } from "./alert-dns";
 import { EmailSettings, SmsSettings, WebhookSettings } from "./types";
@@ -1061,12 +1062,9 @@ export interface ProcessOneCheckContext {
   region: CheckRegion;
   /**
    * Timestamp (ms) when deploy_mode was last disabled, or 0 if never.
-   * When a check's `lastChecked` predates this value, the next probe is
-   * treated as a silent re-baseline: status is updated to match observation,
-   * pending alert flags are cleared, and no alerts fire — regardless of
-   * direction. This implements the contract that any state changes during a
-   * deploy window are dropped and the post-deploy state is whatever the
-   * first probe finds.
+   * A new value means the runner resumed after a pause. Changes found by the
+   * first run after it are alerted like any other (see server-resume.ts). The
+   * value also starts the DNS grace period.
    */
   deployModeDisabledAt: number;
   /**
@@ -1156,7 +1154,9 @@ export async function processOneCheck(
   check: Website,
   ctx: ProcessOneCheckContext,
 ): Promise<ProcessOneCheckResult> {
-  const result = await runOneCheck(check, ctx);
+  const resumeRun = serverResume.begin(check.id, ctx.deployModeDisabledAt, Date.now());
+  const result = await runOneCheck(check, ctx, resumeRun);
+  serverResume.finish(check.id, result);
   // The first run that completes without an internal failure ends the
   // check's internal failure streak (check-exception.ts). Memory only.
   if (endsInternalFailureStreak(result)) {
@@ -1171,6 +1171,7 @@ export async function processOneCheck(
 async function runOneCheck(
   check: Website,
   ctx: ProcessOneCheckContext,
+  resumeRun: ResumeRun,
 ): Promise<ProcessOneCheckResult> {
   const {
     getEffectiveTierForUser, getUserSettings, enqueueHistoryRecord,
@@ -1271,6 +1272,10 @@ async function runOneCheck(
     }
   }
   // ── End maintenance mode guard ──
+
+  // First run after a restart or pause: failures from long before it do not
+  // help confirm a DOWN now.
+  Object.assign(check, restartedStreak(resumeRun, check, Date.now(), CONFIG.DOWN_CONFIRMATION_WINDOW_MS));
 
   if (CONFIG.shouldDisableWebsite(check)) {
     const disabledAt = Date.now();
@@ -1398,6 +1403,13 @@ async function runOneCheck(
           responseTime: 0,
           statusCode: 0,
         };
+      } else if (pingMayBeLost(resumeRun, { status: check.status, lastPingAt, intervalMs: checkFreqMs })) {
+        await addStatusUpdate(check.id, {
+          lastChecked: now,
+          updatedAt: now,
+          nextCheckAt: now + checkFreqMs,
+        } as StatusUpdateData);
+        return { id: check.id, status: check.status ?? "unknown", skipped: true, reason: "heartbeat-ping-maybe-lost" };
       } else {
         checkResult = {
           status: "offline" as const,
@@ -1580,7 +1592,14 @@ async function runOneCheck(
     }
 
     // Down confirmation
-    const requiredAttempts = check.downConfirmationAttempts ?? CONFIG.DOWN_CONFIRMATION_ATTEMPTS;
+    const requiredAttempts = attemptsForDown(
+      resumeRun,
+      check.downConfirmationAttempts ?? CONFIG.DOWN_CONFIRMATION_ATTEMPTS,
+      {
+        peerConfirmedDown: peerResult?.reachable === true && peerResult.status === "offline",
+        immediateRecheck: immediateRecheckEnabled && check.status !== "offline",
+      },
+    );
     const shouldConfirmDown =
       observedIsDown && !failureSuppressed &&
       withinConfirmationWindow &&
@@ -2201,31 +2220,14 @@ async function runOneCheck(
     // transition.
     const oldStatus = previousStatus;
 
-    // Deploy-mode baseline: if this check hasn't run since deploy_mode was
-    // last disabled, the current probe re-establishes the baseline silently.
-    // Status is written, pending alert flags are cleared, and no alerts fire
-    // — regardless of direction. Any state change that would have happened
-    // during the deploy window is dropped on the floor. The next probe of
-    // this check resumes normal alerting against the new baseline.
-    //
-    // KNOWN BUG (2026-08-16, not yet fixed): this predicate is wrong whenever
-    // system_settings/heartbeat_defer is on. It asks "has this check run since
-    // the deploy?" by reading Firestore's lastChecked, but heartbeat-defer
-    // exists precisely to STOP writing that field for steady-state probes. So
-    // a check that has been probed hundreds of times since the deploy still
-    // reports a stale lastChecked, the predicate stays true until that check's
-    // next material state change, and that change is exactly the transition we
-    // wanted to alert on. Net effect: the first real alert per check after any
-    // deploy can be silently dropped on every channel, for up to the defer
-    // flush interval rather than one probe. Verified in production: a DOWN at
-    // 13:09:46 was suppressed by a deploy window that had closed at 13:06:50.
-    // Fix is to track "probed since resume" in runner memory instead.
-    // Full write-up: Docs/deploy-baseline-missed-alerts.md (gitignored).
-    // lastChecked === 0 (an edited or re-enabled check) is not "before the
-    // deploy": see deploy-baseline.ts for the 2026-11-06 swallowed recovery.
-    const isPostDeployBaseline = isPostDeployBaselineProbe(check.lastChecked, deployModeDisabledAt);
+    // A recovery found by the first run after a long absence of ours is old
+    // news: stored, not sent. Every other change after a restart or a deploy
+    // pause is alerted below like any other. See server-resume.ts.
+    const oldRecovery = isOldRecovery(resumeRun, {
+      from: oldStatus, to: status, checkFrequencyMinutes: check.checkFrequency, now,
+    });
 
-    if (isPostDeployBaseline) {
+    if (oldRecovery) {
       updateData.pendingDownEmail = false;
       updateData.pendingDownSince = null;
       updateData.pendingUpEmail = false;
@@ -2234,19 +2236,9 @@ async function runOneCheck(
       updateData.pendingUpSms = false;
       updateData.pendingDownWebhooks = false;
       updateData.pendingUpWebhooks = false;
-      if (oldStatus !== status) {
-        logger.info(`Post-deploy baseline: ${oldStatus}→${status} for check ${check.id} (${check.name || check.url}) — alert suppressed`);
-        // Surface the suppression in the audit row so the UI's muted-bell
-        // tooltip can explain "no alert by design" instead of leaving the
-        // user staring at a transition row with no alert signal at all.
-        // Match the alert path's own gate (`oldStatus !== "unknown"`) — we
-        // only want to claim "suppressed" for transitions that would
-        // otherwise have alerted. First-probe transitions (unknown→X) are
-        // never alerted regardless of deploy mode, so don't mislabel them.
-        if (isTransitionRow && oldStatus !== "unknown") {
-          pendingAlertSent = false;
-        }
-      }
+      logger.info(`Old recovery: ${oldStatus} to ${status} for check ${check.id} (${check.name || check.url}) after ${Math.round((resumeRun.awayMs ?? 0) / 60_000)} min away, alert not sent`);
+      // Lets the UI's muted-bell tooltip explain the row.
+      if (isTransitionRow) pendingAlertSent = false;
     } else if (oldStatus !== status && oldStatus !== "unknown") {
       const settings = await getUserSettings(check.userId);
       // Channels whose owed DOWN was swallowed by the system health gate just
@@ -2609,32 +2601,7 @@ async function runOneCheck(
     // decision, so the alert path and the audit-row path stay aligned.
     const oldStatus = errPreviousStatus;
 
-    // Deploy-mode baseline: drop alerts entirely if this is the first run of
-    // this check since deploy_mode lifted (see processOneCheck main path for
-    // rationale). The status update still writes "offline" so the DB matches
-    // observation, but no alert fires.
-    const errIsPostDeployBaseline = isPostDeployBaselineProbe(check.lastChecked, deployModeDisabledAt);
-
-    if (errIsPostDeployBaseline) {
-      updateData.pendingDownEmail = false;
-      updateData.pendingDownSince = null;
-      updateData.pendingUpEmail = false;
-      updateData.pendingUpSince = null;
-      updateData.pendingDownSms = false;
-      updateData.pendingUpSms = false;
-      updateData.pendingDownWebhooks = false;
-      updateData.pendingUpWebhooks = false;
-      if (oldStatus !== "offline") {
-        logger.info(`Post-deploy baseline (error path): ${oldStatus}→offline for check ${check.id} (${check.name || (check as Website).url}) — alert suppressed`);
-        // Mark the audit row so the UI can render "no alert by design".
-        // Match the alert path's own gate (`oldStatus !== "unknown"`) — a
-        // first-probe error wouldn't have alerted regardless of deploy
-        // mode, so we shouldn't claim it was "suppressed" by it.
-        if (isErrorTransitionRow && oldStatus !== "unknown") {
-          pendingErrorAlertSent = false;
-        }
-      }
-    } else if (oldStatus !== "offline" && oldStatus !== "unknown") {
+    if (oldStatus !== "offline" && oldStatus !== "unknown") {
       const settings = await getUserSettings(check.userId);
       const errorWebsite: Website = {
         ...(check as Website),

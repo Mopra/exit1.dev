@@ -15,6 +15,8 @@
 import type { Firestore, Query, DocumentData } from '@google-cloud/firestore';
 import { LIVE_FIELD_NAMES, type LiveFields } from './ws-protocol.js';
 import { MISSED_BOUNDARY_RETRY_MS, maintenanceWakeAt } from './maintenance-wake.js';
+// @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
+import { lastSeenFrom, serverResume } from '../../functions/lib/server-resume.js';
 
 // Website type mirrors functions/src/types.ts. We use a lightweight alias here
 // to avoid importing from the compiled functions/lib/ at module level (the VPS
@@ -320,6 +322,9 @@ export class CheckSchedule {
         else this.schedule.push({ id: doc.id, nextCheckAt: wakeAt });
       }
     }
+
+    // Tells the alert rules how long nobody was checking (server-resume.ts).
+    serverResume.noteLastSeen(lastSeenFrom(this.checks.values(), now));
 
     // The jittered time lives in memory only; the next probe writes a real one.
     const spread = overdue.length > RESYNC_SPREAD_THRESHOLD;

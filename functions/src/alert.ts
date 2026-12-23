@@ -96,11 +96,8 @@ function isWebhookThrottled(checkId: string, eventType: string): boolean {
 // many unrelated accounts at once — from a single customer's own outage,
 // which lights up many of THEIR checks but only one owner.
 //
-// Restart artifacts (cold-start blips, in-memory state warm-up after deploy)
-// are handled separately at the check level via the deploy-mode baseline:
-// admins enable deploy_mode before deploying, the dispatcher pauses checks,
-// and the first probe of each check after deploy_mode lifts silently re-
-// establishes the baseline without alerting (see processOneCheck).
+// Restarts are handled per check, not here: admins pause checks with
+// deploy_mode, and the first run after it follows server-resume.ts.
 
 interface DownFlipEntry {
   ts: number;

@@ -20,6 +20,8 @@ import {
   resyncSpreadDelayMs,
   withFreshestDnsState,
 } from '../check-schedule.js';
+// @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
+import { serverResume } from '../../../functions/lib/server-resume.js';
 
 type Doc = Record<string, unknown>;
 
@@ -411,4 +413,27 @@ test('resyncSpreadDelayMs stays inside one interval and the cap', () => {
   assert.ok(resyncSpreadDelayMs({ checkFrequency: 2 }, () => 0.999999) < 2 * MIN);
   assert.ok(resyncSpreadDelayMs({ checkFrequency: 60 }, () => 0.999999) < RESYNC_SPREAD_MAX_MS);
   assert.ok(resyncSpreadDelayMs({}, () => 0.999999) < RESYNC_SPREAD_MAX_MS);
+});
+
+test('init tells the alert rules how long the runner was away', async () => {
+  // Most docs are hours old on purpose; the newest ones show when the last
+  // process stopped.
+  const docs = new Map<string, Doc>();
+  for (let i = 0; i < 50; i++) docs.set(`c${i}`, checkDoc({ lastChecked: T0 - (i < 10 ? 3 : 600) * MIN }));
+  const seen: Array<number | null> = [];
+  const original = serverResume.noteLastSeen;
+  serverResume.noteLastSeen = (at: number | null) => { seen.push(at); };
+  try {
+    await new CheckSchedule().init('vps-eu-1' as never, fakeFirestore(docs), { now: T0 });
+  } finally {
+    serverResume.noteLastSeen = original;
+  }
+  assert.deepEqual(seen, [T0 - 3 * MIN]);
+});
+
+test('the schedule and processOneCheck share one resume tracker', async () => {
+  // checks.js requires the module, this side imports it.
+  const { createRequire } = await import('node:module');
+  const required = createRequire(import.meta.url)('../../../functions/lib/server-resume.js');
+  assert.equal(required.serverResume, serverResume);
 });
