@@ -25,6 +25,24 @@ export const MAX_SIGNUPS_PER_MAILBOX_PER_DAY = 2;
 /** The owner of exit1 gets one email on a day with more signups than this. */
 export const SIGNUP_VOLUME_NOTICE_AFTER = 10;
 
+/** A sender that has not reported back after this long is taken for dead, and the next signup tries again. */
+export const SIGNUP_NOTICE_CLAIM_MS = 5 * 60 * 1000;
+
+/** What the day's signup counter remembers about the owner's email. */
+export interface SignupNoticeState {
+  noticeClaimedAt?: number;
+  noticeSentAt?: number;
+}
+
+/**
+ * Whether this signup should send the owner's email: the day is past the
+ * threshold, nobody has sent it, and nobody is sending it right now.
+ */
+export function shouldSendSignupNotice(signupNumber: number, state: SignupNoticeState, now: number): boolean {
+  if (signupNumber <= SIGNUP_VOLUME_NOTICE_AFTER || state.noticeSentAt) return false;
+  return !state.noticeClaimedAt || now - state.noticeClaimedAt >= SIGNUP_NOTICE_CLAIM_MS;
+}
+
 /** Closes every "limit reached" answer: a person is never held up by the agent limits. */
 export const PERSON_SIGNUP_HINT = "A person can also sign up at https://app.exit1.dev/sign-up at any time.";
 
@@ -49,6 +67,19 @@ export function normalizeSignupEmail(raw: unknown): string | null {
   const email = raw.trim().toLowerCase();
   if (email.length > 254 || !EMAIL_PATTERN.test(email)) return null;
   return email;
+}
+
+// Kept for documentation and tests (RFC 2606 and RFC 6761): no mail is ever delivered there.
+const RESERVED_DOMAIN = /(?:^|\.)(?:example\.(?:com|net|org)|test|example|invalid|localhost)\.*$/;
+
+/** Whether an address is on a domain that can never receive the claim email. */
+export function isUndeliverableAddress(email: string): boolean {
+  return RESERVED_DOMAIN.test(emailDomain(email).toLowerCase());
+}
+
+/** Text from a mail provider, safe to log: "jane@site.com" becomes "j***@site.com". */
+export function maskAddressesIn(text: string): string {
+  return text.slice(0, 500).replace(/([^\s@<>"'`()[\],;:])[^\s@<>"'`()[\],;:]*@/g, "$1***@");
 }
 
 /**
@@ -182,7 +213,11 @@ export function buildClaimEmail(args: { agentName: string; email: string; claimU
   return { subject, html, text };
 }
 
-/** Tells the owner of exit1 that agent signups are unusually high today. */
+/**
+ * Tells the owner of exit1 that agent signups are unusually high today. The
+ * same text all day: a retry reuses the key against duplicates, and a provider
+ * refuses a known key with a different body.
+ */
 export function buildSignupVolumeEmail(day: string): { subject: string; text: string } {
   return {
     subject: `exit1: more than ${SIGNUP_VOLUME_NOTICE_AFTER} agent signups today`,

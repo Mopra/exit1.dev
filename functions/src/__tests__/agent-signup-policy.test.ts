@@ -8,8 +8,12 @@ import {
   agentTokenAllowed,
   baseMailbox,
   buildClaimEmail,
+  isUndeliverableAddress,
+  maskAddressesIn,
   normalizeSignupEmail,
   sanitizeAgentName,
+  shouldSendSignupNotice,
+  SIGNUP_NOTICE_CLAIM_MS,
   type AgentSignupState,
 } from "../agent-signup-policy";
 
@@ -122,6 +126,38 @@ test("dots are ignored for Gmail only", () => {
   assert.equal(baseMailbox("j.a.ne+x@gmail.com"), "jane@gmail.com");
   assert.equal(baseMailbox("ja.ne@googlemail.com"), "jane@gmail.com");
   assert.equal(baseMailbox("ja.ne@outlook.com"), "ja.ne@outlook.com");
+});
+
+test("addresses on reserved domains are undeliverable, lookalikes are not", () => {
+  for (const domain of [
+    "example.com", "example.net", "example.org", "mail.example.com", "a.b.example.org", "EXAMPLE.com", "example.com.",
+    "site.test", "site.example", "site.invalid", "app.localhost",
+  ]) {
+    assert.equal(isUndeliverableAddress(`dev@${domain}`), true, domain);
+  }
+  for (const domain of ["outlook.com", "myexample.com", "example.co", "example.com.br", "test.com", "contest.io", "latest"]) {
+    assert.equal(isUndeliverableAddress(`dev@${domain}`), false, domain);
+  }
+  assert.equal(isUndeliverableAddress("example.com@outlook.com"), false);
+});
+
+test("addresses in provider messages are masked", () => {
+  assert.equal(
+    maskAddressesIn("Invalid `to` field: jane+x@site.com, <bob@other.io>. See docs."),
+    "Invalid `to` field: j***@site.com, <b***@other.io>. See docs."
+  );
+  assert.equal(maskAddressesIn("No address here"), "No address here");
+});
+
+test("the owner notice is due above 10, once, and again only after a dead claim", () => {
+  const now = 1_000_000_000;
+  assert.equal(shouldSendSignupNotice(10, {}, now), false);
+  assert.equal(shouldSendSignupNotice(11, {}, now), true);
+  assert.equal(shouldSendSignupNotice(15, {}, now), true);
+  assert.equal(shouldSendSignupNotice(15, { noticeSentAt: 1 }, now), false);
+  assert.equal(shouldSendSignupNotice(15, { noticeClaimedAt: now - 1 }, now), false);
+  assert.equal(shouldSendSignupNotice(15, { noticeClaimedAt: 0 }, now), true);
+  assert.equal(shouldSendSignupNotice(15, { noticeClaimedAt: now - SIGNUP_NOTICE_CLAIM_MS }, now), true);
 });
 
 test("the claim email escapes what the agent supplied", () => {

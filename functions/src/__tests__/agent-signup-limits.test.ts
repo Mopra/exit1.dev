@@ -10,6 +10,7 @@ globalThis.fetch = (async (input: string | URL | Request) => {
 }) as typeof fetch;
 
 /* eslint-disable @typescript-eslint/no-require-imports */
+const logger = require("firebase-functions/logger") as typeof import("firebase-functions/logger");
 const init = require("../init") as typeof import("../init");
 const emailSend = require("../email-send") as typeof import("../email-send");
 const suppression = require("../email-suppression") as typeof import("../email-suppression");
@@ -23,7 +24,10 @@ type Mail = Parameters<typeof emailSend.sendTransactionalEmail>[0];
 const accounts: string[] = [];
 const mails: Mail[] = [];
 let ownerMailFails = false;
+let claimMailError: Error | null = null;
+const errorLogs: unknown[][] = [];
 
+Object.assign(logger, { error: (...args: unknown[]) => { errorLogs.push(args); } });
 Object.assign(init, {
   getClerkClient: () => ({
     users: {
@@ -42,6 +46,7 @@ Object.assign(emailSend, {
   isTransactionalEmailConfigured: () => true,
   sendTransactionalEmail: async (mail: Mail) => {
     if (ownerMailFails && mail.category === "internal") throw new Error("provider down");
+    if (claimMailError && mail.category === "account") throw claimMailError;
     mails.push(mail);
     return { provider: "resend", id: null, fellBack: false };
   },
@@ -52,9 +57,8 @@ let nextIp = 1;
 type Reply = { status: number; body: Record<string, unknown> };
 
 /** Every call comes from a new address, as the script on 2026-12-23 did. */
-async function signup(email: string, agentName = "Claude Code"): Promise<Reply> {
+async function signup(email: string, agentName = "Claude Code", ip = `203.0.113.${nextIp++}`): Promise<Reply> {
   const reply: Reply = { status: 0, body: {} };
-  const ip = `203.0.113.${nextIp++}`;
   await handleAgentSignup(
     { body: { email, agent_name: agentName }, headers: { "x-forwarded-for": ip } },
     { status: (n) => ({ json: (b) => { reply.status = n; reply.body = b as Record<string, unknown>; } }) },
@@ -70,6 +74,8 @@ beforeEach(() => {
   accounts.length = 0;
   mails.length = 0;
   ownerMailFails = false;
+  claimMailError = null;
+  errorLogs.length = 0;
 });
 
 test("a third signup for one mailbox the same day is refused, another mailbox is not", async () => {
@@ -106,7 +112,7 @@ test("a refused mailbox spends nothing from the shared budgets, and no address i
 });
 
 test("the claim email carries the cleaned agent name", async () => {
-  await signup("dev@example.com", "Pay at\r\nevil.com https://evil.com/x");
+  await signup("dev@site.com", "Pay at\r\nevil.com https://evil.com/x");
   assert.match(String(mails[0].text), /calls itself "Pay at evil com"/);
   assert.doesNotMatch(`${mails[0].html}${mails[0].text}`, /evil\.com/);
 });
@@ -119,7 +125,73 @@ test("the owner hears once when signups pass 10 in a day", async () => {
   assert.equal(ownerMails()[0].to, "morten@exit1.dev");
 });
 
-test("a failed owner notice does not cost anyone their signup", async () => {
-  ownerMailFails = true;
-  for (let i = 1; i <= 11; i++) assert.equal((await signup(`dev@site${i}.com`)).status, 201);
+/** Today already has this many signups, and nothing is stored about a notice. */
+function startDayAt(count: number): void {
+  db.put("system_counters", `agent_signup_signups_${new Date().toISOString().slice(0, 10)}`, { count });
+}
+
+test("the notice still goes out when number 11 is long past", async () => {
+  startDayAt(14);
+  await signup("dev@site1.com");
+  await signup("dev@site2.com");
+  assert.equal(ownerMails().length, 1);
+});
+
+test("two signups arriving together give one owner mail", async () => {
+  startDayAt(12);
+  await Promise.all([signup("dev@site1.com"), signup("dev@site2.com"), signup("dev@site3.com")]);
+  assert.equal(accounts.length, 3);
+  assert.equal(ownerMails().length, 1);
+});
+
+test("a failed owner notice costs no signup and is tried again with the same key and text", async () => {
+  startDayAt(10);
+  const tried: Mail[] = [];
+  const send = emailSend.sendTransactionalEmail;
+  Object.assign(emailSend, {
+    sendTransactionalEmail: async (mail: Mail) => {
+      if (mail.category === "internal") tried.push(mail);
+      return send(mail);
+    },
+  });
+  try {
+    ownerMailFails = true;
+    assert.equal((await signup("dev@site1.com")).status, 201);
+    assert.equal(ownerMails().length, 0);
+    ownerMailFails = false;
+    await signup("dev@site2.com");
+    await signup("dev@site3.com");
+  } finally {
+    Object.assign(emailSend, { sendTransactionalEmail: send });
+  }
+  assert.equal(ownerMails().length, 1);
+  assert.equal(tried.length, 2);
+  assert.ok(tried[0].idempotencyKey);
+  assert.deepEqual(tried[0], tried[1]);
+});
+
+test("an address that can't get mail is refused before any account, counter or limit", async () => {
+  const from = "198.51.100.7";
+  for (const email of ["a@example.com", "b@mail.example.org", "c@site.test", "d@site.invalid", "not-an-email"]) {
+    const refused = await signup(email, "Claude Code", from);
+    assert.equal(refused.status, 400);
+    assert.equal(refused.body.error, "invalid_request");
+  }
+  assert.match(String((await signup("a@example.com", "Claude Code", from)).body.error_description), /real mailbox.*claim link/);
+  assert.deepEqual(accounts, []);
+  assert.deepEqual(db.ids("system_counters"), []);
+  assert.deepEqual(db.reads, []);
+  // Six bad tries later the same caller still gets through with a real address.
+  assert.equal((await signup("jane@outlook.com", "Claude Code", from)).status, 201);
+});
+
+test("a failed claim mail logs the provider's own words, addresses masked", async () => {
+  claimMailError = new emailSend.TransactionalEmailError("resend", "validation_error", "Invalid `to` field: jane@outlook.com");
+  const reply = await signup("jane@outlook.com");
+  assert.equal(reply.status, 201);
+  assert.equal((reply.body.account as { claim_email_sent: boolean }).claim_email_sent, false);
+  const logged = JSON.stringify(errorLogs);
+  assert.match(logged, /Invalid `to` field: j\*\*\*@outlook\.com/);
+  assert.match(logged, /validation_error/);
+  assert.doesNotMatch(logged, /jane@/);
 });

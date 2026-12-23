@@ -44,12 +44,15 @@ import {
   buildClaimEmail,
   buildSignupVolumeEmail,
   emailDomain,
+  isUndeliverableAddress,
+  maskAddressesIn,
   MAX_SIGNUPS_PER_MAILBOX_PER_DAY,
   normalizeSignupEmail,
   PERSON_SIGNUP_HINT,
   sanitizeAgentName,
-  SIGNUP_VOLUME_NOTICE_AFTER,
+  shouldSendSignupNotice,
   type AgentSignupState,
+  type SignupNoticeState,
 } from "./agent-signup-policy";
 import {
   CLERK_SECRET_KEY_PROD,
@@ -158,20 +161,29 @@ function failLimit(res: HttpRes, description: string): void {
   fail(res, 429, "temporarily_unavailable", `${description} ${PERSON_SIGNUP_HINT}`);
 }
 
+const utcDay = () => new Date().toISOString().slice(0, 10);
+const dailyCounterRef = (name: string, day: string) => firestore.collection("system_counters").doc(`${name}_${day}`);
+
 /**
- * Count one against a per-UTC-day cap kept in Firestore. Returns which one of
- * the day this was, or null once the cap is reached. The number has to come
- * from the write itself: read afterwards, two callers could see the same one.
+ * Count one against a per-UTC-day cap kept in Firestore; false once the cap is
+ * reached. `alsoSet` adds fields to the same write, decided from the new count
+ * and what the counter already holds, so it costs nothing extra.
  */
-async function takeDailyNumber(name: string, max: number): Promise<number | null> {
-  const day = new Date().toISOString().slice(0, 10);
-  const ref = firestore.collection("system_counters").doc(`${name}_${day}`);
+async function countAgainstDailyCap(
+  name: string,
+  day: string,
+  max: number,
+  alsoSet?: (count: number, stored: FirebaseFirestore.DocumentData) => Record<string, unknown>
+): Promise<boolean> {
+  const ref = dailyCounterRef(name, day);
   return firestore.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
-    const count = snap.exists ? Number(snap.data()?.count) || 0 : 0;
-    if (count >= max) return null;
-    tx.set(ref, { count: count + 1, expiresAt: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000) }, { merge: true });
-    return count + 1;
+    const stored = (snap.exists && snap.data()) || {};
+    const count = (Number(stored.count) || 0) + 1;
+    if (count > max) return false;
+    const expiresAt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
+    tx.set(ref, { count, expiresAt, ...alsoSet?.(count, stored) }, { merge: true });
+    return true;
   });
 }
 
@@ -181,7 +193,7 @@ async function takeDailyNumber(name: string, max: number): Promise<number | null
  * every instance.
  */
 export async function consumeSystemDailyCounter(name: string, max: number): Promise<boolean> {
-  return (await takeDailyNumber(name, max)) !== null;
+  return countAgainstDailyCap(name, utcDay(), max);
 }
 
 function consumeDailyCounter(key: string, max: number): Promise<boolean> {
@@ -198,9 +210,23 @@ export function ipCounterKey(ip: string): string {
   return hashedCounterKey(ip);
 }
 
-/** Never throws: a failed notice must not cost anyone their signup. */
-async function sendSignupVolumeNotice(): Promise<void> {
-  const day = new Date().toISOString().slice(0, 10);
+/** What went wrong, for the log. An Error's message is lost when the object itself is logged. */
+function describeError(error: unknown): { message: string; code?: unknown; provider?: unknown } {
+  const { code, provider } = (error ?? {}) as { code?: unknown; provider?: unknown };
+  return { message: maskAddressesIn(error instanceof Error ? error.message : String(error)), code, provider };
+}
+
+const SIGNUPS_COUNTER = "agent_signup_signups";
+
+/**
+ * Send the owner's email. The caller has claimed it on the day's counter, so
+ * nobody else is sending. A failure gives the claim back for the next signup.
+ * The key covers a send that went through but was never recorded.
+ *
+ * Never throws: a failed notice must not cost anyone their signup.
+ */
+async function sendSignupVolumeNotice(day: string): Promise<void> {
+  let outcome: SignupNoticeState = { noticeClaimedAt: 0 };
   try {
     await emailSend().sendTransactionalEmail({
       to: SIGNUP_VOLUME_NOTICE_TO,
@@ -208,22 +234,37 @@ async function sendSignupVolumeNotice(): Promise<void> {
       idempotencyKey: `agent-signup-volume-${day}`,
       category: "internal",
     });
+    outcome = { noticeSentAt: Date.now() };
   } catch (error) {
-    logger.error("Agent signup: volume notice failed", { day, error });
+    logger.error("Agent signup: volume notice failed", { day, error: describeError(error) });
   }
+  await dailyCounterRef(SIGNUPS_COUNTER, day)
+    .set(outcome, { merge: true })
+    .catch((error: unknown) => logger.warn("Agent signup: volume notice state not saved", { day, error: describeError(error) }));
 }
 
 export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens: IssueTokens): Promise<void> {
-  const ip = getClientIp(req);
-  if (!signupLimiter.consume(`signup:${ip}`, MAX_SIGNUPS_PER_IP_PER_HOUR).allowed) {
-    failLimit(res, "Too many signups from this address. Try again later.");
-    return;
-  }
-
+  // The address is checked before any limit, so a bad one doesn't use up a try.
   const body = (req.body || {}) as Record<string, unknown>;
   const email = normalizeSignupEmail(body.email);
   if (!email) {
     fail(res, 400, "invalid_request", "email is required and must be a valid address");
+    return;
+  }
+  if (isUndeliverableAddress(email)) {
+    fail(
+      res,
+      400,
+      "invalid_request",
+      "email must be a real mailbox. The claim link is mailed there, and this domain is reserved for examples and " +
+        "can't receive mail. Ask the user for their own address."
+    );
+    return;
+  }
+
+  const ip = getClientIp(req);
+  if (!signupLimiter.consume(`signup:${ip}`, MAX_SIGNUPS_PER_IP_PER_HOUR).allowed) {
+    failLimit(res, "Too many signups from this address. Try again later.");
     return;
   }
   const agentName = sanitizeAgentName(body.agent_name);
@@ -273,15 +314,20 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
     return;
   }
 
-  const signupNumber = (await consumeDailyCounter(`domain_${emailDomain(email)}`, MAX_SIGNUPS_PER_DOMAIN_PER_DAY))
-    ? await takeDailyNumber("agent_signup_signups", MAX_SIGNUPS_PER_DAY)
-    : null;
-  if (signupNumber === null) {
+  const day = utcDay();
+  let noticeIsOurs = false;
+  if (
+    !(await consumeDailyCounter(`domain_${emailDomain(email)}`, MAX_SIGNUPS_PER_DOMAIN_PER_DAY)) ||
+    !(await countAgainstDailyCap(SIGNUPS_COUNTER, day, MAX_SIGNUPS_PER_DAY, (count, stored) => {
+      // Set on every run: Firestore runs this again when two signups collide.
+      noticeIsOurs = shouldSendSignupNotice(count, stored, Date.now());
+      return noticeIsOurs ? { noticeClaimedAt: Date.now() } : {};
+    }))
+  ) {
     failLimit(res, "Agent signups are at today's limit. Try again tomorrow.");
     return;
   }
-  // Every number is handed out once a day, so this sends once a day.
-  if (signupNumber === SIGNUP_VOLUME_NOTICE_AFTER + 1) await sendSignupVolumeNotice();
+  if (noticeIsOurs) await sendSignupVolumeNotice(day);
 
   const now = Date.now();
   const user = await clerk.users.createUser({
@@ -339,7 +385,7 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
   } catch (error) {
     // The owner can still sign in with an email code; the app routes an
     // unclaimed account to /claim either way.
-    logger.error("Agent signup: claim email failed", { uid, error });
+    logger.error("Agent signup: claim email failed", { uid, error: describeError(error) });
   }
 
   logger.info("Agent signup created account", { uid, agentName, instance, claimEmailSent });
