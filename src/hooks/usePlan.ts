@@ -145,6 +145,8 @@ export function usePlan() {
     realTier,
     subscribedPlanKey,
     isFounders,
+    /** Pro through the free lifetime deal, with or without a subscription. */
+    lifetime: lifetimeNano,
     /** True while the account runs on Nano through the no-card reverse trial. */
     onReverseTrial,
     reverseTrial,

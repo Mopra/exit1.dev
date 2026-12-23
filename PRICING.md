@@ -52,7 +52,7 @@ All plans share the same monitoring engine. Higher tiers unlock faster checks, h
 | Domain Intelligence (WHOIS, expiry, DNS) | — | — | ✓ | ✓ |
 | Maintenance mode | — | — | ✓ | ✓ |
 | Stats & timeline views | — | — | ✓ | ✓ |
-| Region choice (US / EU / Asia) | — | — | ✓ | ✓ |
+| Region choice (US / EU) | — | — | ✓ | ✓ |
 | SMS alerts | — | — | — | ✓ |
 | CSV bulk export | — | — | — | ✓ |
 | All alert channels (Slack / Discord / Teams) | — | — | — | ✓ |
@@ -141,7 +141,7 @@ Production monitoring for small teams. The volume-and-depth tier.
 - **10 webhooks**, email alerts up to **250/hour and 2,500/month**.
 - **Domain Intelligence** (WHOIS, expiry tracking, DNS records).
 - **Maintenance mode** for planned downtime.
-- **Region choice** — pin checks to US, EU, or Asia. Moved down from Pro so Nano
+- **Region choice**: pin checks to the US (Boston) or the EU (Frankfurt). Moved down from Pro so Nano
   is a destination rather than "Indie with more"; Pro is the *team* tier.
 - **Stats and timeline** views.
 - Still no SMS, no CSV, no Slack/Discord/Teams alert channels.
@@ -202,10 +202,10 @@ subscriptions can be created against it.
 ### Founders (legacy Nano @ $4/mo)
 
 - Original Nano subscribers who joined before the tier restructure.
-- Pay **$4/mo or $36/yr** forever (as long as the subscription is continuous).
+- Pay **$4/mo or $36/yr** for as long as the plan has not ended.
 - Get the **full Pro feature set** via the plan-key resolver.
 - Rendered with a gold "Founders" badge in-app.
-- **Forfeit condition:** If a Founders user cancels and re-subscribes, current pricing applies.
+- **Cancelling:** a cancelled Founder can come back at the Founders price while the plan is still running. Once it has ended, the price is gone and current pricing applies. Cancelling with a failed payment (`past_due`) ends the plan at once.
 
 ### Reverse trial (new accounts get Nano for 7 days)
 

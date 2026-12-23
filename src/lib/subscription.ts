@@ -11,6 +11,7 @@ export type SubscriptionItemLike = {
   /** Set once the user cancels; the item stays active until `periodEnd`. */
   canceledAt?: Date | null
   periodEnd?: Date | null
+  isFreeTrial?: boolean
 }
 
 export type SubscriptionLike = {

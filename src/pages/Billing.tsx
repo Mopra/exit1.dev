@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ComponentProps } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react"
 import { useSearchParams } from "react-router-dom"
 import {
   SignedIn,
@@ -72,11 +72,20 @@ import { useOpenPaymentSettings } from "@/hooks/usePaymentSettings"
 import { getActivePaidSubscriptionItem } from "@/lib/subscription"
 import { trackBeginCheckout, trackEvent, trackTrialStart } from "@/lib/analytics"
 import {
-  formatEmailBudget,
-  formatRetentionForTier,
-  getMaxChecksForTier,
-  getMinCheckIntervalSecondsForTier,
+  formatEmailBudgetForTier,
 } from "@/lib/subscription"
+import {
+  FOUNDERS_PRICE,
+  SUPPORT_EMAIL,
+  cancelDialogCopy,
+  cancelHelp,
+  cancelledPlanCopy,
+  foundersPriceNote,
+  planEndsLabel,
+  resubscribeHelp,
+  switchPlanCopy,
+  type BillingSituation,
+} from "@/lib/billing-copy"
 import { downloadPaymentReceipt, buildOrganizationAddressLines } from "@/lib/pdf-receipt"
 import type { BillingRecipient } from "@/lib/pdf-receipt"
 import { parseOrganizationBillingProfile } from "@/lib/billing-profile"
@@ -108,7 +117,7 @@ const FREE_TABS = ["plans"]
  * - `downgrade`: moving to a cheaper paid plan. Clerk explains the billing
  *   side; only we can explain that monitors get disabled and intervals widen.
  * - `founders`: any switch away from the grandfathered Founders price, which
- *   is one-way and cannot be restored by re-subscribing.
+ *   is gone once the Founders plan has ended.
  *
  * Upgrades are deliberately absent: they go straight to checkout with no
  * interstitial, because nothing is lost and friction there costs conversions.
@@ -229,11 +238,9 @@ function getCardExpiry(m: Record<string, unknown>): string {
 
 export default function Billing() {
   const {
-    subscription, tier, realTier, isFounders, isLoading, isFetching, error, revalidate,
+    subscription, tier, realTier, isFounders, lifetime, isLoading, isFetching, error, revalidate,
     onReverseTrial, reverseTrial, trialEligible,
   } = usePlan()
-  // Legacy aliases so the existing billing UI (Phase B2 will redesign this) keeps compiling.
-  const nano = tier !== "free"
   const realNano = realTier !== "free"
   const nanoItem = getActivePaidSubscriptionItem(subscription ?? null)
   const { data: paymentMethods, isLoading: isPaymentMethodsLoading } =
@@ -295,7 +302,9 @@ export default function Billing() {
   // Drives the "Switch to annual" CTA on their own plan card: without it a
   // Nano-monthly subscriber who toggles to Annual sees their card greyed out
   // as "Current plan" and has no way to take the discount.
-  const subscribedPeriod: BillingPeriod | null = !realNano
+  // A lifetime deal without a subscription pays on no cadence, so its card must
+  // not offer to switch to a paid one.
+  const subscribedPeriod: BillingPeriod | null = !realNano || !nanoItem
     ? null
     : nanoItem?.planPeriod === "annual"
       ? "annual"
@@ -367,7 +376,17 @@ export default function Billing() {
   // Clerk marks it with `canceledAt` and keeps status "active", so without
   // this the page read as a healthy subscription with no next payment.
   const cancelledItem = realNano && nanoItem?.canceledAt ? nanoItem : null
-  const endsAt = cancelledItem?.periodEnd ?? null
+  // Everything the page says about cancelling is decided in lib/billing-copy.
+  const situation: BillingSituation = {
+    lifetime,
+    founders: isFounders,
+    status: nanoItem?.status?.toLowerCase() ?? null,
+    trial: nanoItem?.isFreeTrial === true,
+    planName: isFounders ? "Founders" : (nanoItem?.plan?.name ?? "paid"),
+    period: nanoItem?.planPeriod === "annual" ? "annual" : "month",
+    endsAt: nanoItem?.periodEnd ? formatDate(nanoItem.periodEnd) : null,
+  }
+  const foundersNote = foundersPriceNote(situation)
   const paymentMethodSummary = useMemo(() => {
     if (isPaymentMethodsLoading) return "Loading…"
     if (!paymentMethods || paymentMethods.length === 0) return "None on file"
@@ -418,10 +437,9 @@ export default function Billing() {
           <SignedIn>
             {cancelledItem && (
               <CancelledPlanBanner
+                situation={situation}
                 planName={cancelledItem.plan?.name ?? "Your plan"}
                 planId={cancelledItem.plan?.id ?? null}
-                planPeriod={cancelledItem.planPeriod === "annual" ? "annual" : "month"}
-                endsAt={endsAt}
               />
             )}
             <Tabs value={activeTab} onValueChange={handleTabChange} className="w-full">
@@ -530,7 +548,7 @@ export default function Billing() {
                         </div>
                         <div className="space-y-2">
                           <p className="text-sm text-muted-foreground">Email budget</p>
-                          <p className="text-base font-semibold">{formatEmailBudget(nano)}</p>
+                          <p className="text-base font-semibold">{formatEmailBudgetForTier(tier)}</p>
                         </div>
                         <div className="space-y-2">
                           <p className="text-sm text-muted-foreground">Active since</p>
@@ -542,7 +560,7 @@ export default function Billing() {
                           </p>
                           <p className="text-base font-semibold">
                             {cancelledItem
-                              ? `${formatDate(endsAt)}, then Free`
+                              ? planEndsLabel(situation)
                               : nextPayment
                               ? `${nextPayment.amount.amountFormatted} on ${formatDate(nextPayment.date)}`
                               : "—"}
@@ -584,7 +602,7 @@ export default function Billing() {
                           <Receipt className="h-4 w-4" />
                           Invoices
                         </Button>
-                        {realNano && !cancelledItem && (
+                        {nanoItem && !cancelledItem && (
                           <Button
                             variant="ghost"
                             className="cursor-pointer text-muted-foreground hover:text-foreground"
@@ -595,17 +613,14 @@ export default function Billing() {
                         )}
                       </div>
 
-                      {isFounders && (
+                      {foundersNote && !cancelledItem && (
                         <div className="flex items-start gap-3 rounded-lg border border-tier-pro/40 bg-tier-pro/5 p-4 text-sm">
                           <AlertTriangle className="h-4 w-4 text-tier-pro shrink-0 mt-0.5" />
                           <div className="space-y-1">
                             <p className="font-medium text-tier-pro">
-                              Founders pricing is one-way
+                              Your Founders price lasts as long as your plan
                             </p>
-                            <p className="text-tier-pro/80">
-                              If you cancel, new pricing applies if you re-subscribe.
-                              Your Founders pricing won't come back.
-                            </p>
+                            <p className="text-tier-pro/80">{foundersNote}</p>
                           </div>
                         </div>
                       )}
@@ -872,6 +887,8 @@ export default function Billing() {
                       realTier={realTier}
                       isFounders={isFounders}
                       foundersPeriod={foundersPeriod}
+                      foundersNote={foundersNote}
+                      hasSubscription={nanoItem !== null}
                       billingPeriod={billingPeriod}
                       subscribedPeriod={subscribedPeriod}
                       clerkPlans={clerkPlans}
@@ -882,10 +899,11 @@ export default function Billing() {
 
                     <BillingHelp
                       isPaid={realNano}
+                      cancelAnswer={cancelHelp(situation)}
                       trialEligible={trialEligible}
                       onOpenPaymentSettings={openPaymentSettings}
                       onShowInvoices={showAccountTabs ? () => handleTabChange("history") : null}
-                      onCancel={realNano ? () => setPlanAction({ kind: "cancel" }) : null}
+                      onCancel={nanoItem ? () => setPlanAction({ kind: "cancel" }) : null}
                     />
 
                     <p className="text-center text-xs text-muted-foreground">
@@ -904,7 +922,7 @@ export default function Billing() {
 
             <PlanActionDialog
               action={planAction}
-              isFounders={isFounders}
+              situation={situation}
               onOpenChange={(open) => {
                 if (!open) setPlanAction(null)
               }}
@@ -925,24 +943,31 @@ export default function Billing() {
  * Resubscribing checks out the same plan and cadence, which is how Clerk's own
  * pricing table resumes a cancelled item. When the plan id is missing (should
  * not happen) the subscription drawer is the fallback.
+ *
+ * Clerk shows checkout errors in its own drawer and reports none of them to us,
+ * only that the drawer closed. So a close without a purchase puts our address
+ * under the button.
  */
 function CancelledPlanBanner({
+  situation,
   planName,
   planId,
-  planPeriod,
-  endsAt,
 }: {
+  situation: BillingSituation
+  /** Clerk's own plan name, for analytics. */
   planName: string
   planId: string | null
-  planPeriod: BillingPeriod
-  endsAt: Date | null
 }) {
   const source = useCheckoutSource()
+  const completed = useRef(false)
+  const [closedUnfinished, setClosedUnfinished] = useState(false)
+  const copy = cancelledPlanCopy(situation)
+  const help = resubscribeHelp(situation, closedUnfinished)
   const entry = PLAN_MATRIX.find((e) => e.name === planName) ?? null
   const tracking = checkoutTracking(
     entry,
     entry?.key ?? planName.toLowerCase(),
-    planPeriod,
+    situation.period,
     source,
     "resubscribe",
   )
@@ -959,41 +984,46 @@ function CancelledPlanBanner({
     <div className="mb-6 flex flex-col sm:flex-row sm:items-center gap-3 rounded-lg border border-warning/40 bg-warning/10 p-4 text-sm">
       <AlertTriangle className="h-4 w-4 text-warning shrink-0" />
       <div className="flex-1 space-y-1">
-        <p className="font-medium">
-          {endsAt
-            ? `Your ${planName} plan ends on ${formatDate(endsAt)}`
-            : `Your ${planName} plan is cancelled`}
-        </p>
-        <p className="text-muted-foreground">
-          You keep everything until then. After that your account moves to Free:{" "}
-          {getMaxChecksForTier("free")} monitors and {formatIntervalForTier("free")}{" "}
-          intervals. Monitors over the cap are paused, never deleted.
-        </p>
+        <p className="font-medium">{copy.title}</p>
+        <p className="text-muted-foreground">{copy.body}</p>
+        {help && (
+          <p className={closedUnfinished ? "font-medium" : "text-muted-foreground"}>
+            {help}{" "}
+            <a
+              href={`mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent(`Resubscribe to ${situation.planName}`)}`}
+              className="underline underline-offset-4 hover:text-foreground"
+            >
+              {SUPPORT_EMAIL}
+            </a>
+          </p>
+        )}
       </div>
-      {planId ? (
-        <CheckoutButton
-          planId={planId}
-          planPeriod={planPeriod}
-          onSubscriptionComplete={tracking.onComplete}
-        >
-          {button}
-        </CheckoutButton>
-      ) : (
-        <SubscriptionDetailsButton>{button}</SubscriptionDetailsButton>
-      )}
+      {copy.offerResubscribe &&
+        (planId ? (
+          <CheckoutButton
+            planId={planId}
+            planPeriod={situation.period}
+            onSubscriptionComplete={() => {
+              completed.current = true
+              setClosedUnfinished(false)
+              tracking.onComplete()
+            }}
+            checkoutProps={{
+              onClose: () => {
+                if (!completed.current) setClosedUnfinished(true)
+              },
+            }}
+          >
+            {button}
+          </CheckoutButton>
+        ) : (
+          <SubscriptionDetailsButton>{button}</SubscriptionDetailsButton>
+        ))}
     </div>
   )
 }
 
 // ---- Plan change confirmation ----
-
-/** "15 seconds" / "1 minute" / "5 minutes" for a tier's interval floor. */
-function formatIntervalForTier(tier: Tier): string {
-  const seconds = getMinCheckIntervalSecondsForTier(tier)
-  if (seconds < 60) return `${seconds}-second`
-  const minutes = Math.round(seconds / 60)
-  return `${minutes}-minute`
-}
 
 /**
  * Confirms the plan changes that cost the user something. Upgrades never reach
@@ -1002,11 +1032,11 @@ function formatIntervalForTier(tier: Tier): string {
  */
 function PlanActionDialog({
   action,
-  isFounders,
+  situation,
   onOpenChange,
 }: {
   action: PlanAction | null
-  isFounders: boolean
+  situation: BillingSituation
   onOpenChange: (open: boolean) => void
 }) {
   const source = useCheckoutSource()
@@ -1014,69 +1044,31 @@ function PlanActionDialog({
     action && action.kind !== "cancel"
       ? checkoutTracking(action.entry, action.entry.key, action.period, source, action.kind)
       : null
-  const title =
-    action?.kind === "cancel"
-      ? isFounders
-        ? "Cancel Founders subscription?"
-        : "Cancel your subscription?"
-      : action?.kind === "founders"
-        ? `Give up Founders pricing for ${action.entry.name}?`
-        : action
-          ? `Downgrade to ${action.entry.name}?`
-          : ""
+  let title = ""
+  let body = ""
+  if (action?.kind === "cancel") {
+    ;({ title, body } = cancelDialogCopy(situation))
+  } else if (action) {
+    const { entry, period } = action
+    title =
+      action.kind === "founders" && !situation.lifetime
+        ? `Give up Founders pricing for ${entry.name}?`
+        : situation.lifetime
+          ? `Pay for ${entry.name}?`
+          : `Downgrade to ${entry.name}?`
+    body = switchPlanCopy(situation, {
+      name: entry.name,
+      tier: entry.tier,
+      price: period === "annual" ? `$${entry.priceAnnual}/year` : `$${entry.priceMonthly}/month`,
+    })
+  }
 
   return (
     <AlertDialog open={action !== null} onOpenChange={onOpenChange}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription>
-            {action?.kind === "cancel" && isFounders && (
-              <>
-                Canceling your Founders plan forfeits your grandfathered $4/mo
-                pricing and Pro features. If you resubscribe, new pricing
-                applies: Indie at $4/mo, Nano at $9/mo, or Pro at $24/mo. You'll
-                keep access until the end of the billing period, then drop to
-                Free ({getMaxChecksForTier("free")} monitors,{" "}
-                {formatIntervalForTier("free")} intervals,{" "}
-                {formatRetentionForTier("free")} retention).
-              </>
-            )}
-            {action?.kind === "cancel" && !isFounders && (
-              <>
-                You'll keep your current plan until the end of the billing
-                period, then drop to Free: {getMaxChecksForTier("free")}{" "}
-                monitors, {formatIntervalForTier("free")} intervals, and{" "}
-                {formatRetentionForTier("free")} of history. Monitors beyond the
-                Free cap are disabled, never deleted, and extra webhooks, API
-                keys and status pages are switched off. Everything comes back if
-                you resubscribe.
-              </>
-            )}
-            {action?.kind === "founders" && (
-              <>
-                Switching to {action.entry.name} ends your grandfathered $4/mo
-                Founders pricing permanently. It cannot be restored, even if you
-                switch back. {action.entry.name} costs $
-                {action.period === "annual"
-                  ? `${action.entry.priceAnnual}/year`
-                  : `${action.entry.priceMonthly}/month`}
-                .
-              </>
-            )}
-            {action?.kind === "downgrade" && (
-              <>
-                You'll keep your current plan until the end of the billing
-                period, then move to {action.entry.name}:{" "}
-                {getMaxChecksForTier(action.entry.tier)} monitors,{" "}
-                {formatIntervalForTier(action.entry.tier)} intervals, and{" "}
-                {formatRetentionForTier(action.entry.tier)} of history. Monitors
-                beyond the new cap are disabled, never deleted, and extra
-                webhooks, API keys and status pages are switched off. Everything
-                comes back if you move up again.
-              </>
-            )}
-          </AlertDialogDescription>
+          <AlertDialogDescription>{body}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Keep my plan</AlertDialogCancel>
@@ -1122,6 +1114,10 @@ interface PlanMatrixProps {
   realTier: Tier
   isFounders: boolean
   foundersPeriod: BillingPeriod
+  /** What happens to the Founders price, or null when it does not matter. */
+  foundersNote: string | null
+  /** False on Free, and on a lifetime deal nobody pays for. */
+  hasSubscription: boolean
   billingPeriod: BillingPeriod
   /** The cadence the user pays on today, or null on Free. */
   subscribedPeriod: BillingPeriod | null
@@ -1137,6 +1133,8 @@ function PlanMatrix({
   realTier,
   isFounders,
   foundersPeriod,
+  foundersNote,
+  hasSubscription,
   billingPeriod,
   subscribedPeriod,
   clerkPlans,
@@ -1175,6 +1173,7 @@ function PlanMatrix({
             realTier={realTier}
             isFounders={isFounders}
             isCurrent={isCurrent}
+            hasSubscription={hasSubscription}
             clerkPlan={clerkPlan}
             plansLoaded={plansLoaded}
             billingPeriod={billingPeriod}
@@ -1193,7 +1192,7 @@ function PlanMatrix({
   cards.push(makeCard(PLAN_MATRIX[2]))
 
   if (isFounders) {
-    cards.push(<FoundersCard key="founders" period={foundersPeriod} />)
+    cards.push(<FoundersCard key="founders" period={foundersPeriod} note={foundersNote} />)
   } else {
     cards.push(makeCard(PLAN_MATRIX[3], true))
   }
@@ -1210,6 +1209,7 @@ function PlanCTA({
   realTier,
   isFounders,
   isCurrent,
+  hasSubscription,
   clerkPlan,
   plansLoaded,
   billingPeriod,
@@ -1221,6 +1221,7 @@ function PlanCTA({
   realTier: Tier
   isFounders: boolean
   isCurrent: boolean
+  hasSubscription: boolean
   clerkPlan: ClerkPlan | null
   /** False until Clerk's plan catalogue has answered. */
   plansLoaded: boolean
@@ -1240,6 +1241,14 @@ function PlanCTA({
       return (
         <Button variant="outline" className="w-full cursor-not-allowed" disabled>
           Current plan
+        </Button>
+      )
+    }
+    // A lifetime deal without a subscription has nothing to cancel.
+    if (!hasSubscription) {
+      return (
+        <Button variant="outline" className="w-full cursor-not-allowed" disabled>
+          Included in your lifetime deal
         </Button>
       )
     }
@@ -1302,8 +1311,8 @@ function PlanCTA({
   const isUpgrade = TIER_RANK[entry.tier] > TIER_RANK[realTier]
   const isPaidUser = realTier !== "free"
 
-  // Founders are on a grandfathered price that cannot be recovered once they
-  // leave it, so every switch away from it is confirmed first.
+  // Founders are on a grandfathered price that is gone once their plan has
+  // ended, so every switch away from it is confirmed first.
   if (isFounders) {
     return (
       <Button
@@ -1371,8 +1380,8 @@ function PlanCTA({
   )
 }
 
-function FoundersCard({ period }: { period: BillingPeriod }) {
-  const price = period === "annual" ? 36 : 4
+function FoundersCard({ period, note }: { period: BillingPeriod; note: string | null }) {
+  const price = FOUNDERS_PRICE[period]
   const priceSuffix = period === "annual" ? "/yr" : "/mo"
   return (
     <div className="relative flex flex-col rounded-xl border border-tier-pro/40 bg-tier-pro/[0.03] p-5 shadow-lg shadow-tier-pro/5 ring-2 ring-tier-pro/40">
@@ -1407,10 +1416,9 @@ function FoundersCard({ period }: { period: BillingPeriod }) {
           </li>
         ))}
       </ul>
-      <p className="mt-4 text-[11px] leading-relaxed text-tier-pro/70">
-        If you cancel, new pricing applies if you re-subscribe. Your Founders
-        pricing won't come back.
-      </p>
+      {note && (
+        <p className="mt-4 text-[11px] leading-relaxed text-tier-pro/70">{note}</p>
+      )}
     </div>
   )
 }
@@ -1424,12 +1432,14 @@ function FoundersCard({ period }: { period: BillingPeriod }) {
  */
 function BillingHelp({
   isPaid,
+  cancelAnswer,
   trialEligible,
   onOpenPaymentSettings,
   onShowInvoices,
   onCancel,
 }: {
   isPaid: boolean
+  cancelAnswer: string
   trialEligible: boolean
   onOpenPaymentSettings: () => void
   /** Null when the account has no invoices to show yet. */
@@ -1460,7 +1470,7 @@ function BillingHelp({
     },
     {
       q: "How do I cancel?",
-      a: "Cancel any time here. You keep your plan until the end of the period you paid for, then move to Free. Nothing is deleted.",
+      a: cancelAnswer,
       action: onCancel ? { label: "Cancel subscription", onClick: onCancel } : undefined,
     },
   ]
