@@ -8,20 +8,16 @@
  *
  * Coverage is computed with what the DELIVERY path would do, not with "is there an
  * address on file":
- *   - email and SMS go through `eventAllowedForCheck`, the same precedence the
- *     uptime alert path runs, after bounced (suppressed) recipients are removed
- *     the way alert-email.ts removes them at send time;
- *   - webhooks go through `filterWebhooksForEvent`, so a webhook that only
- *     subscribes to ssl_error, or whose check filter excludes the check, does not
- *     count. An earlier version counted "any enabled webhook" and over-reported.
+ * the per-check answer comes from `channelsForCheck` (check-coverage.ts), after
+ * bounced (suppressed) recipients are removed the way alert-email.ts removes them
+ * at send time.
  */
 import * as logger from "firebase-functions/logger";
 import { firestore } from "./init";
 import { readReverseTrial, type ReverseTrialState } from "./reverse-trial-policy";
 import { TIER_LIMITS, type Tier } from "./config";
-import { filterWebhooksForEvent } from "./alert-helpers";
+import { channelsForCheck, tellsSomeone, type TextGateSettings } from "./check-coverage";
 import {
-  eventAllowedForCheck,
   stripSuppressedRecipients,
   allRecipientAddresses,
   type GateSettings,
@@ -123,7 +119,7 @@ export interface CoverageInputs {
   checksByUser: Map<string, CoverageCheck[]>;
   /** Email settings with suppressed recipients already removed. */
   emailSettings: Map<string, GateSettings>;
-  smsSettings: Map<string, GateSettings>;
+  smsSettings: Map<string, TextGateSettings>;
   webhooksByUser: Map<string, WebhookSettings[]>;
   /** How many settings documents lost at least one address to suppression. */
   suppressionsApplied: number;
@@ -173,8 +169,8 @@ export async function loadCoverageInputs(): Promise<CoverageInputs> {
     emailSettings.set(uid, stripped);
   }
 
-  const smsSettings = new Map<string, GateSettings>();
-  for (const doc of smsSnap.docs) smsSettings.set(doc.id, doc.data() as SmsSettings as GateSettings);
+  const smsSettings = new Map<string, TextGateSettings>();
+  for (const doc of smsSnap.docs) smsSettings.set(doc.id, doc.data() as SmsSettings);
 
   return { checksByUser, emailSettings, smsSettings, webhooksByUser, suppressionsApplied };
 }
@@ -195,17 +191,14 @@ export function computeUserCoverage(
   const checks = inputs.checksByUser.get(userId) ?? [];
   const enabled = checks.filter((c) => !c.disabled);
 
-  const email = inputs.emailSettings.get(userId) ?? null;
-  const emailCovered = enabled.filter((c) => eventAllowedForCheck(email, c, COVERAGE_EVENT));
-
-  const smsDoc = inputs.smsSettings.get(userId) ?? null;
-  const smsAllowedByTier = TIER_LIMITS[tier].smsAlerts === true;
-  const hasSmsChannel = smsAllowedByTier
-    && enabled.some((c) => eventAllowedForCheck(smsDoc, c, COVERAGE_EVENT));
-
-  const webhooks = inputs.webhooksByUser.get(userId) ?? [];
-  const hasWebhookChannel = webhooks.length > 0
-    && enabled.some((c) => filterWebhooksForEvent(webhooks, COVERAGE_EVENT, c.id, c.folder).length > 0);
+  const sources = {
+    email: inputs.emailSettings.get(userId),
+    sms: inputs.smsSettings.get(userId),
+    smsAllowed: TIER_LIMITS[tier].smsAlerts === true,
+    webhooks: inputs.webhooksByUser.get(userId) ?? [],
+  };
+  const channels = enabled.map((c) => channelsForCheck(c, sources, COVERAGE_EVENT));
+  const emailCoveredCheckCount = channels.filter((c) => c.email).length;
 
   let firstIncidentAt: number | null = null;
   for (const c of checks) {
@@ -218,11 +211,11 @@ export function computeUserCoverage(
     userId,
     checkCount: checks.length,
     enabledCheckCount: enabled.length,
-    emailCoveredCheckCount: emailCovered.length,
-    hasEmailChannel: emailCovered.length > 0,
-    hasWebhookChannel,
-    hasSmsChannel,
-    covered: emailCovered.length > 0 || hasWebhookChannel || hasSmsChannel,
+    emailCoveredCheckCount,
+    hasEmailChannel: emailCoveredCheckCount > 0,
+    hasWebhookChannel: channels.some((c) => c.webhook),
+    hasSmsChannel: channels.some((c) => c.text),
+    covered: channels.some(tellsSomeone),
     firstIncidentAt,
   };
 }

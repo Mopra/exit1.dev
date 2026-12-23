@@ -74,6 +74,7 @@ import { normalizeFolder, getFolderBadgeClasses, buildFolderList, getFolderPathE
 import { getRegionLabel, getTypeIcon, getTypeLabel, getSSLCertificateStatus, formatRecurringSummary, formatMaintenanceDuration, isDomainOnlyCheck } from '../../lib/check-utils';
 import { getDomainStatusBadge } from '../../hooks/useDomainIntelligence';
 import { SeverityBadge } from './SeverityBadge';
+import { SilentCheckLabel, type SilentState } from './SilentCheckLabel';
 import type { SyntheticListenerMap } from '@dnd-kit/core/dist/hooks/utilities';
 
 // Context to thread sortable drag listeners from the row wrapper to the grip handle
@@ -179,6 +180,13 @@ interface CheckTableProps {
    * stale, so countdowns render a stale marker instead. From useCheckStream.
    */
   staleCheckIds?: Set<string>;
+  /** Checks where no one is told about downtime. See useSilentChecks. */
+  silentIds?: Set<string>;
+  /** The part of silentIds the user has not chosen to leave off. */
+  warnIds?: Set<string>;
+  onTurnOnEmail?: (id: string) => void;
+  /** Address for "Turn on email alerts" in bulk edit. Undefined hides it. */
+  bulkEmailTo?: string;
   onDelete: (id: string) => void;
   onBulkDelete: (ids: string[]) => void;
   onCheckNow: (id: string) => void;
@@ -271,6 +279,8 @@ interface CheckTableRowProps {
    * only busts for rows whose staleness actually flipped.
    */
   isStale: boolean;
+  silent?: SilentState;
+  onTurnOnEmail?: (id: string) => void;
   searchQuery: string;
   folderColor?: string;
   folderOptions: string[];
@@ -325,6 +335,8 @@ const CheckTableRow = React.memo(function CheckTableRow({
   isManuallyChecking,
   isNano,
   isStale,
+  silent,
+  onTurnOnEmail,
   searchQuery,
   folderColor,
   folderOptions,
@@ -437,6 +449,13 @@ const CheckTableRow = React.memo(function CheckTableRow({
                 <div className="text-sm font-mono text-muted-foreground truncate">
                   {highlightText(displayUrl, searchQuery)}
                 </div>
+                {silent && (
+                  <SilentCheckLabel
+                    state={silent}
+                    onTurnOn={onTurnOnEmail && (() => onTurnOnEmail(check.id))}
+                    className="pt-1"
+                  />
+                )}
                 {check.type === 'redirect' && check.redirectLocation && (
                   <div className="text-xs font-mono text-muted-foreground/70 truncate">
                     → {check.redirectLocation}
@@ -712,6 +731,10 @@ const CheckTableRow = React.memo(function CheckTableRow({
 const CheckTable: React.FC<CheckTableProps> = ({
   checks,
   staleCheckIds,
+  silentIds,
+  warnIds,
+  onTurnOnEmail,
+  bulkEmailTo,
   onDelete,
   onBulkDelete,
   onCheckNow,
@@ -925,6 +948,8 @@ const CheckTable: React.FC<CheckTableProps> = ({
   // is an inline arrow (new identity every render), so it's stabilized here
   // to keep row memos intact across parent re-renders (e.g. WS overlay ticks).
   const stableOnEdit = useStableCallback(onEdit);
+  const stableTurnOnEmail = useStableCallback((id: string) => onTurnOnEmail?.(id));
+  const turnOnEmail = onTurnOnEmail ? stableTurnOnEmail : undefined;
   const handleViewDetails = useCallback((id: string) => {
     navigate(`/checks/${id}`);
   }, [navigate]);
@@ -1225,6 +1250,9 @@ const CheckTable: React.FC<CheckTableProps> = ({
 
 
 
+  const silentState = (id: string): SilentState | undefined =>
+    warnIds?.has(id) ? 'warn' : silentIds?.has(id) ? 'quiet' : undefined;
+
   // Renders a mobile check card with all necessary props from the table context
   const renderMobileCard = (check: Website) => (
     <CheckCard
@@ -1249,6 +1277,8 @@ const CheckTable: React.FC<CheckTableProps> = ({
       isFolderUpdating={folderUpdatesSet.has(check.id)}
       isManuallyChecking={manualChecksSet.has(check.id)}
       isStale={staleCheckIds?.has(check.id) ?? false}
+      silent={silentState(check.id)}
+      onTurnOnEmail={turnOnEmail}
       searchQuery={searchQuery}
       folderOptions={folderOptions}
       folderColor={getFolderColor(check.folder)}
@@ -1275,6 +1305,8 @@ const CheckTable: React.FC<CheckTableProps> = ({
       isManuallyChecking={manualChecksSet.has(check.id)}
       isNano={isNano}
       isStale={staleCheckIds?.has(check.id) ?? false}
+      silent={silentState(check.id)}
+      onTurnOnEmail={turnOnEmail}
       searchQuery={searchQuery}
       folderColor={getFolderColor(check.folder)}
       folderOptions={folderOptions}
@@ -1905,6 +1937,7 @@ const CheckTable: React.FC<CheckTableProps> = ({
           selectedChecks={bulkEditModal ? (allChecks ?? checks).filter(c => selectedChecks.has(c.id)) : []}
           minIntervalSeconds={minIntervalSeconds}
           isNano={isNano}
+          emailTo={bulkEmailTo}
           onApply={async (settings, onProgress) => {
             await onBulkUpdateSettings(Array.from(selectedChecks), settings, onProgress);
             setSelectedChecks(new Set());

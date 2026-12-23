@@ -42,6 +42,8 @@ export interface BulkEditSettings {
   severity?: 1 | 2 | 3 | 4 | 5 | null;
   // Admin-only: surface these checks as public uptime landing pages (exit1.dev/status).
   public?: boolean;
+  /** Turn email alerts on. Saved in the email settings, not on the check. */
+  emailAlerts?: true;
 }
 
 interface BulkEditModalProps {
@@ -56,6 +58,8 @@ interface BulkEditModalProps {
   ) => Promise<void>;
   minIntervalSeconds?: number;
   isNano?: boolean;
+  /** Where email alerts would go. Undefined hides the option. */
+  emailTo?: string;
 }
 
 export function BulkEditModal({
@@ -65,11 +69,13 @@ export function BulkEditModal({
   selectedChecks,
   onApply,
   minIntervalSeconds = 120,
+  emailTo,
 }: BulkEditModalProps) {
   const { isAdmin } = useAdmin();
   // Same rule as the single check form. The server enforces it again.
   const { regionChoice: canPickRegion } = usePlan();
   // Track which fields should be updated
+  const [turnOnEmail, setTurnOnEmail] = useState(false);
   const [updateInterval, setUpdateInterval] = useState(false);
   const [updateRecheck, setUpdateRecheck] = useState(false);
   const [updateRetries, setUpdateRetries] = useState(false);
@@ -139,6 +145,10 @@ export function BulkEditModal({
       settings.public = publicEnabled;
     }
 
+    if (turnOnEmail) {
+      settings.emailAlerts = true;
+    }
+
     // Only apply if at least one setting is selected
     if (Object.keys(settings).length === 0) {
       return;
@@ -150,6 +160,7 @@ export function BulkEditModal({
       await onApply(settings, (done, total) => setProgress({ done, total }));
       onOpenChange(false);
       // Reset form
+      setTurnOnEmail(false);
       setUpdateInterval(false);
       setUpdateRecheck(false);
       setUpdateRetries(false);
@@ -171,7 +182,7 @@ export function BulkEditModal({
     }
   };
 
-  const hasOtherChanges = updateInterval || updateRecheck || updateRetries || updateStatusCodes || updateTimezone || updateDomainThresholds || updateSeverity || (updatePublic && isAdmin);
+  const hasOtherChanges = turnOnEmail || updateInterval || updateRecheck || updateRetries || updateStatusCodes || updateTimezone || updateDomainThresholds || updateSeverity || (updatePublic && isAdmin);
   // A ticked region needs a choice, and on its own it needs a check to move.
   const hasChanges = updateRegion && canPickRegion
     ? regionPlan !== null && (hasOtherChanges || regionPlan.move.length > 0)
@@ -188,6 +199,24 @@ export function BulkEditModal({
         </DialogHeader>
 
         <div className="space-y-4 py-2">
+          {emailTo !== undefined && (
+            <div className="space-y-2">
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="turn-on-email"
+                  checked={turnOnEmail}
+                  onCheckedChange={(checked) => setTurnOnEmail(checked === true)}
+                />
+                <Label htmlFor="turn-on-email" className="cursor-pointer">
+                  Turn on email alerts
+                </Label>
+              </div>
+              {turnOnEmail && emailTo && (
+                <p className="ml-6 text-xs text-muted-foreground break-all">Down alerts go to {emailTo}.</p>
+              )}
+            </div>
+          )}
+
           {/* Check Interval */}
           <div className="space-y-2">
             <div className="flex items-center gap-2">

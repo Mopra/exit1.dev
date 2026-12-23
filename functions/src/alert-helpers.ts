@@ -465,38 +465,9 @@ export const resolveAlertSettings = async (userId: string, context?: AlertContex
 // WEBHOOK FILTERING
 // ============================================================================
 
-import { normalizeEventList } from './webhook-events';
-
-export const filterWebhooksForEvent = (
-  webhooks: WebhookSettings[] | undefined,
-  eventType: WebhookEvent,
-  checkId: string,
-  checkFolder?: string | null
-) => {
-  if (!webhooks?.length) {
-    return [];
-  }
-  return webhooks.filter(webhook => {
-    const allowedEvents = new Set(normalizeEventList(webhook.events));
-    return allowedEvents.has(eventType) && webhookAppliesToCheck(webhook, checkId, checkFolder);
-  });
-};
-
-export const webhookAppliesToCheck = (webhook: WebhookSettings, checkId: string, checkFolder?: string | null) => {
-  const filter = webhook.checkFilter;
-  if (!filter || filter.mode !== 'include') {
-    return true;
-  }
-  // Match by explicit check ID
-  if (Array.isArray(filter.checkIds) && filter.checkIds.length > 0 && filter.checkIds.includes(checkId)) {
-    return true;
-  }
-  // Match by folder path (exact match or child folder)
-  if (checkFolder && Array.isArray(filter.folderPaths) && filter.folderPaths.length > 0) {
-    return filter.folderPaths.some(fp => checkFolder === fp || checkFolder.startsWith(fp + '/'));
-  }
-  return false;
-};
+// The webhook filter lives in the pure check-coverage.ts, next to the rest of
+// the "who is told" rules the app shares.
+export { filterWebhooksForEvent, webhookAppliesToCheck } from './check-coverage';
 
 // ============================================================================
 // SSL ALERT STATE HELPER

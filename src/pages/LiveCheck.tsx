@@ -13,6 +13,9 @@ import { ChartNavigator } from '../components/check/ChartNavigator';
 import { LiveProbeTable } from '../components/check/LiveProbeTable';
 import { ExportDataButton } from '../components/check/ExportDataButton';
 import { WsConnectionIndicator, WsFallbackBanner } from '../components/WsConnectionStatus';
+import { useSilentChecks } from '../hooks/useSilentChecks';
+import { SilentChecksBanner } from '../components/check/SilentChecksBanner';
+import { SilentCheckLabel } from '../components/check/SilentCheckLabel';
 import { computeRowTiers } from '../lib/probe-tiers';
 import type { Website } from '../types';
 
@@ -91,6 +94,11 @@ const LiveCheck: React.FC = () => {
     () => effectiveChecks.find((c) => c.id === checkId),
     [effectiveChecks, checkId],
   );
+
+  const alerts = useSilentChecks(firestoreChecks);
+  const turnOnEmail = check && alerts.canTurnOn
+    ? () => { void alerts.turnOnEmail([{ id: check.id, folder: check.folder?.trim() || null }]); }
+    : undefined;
 
   // Remember the last check the user opened so the sidebar's "Live"
   // entry can re-open it next visit. Only persist after we've confirmed
@@ -373,6 +381,25 @@ const LiveCheck: React.FC = () => {
       <div className="w-full mx-auto px-4 sm:px-6 lg:px-8 mb-4">
         <WsFallbackBanner fallbackRegion={fallbackRegion} />
       </div>
+
+      {check && alerts.ready && alerts.silentIds.has(check.id) && (
+        <div className="w-full mx-auto px-4 sm:px-6 lg:px-8 mb-6">
+          {alerts.warnIds.has(check.id) ? (
+            <SilentChecksBanner
+              single
+              silentCount={1}
+              watchedCount={alerts.watchedCount}
+              downCount={check.status === 'offline' && !check.maintenanceMode ? 1 : 0}
+              emailTo={alerts.emailTo}
+              onTurnOn={turnOnEmail}
+              turningOn={alerts.turningOn}
+              onLeaveOff={() => alerts.leaveOff([check.id])}
+            />
+          ) : (
+            <SilentCheckLabel state="quiet" onTurnOn={turnOnEmail} />
+          )}
+        </div>
+      )}
 
       <div className="w-full mx-auto px-4 sm:px-6 lg:px-8 relative">
         <div

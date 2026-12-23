@@ -476,6 +476,8 @@ export interface UserPreferences {
     logs?: string;
     domainIntelligence?: string;
   };
+  /** Checks the user chose to leave without alerts. No warning is shown for these. */
+  alertsLeftOff?: Record<string, true>;
   createdAt?: number;
   updatedAt?: number;
 }

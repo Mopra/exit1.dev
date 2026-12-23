@@ -8,6 +8,8 @@ interface UseUserPreferencesResult {
   preferences: UserPreferences | null;
   loading: boolean;
   updateSorting: (page: keyof NonNullable<UserPreferences['sorting']>, sortOption: string) => Promise<void>;
+  /** Remember (or forget) that these checks are left without alerts on purpose. */
+  setAlertsLeftOff: (checkIds: string[], leftOff: boolean) => Promise<void>;
 }
 
 /**
@@ -117,9 +119,25 @@ export function useUserPreferences(_userId: string | null | undefined): UseUserP
     [firebaseUid, preferences?.sorting]
   );
 
+  const setAlertsLeftOff = useCallback(
+    async (checkIds: string[], leftOff: boolean) => {
+      if (!firebaseUid) throw new Error('Not authenticated');
+      const now = Date.now();
+      // merge writes only the ids named here, the rest of the map stays.
+      await setDoc(doc(db, 'userPreferences', firebaseUid), {
+        userId: firebaseUid,
+        alertsLeftOff: Object.fromEntries(checkIds.map((id) => [id, leftOff ? true : deleteField()])),
+        createdAt: createdAtRef.current ?? now,
+        updatedAt: now,
+      }, { merge: true });
+    },
+    [firebaseUid]
+  );
+
   return {
     preferences,
     loading,
     updateSorting,
+    setAlertsLeftOff,
   };
 }

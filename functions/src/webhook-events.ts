@@ -1,4 +1,4 @@
-import { WebhookEvent } from './types';
+import type { WebhookEvent } from './types';
 
 const KNOWN_EVENTS: readonly WebhookEvent[] = [
   'website_down',

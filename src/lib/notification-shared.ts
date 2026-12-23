@@ -1,6 +1,6 @@
 import type { WebhookEvent } from '../api/types';
 import { AlertCircle, AlertTriangle, CheckCircle, Clock, RefreshCw } from 'lucide-react';
-import { getAncestorPaths } from './folder-utils';
+import { eventAllowedForCheck, type GateSettings } from '../../functions/src/email-gate';
 
 export const ALL_NOTIFICATION_EVENTS: { value: WebhookEvent; label: string; icon: typeof AlertCircle }[] = [
   { value: 'website_down', label: 'Down', icon: AlertTriangle },
@@ -104,104 +104,19 @@ export function toWhatsappNumber(raw: string): string {
 // Delivery gate
 // ---------------------------------------------------------------------------
 
-/** Just enough of a settings document to answer the gate question. */
-export type GateSettings = {
-  enabled?: boolean;
-  recipient?: string;
-  recipients?: string[];
-  /** SMS settings only: WhatsApp is a second transport of the same text channel. */
-  whatsappRecipients?: string[];
-  events?: WebhookEvent[];
-  perCheck?: Record<string, { enabled?: boolean; events?: WebhookEvent[]; recipients?: string[] }>;
-  perFolder?: Record<string, { enabled?: boolean; events?: WebhookEvent[]; recipients?: string[] }>;
-  checkFilter?: { mode?: 'all' | 'include'; defaultEvents?: WebhookEvent[] };
-};
+// The rules live in functions/src/email-gate.ts and check-coverage.ts, which the
+// alert path and the app share. Nothing is mirrored here.
+export type { GateSettings };
 
-/**
- * Folder inheritance: exact match first, then the nearest parent. Built on the
- * canonical folder-path helpers so this read side agrees with the Emails page's
- * write side about what a path's ancestors are.
- */
-function resolvePerFolderEntry(settings: GateSettings, folder?: string | null) {
-  if (!folder || !settings.perFolder) return undefined;
-  const exact = settings.perFolder[folder];
-  if (exact) return exact;
-  // getAncestorPaths is outermost-first; the gate wants nearest-first.
-  for (const ancestor of getAncestorPaths(folder).reverse()) {
-    const entry = settings.perFolder[ancestor];
-    if (entry) return entry;
-  }
-  return undefined;
-}
-
-/** Non-empty, trimmed recipients only, so `['']` does not count as an address. */
-const usable = (list?: string[]) => (list ?? []).map((r) => r.trim()).filter(Boolean);
-
-/**
- * Would this channel actually deliver `event` for this check?
- *
- * Mirrors the server gate in `functions/src/email-gate.ts` (`eventAllowedForCheck`).
- * Kept in step by hand: if the precedence rules change on one side they must change
- * on the other, or the UI will claim coverage the alert path does not honour.
- *
- * The trap this exists to surface: `checkFilter.mode` used to default to `'include'`,
- * so a settings document with a valid recipient and every event ticked still
- * delivered nothing until checks were individually enabled or the mode was switched
- * to 'all'.
- */
-export function willDeliver(
-  settings: GateSettings | null | undefined,
-  check: { id: string; folder?: string | null },
-  event: WebhookEvent,
-): boolean {
-  if (!settings) return false;
-  if (settings.enabled === false) return false;
-
-  const perCheck = settings.perCheck?.[check.id];
-  // Folder recipients count whether or not the check has its own entry; the
-  // per-check entry decides whether to send, not who else is copied. This used to
-  // be gated on `!perCheck`, which disagreed with the server and showed the
-  // "nobody will be told" banner to users who were covered via a folder address.
-  const folderEntry = resolvePerFolderEntry(settings, check.folder);
-  // A phone number in a country we do not text is saved but never sent to, so
-  // it must not count as coverage. Email addresses pass this filter untouched.
-  const globalRecipients = (usable(settings.recipients).length
-    ? usable(settings.recipients)
-    : usable(settings.recipient ? [settings.recipient] : [])
-  ).filter((r) => !isSmsUnsupportedNumber(r));
-  const recipientCount =
-    globalRecipients.length
-    + usable(perCheck?.recipients).length
-    + usable(folderEntry?.recipients).length
-    + usable(settings.whatsappRecipients).length;
-  if (recipientCount === 0) return false;
-
-  const globalAllows = (settings.events ?? []).includes(event);
-
-  const perCheckEnabled = perCheck && 'enabled' in perCheck ? perCheck.enabled : undefined;
-  if (perCheckEnabled === true) return perCheck?.events ? perCheck.events.includes(event) : globalAllows;
-  if (perCheckEnabled === false) return false;
-
-  // Folder enabled/events only apply when the check has no entry of its own.
-  const perFolder = !perCheck ? folderEntry : undefined;
-  const perFolderEnabled = perFolder && 'enabled' in perFolder ? perFolder.enabled : undefined;
-  if (perFolderEnabled === true) return perFolder?.events ? perFolder.events.includes(event) : globalAllows;
-  if (perFolderEnabled === false) return false;
-
-  if (settings.checkFilter?.mode === 'all') {
-    const defaults = settings.checkFilter.defaultEvents;
-    return defaults ? defaults.includes(event) : globalAllows;
-  }
-  return false;
-}
+/** Stands in for a check that does not exist yet. The id never matches a per-check entry. */
+export const NEW_CHECK = { id: '__new_check__', folder: null };
 
 /**
  * Would a check created right now be covered? Used by onboarding to decide whether
- * to show the alert step. A synthetic id never matches a per-check entry, so this
- * is exactly "does the document cover checks by default", which is the question.
+ * to show the alert step.
  */
 export function coversNewChecks(settings: GateSettings | null | undefined, event: WebhookEvent): boolean {
-  return willDeliver(settings, { id: '__new_check__', folder: null }, event);
+  return eventAllowedForCheck(settings, NEW_CHECK, event);
 }
 
 export type NotificationUsageWindow = {

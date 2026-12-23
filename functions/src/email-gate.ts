@@ -18,8 +18,9 @@
  * treats a missing `checkFilter` as send-by-default and an override entry with no
  * `enabled` flag as opt-in. Domain-expiry coverage would need its own predicate.
  *
- * The frontend mirrors this in src/lib/notification-shared.ts (`willDeliver`),
- * kept in step by hand. Change one, change the other.
+ * The app runs this same file: check-coverage.ts builds on it and is imported by
+ * src/hooks/useAlertCoverage.ts and src/lib/notification-shared.ts. Keep it free of
+ * server imports.
  */
 import type { WebhookEvent } from "./types";
 

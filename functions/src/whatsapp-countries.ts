@@ -24,7 +24,9 @@ export function isWhatsAppDestinationAllowed(phone: string): boolean {
 
 // WhatsApp numbers ride the SMS settings doc. Empty without a recorded opt-in,
 // which Meta requires before any business-initiated message.
-export function getWhatsAppRecipients(settings: SmsSettings): string[] {
+export function getWhatsAppRecipients(
+  settings: Pick<SmsSettings, 'whatsappRecipients' | 'whatsappOptInAt'>,
+): string[] {
   if (!settings.whatsappOptInAt) return [];
   return (settings.whatsappRecipients || []).filter(isWhatsAppDestinationAllowed);
 }

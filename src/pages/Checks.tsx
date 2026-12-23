@@ -12,8 +12,9 @@ import { useCheckStream } from '../hooks/useCheckStream';
 import { WsConnectionIndicator, WsFallbackBanner } from '../components/WsConnectionStatus';
 import { useWebsiteUrl } from '../hooks/useWebsiteUrl';
 import { useMobile } from '../hooks/useMobile';
-import { useAlertCoverage } from '../hooks/useAlertCoverage';
-import { NoAlertChannelBanner } from '../components/check/NoAlertChannelBanner';
+import { useSilentChecks } from '../hooks/useSilentChecks';
+import { tellsSomeone } from '../../functions/src/check-coverage';
+import { SilentChecksBanner } from '../components/check/SilentChecksBanner';
 import { httpsCallable } from "@/lib/callable";
 import { functions } from '../firebase';
 import { Button, DowngradeBanner, ErrorModal, SearchInput, Tabs, TabsContent, TabsList, TabsTrigger, UpgradeBanner } from '../components/ui';
@@ -56,7 +57,8 @@ const Checks: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const hasAutoCreatedRef = React.useRef(false);
   const [pendingCheck, setPendingCheck] = useState<{ name: string; url: string } | null>(null);
-  const { nano, pro, tier, maxChecks, smsAlerts } = usePlan();
+  const { nano, pro, tier, maxChecks } = usePlan();
+  const [silentOnly, setSilentOnly] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const { preferences, loading: preferencesLoading, updateSorting } = useUserPreferences(userId);
   // Local state for immediate UI updates - Firestore is only for persistence
@@ -156,11 +158,22 @@ const Checks: React.FC = () => {
     checks.some((check) => (check.folder ?? '').trim().length > 0)
   ), [checks]);
 
-  // Are these monitors able to tell anyone anything? Evaluated with the real
-  // delivery gate, not "is there an address saved", because those are very
-  // different questions: most saved settings documents are in 'Selected only' mode
-  // and deliver nothing.
-  const alertCoverage = useAlertCoverage(accountId, checks, smsAlerts);
+  // Which of these can go down with no one told? Judged per check with the real
+  // delivery gate, not "is there an address saved": most saved settings documents
+  // are in 'Selected only' mode and deliver nothing for a check nobody ticked.
+  const alerts = useSilentChecks(checks);
+  const silentDownCount = useMemo(
+    () => checks.filter((c) => alerts.warnIds.has(c.id) && c.status === 'offline' && !c.maintenanceMode).length,
+    [checks, alerts.warnIds],
+  );
+  // The filter lets go by itself once there is nothing left to show.
+  const showSilentOnly = silentOnly && alerts.ready && alerts.warnIds.size > 0;
+  const turnOnEmailFor = (ids: Iterable<string>) => {
+    const wanted = new Set(ids);
+    return alerts.turnOnEmail(
+      firestoreChecks.filter((c) => wanted.has(c.id)).map((c) => ({ id: c.id, folder: c.folder?.trim() || null })),
+    );
+  };
 
   // Per-user check cap, from usePlan() — mirrors TIER_LIMITS[tier].maxChecks
   // (Free 50, Indie 100, Nano 250, Pro 1000). Must not be a paid/free boolean:
@@ -388,16 +401,17 @@ const Checks: React.FC = () => {
 
   // Filter checks based on search query
   const filteredChecks = useMemo(() => {
-    if (!searchQuery.trim()) return checks;
+    const listed = showSilentOnly ? checks.filter((c) => alerts.warnIds.has(c.id)) : checks;
+    if (!searchQuery.trim()) return listed;
 
     const query = searchQuery.toLowerCase();
-    return checks.filter(check =>
+    return listed.filter(check =>
       check.name.toLowerCase().includes(query) ||
       check.url.toLowerCase().includes(query) ||
       (check.type || 'website').toLowerCase().includes(query) ||
       (check.status || '').toLowerCase().includes(query)
     );
-  }, [checks, searchQuery]);
+  }, [checks, searchQuery, showSilentOnly, alerts.warnIds]);
 
   const handleUpsert = async (data: {
     id?: string;
@@ -426,6 +440,7 @@ const Checks: React.FC = () => {
     severity?: 1 | 2 | 3 | 4 | 5 | null;
     public?: boolean;
     publicSlug?: string | null;
+    emailAlerts?: boolean;
   }) => {
     if (!userId || !authReady) {
       console.error('Cannot add check: userId or authReady is missing');
@@ -467,6 +482,7 @@ const Checks: React.FC = () => {
         ...(data.publicSlug !== undefined ? { publicSlug: data.publicSlug } : {}),
       };
 
+      let newCheckId: string | null = null;
       if (data.id) {
         await updateCheck({
           id: data.id,
@@ -496,16 +512,28 @@ const Checks: React.FC = () => {
           ...(data.publicSlug !== undefined ? { publicSlug: data.publicSlug } : {}),
         });
       } else {
-        const fn = httpsCallable(functions, "addCheck");
-        await fn(checkData);
+        const fn = httpsCallable<unknown, { id: string }>(functions, "addCheck");
+        newCheckId = (await fn(checkData)).data.id;
         trackCheckCreated({ surface: 'checks', check_type: data.type ?? 'website' });
       }
 
       // Show success toast
+      const newCheck = newCheckId ? { id: newCheckId, folder: null } : null;
+      const noOneTold = newCheck !== null && data.type !== 'domain' && !data.emailAlerts
+        && alerts.ready && !tellsSomeone(alerts.newCheck);
       toast.success(`Check ${data.id ? 'updated' : 'added'} successfully!`, {
-        description: data.id ? `${data.name} settings saved.` : `${data.name} is now being monitored.`,
-        duration: 4000,
+        description: data.id
+          ? `${data.name} settings saved.`
+          : noOneTold
+            ? `${data.name} is now being monitored, but no one is told if it goes down.`
+            : `${data.name} is now being monitored.`,
+        duration: noOneTold ? 10000 : 4000,
+        ...(noOneTold && alerts.canTurnOn
+          ? { action: { label: 'Turn on email', onClick: () => { void alerts.turnOnEmail([newCheck]); } } }
+          : {}),
       });
+      // The check exists either way: a failure here shows its own message.
+      if (newCheck && data.emailAlerts) await alerts.turnOnEmail([newCheck]);
 
       // Refresh (realtime subscription will also update UI)
       refresh();
@@ -695,12 +723,22 @@ const Checks: React.FC = () => {
       />
 
       {/*
-        Above the plan banners on purpose. "Your monitors cannot notify anyone" is a
+        Above the plan banners on purpose. "No one is told if these go down" is a
         more urgent fact than "you have reached your check limit".
       */}
-      {alertCoverage.hasBlindSpot && (
+      {alerts.ready && alerts.warnIds.size > 0 && (
         <div className="px-2 sm:px-4 md:px-6 pt-3">
-          <NoAlertChannelBanner checkCount={alertCoverage.enabledCheckCount} />
+          <SilentChecksBanner
+            silentCount={alerts.warnIds.size}
+            watchedCount={alerts.watchedCount}
+            downCount={silentDownCount}
+            emailTo={alerts.emailTo}
+            onTurnOn={alerts.canTurnOn ? () => { void turnOnEmailFor(alerts.warnIds); } : undefined}
+            turningOn={alerts.turningOn}
+            onLeaveOff={() => alerts.leaveOff([...alerts.warnIds])}
+            filtered={showSilentOnly}
+            onToggleFilter={alerts.warnIds.size < checks.length ? () => setSilentOnly(!showSilentOnly) : undefined}
+          />
         </div>
       )}
 
@@ -761,6 +799,10 @@ const Checks: React.FC = () => {
               <CheckTable
                 checks={filteredChecks}
                 staleCheckIds={wsStaleCheckIds}
+                silentIds={alerts.ready ? alerts.silentIds : undefined}
+                warnIds={alerts.ready ? alerts.warnIds : undefined}
+                onTurnOnEmail={alerts.canTurnOn ? (id) => { void turnOnEmailFor([id]); } : undefined}
+                bulkEmailTo={alerts.canTurnOn ? alerts.emailTo : undefined}
                 onDelete={deleteCheck}
                 onBulkDelete={bulkDeleteChecks}
                 onReorderAndCommit={reorderAndCommit}
@@ -772,7 +814,12 @@ const Checks: React.FC = () => {
                 onDeleteRecurringMaintenance={handleDeleteRecurringMaintenance}
                 onBulkToggleStatus={bulkToggleCheckStatus}
                 allChecks={firestoreChecks}
-                onBulkUpdateSettings={async (ids, settings, onProgress) => {
+                onBulkUpdateSettings={async (ids, { emailAlerts, ...settings }, onProgress) => {
+                  if (emailAlerts) {
+                    // It shows its own message. Throwing keeps the dialog open.
+                    if (!(await turnOnEmailFor(ids))) throw new Error('Email alerts were not turned on');
+                    if (Object.keys(settings).length === 0) return;
+                  }
                   // Planned before the update: afterwards every check is in place.
                   const region = settings.checkRegionOverride;
                   const regionResult = region === 'vps-eu-1' || region === 'vps-us-1'
@@ -854,6 +901,7 @@ const Checks: React.FC = () => {
           setDuplicatingCheck(null);
         }}
         prefillWebsiteUrl={websiteUrl}
+        newCheckAlerts={alerts.ready ? { channels: alerts.newCheck, emailTo: alerts.emailTo, canTurnOn: alerts.canTurnOn } : undefined}
       />
 
       {/* Error Modal */}

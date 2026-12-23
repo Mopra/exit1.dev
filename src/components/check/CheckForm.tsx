@@ -65,6 +65,8 @@ import {
 } from 'lucide-react';
 import { BadgeEmbed } from './BadgeEmbed';
 import type { JsonPathOperator, MatchMode, ResponseValidation, Website } from '../../types';
+import type { CheckChannels } from '../../../functions/src/check-coverage';
+import { NewCheckAlerts } from './NewCheckAlerts';
 import { copyToClipboard } from '../../utils/clipboard';
 import { toast } from 'sonner';
 import { getDefaultExpectedStatusCodesValue, getDefaultHttpMethod } from '../../lib/check-defaults';
@@ -405,11 +407,19 @@ interface CheckFormProps {
     severity?: 1 | 2 | 3 | 4 | 5 | null;
     public?: boolean;
     publicSlug?: string | null;
+    /** Create only: the user ticked "Email me when it goes down". */
+    emailAlerts?: boolean;
   }) => Promise<void>;
   loading?: boolean;
   isOpen: boolean;
   onClose: () => void;
   prefillWebsiteUrl?: string | null;
+  /** Will a check created now alert anyone? Left out until that is known. */
+  newCheckAlerts?: {
+    channels: CheckChannels;
+    emailTo: string;
+    canTurnOn: boolean;
+  };
 }
 
 export default function CheckForm({
@@ -420,8 +430,10 @@ export default function CheckForm({
   loading = false,
   isOpen,
   onClose,
-  prefillWebsiteUrl
+  prefillWebsiteUrl,
+  newCheckAlerts
 }: CheckFormProps) {
+  const [emailMe, setEmailMe] = useState(false);
   const [copiedCheckId, setCopiedCheckId] = useState(false);
   const [copiedHeartbeatUrl, setCopiedHeartbeatUrl] = useState(false);
   const [urlProtocol, setUrlProtocol] = useState<UrlProtocol>(DEFAULT_URL_PROTOCOL);
@@ -501,6 +513,7 @@ export default function CheckForm({
   // Ensure form closes when isOpen becomes false
   useEffect(() => {
     if (!isOpen) {
+      setEmailMe(false);
       form.reset();
       setCopiedCheckId(false);
       setCopiedHeartbeatUrl(false);
@@ -1020,6 +1033,7 @@ export default function CheckForm({
             publicSlug: data.publicSlug?.trim() ? data.publicSlug.trim() : null,
           }
         : {}),
+      ...(mode === 'create' && emailMe && !isDomainCheck ? { emailAlerts: true } : {}),
     };
 
     try {
@@ -1466,6 +1480,10 @@ export default function CheckForm({
                     </div>
                   )}
                 </div>
+
+                {mode === 'create' && !isDomainType && newCheckAlerts && (
+                  <NewCheckAlerts {...newCheckAlerts} emailMe={emailMe} onEmailMeChange={setEmailMe} />
+                )}
 
                 {/* ── Submit Button (primary action, above the fold) ── */}
                 <Button

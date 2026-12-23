@@ -54,6 +54,7 @@ import { replayClass, useChangeCount } from '../../hooks/useChangeCount';
 import { TweenNumber } from '../ui/TweenNumber';
 import { CheckCountdown } from './CheckCountdown';
 import { SeverityBadge } from './SeverityBadge';
+import { SilentCheckLabel, type SilentState } from './SilentCheckLabel';
 import { CopyGlyph, useCopiedKey } from '../ui/CopyGlyph';
 
 const NeverCheckedOverlay: React.FC<{ onCheckNow: () => void }> = ({ onCheckNow }) => {
@@ -108,6 +109,9 @@ export interface CheckCardProps {
      * so the countdown renders a stale marker instead.
      */
     isStale?: boolean;
+    /** Set when no one is told if this check goes down. */
+    silent?: SilentState;
+    onTurnOnEmail?: (id: string) => void;
     searchQuery?: string;
     folderOptions?: string[];
     hideCheckbox?: boolean;
@@ -139,6 +143,8 @@ export const CheckCard: React.FC<CheckCardProps> = React.memo(function CheckCard
     isFolderUpdating = false,
     isManuallyChecking = false,
     isStale = false,
+    silent,
+    onTurnOnEmail,
     searchQuery = '',
     folderOptions = [],
     hideCheckbox = false,
@@ -457,6 +463,13 @@ export const CheckCard: React.FC<CheckCardProps> = React.memo(function CheckCard
                 <div className="text-sm font-mono text-muted-foreground break-all">
                     {highlightText(displayUrl, searchQuery)}
                 </div>
+                {silent && (
+                    <SilentCheckLabel
+                        state={silent}
+                        onTurnOn={onTurnOnEmail && (() => onTurnOnEmail(check.id))}
+                        className="pt-1"
+                    />
+                )}
                 {check.type === 'redirect' && check.redirectLocation && (
                     <div className="text-xs font-mono text-muted-foreground/70 truncate">
                         → {check.redirectLocation}
