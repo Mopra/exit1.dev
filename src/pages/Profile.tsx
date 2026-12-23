@@ -10,6 +10,7 @@ import {
   DeleteButton,
   Input,
   Label,
+  Textarea,
   Badge,
   EmptyState,
   Alert,
@@ -36,6 +37,7 @@ import { usePlan } from "@/hooks/usePlan"
 import { TierBadge } from "@/components/ui/TierBadge"
 import { getInitials } from "@/lib/initials"
 import { TAB_TRIGGER_CLASS } from "@/lib/tab-styles"
+import { deletionPlanNotice } from "@/lib/account-deletion"
 
 interface ProfileFormData {
   email: string;
@@ -45,7 +47,8 @@ interface ProfileFormData {
 const Profile: React.FC = () => {
   const { user } = useUser();
   const { openUserProfile, signOut } = useClerk();
-  const { tier, isFounders } = usePlan()
+  const { tier, isFounders, subscription } = usePlan()
+  const planNotice = deletionPlanNotice(subscription)
 
   // Tab state — clearing messages on switch prevents bleed across tabs
   const [activeTab, setActiveTab] = useState("account")
@@ -66,6 +69,7 @@ const Profile: React.FC = () => {
   const [connectionToDisconnect, setConnectionToDisconnect] = useState<string | null>(null);
   const [showDeleteAccountModal, setShowDeleteAccountModal] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [leaveReason, setLeaveReason] = useState('');
 
   // Load user data on component mount
   useEffect(() => {
@@ -146,7 +150,7 @@ const Profile: React.FC = () => {
     setSuccess(null);
 
     try {
-      const result = await apiClient.deleteUserAccount();
+      const result = await apiClient.deleteUserAccount(leaveReason.trim());
       if (!result.success) {
         throw new Error(result.error || 'Failed to delete user data');
       }
@@ -628,6 +632,7 @@ const Profile: React.FC = () => {
           if (!open) {
             setShowDeleteAccountModal(false);
             setDeleteError(null);
+            setLeaveReason('');
           }
         }}
       >
@@ -640,7 +645,21 @@ const Profile: React.FC = () => {
           </DialogHeader>
           <div className="flex items-start gap-3 rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-muted-foreground">
             <Trash2 className="w-4 h-4 text-destructive mt-0.5" />
-            <span>This action cannot be undone.</span>
+            <div className="space-y-1">
+              {planNotice && <p>{planNotice}</p>}
+              <p>This action cannot be undone.</p>
+            </div>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="leave-reason" className="text-sm font-medium">What made you leave? (optional)</Label>
+            <Textarea
+              id="leave-reason"
+              value={leaveReason}
+              onChange={(e) => setLeaveReason(e.target.value)}
+              maxLength={1000}
+              disabled={isDeleting}
+              className="max-h-40"
+            />
           </div>
           {deleteError && (
             <Alert variant="destructive">

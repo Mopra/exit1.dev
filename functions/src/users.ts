@@ -1,4 +1,4 @@
-import { onCall } from "firebase-functions/v2/https";
+import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { FieldPath } from "firebase-admin/firestore";
 import { firestore, getUserEmailFromClerk, getUserTier } from "./init";
@@ -6,7 +6,9 @@ import {
   CLERK_SECRET_KEY_DEV,
   CLERK_SECRET_KEY_PROD,
   RESEND_API_KEY,
+  RESEND_FROM,
   DAY3_API_KEY,
+  DAY3_FROM,
   getDay3ApiKey,
 } from "./env";
 import { createClerkClient } from '@clerk/backend';
@@ -14,6 +16,13 @@ import { CONFIG } from "./config";
 import { triggerResendEvent } from "./resend-sync";
 import { deleteContactFromDay3 } from "./contact-sync";
 import { requireAdmin } from "./require-admin";
+import { sendFeedbackMail } from "./feedback";
+import {
+  BillingNotEndedError,
+  cleanReason,
+  endPaidItems,
+  runAccountDeletion,
+} from "./account-deletion-policy";
 
 // Simple in-memory cache for user data
 const userCache = new Map<string, { data: Record<string, unknown>; timestamp: number }>();
@@ -155,97 +164,178 @@ export async function deleteAllUserData(userId: string): Promise<{
   };
 }
 
-// Callable function to delete user account and all associated data
+const isClerkNotFound = (e: unknown): boolean => {
+  const err = e as { status?: number; errors?: Array<{ code?: string }> };
+  return err?.status === 404 || err?.errors?.[0]?.code === 'resource_not_found';
+};
+
+/**
+ * The Clerk instance this user lives in, prod before dev, or null when they are
+ * in neither. Throws when Clerk did not answer: "gone" and "no answer" must
+ * never look the same to a deletion.
+ */
+async function findClerkInstance(uid: string) {
+  const keys = [
+    { key: CLERK_SECRET_KEY_PROD.value(), label: 'prod' },
+    { key: CLERK_SECRET_KEY_DEV.value(), label: 'dev' },
+  ].filter((k) => !!k.key);
+  if (keys.length === 0) throw new Error('No Clerk secret key available');
+
+  for (const { key, label } of keys) {
+    const client = createClerkClient({ secretKey: key });
+    try {
+      await client.users.getUser(uid);
+      return { client, label };
+    } catch (e) {
+      if (!isClerkNotFound(e)) throw e;
+    }
+  }
+  return null;
+}
+
+type ClerkInstance = Awaited<ReturnType<typeof findClerkInstance>>;
+
+/**
+ * End the user's paid items at once. Ending at the period's end would leave a
+ * running item on a payer that no longer exists.
+ */
+async function endClerkBilling(uid: string, clerk: ClerkInstance): Promise<string[]> {
+  if (!clerk) return [];
+  const { billing } = clerk.client;
+  return endPaidItems({
+    readItems: async () => {
+      try {
+        return (await billing.getUserBillingSubscription(uid)).subscriptionItems;
+      } catch (e) {
+        if (isClerkNotFound(e)) return []; // never had a subscription
+        throw e;
+      }
+    },
+    endItem: async (id) => {
+      await billing.cancelSubscriptionItem(id, { endNow: true });
+      logger.info(`Ended subscription item ${id} for user ${uid} before account deletion`);
+    },
+    pause: () => new Promise((resolve) => setTimeout(resolve, 1000)),
+  });
+}
+
+/** Tell the owner about a lost customer, or pass on why somebody left. */
+async function mailAccountDeleted(params: {
+  uid: string;
+  email: string | null;
+  endedPlans: string[];
+  reason: string;
+}): Promise<void> {
+  const { uid, email, endedPlans, reason } = params;
+  if (endedPlans.length === 0 && !reason) return;
+  const plans = endedPlans.join(', ') || 'none';
+  try {
+    await sendFeedbackMail({
+      uid,
+      subject: endedPlans.length > 0
+        ? `Customer deleting their account: ${plans}`
+        : `User deleting their account: ${email || uid}`,
+      heading: endedPlans.length > 0 ? 'A customer is deleting their account' : 'A user is deleting their account',
+      message: reason || 'No reason given.',
+      metaRows: [
+        ['Email', email || 'none'],
+        ['User ID', uid],
+        ['Paid plan ended', plans],
+      ],
+      replyTo: email ?? undefined,
+    });
+  } catch (e) {
+    logger.error('Failed to send the account deletion mail', { uid, plans, error: e });
+  }
+}
+
+/**
+ * Delete the Clerk user through the admin API, which also works where billing
+ * restrictions block the frontend's user.delete() with a 403.
+ */
+async function deleteClerkUser(uid: string, clerk: ClerkInstance): Promise<boolean> {
+  if (!clerk) {
+    logger.warn(`Could not find Clerk user ${uid} in any instance, Firestore data deleted`);
+    return false;
+  }
+  try {
+    await clerk.client.users.deleteUser(uid);
+    logger.info(`Clerk user ${uid} deleted via ${clerk.label} admin API`);
+    return true;
+  } catch (clerkError) {
+    // Don't throw: the data is already deleted, the frontend can sign out.
+    logger.error(`Failed to delete Clerk user ${uid}:`, clerkError);
+    return false;
+  }
+}
+
+/**
+ * Fire the user.deleted Resend automation event. Runs before the Clerk delete
+ * so that any automation that wants to reach the contact still can.
+ */
+async function sendUserDeletedEvent(uid: string, userEmail: string | null): Promise<void> {
+  if (!userEmail) {
+    logger.info("Skipped user.deleted event, email not resolvable", { uid });
+    return;
+  }
+  const resendApiKey = (() => {
+    try { return RESEND_API_KEY.value()?.trim(); }
+    catch { return process.env.RESEND_API_KEY?.trim(); }
+  })();
+  if (!resendApiKey) return;
+  const eventResult = await triggerResendEvent(resendApiKey, userEmail, "user.deleted", { userId: uid });
+  if (!eventResult.success) {
+    logger.warn("Failed to trigger Resend user.deleted event", {
+      uid,
+      email: userEmail,
+      error: eventResult.error,
+    });
+  }
+}
+
+// Callable function to delete user account and all associated data.
+// The order and what a failure means are in account-deletion-policy.ts.
 export const deleteUserAccount = onCall({
-  secrets: [CLERK_SECRET_KEY_DEV, CLERK_SECRET_KEY_PROD, RESEND_API_KEY, DAY3_API_KEY],
+  secrets: [CLERK_SECRET_KEY_DEV, CLERK_SECRET_KEY_PROD, RESEND_API_KEY, RESEND_FROM, DAY3_API_KEY, DAY3_FROM],
 }, async (request) => {
   const uid = request.auth?.uid;
   if (!uid) {
     throw new Error("Authentication required");
   }
+  const reason = cleanReason(request.data?.reason);
 
   try {
     logger.info(`Starting account deletion for user ${uid}`);
 
-    // Resolve the user's email BEFORE we delete them from Clerk — the lookup
+    const clerk = await findClerkInstance(uid).catch((e) => {
+      throw new BillingNotEndedError('read', e);
+    });
+
+    // Resolve the user's email BEFORE we delete them from Clerk: the lookup
     // would otherwise return null and the user.deleted event would silently
     // fail to fire. Best-effort: a missing email skips the event but does not
     // block the deletion.
     const userEmail = await getUserEmailFromClerk(uid).catch(() => null);
 
-    // Delete all Firestore data for this user
-    const counts = await deleteAllUserData(uid);
-
-    logger.info(`Deleted data for user ${uid}:`, counts);
-
-    // Fire the user.deleted Resend automation event. Runs before the Clerk
-    // delete so that any automation that wants to reach the contact still can.
-    const resendApiKey = (() => {
-      try { return RESEND_API_KEY.value()?.trim(); }
-      catch { return process.env.RESEND_API_KEY?.trim(); }
-    })();
-    if (resendApiKey && userEmail) {
-      const eventResult = await triggerResendEvent(
-        resendApiKey,
-        userEmail,
-        "user.deleted",
-        { userId: uid },
-      );
-      if (!eventResult.success) {
-        logger.warn("Failed to trigger Resend user.deleted event", {
-          uid,
-          email: userEmail,
-          error: eventResult.error,
-        });
-      }
-    } else if (!userEmail) {
-      logger.info("Skipped user.deleted event — email not resolvable", { uid });
-    }
+    const { data: counts, loginDeleted: clerkDeleted } = await runAccountDeletion({
+      endBilling: () => endClerkBilling(uid, clerk),
+      tellOwner: (endedPlans) => mailAccountDeleted({ uid, email: userEmail, endedPlans, reason }),
+      deleteData: async () => {
+        const deleted = await deleteAllUserData(uid);
+        logger.info(`Deleted data for user ${uid}:`, deleted);
+        await sendUserDeletedEvent(uid, userEmail);
+        return deleted;
+      },
+      deleteLogin: () => deleteClerkUser(uid, clerk),
+    });
 
     // Erase the Day3 contact so a deleted user can't receive marketing
     // campaigns. Day3-only on purpose: Resend's existing behaviour leaves the
-    // contact in place, and this migration doesn't change that.
+    // contact in place, and this migration doesn't change that. Runs after the
+    // Clerk delete: ending a plan makes clerkWebhook upsert the contact with
+    // the new tier, and it can no longer look up the email once the user is gone.
     if (userEmail) {
       await deleteContactFromDay3(getDay3ApiKey(), userEmail, uid);
-    }
-
-    // Delete Clerk user via admin API (bypasses Commerce/billing restrictions
-    // that block frontend user.delete() with 403)
-    let clerkDeleted = false;
-    try {
-      // Try prod first, then dev
-      const prodSecretKey = CLERK_SECRET_KEY_PROD.value();
-      const devSecretKey = CLERK_SECRET_KEY_DEV.value();
-
-      const keysToTry = [
-        { key: prodSecretKey, label: 'prod' },
-        { key: devSecretKey, label: 'dev' },
-      ].filter(k => !!k.key);
-
-      for (const { key, label } of keysToTry) {
-        try {
-          const clerk = createClerkClient({ secretKey: key! });
-          await clerk.users.deleteUser(uid);
-          logger.info(`Clerk user ${uid} deleted via ${label} admin API`);
-          clerkDeleted = true;
-          break;
-        } catch (clerkErr: unknown) {
-          // 404 means user doesn't exist in this instance, try the other
-          const errObj = clerkErr as { status?: number; errors?: Array<{ code?: string }> };
-          if (errObj?.status === 404 || errObj?.errors?.[0]?.code === 'resource_not_found') {
-            logger.info(`User ${uid} not found in Clerk ${label}, trying next`);
-            continue;
-          }
-          throw clerkErr;
-        }
-      }
-
-      if (!clerkDeleted) {
-        logger.warn(`Could not find Clerk user ${uid} in any instance — Firestore data deleted`);
-      }
-    } catch (clerkError) {
-      logger.error(`Failed to delete Clerk user ${uid}:`, clerkError);
-      // Don't throw — Firestore data is already deleted, frontend can sign out
     }
 
     return {
@@ -255,8 +345,14 @@ export const deleteUserAccount = onCall({
       message: 'Account and all associated data have been deleted.'
     };
   } catch (error) {
+    if (error instanceof BillingNotEndedError) {
+      logger.error(`Account deletion stopped for ${uid}, nothing was deleted: ${error.message}`, error.reason);
+      throw new HttpsError('unavailable', error.step === 'read'
+        ? 'We could not check your account for a paid plan, so nothing was deleted. Please try again in a few minutes. If it keeps failing, write to connect@exit1.dev.'
+        : 'We could not end your paid plan, so nothing was deleted. Please try again in a few minutes. If it keeps failing, cancel the plan on the Billing page or write to connect@exit1.dev.');
+    }
     logger.error(`Failed to delete user account for ${uid}:`, error);
-    throw new Error(`Failed to delete user account: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    throw new HttpsError('internal', 'Your account was not fully deleted. Please try again. If it keeps failing, write to connect@exit1.dev.');
   }
 });
 

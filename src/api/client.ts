@@ -634,9 +634,10 @@ export class Exit1ApiClient {
 
   // ---- Account ----
 
-  deleteUserAccount() {
+  /** Ends a paid plan or trial first. `reason` is the optional "What made you leave?" answer. */
+  deleteUserAccount(reason = '') {
     return this.call<{ deletedCounts: { checks: number; webhooks: number }; message: string }>(
-      "deleteUserAccount", {}, 'Failed to delete user account',
+      "deleteUserAccount", { reason }, 'Failed to delete user account',
     );
   }
 
