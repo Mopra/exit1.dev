@@ -95,6 +95,10 @@ export function useSilentChecks(checks: Website[]): SilentChecks {
         await bulkUpdateEmailPerCheck({ updates: plan.perCheck.slice(i, i + BATCH) });
       }
       if (plan.save) await saveEmailSettings(plan.save);
+      // "Leave off" ends here. Kept, it would hide the warning if this check
+      // lost its alerts again. The mail is on either way, so a failure is fine.
+      const wasLeftOff = targets.map((t) => t.id).filter((id) => leftOff?.[id]);
+      if (wasLeftOff.length > 0) setAlertsLeftOff(wasLeftOff, false).catch(() => {});
       const to = plan.save?.recipients.join(', ') || emailTo;
       toast.success(
         targets.length === 1 ? 'Email alerts are on' : `Email alerts are on for ${targets.length} checks`,
@@ -115,7 +119,7 @@ export function useSilentChecks(checks: Website[]): SilentChecks {
     } finally {
       setTurningOn(false);
     }
-  }, [accountId, checks, emailTo, ownEmail, bouncedTo]);
+  }, [accountId, checks, emailTo, ownEmail, bouncedTo, leftOff, setAlertsLeftOff]);
 
   const leaveOff = useCallback((checkIds: string[]) => {
     const failed = () => toast.error('Could not save that. Please try again.');
