@@ -36,6 +36,8 @@ const getHealthTone = (status?: string) => {
       return 'bg-warning';
     case 'REDIRECT':
       return 'bg-primary';
+    case 'maintenance':
+      return 'bg-warning';
     case 'disabled':
       return 'bg-warning/70';
     case 'unknown':
@@ -56,6 +58,8 @@ const getHealthLabel = (status?: string) => {
       return 'Degraded';
     case 'REDIRECT':
       return 'Redirect';
+    case 'maintenance':
+      return 'Maintenance';
     case 'disabled':
       return 'Paused';
     case 'unknown':
@@ -70,6 +74,7 @@ const getHealthSurface = (status?: string) => {
     case 'DOWN':
       return 'bg-destructive/5 border-destructive/20';
     case 'REACHABLE_WITH_ERROR':
+    case 'maintenance':
       return 'bg-warning/5 border-warning/20';
     default:
       return '';
@@ -142,6 +147,8 @@ const getAggregatedCurrentStatus = (checks: BadgeData[]): { tone: string; label:
     return { tone: 'bg-destructive', label: 'All Offline', surface: 'bg-destructive/5 border-destructive/20' };
   } else if (offlineCount > 0) {
     return { tone: 'bg-warning', label: 'Some Issues', surface: 'bg-warning/5 border-warning/20' };
+  } else if (checks.some((c) => c.status === 'maintenance')) {
+    return { tone: 'bg-warning', label: 'Maintenance', surface: 'bg-warning/5 border-warning/20' };
   }
   return { tone: 'bg-muted-foreground/40', label: 'Unknown', surface: '' };
 };

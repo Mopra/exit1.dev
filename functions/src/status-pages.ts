@@ -7,6 +7,7 @@ import { resolveAccount } from "./team-access";
 import { floorUptime } from "./badge-svg";
 import { measuredUptimeMap, UPTIME_RETRY_TTL_MS, uptimeWindowStart, type DailyUptime, type TimeWeightedUptime } from "./time-weighted-uptime-sql";
 import { utcDay, utcDayStart } from "./sla-time";
+import { publicMaintenance, type MaintenanceWindow, type PublicMaintenance } from "./status-page-maintenance";
 
 // Same placeholder the public API returns for a heartbeat check's url.
 const HEARTBEAT_URL_MASK = 'heartbeat://(hidden)';
@@ -86,11 +87,16 @@ export type SnapshotEntry = {
   checkId: string;
   name: string;
   url: string;
+  /** The check's status, or 'disabled' when paused, or 'maintenance' during a window. */
   status: string;
   lastChecked: number;
   responseTime: number | null;
   uptimePercentage: number | null;
   folder?: string | null;
+  /** Expected end of the maintenance. Null when not in maintenance or when it is unknown. */
+  maintenanceEndsAt: number | null;
+  /** The next planned maintenance window. */
+  upcomingMaintenance: MaintenanceWindow | null;
 };
 
 export type HeartbeatDay = {
@@ -838,7 +844,8 @@ async function buildSnapshot(
   // from the scheduler's status-buffer writes (every 2 min).
   // This eliminates the need for a separate BigQuery getLatestCheckStatuses query.
   const checkDocs = await readCheckDocs(checkIds, prefetched, statusPage.userId);
-  const checkMeta = new Map<string, { name: string; url: string; disabled?: boolean; folder?: string | null; status?: string; lastChecked?: number; responseTime?: number | null }>();
+  const checkMeta = new Map<string, { name: string; url: string; disabled?: boolean; folder?: string | null; status?: string; lastChecked?: number; responseTime?: number | null; maintenance: PublicMaintenance }>();
+  const now = Date.now();
   checkDocs.forEach((raw, id) => {
     const data = raw as { type?: string; name?: unknown; url?: unknown; disabled?: unknown; folder?: unknown; status?: unknown; lastChecked?: unknown; responseTime?: unknown };
     if (data.type === 'domain') return; // domain-only checks have no uptime data
@@ -856,7 +863,9 @@ async function buildSnapshot(
     const status = typeof data.status === 'string' ? data.status : 'unknown';
     const lastChecked = typeof data.lastChecked === 'number' ? data.lastChecked : 0;
     const responseTime = typeof data.responseTime === 'number' ? data.responseTime : null;
-    checkMeta.set(id, { name, url, disabled, folder, status, lastChecked, responseTime });
+    // From the doc already read above, so maintenance adds no reads.
+    const maintenance = publicMaintenance(raw, now);
+    checkMeta.set(id, { name, url, disabled, folder, status, lastChecked, responseTime, maintenance });
   });
 
   // Uptime % requires BigQuery: use the Firestore-cached result (UPTIME_CACHE_TTL_MS).
@@ -872,7 +881,8 @@ async function buildSnapshot(
     .map((checkId) => {
       const meta = checkMeta.get(checkId)!;
       const uptimePercentage = uptimeMap.get(checkId);
-      const status = meta.disabled ? 'disabled' : meta.status ?? 'unknown';
+      const { current, upcoming } = meta.maintenance;
+      const status = meta.disabled ? 'disabled' : current ? 'maintenance' : meta.status ?? 'unknown';
 
       return {
         checkId,
@@ -883,6 +893,8 @@ async function buildSnapshot(
         responseTime: meta.responseTime ?? null,
         uptimePercentage: uptimePercentage ?? null,
         folder: meta.folder ?? null,
+        maintenanceEndsAt: current?.endsAt ?? null,
+        upcomingMaintenance: upcoming,
       } as SnapshotEntry;
     });
 

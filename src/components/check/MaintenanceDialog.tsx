@@ -197,7 +197,8 @@ export function MaintenanceDialog({
             {checkName
               ? `Configure maintenance for "${checkName}".`
               : 'Configure maintenance for selected checks.'}{' '}
-            Alerts will be suppressed and downtime will not be recorded.
+            Alerts will be suppressed and downtime will not be recorded. Status pages show the
+            window to visitors, without the reason.
           </DialogDescription>
         </DialogHeader>
 

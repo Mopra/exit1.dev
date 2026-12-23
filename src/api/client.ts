@@ -371,7 +371,7 @@ export class Exit1ApiClient {
   }
 
   getStatusPageSnapshot(statusPageId: string) {
-    return this.callUnwrap<{ checks: Array<{ checkId: string; name: string; url: string; status: string; lastChecked: number; responseTime?: number | null; uptimePercentage: number | null }> }>(
+    return this.callUnwrap<{ checks: Array<{ checkId: string; name: string; url: string; status: string; lastChecked: number; responseTime?: number | null; uptimePercentage: number | null; folder?: string | null; maintenanceEndsAt?: number | null; upcomingMaintenance?: { startsAt: number; endsAt: number } | null }> }>(
       "getStatusPageSnapshot", { statusPageId }, 'Failed to get status page data', Exit1ApiClient.STATUS_ERRORS,
     );
   }

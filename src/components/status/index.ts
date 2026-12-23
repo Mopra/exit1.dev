@@ -7,6 +7,7 @@ export { TextWidget } from './TextWidget';
 export { MapWidget } from './MapWidget';
 export { StatusWidget } from './StatusWidget';
 export { ActiveIncidents, PastIncidents } from './StatusPageIncidents';
+export { MaintenanceNotice } from './StatusPageMaintenance';
 export { IncidentManagerSheet } from './IncidentManagerSheet';
 export { StatusViewerContext, useStatusViewer } from './StatusViewerContext';
 export type { StatusViewer } from './StatusViewerContext';

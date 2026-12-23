@@ -7,6 +7,7 @@ import { FixedWindowRateLimiter, applyRateLimitHeaders, getClientIp } from "./ra
 import { renderBadgeSvg, badgeLabel, type BadgeType, type BadgeData } from "./badge-svg";
 import { trackBadgeView } from "./badge-analytics";
 import { UPTIME_RETRY_TTL_MS } from "./time-weighted-uptime-sql";
+import { publicMaintenance } from "./status-page-maintenance";
 import type { Response } from "express";
 
 const BADGE_RATE_LIMIT_PER_MIN = 60;
@@ -173,7 +174,7 @@ export const badge = onRequest({
       name: badgeLabel(check),
       status: (check.status as BadgeData['status']) || 'unknown',
       detailedStatus: check.detailedStatus,
-      maintenanceMode: check.maintenanceMode || false,
+      maintenanceMode: publicMaintenance(check, Date.now()).current !== null,
       disabled: check.disabled || false,
       responseTime: check.responseTime,
     };

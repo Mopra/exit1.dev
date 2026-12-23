@@ -12,7 +12,7 @@ import {
 } from '../components/ui';
 import PixelCard from '../components/PixelCard';
 import { PageContainer, PageHeader } from '../components/layout';
-import { ActiveIncidents, CustomLayoutEditor, IncidentManagerSheet, PastIncidents, WidgetGrid, useStatusViewer } from '../components/status';
+import { ActiveIncidents, CustomLayoutEditor, IncidentManagerSheet, MaintenanceNotice, PastIncidents, WidgetGrid, useStatusViewer } from '../components/status';
 import { toast } from 'sonner';
 import { copyToClipboard } from '../utils/clipboard';
 import { db } from '../firebase';
@@ -25,6 +25,7 @@ import { useChecks } from '../hooks/useChecks';
 import { getFolderGroupClasses } from '../lib/folder-utils';
 import { Logo } from "@/components/ui/Logo"
 import { customHostFromLocation } from '../lib/app-hosts';
+import { isDown, overallLabel, summarizeHealth } from '../lib/status-page-health';
 import { BACKEND_UPTIME_DAYS, formatUptimePercent, windowUptime } from '../lib/uptime-format';
 
 interface BadgeData {
@@ -37,6 +38,8 @@ interface BadgeData {
   status: string;
   createdAt?: number;
   folder?: string | null;
+  maintenanceEndsAt?: number | null;
+  upcomingMaintenance?: { startsAt: number; endsAt: number } | null;
 }
 
 type HeartbeatStatus = 'online' | 'offline' | 'unknown';
@@ -70,6 +73,8 @@ const getHealthLabel = (status?: string) => {
       return 'Degraded';
     case 'REDIRECT':
       return 'Redirect';
+    case 'maintenance':
+      return 'Under maintenance';
     case 'disabled':
       return 'Paused';
     case 'unknown':
@@ -90,6 +95,8 @@ const getHealthTone = (status?: string) => {
       return 'bg-warning';
     case 'REDIRECT':
       return 'bg-primary';
+    case 'maintenance':
+      return 'bg-warning';
     case 'disabled':
       return 'bg-warning/70';
     case 'unknown':
@@ -126,6 +133,7 @@ const getHealthChipClasses = (status?: string) => {
       return 'bg-warning/10 text-warning';
     case 'REDIRECT':
       return 'bg-primary/10 text-primary';
+    case 'maintenance':
     case 'disabled':
       return 'bg-warning/10 text-warning';
     case 'unknown':
@@ -669,7 +677,7 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
   }, [mode, statusPageError, checkIdsKey, statusPageDocId, hasStatusSources, loadHeartbeat, isPageDisabled]);
 
   const hasDownChecks = React.useMemo(
-    () => statusChecks.some((check) => check.status === 'offline' || check.status === 'DOWN'),
+    () => statusChecks.some((check) => isDown(check.status)),
     [statusChecks]
   );
 
@@ -734,9 +742,7 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
   useEffect(() => {
     if (mode !== 'status') return;
 
-    const offlineCheck = statusChecks.find(
-      (check) => check.status === 'offline' || check.status === 'DOWN'
-    );
+    const offlineCheck = statusChecks.find((check) => isDown(check.status));
     if (offlineCheck) {
       document.title = `${offlineCheck.name} OFFLINE`;
     } else {
@@ -998,19 +1004,14 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
     const now = Date.now();
 
     // Overall roll-up — the headline every status page leads with.
-    const totalCount = statusChecks.length;
-    const downCount = statusChecks.filter((c) => c.status === 'offline' || c.status === 'DOWN').length;
-    const degradedCount = statusChecks.filter((c) => c.status === 'REACHABLE_WITH_ERROR').length;
-    const operationalCount = Math.max(0, totalCount - downCount - degradedCount);
-    const overall = downCount > 0 ? 'down' : degradedCount > 0 ? 'degraded' : 'operational';
-    const overallMeta = {
-      operational: { label: 'All systems operational', tone: 'bg-success' },
-      degraded: { label: 'Some systems are degraded', tone: 'bg-warning' },
-      down: {
-        label: downCount >= totalCount ? 'Major outage in progress' : 'Partial outage in progress',
-        tone: 'bg-destructive',
-      },
-    }[overall];
+    const health = summarizeHealth(statusChecks);
+    const { total: totalCount, down: downCount, operational: operationalCount } = health;
+    const overallTone = {
+      operational: 'bg-success',
+      maintenance: 'bg-warning',
+      degraded: 'bg-warning',
+      down: 'bg-destructive',
+    }[health.overall];
 
     // Aggregate uptime across all checks (server-computed per-check %).
     const uptimeValues = statusChecks
@@ -1133,10 +1134,10 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
       <div className="mb-6 overflow-hidden rounded-xl border border-border bg-card">
         {display.showOverallStatus && (
           <div className="flex items-center gap-4 px-5 py-4">
-            <span className={`h-10 w-1 rounded-[2px] ${overallMeta.tone}`} />
+            <span className={`h-10 w-1 rounded-[2px] ${overallTone}`} />
             <div className="min-w-0 flex-1">
               <div className="text-base font-semibold tracking-tight text-foreground">
-                {overallMeta.label}
+                {overallLabel(health)}
               </div>
               <div className="mt-0.5 text-xs text-muted-foreground">
                 {relativeUpdated ? `Updated ${relativeUpdated}` : 'Live monitoring'}
@@ -1223,6 +1224,7 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
               <div className={layoutConfig.wrapperClassName}>
                 {showIncidents && <ActiveIncidents incidents={pageIncidents} checkNames={incidentCheckNames} />}
                 {overallBanner}
+                {showIncidents && <MaintenanceNotice checks={statusChecks} />}
                 {historyControls}
                 {statusPage?.enabled === false && statusPage?.disabledReason === 'plan_downgrade' ? (
                   <Card className="border-2 border-muted/40">

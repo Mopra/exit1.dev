@@ -7,6 +7,7 @@ import { DowntimeWidget } from './DowntimeWidget';
 import { MapWidget } from './MapWidget';
 import { StatusWidget } from './StatusWidget';
 import type { CustomLayoutWidget, Website } from '../../types';
+import { liveCheckStatus } from '../../lib/status-page-health';
 import { WidgetEditChrome, isWidgetConfigured, resolveWidgetCheckIds } from './WidgetEditChrome';
 
 interface BadgeData {
@@ -82,7 +83,7 @@ export const WidgetBody: React.FC<WidgetBodyProps> = ({ widget, checks, fullChec
     .map((badgeCheck) => {
       // Use real-time status from fullChecks when available (has Firebase listeners)
       const fullCheck = fullChecks.find((c) => c.id === badgeCheck.checkId);
-      return fullCheck?.status ? { ...badgeCheck, status: fullCheck.status } : badgeCheck;
+      return { ...badgeCheck, status: liveCheckStatus(badgeCheck.status, fullCheck, Date.now()) };
     });
   const heartbeats = widgetChecks.map((c) => heartbeatMap[c.checkId] || []);
 
