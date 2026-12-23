@@ -1,4 +1,5 @@
 import type { AddWebsiteRequest } from "../api/types"
+import { hostOf, hostProblem } from "./monitor-host.ts"
 import { CHECK_NAME_MAX_LENGTH, validateCheckName } from "../../functions/src/check-name.ts"
 
 /**
@@ -128,17 +129,6 @@ function isWebAddress(raw: string): boolean {
   }
 }
 
-/** The bare host of a ping, port or UDP monitor, ready to put in a URL. */
-function hostOf(raw: string): string | null {
-  const bare = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
-  const isBareIpv6 = !bare.startsWith("[") && (bare.match(/:/g)?.length ?? 0) > 1
-  try {
-    return new URL(`http://${isBareIpv6 ? `[${bare}]` : bare}`).hostname || null
-  } catch {
-    return null
-  }
-}
-
 function base64(value: string): string {
   let binary = ""
   for (const byte of new TextEncoder().encode(value)) binary += String.fromCharCode(byte)
@@ -159,6 +149,8 @@ function mapSocket(m: Fields, type: "tcp" | "udp"): Mapped {
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
     return { blocked: "UptimeRobot gave no valid host and port for it." }
   }
+  const problem = hostProblem(type, host)
+  if (problem) return { blocked: problem }
   const alertWhen = type === "tcp" ? setting(m.portAlertCondition, "CLOSED") : "CLOSED"
   if (alertWhen === "OPEN") {
     return { blocked: "It alerts when the port is open. We can only alert when a port is closed." }
@@ -273,9 +265,9 @@ function mapByType(m: Fields, type: string): Mapped {
       return mapSocket(m, "udp")
     case "PING": {
       const host = hostOf(text(m.url))
-      return host
-        ? { request: { url: `ping://${host}`, type: "ping" }, notes: [] }
-        : { blocked: "UptimeRobot gave no valid host for it." }
+      if (!host) return { blocked: "UptimeRobot gave no valid host for it." }
+      const problem = hostProblem("ping", host)
+      return problem ? { blocked: problem } : { request: { url: `ping://${host}`, type: "ping" }, notes: [] }
     }
     default:
       return { blocked: "We don't know this kind of monitor." }
@@ -357,15 +349,15 @@ export function selectedRequests(rows: ImportRow[], selected: ReadonlySet<string
 export const isUptimeRobotTemplate = (columns: string[]): boolean => columns.includes("url_ip")
 
 /**
- * A filled-in Bulk Upload template, one check per usable row.
+ * A filled-in Bulk Upload template: a check per usable row, and why the others are not.
  * Their interval is in seconds, ours in a CSV is in minutes, so these rows
  * take the same way as monitors from the API and never our own CSV rules.
  * https://help.uptimerobot.com/en/articles/12088840
  */
-export function requestsFromTemplate(columns: string[], rows: string[][], minIntervalSeconds: number): AddWebsiteRequest[] {
-  return rows.flatMap((fields) => {
+export function rowsFromTemplate(columns: string[], rows: string[][], minIntervalSeconds: number): ImportRow[] {
+  return rows.filter((fields) => fields.some(Boolean)).map((fields) => {
     const cell = (name: string) => fields[columns.indexOf(name)]?.trim() ?? ""
-    const row = mapMonitor(
+    return mapMonitor(
       {
         type: cell("type") || "HTTP",
         url: cell("url_ip"),
@@ -376,6 +368,5 @@ export function requestsFromTemplate(columns: string[], rows: string[][], minInt
       0,
       minIntervalSeconds,
     )
-    return row.request ? [row.request] : []
   })
 }

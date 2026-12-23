@@ -10,7 +10,7 @@ import {
   importRoom,
   isUptimeRobotTemplate,
   planUptimeRobotImport,
-  requestsFromTemplate,
+  rowsFromTemplate,
   selectedRequests,
 } from "../uptimerobot-import.ts"
 
@@ -97,7 +97,10 @@ test("host based types get our address form", () => {
   assert.equal(one({ type: "PING", url: "8.8.8.8" }).request?.url, "ping://8.8.8.8")
   assert.equal(one({ type: "PING", url: "https://server.example.com/x" }).request?.url, "ping://server.example.com")
   assert.equal(one({ type: "PORT", url: "db.example.com", port: 5432 }).request?.url, "tcp://db.example.com:5432")
-  assert.equal(one({ type: "PORT", url: "2001:db8::1", port: 22 }).request?.url, "tcp://[2001:db8::1]:22")
+  assert.equal(one({ type: "UDP", url: "2001:db8::1", port: 53 }).request?.url, "udp://[2001:db8::1]:53")
+  // Our TCP and ping probes would report these as down.
+  assert.match(one({ type: "PORT", url: "2001:db8::1", port: 22 }).blocked ?? "", /IPv6/)
+  assert.match(one({ type: "PING", url: "2001:db8::1" }).blocked ?? "", /IPv6/)
   assert.equal(one({ type: "UDP", url: "ntp.example.com", port: 123 }).request?.url, "udp://ntp.example.com:123")
   assert.ok(one({ type: "PORT", url: "db.example.com", port: null }).blocked)
   assert.ok(one({ type: "PORT", url: "db.example.com", port: 22, portAlertCondition: "OPEN" }).blocked)
@@ -226,7 +229,7 @@ test("their Bulk Upload template: seconds stay seconds, and every type gets its 
   const columns = ["type", "url_ip", "interval", "friendly_name", "keyword_type", "keyword_value", "port", "tags"]
   assert.ok(isUptimeRobotTemplate(columns))
   assert.ok(!isUptimeRobotTemplate(["name", "url", "interval"]))
-  const rows = requestsFromTemplate(columns, [
+  const rows = rowsFromTemplate(columns, [
     ["HTTP", "https://a.example.com", "600", "Site A", "", "", "", "x;y"],
     ["", "b.example.com", "", "", "", "", "", ""],
     ["Ping", "8.8.8.8", "60", "DNS", "", "", "", ""],
@@ -235,7 +238,9 @@ test("their Bulk Upload template: seconds stay seconds, and every type gets its 
     ["Port", "db.example.com", "300", "No port", "", "", "", ""],
     [""],
   ], 300)
-  assert.deepEqual(rows.map((r) => [r.type, r.url, r.checkFrequency, r.name]), [
+  assert.equal(rows.length, 6)
+  assert.match(rows[5].blocked ?? "", /port/)
+  assert.deepEqual(rows.flatMap((r) => r.request ?? []).map((r) => [r.type, r.url, r.checkFrequency, r.name]), [
     ["website", "https://a.example.com", 10, "Site A"],
     ["website", "https://b.example.com", 5, "https://b.example.com"],
     ["ping", "ping://8.8.8.8", 5, "DNS"],

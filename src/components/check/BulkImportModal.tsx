@@ -26,9 +26,15 @@ import type { AddWebsiteRequest } from '../../api/types';
 import { trackEvent } from '../../lib/analytics';
 import { ImportedAlerts, type ImportAlerts } from './ImportedAlerts';
 import { UptimeRobotImport, type ImportPlan } from './UptimeRobotImport';
-import { isUptimeRobotTemplate, requestsFromTemplate } from '../../lib/uptimerobot-import';
-
-type CheckType = 'website' | 'rest_endpoint' | 'tcp' | 'udp' | 'ping' | 'websocket' | 'redirect';
+import {
+  contentLooksLikeCSV,
+  parseCSV,
+  parsePlainText,
+  parseUptimeRobotTemplate,
+  TEMPLATE_BY_TYPE,
+  type CheckType,
+  type ParsedImport,
+} from '../../lib/bulk-import';
 
 const CHECK_TYPE_OPTIONS: { value: CheckType; label: string; icon: React.ElementType }[] = [
   { value: 'website', label: 'Website', icon: Globe },
@@ -60,6 +66,18 @@ const CSV_PLACEHOLDERS: Record<CheckType, string> = {
   websocket: `name,url,check_frequency\nFeed,wss://ws.example.com/feed,10`,
 };
 
+const WEB_ADDRESS_HINT = 'URLs without http(s):// will have https:// added automatically.';
+
+const ADDRESS_HINTS: Record<CheckType, string> = {
+  website: WEB_ADDRESS_HINT,
+  rest_endpoint: WEB_ADDRESS_HINT,
+  redirect: WEB_ADDRESS_HINT,
+  tcp: 'Write the host and port, like db.example.com:5432.',
+  udp: 'Write the host and port, like dns.example.com:53.',
+  ping: 'Write the host name or IPv4 address, without a port.',
+  websocket: 'Hosts without ws:// or wss:// will have wss:// added automatically.',
+};
+
 const COLUMN_HINTS: Record<CheckType, { required: string; relevant: string; tip?: string }> = {
   website: {
     required: 'url',
@@ -76,7 +94,7 @@ const COLUMN_HINTS: Record<CheckType, { required: string; relevant: string; tip?
   },
   tcp: { required: 'url (host:port)', relevant: 'name, check_frequency' },
   udp: { required: 'url (host:port)', relevant: 'name, check_frequency' },
-  ping: { required: 'url (host)', relevant: 'name, check_frequency' },
+  ping: { required: 'url (host, no port)', relevant: 'name, check_frequency' },
   websocket: { required: 'url (ws:// or wss://)', relevant: 'name, check_frequency' },
 };
 
@@ -101,395 +119,6 @@ interface ImportResult {
   success: boolean;
   error?: string;
 }
-
-interface ParsedCheck extends AddWebsiteRequest {
-  name: string;
-}
-
-// Known CSV column tokens, used to detect when pasted content is actually CSV
-// and route it through parseCSV instead of treating each line as `url,name`.
-const KNOWN_CSV_COLUMNS = new Set([
-  'url', 'name', 'type', 'http_method', 'expected_status_codes',
-  'check_frequency', 'response_time_limit', 'down_confirmation_attempts',
-  'cache_control_no_cache', 'request_headers', 'request_body',
-  'response_contains_text', 'response_json_path', 'response_expected_value',
-  'redirect_expected_target', 'redirect_match_mode',
-  // Aliases
-  'source_url', 'status', 'status_code', 'status_codes', 'check_name',
-  'display_name', 'redirect_target', 'target_url', 'target', 'redirect_match',
-  'expected_target', 'match_mode', 'frequency', 'interval',
-  // UptimeRobot's Bulk Upload template
-  'url_ip', 'friendly_name',
-]);
-
-const csvColumns = (line: string): string[] => parseCSVLine(line.toLowerCase())
-  .map(h => h.replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, ''));
-
-/** The checks in a filled-in UptimeRobot template, or null when the content is something else. */
-function parseUptimeRobotTemplate(content: string, minIntervalSeconds: number): ParsedCheck[] | null {
-  const [head, ...lines] = content.trim().split('\n');
-  const columns = csvColumns(head);
-  if (!isUptimeRobotTemplate(columns)) return null;
-  return requestsFromTemplate(columns, lines.map(parseCSVLine), minIntervalSeconds)
-    .map(request => ({ ...request, name: request.name || request.url }));
-}
-
-function looksLikeCSVHeader(line: string): boolean {
-  if (!line || !line.includes(',')) return false;
-  const tokens = line.toLowerCase().split(',').map(t =>
-    t.trim().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '')
-  );
-  const matches = tokens.filter(t => KNOWN_CSV_COLUMNS.has(t)).length;
-  return matches >= 2;
-}
-
-function contentLooksLikeCSV(content: string): boolean {
-  const firstLine = content.trim().split('\n')[0];
-  return looksLikeCSVHeader(firstLine);
-}
-
-// Parse plain text URLs (one per line)
-function parsePlainText(content: string): ParsedCheck[] {
-  const lines = content.trim().split('\n');
-  const results: ParsedCheck[] = [];
-
-  for (let idx = 0; idx < lines.length; idx++) {
-    const trimmed = lines[idx].trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-
-    // Safety net: skip a leading CSV-header-looking line so users who paste a
-    // template don't see the header row turn into a broken check.
-    if (idx === 0 && looksLikeCSVHeader(trimmed)) continue;
-
-    // Check if it's a URL or URL with name (tab/comma separated)
-    const parts = trimmed.split(/[\t,]/);
-    let url = parts[0].trim();
-    const name = parts[1]?.trim() || '';
-    
-    // Auto-add https:// if missing
-    if (url && !url.startsWith('http://') && !url.startsWith('https://')) {
-      url = 'https://' + url;
-    }
-    
-    // Validate URL
-    try {
-      new URL(url);
-      results.push({ url, name: name || extractNameFromUrl(url) });
-    } catch {
-      // Skip invalid URLs
-    }
-  }
-  
-  return results;
-}
-
-// Parse a single CSV field (handles quoted values)
-function parseCSVField(field: string): string {
-  const trimmed = field.trim();
-  // Remove surrounding quotes and unescape double quotes
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed.slice(1, -1).replace(/""/g, '"');
-  }
-  return trimmed;
-}
-
-// Parse a CSV line into fields (handles quoted fields with commas)
-function parseCSVLine(line: string): string[] {
-  const fields: string[] = [];
-  let current = '';
-  let inQuotes = false;
-  
-  for (let i = 0; i < line.length; i++) {
-    const char = line[i];
-    
-    if (char === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        // Escaped quote
-        current += '"';
-        i++;
-      } else {
-        inQuotes = !inQuotes;
-      }
-    } else if (char === ',' && !inQuotes) {
-      fields.push(current);
-      current = '';
-    } else {
-      current += char;
-    }
-  }
-  fields.push(current);
-  
-  return fields.map(parseCSVField);
-}
-
-// Parse CSV content with all settings
-function parseCSV(content: string, defaultType?: CheckType): ParsedCheck[] {
-  const lines = content.trim().split('\n');
-  const results: ParsedCheck[] = [];
-  
-  if (lines.length === 0) return results;
-  
-  // Parse header to determine column mapping
-  const headerLine = lines[0].toLowerCase();
-  const hasHeader = headerLine.includes('url') || headerLine.includes('name');
-  
-  let columnMap: Map<string, number>;
-  
-  if (hasHeader) {
-    const headers = parseCSVLine(lines[0].toLowerCase());
-    columnMap = new Map();
-    headers.forEach((header, index) => {
-      // Normalize header names
-      const normalized = header.replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
-      columnMap.set(normalized, index);
-    });
-    // Map common alternative header names
-    const aliases: Array<[string, string]> = [
-      ['source_url', 'url'],
-      ['status', 'expected_status_codes'],
-      ['status_code', 'expected_status_codes'],
-      ['status_codes', 'expected_status_codes'],
-      ['check_name', 'name'],
-      ['display_name', 'name'],
-      ['redirect_target', 'redirect_expected_target'],
-      ['target_url', 'redirect_expected_target'],
-      ['target', 'redirect_expected_target'],
-      ['redirect_match', 'redirect_expected_target'],
-      ['expected_target', 'redirect_expected_target'],
-      ['match_mode', 'redirect_match_mode'],
-      ['frequency', 'check_frequency'],
-      ['interval', 'check_frequency'],
-    ];
-    for (const [from, to] of aliases) {
-      if (!columnMap.has(to) && columnMap.has(from)) {
-        columnMap.set(to, columnMap.get(from)!);
-      }
-    }
-  } else {
-    // Default: name, url
-    columnMap = new Map([['name', 0], ['url', 1]]);
-  }
-  
-  const startIndex = hasHeader ? 1 : 0;
-  
-  for (let i = startIndex; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line) continue;
-    
-    const fields = parseCSVLine(line);
-    
-    // Get URL (required)
-    const urlIndex = columnMap.get('url');
-    if (urlIndex === undefined || !fields[urlIndex]) continue;
-    
-    let url = fields[urlIndex];
-    
-    // Auto-add https:// if missing
-    if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      url = 'https://' + url;
-    }
-    
-    // Validate URL
-    try {
-      new URL(url);
-    } catch {
-      continue;
-    }
-    
-    // Build the check request
-    const check: ParsedCheck = {
-      url,
-      name: '',
-    };
-    if (defaultType) {
-      check.type = defaultType;
-    }
-    
-    // Name
-    const nameIndex = columnMap.get('name');
-    if (nameIndex !== undefined && fields[nameIndex]) {
-      check.name = fields[nameIndex];
-    } else {
-      check.name = extractNameFromUrl(url);
-    }
-    
-    // Type
-    const typeIndex = columnMap.get('type');
-    if (typeIndex !== undefined && fields[typeIndex]) {
-      const typeValue = fields[typeIndex].toLowerCase();
-      if (['website', 'rest_endpoint', 'tcp', 'udp', 'ping', 'websocket', 'redirect'].includes(typeValue)) {
-        check.type = typeValue as 'website' | 'rest_endpoint' | 'tcp' | 'udp' | 'ping' | 'websocket' | 'redirect';
-      }
-    }
-    
-    // HTTP Method
-    const methodIndex = columnMap.get('http_method');
-    if (methodIndex !== undefined && fields[methodIndex]) {
-      const methodValue = fields[methodIndex].toUpperCase();
-      if (['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(methodValue)) {
-        check.httpMethod = methodValue as 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD';
-      }
-    }
-    
-    // Expected Status Codes (comma-separated or single value)
-    const statusIndex = columnMap.get('expected_status_codes');
-    if (statusIndex !== undefined && fields[statusIndex]) {
-      const codes = fields[statusIndex].split(/[,;]/).map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n) && n >= 100 && n < 600);
-      if (codes.length > 0) {
-        check.expectedStatusCodes = codes;
-      }
-    }
-    
-    // Check Frequency (minutes)
-    const freqIndex = columnMap.get('check_frequency');
-    if (freqIndex !== undefined && fields[freqIndex]) {
-      const freq = parseInt(fields[freqIndex], 10);
-      if (!isNaN(freq) && freq > 0) {
-        check.checkFrequency = freq;
-      }
-    }
-    
-    // Response Time Limit (ms) - still supported if manually added
-    const rtlIndex = columnMap.get('response_time_limit');
-    if (rtlIndex !== undefined && fields[rtlIndex]) {
-      const limit = parseInt(fields[rtlIndex], 10);
-      if (!isNaN(limit) && limit > 0) {
-        check.responseTimeLimit = limit;
-      }
-    }
-    
-    // Down Confirmation Attempts
-    const dcaIndex = columnMap.get('down_confirmation_attempts');
-    if (dcaIndex !== undefined && fields[dcaIndex]) {
-      const attempts = parseInt(fields[dcaIndex], 10);
-      if (!isNaN(attempts) && attempts >= 0) {
-        check.downConfirmationAttempts = attempts;
-      }
-    }
-    
-    // Cache Control No Cache
-    const ccncIndex = columnMap.get('cache_control_no_cache');
-    if (ccncIndex !== undefined && fields[ccncIndex]) {
-      const value = fields[ccncIndex].toLowerCase();
-      check.cacheControlNoCache = value === 'true' || value === 'yes' || value === '1';
-    }
-    
-    // Request Headers (JSON format)
-    const headersIndex = columnMap.get('request_headers');
-    if (headersIndex !== undefined && fields[headersIndex]) {
-      try {
-        const headers = JSON.parse(fields[headersIndex]);
-        if (typeof headers === 'object' && headers !== null) {
-          check.requestHeaders = headers;
-        }
-      } catch {
-        // Invalid JSON, skip
-      }
-    }
-    
-    // Request Body
-    const bodyIndex = columnMap.get('request_body');
-    if (bodyIndex !== undefined && fields[bodyIndex]) {
-      check.requestBody = fields[bodyIndex];
-    }
-    
-    // Response Validation - Contains Text
-    const containsTextIndex = columnMap.get('response_contains_text');
-    if (containsTextIndex !== undefined && fields[containsTextIndex]) {
-      const texts = fields[containsTextIndex].split('|').map(s => s.trim()).filter(Boolean);
-      if (texts.length > 0) {
-        check.responseValidation = { ...check.responseValidation, containsText: texts };
-      }
-    }
-    
-    // Response Validation - JSON Path
-    const jsonPathIndex = columnMap.get('response_json_path');
-    if (jsonPathIndex !== undefined && fields[jsonPathIndex]) {
-      check.responseValidation = { ...check.responseValidation, jsonPath: fields[jsonPathIndex] };
-    }
-    
-    // Response Validation - Expected Value
-    const expectedValueIndex = columnMap.get('response_expected_value');
-    if (expectedValueIndex !== undefined && fields[expectedValueIndex]) {
-      try {
-        check.responseValidation = { ...check.responseValidation, expectedValue: JSON.parse(fields[expectedValueIndex]) };
-      } catch {
-        // Not valid JSON, use as string
-        check.responseValidation = { ...check.responseValidation, expectedValue: fields[expectedValueIndex] };
-      }
-    }
-
-    // Redirect Validation - Expected Target
-    // Don't auto-prepend a protocol: "contains" matching is commonly used with
-    // raw slugs (e.g. token-signed redirect destinations) where adding https://
-    // would prevent the match.
-    const redirectTargetIndex = columnMap.get('redirect_expected_target');
-    if (redirectTargetIndex !== undefined && fields[redirectTargetIndex]) {
-      check.redirectValidation = {
-        expectedTarget: fields[redirectTargetIndex],
-        matchMode: 'contains',
-      };
-      if (!check.type) {
-        check.type = 'redirect';
-      }
-    }
-
-    // Redirect Validation - Match Mode
-    const redirectMatchModeIndex = columnMap.get('redirect_match_mode') ?? columnMap.get('match_mode');
-    if (redirectMatchModeIndex !== undefined && fields[redirectMatchModeIndex]) {
-      const mode = fields[redirectMatchModeIndex].toLowerCase();
-      if (mode === 'exact' || mode === 'contains') {
-        check.redirectValidation = {
-          expectedTarget: check.redirectValidation?.expectedTarget || '',
-          matchMode: mode,
-        };
-      }
-    }
-
-    results.push(check);
-  }
-  
-  return results;
-}
-
-function extractNameFromUrl(url: string): string {
-  try {
-    const hostname = new URL(url).hostname;
-    return hostname.replace(/^www\./, '');
-  } catch {
-    return url;
-  }
-}
-
-const TEMPLATE_BY_TYPE: Record<CheckType, string> = {
-  website:
-    'name,url,expected_status_codes,check_frequency,response_contains_text\n' +
-    'My Site,https://example.com,200,5,\n' +
-    'Blog,https://blog.example.com,200;301,15,Welcome\n',
-  rest_endpoint:
-    'name,url,http_method,expected_status_codes,check_frequency,request_headers,request_body,response_json_path,response_expected_value\n' +
-    'Health,https://api.example.com/health,GET,200,5,,,$.status,"ok"\n' +
-    'Create User,https://api.example.com/users,POST,201;200,15,"{""Authorization"":""Bearer TOKEN""}","{""name"":""test""}",,\n',
-  redirect:
-    'name,url,redirect_expected_target,redirect_match_mode,expected_status_codes,check_frequency\n' +
-    'Radio Christmas,https://streaming.radiochristmas.co.uk/RadioChristmas,radioxmaslive.radioca.st/stream,contains,302,5\n' +
-    'The 90s,https://streaming.radiochristmas.co.uk/The90sBiggestAnthems,7k1xgurghg0uv,contains,302,5\n' +
-    'Old Domain,https://old.example.com,https://new.example.com,exact,301;302,30\n',
-  tcp:
-    'name,url,check_frequency\n' +
-    'Database,db.example.com:5432,5\n' +
-    'Redis,redis.example.com:6379,5\n',
-  udp:
-    'name,url,check_frequency\n' +
-    'DNS,dns.example.com:53,15\n',
-  ping:
-    'name,url,check_frequency\n' +
-    'Server,server.example.com,5\n' +
-    'Google DNS,8.8.8.8,5\n',
-  websocket:
-    'name,url,check_frequency\n' +
-    'Realtime Feed,wss://ws.example.com/feed,10\n',
-};
 
 function downloadCSVTemplate(type: CheckType) {
   const blob = new Blob([TEMPLATE_BY_TYPE[type]], { type: 'text/csv' });
@@ -526,21 +155,21 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
 
   const csvDetectedInUrlsTab = importType === 'urls' && contentLooksLikeCSV(content);
 
-  const templateItems = useMemo(
+  const template = useMemo(
     () => parseUptimeRobotTemplate(content, plan.minIntervalSeconds),
     [content, plan.minIntervalSeconds],
   );
 
-  const parseContent = useCallback((): ParsedCheck[] => {
-    if (templateItems) return templateItems;
+  const parseContent = useCallback((): ParsedImport => {
+    if (template) return template;
     // Auto-route to CSV parser when content clearly has a CSV header, even on
     // the URLs tab. Otherwise plain-text parsing treats `name,url` headers as
     // URLs and turns the URL itself into the check name.
     if (importType === 'csv' || contentLooksLikeCSV(content)) {
       return parseCSV(content, checkType);
     }
-    return parsePlainText(content).map(item => ({ ...item, type: checkType }));
-  }, [content, importType, checkType, templateItems]);
+    return parsePlainText(content, checkType);
+  }, [content, importType, checkType, template]);
 
   const handleFileUpload = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -620,7 +249,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
     if (imported) trackEvent('monitors_imported', { from_tool: 'uptimerobot', imported });
   };
 
-  const parsedItems = content ? parseContent() : [];
+  const { checks: parsedItems, leftOut } = content ? parseContent() : { checks: [], leftOut: [] };
   const importedIds = results.flatMap(r => (r.success && r.id ? [r.id] : []));
   const successCount = results.filter(r => r.success).length;
   const failureCount = results.filter(r => !r.success).length;
@@ -707,8 +336,8 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
                     </div>
                   ) : (
                     <p className="text-xs text-muted-foreground">
-                      Enter one URL per line. Optionally add a name after a comma or tab.
-                      URLs without http(s):// will have https:// added automatically.
+                      Enter one URL per line. Optionally add a name after a comma or tab.{' '}
+                      {ADDRESS_HINTS[checkType]}
                       {checkType === 'redirect' && ' To set redirect targets per URL, switch to CSV Upload.'}
                     </p>
                   )}
@@ -776,10 +405,10 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
             </Tabs>
 
             {importType !== 'uptimerobot' && <>
-            {templateItems && (
+            {template && (
               <p role="status" className="text-xs text-muted-foreground">
                 This is UptimeRobot's upload template. The type and interval of each row are used, at the fastest your
-                plan allows. Keyword rules and tags are not copied. Rows we can't read are left out.
+                plan allows. Keyword rules and tags are not copied.
               </p>
             )}
             {parsedItems.length > 0 && (
@@ -799,6 +428,18 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
                       ...and {parsedItems.length - 5} more
                     </li>
                   )}
+                </ul>
+              </div>
+            )}
+            {leftOut.length > 0 && (
+              <div className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs">
+                <p className="font-medium">
+                  {leftOut.length} row{leftOut.length !== 1 ? 's' : ''} can't be imported
+                </p>
+                <ul className="mt-2 space-y-1 max-h-[100px] overflow-y-auto">
+                  {leftOut.map((row, i) => (
+                    <li key={i} className="break-words">{row.address}: {row.reason}</li>
+                  ))}
                 </ul>
               </div>
             )}
