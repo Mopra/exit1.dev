@@ -1114,6 +1114,7 @@ export function useChecks(
       checkFrequency?: number;
       immediateRecheckEnabled?: boolean;
       downConfirmationAttempts?: number;
+      httpMethod?: 'GET';
       expectedStatusCodes?: number[];
       checkRegionOverride?: 'us-central1' | 'europe-west1' | 'asia-southeast1' | 'vps-eu-1' | 'vps-us-1' | null;
       timezone?: string | null;
@@ -1151,6 +1152,7 @@ export function useChecks(
               ...(settings.checkFrequency !== undefined && { checkFrequency: settings.checkFrequency }),
               ...(settings.immediateRecheckEnabled !== undefined && { immediateRecheckEnabled: settings.immediateRecheckEnabled }),
               ...(settings.downConfirmationAttempts !== undefined && { downConfirmationAttempts: settings.downConfirmationAttempts }),
+              ...(settings.httpMethod !== undefined && { httpMethod: settings.httpMethod }),
               ...(settings.expectedStatusCodes !== undefined && { expectedStatusCodes: settings.expectedStatusCodes }),
               ...(changedById.get(c.id)?.checkRegionOverride && {
                 checkRegionOverride: settings.checkRegionOverride,

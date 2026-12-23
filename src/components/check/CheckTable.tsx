@@ -75,6 +75,8 @@ import { getRegionLabel, getTypeIcon, getTypeLabel, getSSLCertificateStatus, for
 import { getDomainStatusBadge } from '../../hooks/useDomainIntelligence';
 import { SeverityBadge } from './SeverityBadge';
 import { SilentCheckLabel, type SilentState } from './SilentCheckLabel';
+import { MethodNotAcceptedLabel } from './MethodNotAccepted';
+import { methodNotAccepted } from '../../lib/method-not-accepted';
 import type { SyntheticListenerMap } from '@dnd-kit/core/dist/hooks/utilities';
 
 // Context to thread sortable drag listeners from the row wrapper to the grip handle
@@ -185,6 +187,8 @@ interface CheckTableProps {
   /** The part of silentIds the user has not chosen to leave off. */
   warnIds?: Set<string>;
   onTurnOnEmail?: (id: string) => void;
+  /** Changes a check's request method to GET. Left out for viewers. */
+  onUseGet?: (id: string) => void;
   /** Address for "Turn on email alerts" in bulk edit. Undefined hides it. */
   bulkEmailTo?: string;
   onDelete: (id: string) => void;
@@ -281,6 +285,7 @@ interface CheckTableRowProps {
   isStale: boolean;
   silent?: SilentState;
   onTurnOnEmail?: (id: string) => void;
+  onUseGet?: (id: string) => void;
   searchQuery: string;
   folderColor?: string;
   folderOptions: string[];
@@ -337,6 +342,7 @@ const CheckTableRow = React.memo(function CheckTableRow({
   isStale,
   silent,
   onTurnOnEmail,
+  onUseGet,
   searchQuery,
   folderColor,
   folderOptions,
@@ -359,6 +365,7 @@ const CheckTableRow = React.memo(function CheckTableRow({
 }: CheckTableRowProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const domainOnly = isDomainOnlyCheck(check);
+  const methodProblem = methodNotAccepted(check);
   // A fresh probe result sweeps a band of the status colour across the row.
   const probes = useChangeCount(check.lastChecked);
   const sweep = check.lastChecked ? replayClass('live-sweep', probes) : '';
@@ -449,6 +456,13 @@ const CheckTableRow = React.memo(function CheckTableRow({
                 <div className="text-sm font-mono text-muted-foreground truncate">
                   {highlightText(displayUrl, searchQuery)}
                 </div>
+                {methodProblem && (
+                  <MethodNotAcceptedLabel
+                    problem={methodProblem}
+                    onUseGet={onUseGet && (() => onUseGet(check.id))}
+                    className="pt-1"
+                  />
+                )}
                 {silent && (
                   <SilentCheckLabel
                     state={silent}
@@ -734,6 +748,7 @@ const CheckTable: React.FC<CheckTableProps> = ({
   silentIds,
   warnIds,
   onTurnOnEmail,
+  onUseGet,
   bulkEmailTo,
   onDelete,
   onBulkDelete,
@@ -950,6 +965,8 @@ const CheckTable: React.FC<CheckTableProps> = ({
   const stableOnEdit = useStableCallback(onEdit);
   const stableTurnOnEmail = useStableCallback((id: string) => onTurnOnEmail?.(id));
   const turnOnEmail = onTurnOnEmail ? stableTurnOnEmail : undefined;
+  const stableUseGet = useStableCallback((id: string) => onUseGet?.(id));
+  const changeToGet = onUseGet ? stableUseGet : undefined;
   const handleViewDetails = useCallback((id: string) => {
     navigate(`/checks/${id}`);
   }, [navigate]);
@@ -1279,6 +1296,7 @@ const CheckTable: React.FC<CheckTableProps> = ({
       isStale={staleCheckIds?.has(check.id) ?? false}
       silent={silentState(check.id)}
       onTurnOnEmail={turnOnEmail}
+      onUseGet={changeToGet}
       searchQuery={searchQuery}
       folderOptions={folderOptions}
       folderColor={getFolderColor(check.folder)}
@@ -1307,6 +1325,7 @@ const CheckTable: React.FC<CheckTableProps> = ({
       isStale={staleCheckIds?.has(check.id) ?? false}
       silent={silentState(check.id)}
       onTurnOnEmail={turnOnEmail}
+      onUseGet={changeToGet}
       searchQuery={searchQuery}
       folderColor={getFolderColor(check.folder)}
       folderOptions={folderOptions}

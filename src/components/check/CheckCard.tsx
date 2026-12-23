@@ -55,6 +55,8 @@ import { TweenNumber } from '../ui/TweenNumber';
 import { CheckCountdown } from './CheckCountdown';
 import { SeverityBadge } from './SeverityBadge';
 import { SilentCheckLabel, type SilentState } from './SilentCheckLabel';
+import { MethodNotAcceptedLabel } from './MethodNotAccepted';
+import { methodNotAccepted } from '../../lib/method-not-accepted';
 import { CopyGlyph, useCopiedKey } from '../ui/CopyGlyph';
 
 const NeverCheckedOverlay: React.FC<{ onCheckNow: () => void }> = ({ onCheckNow }) => {
@@ -112,6 +114,8 @@ export interface CheckCardProps {
     /** Set when no one is told if this check goes down. */
     silent?: SilentState;
     onTurnOnEmail?: (id: string) => void;
+    /** Changes this check's request method to GET. Left out for viewers. */
+    onUseGet?: (id: string) => void;
     searchQuery?: string;
     folderOptions?: string[];
     hideCheckbox?: boolean;
@@ -145,6 +149,7 @@ export const CheckCard: React.FC<CheckCardProps> = React.memo(function CheckCard
     isStale = false,
     silent,
     onTurnOnEmail,
+    onUseGet,
     searchQuery = '',
     folderOptions = [],
     hideCheckbox = false,
@@ -169,6 +174,7 @@ export const CheckCard: React.FC<CheckCardProps> = React.memo(function CheckCard
     const regionLabel = getRegionLabel(check.checkRegion);
     const isOffline = check.status === 'offline';
     const isDomainOnly = isDomainOnlyCheck(check);
+    const methodProblem = methodNotAccepted(check);
     // A fresh probe result sweeps a band of the status colour across the card.
     const probes = useChangeCount(check.lastChecked);
     const sweep = check.lastChecked ? replayClass('live-sweep', probes) : '';
@@ -463,6 +469,13 @@ export const CheckCard: React.FC<CheckCardProps> = React.memo(function CheckCard
                 <div className="text-sm font-mono text-muted-foreground break-all">
                     {highlightText(displayUrl, searchQuery)}
                 </div>
+                {methodProblem && (
+                    <MethodNotAcceptedLabel
+                        problem={methodProblem}
+                        onUseGet={onUseGet && (() => onUseGet(check.id))}
+                        className="pt-1"
+                    />
+                )}
                 {silent && (
                     <SilentCheckLabel
                         state={silent}

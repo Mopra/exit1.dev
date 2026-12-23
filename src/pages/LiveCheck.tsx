@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
-import { useAccountId } from '@/AccountProvider';
+import { toast } from 'sonner';
+import { useAccount } from '@/AccountProvider';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Radio, ArrowLeft, ExternalLink } from 'lucide-react';
 import { PageContainer, PageHeader } from '../components/layout';
@@ -16,6 +17,8 @@ import { WsConnectionIndicator, WsFallbackBanner } from '../components/WsConnect
 import { useSilentChecks } from '../hooks/useSilentChecks';
 import { SilentChecksBanner } from '../components/check/SilentChecksBanner';
 import { SilentCheckLabel } from '../components/check/SilentCheckLabel';
+import { MethodNotAcceptedBanner } from '../components/check/MethodNotAccepted';
+import { methodNotAccepted } from '../lib/method-not-accepted';
 import { computeRowTiers } from '../lib/probe-tiers';
 import type { Website } from '../types';
 
@@ -67,7 +70,7 @@ function formatWindow(ms: number): string {
 }
 
 const LiveCheck: React.FC = () => {
-  const accountId = useAccountId();
+  const { accountId, canWrite } = useAccount();
   const { checkId = '' } = useParams<{ checkId: string }>();
   const navigate = useNavigate();
   // The Live page is deliberately available on every plan, Free included.
@@ -78,7 +81,7 @@ const LiveCheck: React.FC = () => {
   // becomes the right call.
   const gated = false;
 
-  const { checks: firestoreChecks } = useChecks(accountId, () => {});
+  const { checks: firestoreChecks, bulkUpdateSettings } = useChecks(accountId, () => {});
   const {
     effectiveChecks,
     regions,
@@ -94,6 +97,17 @@ const LiveCheck: React.FC = () => {
     () => effectiveChecks.find((c) => c.id === checkId),
     [effectiveChecks, checkId],
   );
+
+  const methodProblem = check ? methodNotAccepted(check) : null;
+  const changeToGet = check && canWrite
+    ? () => {
+        // On failure bulkUpdateSettings puts the old value back and says why.
+        bulkUpdateSettings([check.id], { httpMethod: 'GET' }).then(
+          () => toast.success('Changed to GET', { description: 'We will check it again right away.' }),
+          () => {},
+        );
+      }
+    : undefined;
 
   const alerts = useSilentChecks(firestoreChecks);
   const turnOnEmail = check && alerts.canTurnOn
@@ -381,6 +395,12 @@ const LiveCheck: React.FC = () => {
       <div className="w-full mx-auto px-4 sm:px-6 lg:px-8 mb-4">
         <WsFallbackBanner fallbackRegion={fallbackRegion} />
       </div>
+
+      {methodProblem && (
+        <div className="w-full mx-auto px-4 sm:px-6 lg:px-8 mb-6">
+          <MethodNotAcceptedBanner problem={methodProblem} onUseGet={changeToGet} />
+        </div>
+      )}
 
       {check && alerts.ready && alerts.silentIds.has(check.id) && (
         <div className="w-full mx-auto px-4 sm:px-6 lg:px-8 mb-6">

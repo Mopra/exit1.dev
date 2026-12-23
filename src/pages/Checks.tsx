@@ -333,6 +333,14 @@ const Checks: React.FC = () => {
     });
   }, [manualCheck]);
 
+  const handleUseGet = useCallback((id: string) => {
+    // On failure bulkUpdateSettings puts the old value back and says why.
+    bulkUpdateSettings([id], { httpMethod: 'GET' }).then(
+      () => toast.success('Changed to GET', { description: 'We will check it again right away.' }),
+      () => {},
+    );
+  }, [bulkUpdateSettings]);
+
   const handleRefreshMetadata = useCallback(async (check: Website) => {
     const toastId = toast.loading(`Fetching geo data for ${check.name || check.url}…`);
     try {
@@ -807,6 +815,7 @@ const Checks: React.FC = () => {
                 silentIds={alerts.ready ? alerts.silentIds : undefined}
                 warnIds={alerts.ready ? alerts.warnIds : undefined}
                 onTurnOnEmail={alerts.canTurnOn ? (id) => { void turnOnEmailFor([id]); } : undefined}
+                onUseGet={canWrite ? handleUseGet : undefined}
                 bulkEmailTo={alerts.canTurnOn && !alerts.bouncedTo ? alerts.emailTo : undefined}
                 onDelete={deleteCheck}
                 onBulkDelete={bulkDeleteChecks}
