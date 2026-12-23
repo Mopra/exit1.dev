@@ -20,9 +20,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '../ui';
-import { Upload, FileText, AlertCircle, CheckCircle2, XCircle, Download, Globe, Code, ArrowRight, Server, Radio, Wifi, Activity } from 'lucide-react';
+import { Upload, FileText, AlertCircle, CheckCircle2, XCircle, Download, Globe, Code, ArrowRight, Server, Radio, Wifi, Activity, ArrowRightLeft } from 'lucide-react';
 import { apiClient } from '../../api/client';
 import type { AddWebsiteRequest } from '../../api/types';
+import { trackEvent } from '../../lib/analytics';
+import { ImportedAlerts, type ImportAlerts } from './ImportedAlerts';
+import { UptimeRobotImport, type ImportPlan } from './UptimeRobotImport';
 
 type CheckType = 'website' | 'rest_endpoint' | 'tcp' | 'udp' | 'ping' | 'websocket' | 'redirect';
 
@@ -85,9 +88,13 @@ interface BulkImportModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSuccess: () => void;
+  plan: ImportPlan;
+  /** Left out until the alert settings have loaded. */
+  alerts?: ImportAlerts;
 }
 
 interface ImportResult {
+  id?: string;
   url: string;
   name?: string;
   success: boolean;
@@ -98,7 +105,7 @@ interface ParsedCheck extends AddWebsiteRequest {
   name: string;
 }
 
-// Known CSV column tokens — used to detect when pasted content is actually CSV
+// Known CSV column tokens, used to detect when pasted content is actually CSV
 // and route it through parseCSV instead of treating each line as `url,name`.
 const KNOWN_CSV_COLUMNS = new Set([
   'url', 'name', 'type', 'http_method', 'expected_status_codes',
@@ -398,7 +405,7 @@ function parseCSV(content: string, defaultType?: CheckType): ParsedCheck[] {
     }
 
     // Redirect Validation - Expected Target
-    // Don't auto-prepend a protocol — "contains" matching is commonly used with
+    // Don't auto-prepend a protocol: "contains" matching is commonly used with
     // raw slugs (e.g. token-signed redirect destinations) where adding https://
     // would prevent the match.
     const redirectTargetIndex = columnMap.get('redirect_expected_target');
@@ -481,8 +488,8 @@ function downloadCSVTemplate(type: CheckType) {
   URL.revokeObjectURL(url);
 }
 
-export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportModalProps) {
-  const [importType, setImportType] = useState<'urls' | 'csv'>('urls');
+export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }: BulkImportModalProps) {
+  const [importType, setImportType] = useState<'urls' | 'csv' | 'uptimerobot'>('urls');
   const [content, setContent] = useState('');
   const [checkType, setCheckType] = useState<CheckType>('website');
   const [isImporting, setIsImporting] = useState(false);
@@ -531,8 +538,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportMod
     }
   }, []);
 
-  const handleImport = useCallback(async () => {
-    const items = parseContent();
+  const runImport = useCallback(async (items: AddWebsiteRequest[]) => {
     if (items.length === 0) return;
 
     setIsImporting(true);
@@ -544,7 +550,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportMod
     // instead of sitting at 0% until one large request resolves. Each call is
     // independent on the backend (stats + url-hash dedup are persisted per
     // call), so later batches correctly see what earlier batches added.
-    const batches: ParsedCheck[][] = [];
+    const batches: AddWebsiteRequest[][] = [];
     for (let i = 0; i < items.length; i += BULK_IMPORT_BATCH_SIZE) {
       batches.push(items.slice(i, i + BULK_IMPORT_BATCH_SIZE));
     }
@@ -559,7 +565,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportMod
 
         if (result.success && result.data?.results) {
           for (const r of result.data.results) {
-            allResults.push({ url: r.url, name: r.name, success: r.success, error: r.error });
+            allResults.push({ id: r.id, url: r.url, name: r.name, success: r.success, error: r.error });
             if (r.success) anySucceeded = true;
           }
         } else {
@@ -585,9 +591,16 @@ export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportMod
 
     setProgress(100);
     setIsImporting(false);
-  }, [parseContent, onSuccess]);
+    return allResults.filter((r) => r.success).length;
+  }, [onSuccess]);
+
+  const importFromUptimeRobot = async (items: AddWebsiteRequest[]) => {
+    const imported = await runImport(items);
+    if (imported) trackEvent('monitors_imported', { from_tool: 'uptimerobot', imported });
+  };
 
   const parsedItems = content ? parseContent() : [];
+  const importedIds = results.flatMap(r => (r.success && r.id ? [r.id] : []));
   const successCount = results.filter(r => r.success).length;
   const failureCount = results.filter(r => !r.success).length;
 
@@ -600,13 +613,13 @@ export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportMod
             Bulk Import Checks
           </DialogTitle>
           <DialogDescription>
-            Import multiple checks at once by entering URLs or uploading a CSV file.
+            Paste URLs, upload a CSV file, or move your monitors from UptimeRobot.
           </DialogDescription>
         </DialogHeader>
 
         {!showResults ? (
           <>
-            <div className="space-y-2">
+            {importType !== 'uptimerobot' && <div className="space-y-2">
               <Label>Check Type</Label>
               <Select value={checkType} onValueChange={(v) => setCheckType(v as CheckType)}>
                 <SelectTrigger className="w-full">
@@ -626,17 +639,21 @@ export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportMod
               <p className="text-xs text-muted-foreground">
                 Applies to all imported rows. CSV rows can override per-row by including a <code className="font-mono">type</code> column.
               </p>
-            </div>
+            </div>}
 
             <Tabs value={importType} onValueChange={(v) => setImportType(v as typeof importType)} className="flex flex-col">
               <TabsList className="w-fit">
-                <TabsTrigger value="urls" className="cursor-pointer min-w-[5.5rem] px-3 touch-manipulation">
-                  <FileText className="size-4 flex-shrink-0" />
+                <TabsTrigger value="urls" className="cursor-pointer min-w-0 flex-auto px-2 sm:min-w-[5.5rem] sm:flex-none sm:px-3 touch-manipulation">
+                  <FileText className="hidden size-4 sm:block flex-shrink-0" />
                   <span>URLs</span>
                 </TabsTrigger>
-                <TabsTrigger value="csv" className="cursor-pointer min-w-[5.5rem] px-3 touch-manipulation">
-                  <Upload className="size-4 flex-shrink-0" />
+                <TabsTrigger value="csv" className="cursor-pointer min-w-0 flex-auto px-2 sm:min-w-[5.5rem] sm:flex-none sm:px-3 touch-manipulation">
+                  <Upload className="hidden size-4 sm:block flex-shrink-0" />
                   <span>CSV Upload</span>
+                </TabsTrigger>
+                <TabsTrigger value="uptimerobot" className="cursor-pointer min-w-0 flex-auto px-2 sm:min-w-[5.5rem] sm:flex-none sm:px-3 touch-manipulation">
+                  <ArrowRightLeft className="hidden size-4 sm:block flex-shrink-0" />
+                  <span>From UptimeRobot</span>
                 </TabsTrigger>
               </TabsList>
 
@@ -655,7 +672,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportMod
                       <AlertCircle className="size-4 flex-shrink-0 text-warning mt-0.5" />
                       <div className="space-y-1.5">
                         <p className="text-foreground">
-                          Looks like CSV — parsing with column headers instead of one-URL-per-line.
+                          Looks like CSV. We read it with column headers instead of one-URL-per-line.
                         </p>
                         <Button
                           variant="link"
@@ -731,8 +748,13 @@ export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportMod
                   </p>
                 </div>
               </TabsContent>
+
+              <TabsContent value="uptimerobot" className="mt-4">
+                <UptimeRobotImport plan={plan} onImport={importFromUptimeRobot} onCancel={handleClose} />
+              </TabsContent>
             </Tabs>
 
+            {importType !== 'uptimerobot' && <>
             {parsedItems.length > 0 && (
               <div className="rounded-md bg-muted/50 p-3 text-sm">
                 <p className="font-medium">{parsedItems.length} check{parsedItems.length !== 1 ? 's' : ''} detected</p>
@@ -759,7 +781,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportMod
                 Cancel
               </Button>
               <Button
-                onClick={handleImport}
+                onClick={() => { void runImport(parsedItems); }}
                 disabled={parsedItems.length === 0 || isImporting}
                 className="gap-2"
               >
@@ -767,6 +789,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportMod
                 Import {parsedItems.length > 0 ? `${parsedItems.length} Check${parsedItems.length !== 1 ? 's' : ''}` : 'Checks'}
               </Button>
             </DialogFooter>
+            </>}
           </>
         ) : (
           <>
@@ -803,6 +826,10 @@ export function BulkImportModal({ open, onOpenChange, onSuccess }: BulkImportMod
                     </p>
                   </div>
                 </div>
+              )}
+
+              {!isImporting && alerts && importedIds.length > 0 && (
+                <ImportedAlerts checkIds={importedIds} alerts={alerts} />
               )}
 
               <div className="max-h-[300px] overflow-y-auto space-y-2">

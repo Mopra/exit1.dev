@@ -188,6 +188,14 @@ const Checks: React.FC = () => {
   const nextCheckTier = nextTierWithMore(tier, 'maxChecks', maxChecks);
   const atCheckLimit = checks.length >= maxChecks;
   const isGrandfathered = checks.length > maxChecks;
+  // `checks` is rebuilt on every status tick; the import preview only needs the addresses.
+  const checkUrls = checks.map((c) => c.url).join('\n');
+  const importPlan = useMemo(() => ({
+    tier,
+    maxChecks,
+    minIntervalSeconds: getMinCheckIntervalSecondsForTier(tier),
+    existingUrls: checkUrls ? checkUrls.split('\n') : [],
+  }), [tier, maxChecks, checkUrls]);
   const hasDowngradedChecks = React.useMemo(() =>
     checks.some((c) => c.disabledReason === 'plan_downgrade'),
   [checks]);
@@ -686,7 +694,8 @@ const Checks: React.FC = () => {
             <Button
               variant="outline"
               onClick={() => setShowBulkImport(true)}
-              className="gap-2 cursor-pointer hidden sm:inline-flex"
+              aria-label="Bulk Import"
+              className="gap-2 cursor-pointer"
               title={!canWrite ? "Viewers can't make changes" : atCheckLimit ? "Upgrade to Nano to add more checks" : "Import multiple checks at once"}
               disabled={!canWrite || atCheckLimit}
             >
@@ -931,6 +940,15 @@ const Checks: React.FC = () => {
         open={showBulkImport}
         onOpenChange={setShowBulkImport}
         onSuccess={refresh}
+        plan={importPlan}
+        alerts={alerts.ready ? {
+          channels: alerts.newCheck,
+          emailTo: alerts.emailTo,
+          bouncedTo: alerts.bouncedTo,
+          canTurnOn: alerts.canTurnOn,
+          turningOn: alerts.turningOn,
+          turnOnEmail: alerts.turnOnEmail,
+        } : undefined}
       />
 
       {/* Export Checks Modal */}
