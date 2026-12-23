@@ -72,6 +72,7 @@ import { toast } from 'sonner';
 import { getDefaultExpectedStatusCodesValue, getDefaultHttpMethod } from '../../lib/check-defaults';
 import { SEVERITY_LABELS } from '../../lib/severity';
 import { LLM_PRESETS, getLlmPreset } from '../../lib/llm-presets';
+import { CHECK_INTERVALS, heartbeatAlertText } from '../../lib/check-intervals';
 import { usePlan } from '../../hooks/usePlan';
 import { useAdmin } from '@/hooks/useAdmin';
 import { getMinCheckIntervalSecondsForTier } from '../../lib/subscription';
@@ -157,19 +158,8 @@ const formSchema = z.object({
   name: z.string().min(1, 'Display name is required'),
   url: z.string(),
   type: z.enum(['website', 'rest_endpoint', 'llm', 'tcp', 'udp', 'ping', 'websocket', 'redirect', 'dns', 'heartbeat', 'domain']),
-  // Only allow supported values (in seconds): 15, 30, 60, 120, 300, 3600, 86400
-  checkFrequency: z.union([
-    z.literal(15),
-    z.literal(30),
-    z.literal(60),
-    z.literal(120),
-    z.literal(300),
-    z.literal(600),
-    z.literal(900),
-    z.literal(1800),
-    z.literal(3600),
-    z.literal(86400),
-  ]),
+  // Seconds. The steps come from CHECK_INTERVALS; the API can set values in between.
+  checkFrequency: z.number().min(15),
   httpMethod: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']).optional(),
   expectedStatusCodes: z.string().optional(),
   requestHeaders: z.string().optional(),
@@ -572,7 +562,8 @@ export default function CheckForm({
     const cleanUrl = rest;
     const seconds = Math.round((source.checkFrequency ?? 60) * 60); // stored as minutes (can be fractional)
     // Ensure the interval is valid and respects the user's tier minimum
-    const validIntervals = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 86400];
+    // The check's own interval counts too: one set through the API must survive an edit here.
+    const validIntervals: number[] = [...CHECK_INTERVALS.map((i) => i.value), seconds];
     const isValidInterval = validIntervals.includes(seconds);
     // Clamp to tier minimum if needed (e.g., if check was created on nano but user is now on free)
     const clampedSeconds = Math.max(seconds, minCheckIntervalSeconds);
@@ -1599,6 +1590,9 @@ export default function CheckForm({
                               <CheckIntervalSelector
                                 value={field.value}
                                 onChange={field.onChange}
+                                helperText={isHeartbeatType
+                                  ? heartbeatAlertText(field.value, form.watch('downConfirmationAttempts') || undefined, form.watch('immediateRecheckEnabled') !== false)
+                                  : undefined}
                                 label=""
                                 minSeconds={minCheckIntervalSeconds}
                               />

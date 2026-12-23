@@ -6,32 +6,9 @@ import { Label } from './Label';
 import { Button } from './Button';
 import { cheapestTierForIntervalSeconds, type TierKey } from '../../lib/subscription';
 import { billingPlansHref } from '../../lib/billing-links';
+import { CHECK_INTERVALS, formatIntervalLabel } from '../../lib/check-intervals';
 
-
-
-export const CHECK_INTERVALS = [
-  { value: 15, label: '15 seconds' },
-  { value: 30, label: '30 seconds' },
-  { value: 60, label: '1 minute' },
-  { value: 120, label: '2 minutes' },
-  { value: 300, label: '5 minutes' },
-  { value: 600, label: '10 minutes' },
-  { value: 900, label: '15 minutes' },
-  { value: 1800, label: '30 minutes' },
-  { value: 3600, label: '1 hour' },
-  { value: 86400, label: '24 hours' }
-] as const;
-
-/** Human label for an interval in seconds. Falls back for off-ladder values. */
-export function formatIntervalLabel(seconds: number): string {
-  const known = CHECK_INTERVALS.find((i) => i.value === seconds);
-  if (known) return known.label;
-  if (seconds < 60) return `${seconds} seconds`;
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
-  const hours = Math.round(minutes / 60);
-  return `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
-}
+export { CHECK_INTERVALS, formatIntervalLabel };
 
 interface CheckIntervalSelectorProps {
   value: number;
@@ -76,6 +53,8 @@ const CheckIntervalSelector: React.FC<CheckIntervalSelectorProps> = ({
         value={value.toString()}
         onValueChange={(newValue) => {
           const seconds = parseInt(newValue);
+          // Radix reports '' when the value it is given has no step in the list yet.
+          if (Number.isNaN(seconds)) return;
           if (isLocked(seconds)) {
             // Do NOT apply it. Radix has already closed the menu, so the hint below
             // explains the gate and the field keeps its previous value.
