@@ -36,6 +36,7 @@ import { insertCheckHistory, BigQueryCheckHistory, flushBigQueryInserts } from "
 import { CheckRegion, pickNearestRegion, peerRegionFor } from "./check-region";
 import { callPeerConfirm, isPeerEnabledForCheck, type PeerConfirmResult } from "./peer-confirm";
 import { clearUnconfirmedDown, evaluateUnconfirmedDown } from "./self-connectivity";
+import { describeHostBlock, hostBlockTracker, isPossibleHostBlock } from "./host-block";
 import { sendPeerDisagreementEmail } from "./peer-disagreement-notify";
 import { handleCheckDisabled } from "./check-events";
 import { hasResponseValidation as hasResponseValidationConfig } from "./response-validation";
@@ -1526,9 +1527,22 @@ async function runOneCheck(
     const selfDeferReason = peerResult !== null
       ? await evaluateUnconfirmedDown(check.id, peerResult)
       : null;
+    // Known host whose firewall resets both our regions for minutes at a time
+    // (host-block.ts). The peer agreeing proves nothing there. The history row
+    // is still written, unconfirmed, and says that the host blocked us.
+    const blockingHost = hostBlockTracker.evaluate({
+      checkId: check.id,
+      address: checkResult.targetIp,
+      reading: checkResult,
+      peer: peerResult,
+      now,
+    });
+    if (blockingHost !== null) {
+      checkResult.error = describeHostBlock(blockingHost, checkResult);
+    }
     // failureSuppressed: this offline probe must not count. Either the peer
     // saw the target online, or we cannot trust our own observation.
-    const failureSuppressed = peerSuppressed || selfDeferReason !== null;
+    const failureSuppressed = peerSuppressed || selfDeferReason !== null || blockingHost !== null;
 
     const failureStartTime =
       observedIsDown && !failureSuppressed
@@ -4396,6 +4410,12 @@ export const manualCheck = onCall({
       // no observation: keep the stored status, write nothing, alert nobody.
       if ((checkResult as { probeBlocked?: boolean }).probeBlocked === true) {
         logger.warn(`Manual check: probe blocked for ${checkId}: ${checkResult.error}`);
+        return { status: website.status ?? 'unknown', lastChecked: Date.now() };
+      }
+      // Same for a host known to reset our probes (host-block.ts): one reading
+      // without the peer region must not flip the check. The schedule decides.
+      if (isPossibleHostBlock(checkResult.targetIp, checkResult)) {
+        logger.warn(`Manual check: host may be blocking us for ${checkId}: ${checkResult.error}`);
         return { status: website.status ?? 'unknown', lastChecked: Date.now() };
       }
       const status = checkResult.status;
