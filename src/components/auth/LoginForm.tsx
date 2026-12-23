@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useSignIn, useSignUp } from '@clerk/clerk-react';
 import { useNavigate, Link, useLocation } from 'react-router-dom';
 import { cn } from "@/lib/utils"
+import { emailFormatError } from '@/lib/email-format';
 import { Button } from "@/components/ui/Button"
 import {
   Card,
@@ -111,12 +112,6 @@ export function LoginForm({
     emailRef.current?.focus();
   }, []);
 
-  const validateEmail = (value: string): string | undefined => {
-    if (!value) return 'Email is required';
-    if (!/^[\w-.]+@([\w-]+\.)+[\w-]{2,}$/.test(value)) return 'Invalid email format';
-    return undefined;
-  };
-  
   const validatePassword = (value: string): string | undefined => {
     if (!value) return 'Password is required';
     return undefined;
@@ -127,7 +122,7 @@ export function LoginForm({
       setEmailError(undefined);
       return;
     }
-    setEmailError(validateEmail(email));
+    setEmailError(emailFormatError(email));
   };
 
   const handlePasswordBlur = () => {
@@ -148,7 +143,7 @@ export function LoginForm({
     trackSignUpSubmit('email', 'login');
     try {
       const result = await signUp.create({
-        emailAddress: email,
+        emailAddress: email.trim(),
         password,
       });
 
@@ -194,7 +189,7 @@ export function LoginForm({
       return;
     }
 
-    const emailErr = validateEmail(email);
+    const emailErr = emailFormatError(email);
     const passwordErr = validatePassword(password);
     setEmailError(emailErr);
     setPasswordError(passwordErr);
@@ -231,7 +226,7 @@ export function LoginForm({
         // User belongs to prod instance or is new - use normal authentication
         log('User is on prod instance or new, using normal Clerk authentication');
         const result = await signIn.create({
-          identifier: email,
+          identifier: email.trim(),
           password,
         });
 

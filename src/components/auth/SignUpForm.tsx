@@ -2,6 +2,7 @@ import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { useSignUp } from '@clerk/clerk-react';
 import { useNavigate, Link, useLocation } from 'react-router-dom';
 import { cn } from "@/lib/utils"
+import { emailFormatError } from '@/lib/email-format';
 import { Button } from "@/components/ui/Button"
 import {
   Card,
@@ -91,12 +92,6 @@ export function SignUpForm({
     }
   };
 
-  const validateEmail = (value: string): string | undefined => {
-    if (!value) return 'Email is required';
-    if (!/^[\w-.]+@([\w-]+\.)+[\w-]{2,}$/.test(value)) return 'Invalid email format';
-    return undefined;
-  };
-  
   const validatePassword = (value: string): string | undefined => {
     if (!value) return 'Password is required';
     return undefined;
@@ -111,7 +106,7 @@ export function SignUpForm({
       trackSignUpError('email', 'client_terms_not_accepted', 'validate');
     }
 
-    const emailErr = validateEmail(email);
+    const emailErr = emailFormatError(email);
     const passwordErr = validatePassword(password);
     setEmailError(emailErr);
     setPasswordError(passwordErr);
@@ -157,7 +152,7 @@ export function SignUpForm({
       }
       
       const result = await signUp!.create({
-        emailAddress: email,
+        emailAddress: email.trim(),
         password,
         unsafeMetadata: {
           legalAcceptedAt: Date.now(),
@@ -378,7 +373,7 @@ export function SignUpForm({
                       onChange={(e) => {
                         setEmail(e.target.value);
                         if (emailError) {
-                          setEmailError(validateEmail(e.target.value));
+                          setEmailError(emailFormatError(e.target.value));
                         }
                       }}
                       onBlur={() => {
@@ -386,7 +381,7 @@ export function SignUpForm({
                           setEmailError(undefined);
                           return;
                         }
-                        setEmailError(validateEmail(email));
+                        setEmailError(emailFormatError(email));
                       }}
                       className={emailError ? 'border-destructive' : ''}
                     />

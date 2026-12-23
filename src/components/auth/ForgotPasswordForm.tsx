@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useSignIn } from '@clerk/clerk-react';
 import { useLocation, Link } from 'react-router-dom';
 import { cn } from "@/lib/utils"
+import { emailFormatError } from '@/lib/email-format';
 import { Button } from "@/components/ui/Button"
 import {
   Card,
@@ -31,12 +32,6 @@ export function ForgotPasswordForm({
   const [success, setSuccess] = useState(false);
   const [signInFailed, setSignInFailed] = useState(false);
 
-  const validateEmail = (value: string): string | undefined => {
-    if (!value) return 'Email is required';
-    if (!/^[\w-.]+@([\w-]+\.)+[\w-]{2,}$/.test(value)) return 'Invalid email format';
-    return undefined;
-  };
-
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     
@@ -45,7 +40,7 @@ export function ForgotPasswordForm({
       return;
     }
 
-    const emailError = validateEmail(email);
+    const emailError = emailFormatError(email);
     if (emailError) {
       setError(emailError);
       return;
@@ -57,7 +52,7 @@ export function ForgotPasswordForm({
     try {
       await signIn.create({
         strategy: 'reset_password_email_code',
-        identifier: email,
+        identifier: email.trim(),
       });
       setStep('code');
     } catch (err: any) {
