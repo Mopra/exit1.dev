@@ -1,6 +1,6 @@
 /**
  * Response body validation for HTTP/REST checks: text assertions and JSONPath
- * assertions, evaluated against the (possibly truncated) response body snippet.
+ * assertions, evaluated against the (possibly cut off) response body.
  *
  * Kept pure and dependency-free like json-path.ts, because it runs on the VPS
  * runner too (via the compiled functions/lib).
@@ -40,6 +40,15 @@ export interface ResponseValidationResult {
   reason?: string;
 }
 
+/**
+ * How much of a response is kept: the block page detection looks at it, and
+ * it is the most that is ever stored or sent on.
+ */
+export const BODY_SNIPPET_BYTES = 8 * 1024;
+
+/** How much of a response is read when a text or JSON rule has to be checked. */
+export const VALIDATION_BODY_BYTES = 64 * 1024;
+
 /** The JSONPath assertions a check actually runs: the list if set, else the legacy single one. */
 export function effectiveJsonAssertions(validation: ResponseValidation): JsonAssertion[] {
   const list = (validation.jsonAssertions ?? []).filter(
@@ -71,11 +80,29 @@ export function hasResponseValidation(validation: ResponseValidation | undefined
 const nonEmpty = (list: string[] | undefined): string[] =>
   (list ?? []).filter((t) => typeof t === "string" && t.length > 0);
 
+/** How many bytes of the response this check needs. */
+export function bodyReadLimit(validation: ResponseValidation | undefined | null): number {
+  if (!validation) return BODY_SNIPPET_BYTES;
+  const hasRule =
+    nonEmpty(validation.containsText).length > 0 ||
+    nonEmpty(validation.notContainsText).length > 0 ||
+    effectiveJsonAssertions(validation).length > 0;
+  return hasRule ? VALIDATION_BODY_BYTES : BODY_SNIPPET_BYTES;
+}
+
+/**
+ * `cutAtBytes` is set when `body` is only the start of the response: the
+ * number of bytes that were read. A failure then says so, because the missing
+ * part may hold the text, or the end of perfectly valid JSON.
+ */
 export function evaluateResponseValidation(
   body: string,
   validation: ResponseValidation,
-  maxBodyBytes: number,
+  cutAtBytes?: number,
 ): ResponseValidationResult {
+  const cutNote = cutAtBytes === undefined
+    ? ""
+    : ` (only the first ${cutAtBytes} bytes of the response were read)`;
   const lowerBody = body.toLowerCase();
   const includes = (text: string) => lowerBody.includes(text.toLowerCase());
 
@@ -86,18 +113,18 @@ export function evaluateResponseValidation(
       if (!required.some(includes)) {
         return {
           passed: false,
-          reason: `Response did not contain any of the expected texts: ${required.map((t) => JSON.stringify(t)).join(", ")}`,
+          reason: `Response did not contain any of the expected texts: ${required.map((t) => JSON.stringify(t)).join(", ")}${cutNote}`,
         };
       }
     } else {
       const missing = required.find((t) => !includes(t));
       if (missing !== undefined) {
-        return { passed: false, reason: `Response did not contain expected text: ${JSON.stringify(missing)}` };
+        return { passed: false, reason: `Response did not contain expected text: ${JSON.stringify(missing)}${cutNote}` };
       }
     }
   }
 
-  // Forbidden text. Only the snippet is searched, so text past the cap goes unseen.
+  // Forbidden text. Text past the part that was read goes unseen.
   const forbidden = nonEmpty(validation.notContainsText).find(includes);
   if (forbidden !== undefined) {
     return { passed: false, reason: `Response contained forbidden text: ${JSON.stringify(forbidden)}` };
@@ -112,8 +139,8 @@ export function evaluateResponseValidation(
   } catch {
     return {
       passed: false,
-      reason: body.length >= maxBodyBytes
-        ? `JSONPath validation failed: response body is not valid JSON within the first ${maxBodyBytes} bytes`
+      reason: cutAtBytes !== undefined
+        ? `JSONPath validation could not run: only the first ${cutAtBytes} bytes of the response were read, so the JSON is incomplete`
         : "JSONPath validation failed: response body is not valid JSON",
     };
   }

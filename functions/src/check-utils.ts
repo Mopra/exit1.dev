@@ -16,7 +16,7 @@ import { cachedLookup } from "./dns-cache";
 import dns from "dns/promises";
 import { DnsRecordType } from "./types";
 import { normalizeDnsValues } from "./dns-normalize";
-import { evaluateResponseValidation } from "./response-validation";
+import { BODY_SNIPPET_BYTES, bodyReadLimit, evaluateResponseValidation } from "./response-validation";
 import { detectWafBlock, describeWafBlock, mayBeWafResponse } from "./waf-block";
 import {
   describeProbeBlock,
@@ -63,7 +63,12 @@ type HttpRequestResult = {
   statusCode: number;
   statusMessage?: string;
   headers: Headers;
+  /** The first BODY_SNIPPET_BYTES of the body. The only part that may be stored or sent on. */
   bodySnippet?: string;
+  /** All that was read, for the text and JSON rules. Longer than bodySnippet only when asked for. */
+  body?: string;
+  /** Set when `body` is only the start of the response: how many bytes were read. */
+  bodyCutAtBytes?: number;
   /** True when the body was read (bodySnippet may still be undefined for an empty body). */
   bodyRead: boolean;
   timings: CheckTimings;
@@ -149,7 +154,10 @@ const parseSocketTarget = (rawUrl: string, protocol: 'tcp:' | 'udp:') => {
 };
 
 const RANGE_HEADER_VALUE = "bytes=0-0";
-const MAX_BODY_SNIPPET_BYTES = 8192;
+// How long a probe waits for the part of a body after the first
+// BODY_SNIPPET_BYTES. A response that keeps the connection open (a stream)
+// is judged on what came in, it does not run into the check timeout.
+const BODY_REST_TIMEOUT_MS = 5_000;
 
 const shouldRetryRange = (statusCode: number): boolean =>
   statusCode === 400 ||
@@ -206,36 +214,66 @@ const headersFromNode = (rawHeaders: http.IncomingHttpHeaders): Headers => {
   return headers;
 };
 
+type BodyRead = {
+  snippet?: string;
+  body?: string;
+  cutAtBytes?: number;
+  firstByteAt: number;
+  /** When the snippet was in. Response time counts to here, however much more is read. */
+  snippetAt: number;
+};
+
 // Accumulates chunks until maxBytes or end-of-body, then aborts the download.
 // Reading across chunks (not just the first one) matters for chunked-transfer
 // responses, where containsText/jsonPath targets can arrive split mid-document.
 const readBodySnippet = (
   res: http.IncomingMessage,
   maxBytes: number,
-  fallbackFirstByteAt: number
-): Promise<{ snippet?: string; firstByteAt: number }> =>
+  fallbackFirstByteAt: number,
+  // Called once when the snippet is in and more is wanted. Returns how long
+  // the rest may take.
+  onSnippet: () => number
+): Promise<BodyRead> =>
   new Promise((resolve) => {
     let resolved = false;
     let firstByteAt: number | undefined;
+    let snippetAt: number | undefined;
+    let restTimer: NodeJS.Timeout | undefined;
     const chunks: Buffer[] = [];
     let totalBytes = 0;
 
     const cleanup = () => {
+      if (restTimer) clearTimeout(restTimer);
       res.removeListener("data", onData);
       res.removeListener("end", onEnd);
-      res.removeListener("error", onEnd);
+      res.removeListener("error", onError);
     };
 
-    const finish = () => {
+    const finish = (complete: boolean) => {
       if (resolved) return;
       resolved = true;
       cleanup();
+      const finishedAt = Date.now();
       if (chunks.length === 0) {
-        resolve({ snippet: undefined, firstByteAt: fallbackFirstByteAt });
+        resolve({ firstByteAt: fallbackFirstByteAt, snippetAt: finishedAt });
         return;
       }
-      const body = Buffer.concat(chunks).subarray(0, maxBytes);
-      resolve({ snippet: new TextDecoder().decode(body), firstByteAt: firstByteAt ?? fallbackFirstByteAt });
+      const read = Buffer.concat(chunks).subarray(0, maxBytes);
+      const body = new TextDecoder().decode(read);
+      resolve({
+        body,
+        snippet: read.length > BODY_SNIPPET_BYTES
+          ? new TextDecoder().decode(read.subarray(0, BODY_SNIPPET_BYTES))
+          : body,
+        cutAtBytes: complete ? undefined : read.length,
+        firstByteAt: firstByteAt ?? fallbackFirstByteAt,
+        snippetAt: snippetAt ?? finishedAt,
+      });
+    };
+
+    const stop = (complete: boolean) => {
+      finish(complete);
+      res.destroy();
     };
 
     const onData = (chunk: Buffer) => {
@@ -244,16 +282,20 @@ const readBodySnippet = (
       chunks.push(chunk);
       totalBytes += chunk.length;
       if (totalBytes >= maxBytes) {
-        finish();
-        res.destroy();
+        // A body of exactly maxBytes is whole, if the server said its length.
+        stop(totalBytes === maxBytes && Number(res.headers["content-length"]) === maxBytes);
+      } else if (totalBytes >= BODY_SNIPPET_BYTES && snippetAt === undefined) {
+        snippetAt = Date.now();
+        restTimer = setTimeout(() => stop(false), onSnippet());
       }
     };
 
-    const onEnd = () => finish();
+    const onEnd = () => finish(true);
+    const onError = () => finish(false);
 
     res.on("data", onData);
     res.once("end", onEnd);
-    res.once("error", onEnd);
+    res.once("error", onError);
   });
 
 // Request framing belongs to the HTTP client. A customer value here could
@@ -300,6 +342,7 @@ export const performHttpRequest = async ({
   body,
   useRange,
   readBody,
+  maxBodyBytes = BODY_SNIPPET_BYTES,
   totalTimeoutMs,
   onResolved,
   ignoreSslErrors,
@@ -310,6 +353,8 @@ export const performHttpRequest = async ({
   body?: string;
   useRange: boolean;
   readBody: boolean;
+  /** How much of the body to read, see bodyReadLimit. */
+  maxBodyBytes?: number;
   totalTimeoutMs: number;
   // Reports the IP this request actually talked to, as observed on the socket.
   // Fires before the response (and before a connect-stage error), so failure
@@ -351,6 +396,8 @@ export const performHttpRequest = async ({
   const clearTimers = () => {
     if (totalTimeoutId) clearTimeout(totalTimeoutId);
   };
+  // Set while the rest of a long body is read, see readBodySnippet.
+  let readingRest = false;
 
   return await new Promise<HttpRequestResult>((resolve, reject) => {
     const abortWithStage = (stage: string, timeoutMs: number) => {
@@ -394,11 +441,16 @@ export const performHttpRequest = async ({
       async (res) => {
         responseAt = Date.now();
 
-        let bodySnippet: string | undefined;
+        let bodyResult: BodyRead | undefined;
         if (readBody) {
-          const chunkResult = await readBodySnippet(res, MAX_BODY_SNIPPET_BYTES, responseAt);
-          firstByteAt = chunkResult.firstByteAt;
-          bodySnippet = chunkResult.snippet;
+          bodyResult = await readBodySnippet(res, maxBodyBytes, responseAt, () => {
+            // The target has answered. From here the rest of the body has its
+            // own timer, inside what is left of the total time.
+            clearTimers();
+            readingRest = true;
+            return Math.max(0, Math.min(BODY_REST_TIMEOUT_MS, startTime + totalTimeoutMs - Date.now()));
+          });
+          firstByteAt = bodyResult.firstByteAt;
         } else {
           firstByteAt = responseAt;
           res.destroy();
@@ -412,14 +464,16 @@ export const performHttpRequest = async ({
           connectMs: connectAt && (dnsAt || startTime) ? connectAt - (dnsAt || startTime) : undefined,
           tlsMs: secureAt && connectAt ? secureAt - connectAt : undefined,
           ttfbMs: firstByteAt ? firstByteAt - ttfbStart : undefined,
-          totalMs: Date.now() - startTime,
+          totalMs: (bodyResult?.snippetAt ?? Date.now()) - startTime,
         };
 
         resolve({
           statusCode: res.statusCode || 0,
           statusMessage: res.statusMessage,
           headers: headersFromNode(res.headers),
-          bodySnippet,
+          bodySnippet: bodyResult?.snippet,
+          body: bodyResult?.body,
+          bodyCutAtBytes: bodyResult?.cutAtBytes,
           bodyRead: readBody,
           timings,
           url,
@@ -477,6 +531,9 @@ export const performHttpRequest = async ({
 
     req.on("error", (error) => {
       clearTimers();
+      // The target answered and the snippet is in. A connection lost after that
+      // ends the body early (readBodySnippet settles it), it is no failed request.
+      if (readingRest) return;
       reject(error);
     });
 
@@ -1042,6 +1099,7 @@ export async function checkRestEndpoint(
 
     const disableRange = options?.disableRange === true;
     const shouldReadBody = Boolean(website.responseValidation);
+    const maxBodyBytes = bodyReadLimit(website.responseValidation);
     const shouldUseRange =
       !disableRange && requestedMethod === "GET" && !website.responseValidation;
     if (!shouldUseRange) {
@@ -1070,6 +1128,7 @@ export async function checkRestEndpoint(
         body,
         useRange,
         readBody,
+        maxBodyBytes,
         totalTimeoutMs: timeoutMs,
         ignoreSslErrors: website.ignoreSslErrors === true,
         // First observation only. Later hops (redirect chain, https fallback)
@@ -1251,7 +1310,8 @@ export async function checkRestEndpoint(
     );
     const edge = extractEdgeHints(httpResult.headers);
     
-    // Read only the first chunk for validation to avoid full body downloads
+    // The part that may leave this function: results are stored in BigQuery and
+    // sent between servers. The rules below see all that was read.
     const responseBody = httpResult.bodySnippet;
     
     // Check if status code is in expected range
@@ -1260,11 +1320,11 @@ export async function checkRestEndpoint(
     // Validate response body if specified.
     let bodyValidationPassed = true;
     let bodyValidationReason: string | undefined;
-    if (responseBody && website.responseValidation) {
+    if (httpResult.body && website.responseValidation) {
       const result = evaluateResponseValidation(
-        responseBody,
+        httpResult.body,
         website.responseValidation,
-        MAX_BODY_SNIPPET_BYTES
+        httpResult.bodyCutAtBytes
       );
       bodyValidationPassed = result.passed;
       bodyValidationReason = result.reason;

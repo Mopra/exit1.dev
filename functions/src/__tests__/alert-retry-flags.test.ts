@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { applyPendingRetryFlags, shouldRetryAlert } from "../alert-retry-flags";
+import { applyPendingRetryFlags, isOwedUpTooOld, shouldRetryAlert } from "../alert-retry-flags";
 import type { AlertResult } from "../alert";
 
 // Regression coverage for the per-channel "deferred alert dropped" bug.
@@ -30,7 +30,8 @@ test("recovery: email sent but SMS deferred keeps the SMS retry pending (the bug
 
   // Email is satisfied — its flag must clear.
   assert.equal(updateData.pendingUpEmail, false);
-  assert.equal(updateData.pendingUpSince, null);
+  // The clock runs for whichever channel is owed: old owed UPs are dropped.
+  assert.equal(updateData.pendingUpSince, NOW);
   // SMS is still owed — its flag MUST stay set so the next probe retries it.
   assert.equal(updateData.pendingUpSms, true, "deferred recovery SMS must remain pending");
 });
@@ -142,4 +143,43 @@ test("webhook re-drive flag is set only from the explicit result field", () => {
   applyPendingRetryFlags(updateData, result, "offline", NOW, {});
   assert.equal(updateData.pendingDownEmail, true);
   assert.equal(updateData.pendingDownWebhooks, false);
+});
+
+// ── An owed UP has an end, an owed DOWN has none ──────────────────────────
+
+const MIN = 60_000;
+
+test("an owed UP is dropped after about an hour", () => {
+  assert.equal(isOwedUpTooOld({ pendingUpSince: NOW - 10 * MIN }, NOW), false);
+  assert.equal(isOwedUpTooOld({ pendingUpSince: NOW - 60 * MIN }, NOW), false);
+  assert.equal(isOwedUpTooOld({ pendingUpSince: NOW - 71 * MIN }, NOW), true);
+  assert.equal(isOwedUpTooOld({ pendingUpSince: NOW - 20 * 24 * 60 * MIN }, NOW), true);
+});
+
+test("a flag without a time falls back to the last status change, and counts as old without one", () => {
+  assert.equal(isOwedUpTooOld({ pendingUpSince: null, lastStatusChange: NOW - 10 * MIN }, NOW), false);
+  assert.equal(isOwedUpTooOld({ pendingUpSince: null, lastStatusChange: NOW - 300 * MIN }, NOW), true);
+  assert.equal(isOwedUpTooOld({}, NOW), true);
+  assert.equal(isOwedUpTooOld({ pendingUpSince: null, lastStatusChange: null }, NOW), true);
+});
+
+test("a leftover clock from an earlier outage does not make a new UP old", () => {
+  assert.equal(isOwedUpTooOld({ pendingUpSince: NOW - 9_000 * MIN, lastStatusChange: NOW - MIN }, NOW), false);
+});
+
+test("a check that runs rarely gets one retry, not two", () => {
+  for (const checkFrequency of [60, 1440]) {
+    const owed = { pendingUpSince: NOW, checkFrequency };
+    assert.equal(isOwedUpTooOld(owed, NOW + checkFrequency * MIN + 30_000), false);
+    assert.equal(isOwedUpTooOld(owed, NOW + 2 * checkFrequency * MIN), true);
+  }
+});
+
+test("going down again clears an owed UP on every channel", () => {
+  const updateData: Record<string, unknown> = {};
+  applyPendingRetryFlags(updateData, { delivered: true }, "offline", NOW, { pendingUpSince: NOW - 5 * MIN });
+  assert.deepEqual(
+    [updateData.pendingUpEmail, updateData.pendingUpSince, updateData.pendingUpSms, updateData.pendingUpWebhooks],
+    [false, null, false, false],
+  );
 });

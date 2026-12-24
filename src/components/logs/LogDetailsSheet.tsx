@@ -805,7 +805,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
                             </Button>
                           </div>
                           <p className="text-xs text-muted-foreground">
-                            What the checker saw when response validation failed (first 8 KB).
+                            The start of the response (up to 8 KB) when validation failed.
                           </p>
                           <pre className="font-mono text-xs text-foreground bg-neutral-950/60 border border-neutral-800/50 rounded-md p-3 max-h-64 overflow-auto whitespace-pre-wrap break-all">
                             {logEntry.responseBodySample}

@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { evaluateResponseValidation, effectiveJsonAssertions } from "../response-validation";
+import {
+  BODY_SNIPPET_BYTES,
+  VALIDATION_BODY_BYTES,
+  bodyReadLimit,
+  effectiveJsonAssertions,
+  evaluateResponseValidation,
+} from "../response-validation";
 import { assertJsonPath } from "../json-path";
 
 // The /health payload from the feature request.
@@ -13,8 +19,6 @@ const HEALTH = JSON.stringify({
     "billing": { ok: false, sinceMs: "900000", overdue: true },
   },
 });
-
-const MAX = 1024 * 64;
 
 test("numeric operators compare numbers and numeric strings", () => {
   const body = JSON.parse(HEALTH);
@@ -38,10 +42,10 @@ test("numeric operators fail clearly on non-numbers and missing paths", () => {
 
 test("legacy single assertion still runs unchanged", () => {
   assert.deepEqual(
-    evaluateResponseValidation(HEALTH, { jsonPath: "$.database", expectedValue: "ok" }, MAX),
+    evaluateResponseValidation(HEALTH, { jsonPath: "$.database", expectedValue: "ok" }),
     { passed: true },
   );
-  const failed = evaluateResponseValidation(HEALTH, { jsonPath: "$.database", jsonPathOperator: "not_equals", expectedValue: "ok" }, MAX);
+  const failed = evaluateResponseValidation(HEALTH, { jsonPath: "$.database", jsonPathOperator: "not_equals", expectedValue: "ok" });
   assert.equal(failed.passed, false);
 });
 
@@ -62,7 +66,7 @@ test("jsonAssertions all mode needs every assertion and reports each failure", (
       { path: "$.engines['mail-intake'].sinceMs", operator: "less_than", expectedValue: 300000 },
       { path: "$.engines['mail-intake'].overdue", operator: "equals", expectedValue: false },
     ],
-  }, MAX);
+  });
   assert.deepEqual(ok, { passed: true });
 
   const bad = evaluateResponseValidation(HEALTH, {
@@ -72,7 +76,7 @@ test("jsonAssertions all mode needs every assertion and reports each failure", (
       { path: "$.engines.billing.ok", operator: "equals", expectedValue: true },
       { path: "$.engines.billing.sinceMs", operator: "less_than", expectedValue: 300000 },
     ],
-  }, MAX);
+  });
   assert.equal(bad.passed, false);
   assert.match(bad.reason ?? "", /^2 JSON assertions failed: /);
 });
@@ -82,31 +86,68 @@ test("jsonAssertions any mode passes when one assertion holds", () => {
     { path: "$.engines.billing.ok", operator: "equals" as const, expectedValue: true },
     { path: "$.engines['mail-intake'].ok", operator: "equals" as const, expectedValue: true },
   ];
-  assert.deepEqual(evaluateResponseValidation(HEALTH, { jsonAssertionsMode: "any", jsonAssertions: assertions }, MAX), { passed: true });
+  assert.deepEqual(evaluateResponseValidation(HEALTH, { jsonAssertionsMode: "any", jsonAssertions: assertions }), { passed: true });
   const none = evaluateResponseValidation(HEALTH, {
     jsonAssertionsMode: "any",
     jsonAssertions: [assertions[0], { path: "$.database", operator: "equals", expectedValue: "down" }],
-  }, MAX);
+  });
   assert.equal(none.passed, false);
   assert.match(none.reason ?? "", /^No JSON assertion passed/);
 });
 
 test("text: contains all (default), contains any, and must not contain", () => {
-  assert.equal(evaluateResponseValidation(HEALTH, { containsText: ["ready", "DATABASE"] }, MAX).passed, true);
-  assert.equal(evaluateResponseValidation(HEALTH, { containsText: ["ready", "maintenance"] }, MAX).passed, false);
-  assert.equal(evaluateResponseValidation(HEALTH, { containsText: ["ready", "maintenance"], containsTextMode: "any" }, MAX).passed, true);
-  const anyMiss = evaluateResponseValidation(HEALTH, { containsText: ["foo", "bar"], containsTextMode: "any" }, MAX);
+  assert.equal(evaluateResponseValidation(HEALTH, { containsText: ["ready", "DATABASE"] }).passed, true);
+  assert.equal(evaluateResponseValidation(HEALTH, { containsText: ["ready", "maintenance"] }).passed, false);
+  assert.equal(evaluateResponseValidation(HEALTH, { containsText: ["ready", "maintenance"], containsTextMode: "any" }).passed, true);
+  const anyMiss = evaluateResponseValidation(HEALTH, { containsText: ["foo", "bar"], containsTextMode: "any" });
   assert.equal(anyMiss.passed, false);
   assert.match(anyMiss.reason ?? "", /any of the expected texts/);
-  const forbidden = evaluateResponseValidation(HEALTH, { notContainsText: ["error", "Overdue"] }, MAX);
+  const forbidden = evaluateResponseValidation(HEALTH, { notContainsText: ["error", "Overdue"] });
   assert.equal(forbidden.passed, false);
   assert.match(forbidden.reason ?? "", /forbidden text: "Overdue"/);
-  assert.equal(evaluateResponseValidation(HEALTH, { notContainsText: ["error", ""] }, MAX).passed, true);
+  assert.equal(evaluateResponseValidation(HEALTH, { notContainsText: ["error", ""] }).passed, true);
 });
 
 test("invalid JSON fails JSON assertions but not text-only validation", () => {
-  assert.equal(evaluateResponseValidation("<html>ok</html>", { containsText: ["ok"] }, MAX).passed, true);
-  const res = evaluateResponseValidation("<html>ok</html>", { jsonAssertions: [{ path: "$.a", operator: "exists" }] }, MAX);
+  assert.equal(evaluateResponseValidation("<html>ok</html>", { containsText: ["ok"] }).passed, true);
+  const res = evaluateResponseValidation("<html>ok</html>", { jsonAssertions: [{ path: "$.a", operator: "exists" }] });
   assert.equal(res.passed, false);
   assert.match(res.reason ?? "", /not valid JSON/);
+});
+
+test("JSON that was cut off is called incomplete, not invalid, and the real limit is named", () => {
+  const rule = { jsonPath: "$.a", jsonPathOperator: "exists" as const };
+  const cut = evaluateResponseValidation('{"a": 1, "b": "', rule, 65536);
+  assert.equal(cut.passed, false);
+  assert.match(cut.reason ?? "", /only the first 65536 bytes/);
+  assert.doesNotMatch(cut.reason ?? "", /not valid/);
+  assert.doesNotMatch(evaluateResponseValidation("{oops", rule).reason ?? "", /first/);
+});
+
+test("the hint does not depend on how many characters the bytes make", () => {
+  // Three bytes a character: far fewer characters than bytes.
+  const body = `{"a":"${"\u5168".repeat(20_000)}`;
+  assert.ok(body.length < 65536);
+  const res = evaluateResponseValidation(body, { jsonPath: "$.a", jsonPathOperator: "exists" }, 65536);
+  assert.match(res.reason ?? "", /only the first 65536 bytes/);
+});
+
+test("text missing from a cut off response says how much was read", () => {
+  for (const mode of ["all", "any"] as const) {
+    const rule = { containsText: ["footer"], containsTextMode: mode };
+    assert.match(evaluateResponseValidation("<html>", rule, 65536).reason ?? "", /only the first 65536 bytes/);
+    assert.doesNotMatch(evaluateResponseValidation("<html>", rule).reason ?? "", /first/);
+  }
+});
+
+test("only a check with a text or JSON rule reads more than the snippet", () => {
+  for (const none of [undefined, null, {}, { containsText: [] }, { containsText: [""] }, { jsonAssertions: [] }, { expectedValue: "x" }]) {
+    assert.equal(bodyReadLimit(none), BODY_SNIPPET_BYTES);
+  }
+  for (const rule of [
+    { containsText: ["a"] }, { notContainsText: ["a"] }, { jsonPath: "$.a" },
+    { jsonAssertions: [{ path: "$.a", operator: "exists" as const }] },
+  ]) {
+    assert.equal(bodyReadLimit(rule), VALIDATION_BODY_BYTES);
+  }
 });

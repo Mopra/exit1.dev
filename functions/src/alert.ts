@@ -35,6 +35,7 @@ import { pushPublicMonitorTransition } from './public-monitor-freshness';
 import { eventAllowedForCheck } from './email-gate';
 import { DOWN_REMINDER_BUDGET_SHARE } from './down-reminder';
 import { abandonedAlertResult } from './abandoned-invocation';
+import { isOwedUpTooOld } from './alert-retry-flags';
 import { maintenanceHoldsAlerts } from './maintenance-flag';
 
 /**
@@ -424,6 +425,13 @@ export async function triggerAlert(
   // Suppress all alerts during maintenance mode
   if (website.maintenanceMode) {
     return { delivered: false, reason: 'maintenance_mode' };
+  }
+  // An owed UP that is old news is dropped here, before any read, budget unit
+  // or send. 'none' is not retried, so the caller clears the flags of every
+  // channel. A fresh recovery is never a retry and always goes on.
+  if (options?.isRetry && newStatus === 'online' && isOwedUpTooOld(website, Date.now())) {
+    logger.info(`Owed UP alert dropped as too old for ${website.name} (${website.id})`);
+    return { delivered: false, reason: 'none' };
   }
   const abandoned = () => options?.signal?.aborted === true;
   // Before the health gate records the flip: an abandoned transition is not

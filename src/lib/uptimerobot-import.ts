@@ -228,7 +228,7 @@ function mapHttp(m: Fields, type: string): Mapped {
     notes.push("A redirect counts as up here. We do not follow it.")
   }
 
-  // Not copied on purpose: we read the first 8 KB of a page and do not follow
+  // Not copied on purpose: we read the first 64 KB of a page and do not follow
   // redirects, so a rule that passes there could report the site down here.
   if (type === "KEYWORD") {
     const keyword = text(m.keywordValue)

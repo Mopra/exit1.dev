@@ -40,6 +40,36 @@ export type AlertReason =
 export const shouldRetryAlert = (reason?: AlertReason): boolean =>
   reason === 'flap' || reason === 'error' || reason === 'throttle';
 
+/**
+ * Oldest owed UP alert that is still sent. The hourly budget opens again after
+ * at most an hour, and most checks run again within the ten minutes on top, so
+ * whatever an hourly limit or a provider outage held back still arrives.
+ */
+export const OWED_UP_MAX_AGE_MS = 70 * 60 * 1000;
+
+/**
+ * True when an owed UP alert is old news and must be dropped instead of
+ * retried. Without an end, an account at its monthly mail limit retried every
+ * owed UP on every probe, and weeks old recoveries would have gone out the
+ * moment the limit reset. An owed DOWN has no such end: it is still true while
+ * the check is down.
+ *
+ * The age counts from the newest of the two times stored on the check: when
+ * the UP was first owed, and when the status last changed (flags from before
+ * 2026-12-24 that only a text or webhook was owed on hold no time of their
+ * own). A flag with neither time is of unknown age and counts as old: every
+ * new flag gets one. A check that runs rarely always gets one retry.
+ */
+export function isOwedUpTooOld(
+  check: { pendingUpSince?: number | null; lastStatusChange?: number | null; checkFrequency?: number | null },
+  now: number,
+): boolean {
+  const owedSince = Math.max(Number(check.pendingUpSince) || 0, Number(check.lastStatusChange) || 0);
+  if (owedSince <= 0) return true;
+  const intervalMs = Math.max(0, Number(check.checkFrequency) || 0) * 60_000;
+  return now - owedSince > Math.max(OWED_UP_MAX_AGE_MS, intervalMs * 1.5);
+}
+
 /** The mutable subset of fields applyPendingRetryFlags writes. */
 export interface PendingRetryFlags {
   pendingDownEmail?: boolean;
@@ -90,13 +120,20 @@ export function applyPendingRetryFlags(
     }
     updateData.pendingDownSms = smsNeedsRetry;
     updateData.pendingDownWebhooks = webhooksNeedRetry;
+    // Down again: an UP still owed from before is moot. The scheduled path
+    // clears these itself, manual checks rely on it here. A stale
+    // pendingUpSince would make the next UP look old.
+    updateData.pendingUpEmail = false;
+    updateData.pendingUpSince = null;
+    updateData.pendingUpSms = false;
+    updateData.pendingUpWebhooks = false;
   } else if (status === "online") {
-    if (emailNeedsRetry) {
-      updateData.pendingUpEmail = true;
-      if (!check.pendingUpSince) updateData.pendingUpSince = now;
-    } else {
-      updateData.pendingUpEmail = false;
+    updateData.pendingUpEmail = emailNeedsRetry;
+    // One clock for all channels: isOwedUpTooOld needs it whichever is owed.
+    if (!emailNeedsRetry && !smsNeedsRetry && !webhooksNeedRetry) {
       updateData.pendingUpSince = null;
+    } else if (!check.pendingUpSince) {
+      updateData.pendingUpSince = now;
     }
     updateData.pendingUpSms = smsNeedsRetry;
     updateData.pendingUpWebhooks = webhooksNeedRetry;
