@@ -8,6 +8,7 @@ import {
   agentTokenAllowed,
   baseMailbox,
   buildClaimEmail,
+  hasPlusTag,
   isUndeliverableAddress,
   maskAddressesIn,
   normalizeSignupEmail,
@@ -120,6 +121,14 @@ test("plus tags and case collapse to one mailbox", () => {
   assert.equal(baseMailbox("jane@outlook.com"), "jane@outlook.com");
   assert.notEqual(baseMailbox("john+abc@outlook.com"), "jane@outlook.com");
   assert.equal(baseMailbox("+tag@outlook.com"), "+tag@outlook.com");
+});
+
+test("a plus tag is seen the way the mailbox rule sees it", () => {
+  assert.equal(hasPlusTag("jane+abc@outlook.com"), true);
+  assert.equal(hasPlusTag("jane+@outlook.com"), true);
+  assert.equal(hasPlusTag("jane@outlook.com"), false);
+  assert.equal(hasPlusTag("j.ane@gmail.com"), false);
+  assert.equal(hasPlusTag("+tag@outlook.com"), false);
 });
 
 test("dots are ignored for Gmail only", () => {

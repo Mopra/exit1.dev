@@ -88,10 +88,10 @@ test("a third signup for one mailbox the same day is refused, another mailbox is
   assert.match(String(refused.body.error_description), /mailbox/);
   assert.match(String(refused.body.error_description), /https:\/\/app\.exit1\.dev\/sign-up/);
 
-  assert.equal((await signup("john+a1@outlook.com")).status, 201);
+  assert.equal((await signup("john@outlook.com")).status, 201);
 
   // The accounts keep the address as given, and the refused one got no mail.
-  assert.deepEqual(accounts, ["jane+a1@outlook.com", "jane+b2@outlook.com", "john+a1@outlook.com"]);
+  assert.deepEqual(accounts, ["jane+a1@outlook.com", "jane+b2@outlook.com", "john@outlook.com"]);
   assert.deepEqual(mails.map((m) => m.to), accounts);
 });
 
@@ -109,6 +109,34 @@ test("a refused mailbox spends nothing from the shared budgets, and no address i
   assert.equal(count("agent_signup_signups_"), 2);
   assert.equal(count("agent_signup_mailbox_"), 2);
   assert.equal(counters.some((id) => id.includes("jane")), false);
+});
+
+test("tagged addresses have 3 places a day per domain and leave the rest to plain ones", async () => {
+  const count = (name: string) =>
+    db.peek("system_counters", `agent_signup_${name}_${new Date().toISOString().slice(0, 10)}`)?.count;
+  for (const name of ["ann", "bob", "cat"]) assert.equal((await signup(`${name}+x1@outlook.com`)).status, 201);
+
+  const before = structuredClone([...db.data.get("system_counters")!]);
+  db.reads.length = 0;
+  for (const name of ["dan", "eve"]) {
+    const refused = await signup(`${name}+x1@outlook.com`);
+    assert.equal(refused.status, 429);
+    assert.equal(refused.body.error, "temporarily_unavailable");
+    assert.match(String(refused.body.error_description), /without the \+tag.*https:\/\/app\.exit1\.dev\/sign-up/);
+  }
+  // A refusal is one read, and no counter moves.
+  assert.deepEqual(db.reads, ["system_counters", "system_counters"]);
+  assert.deepEqual([...db.data.get("system_counters")!], before);
+  assert.equal(count("domain_outlook.com"), 3);
+  assert.equal(count("signups"), 3);
+
+  assert.equal((await signup("ann+x1@site.com")).status, 201);
+
+  // The other 17 places on the domain are still there for plain addresses.
+  for (let i = 1; i <= 17; i++) assert.equal((await signup(`plain${i}@outlook.com`)).status, 201);
+  assert.equal((await signup("plain18@outlook.com")).status, 429);
+  assert.equal(count("domain_outlook.com"), 20);
+  assert.equal(count("tagged_outlook.com"), 3);
 });
 
 test("the claim email carries the cleaned agent name", async () => {

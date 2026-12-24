@@ -22,6 +22,13 @@ export const AGENT_SIGNUP_DELETE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 /** One inbox gets at most this many signups, so at most this many claim emails, a day. */
 export const MAX_SIGNUPS_PER_MAILBOX_PER_DAY = 2;
 
+/**
+ * Signups with a plus tag, per email domain. Scripts make addresses that way
+ * and people rarely do, so this keeps most of a domain's daily places free for
+ * plain addresses.
+ */
+export const MAX_TAGGED_SIGNUPS_PER_DOMAIN_PER_DAY = 3;
+
 /** The owner of exit1 gets one email on a day with more signups than this. */
 export const SIGNUP_VOLUME_NOTICE_AFTER = 10;
 
@@ -82,6 +89,17 @@ export function maskAddressesIn(text: string): string {
   return text.slice(0, 500).replace(/([^\s@<>"'`()[\],;:])[^\s@<>"'`()[\],;:]*@/g, "$1***@");
 }
 
+/** The part before the plus tag. An address that starts with the plus has no name in front, so it has no tag. */
+function untaggedLocalPart(local: string): string {
+  return local.split("+")[0] || local;
+}
+
+/** Whether an address carries a plus tag, as in "jane+abc@site.com". */
+export function hasPlusTag(email: string): boolean {
+  const local = email.slice(0, email.lastIndexOf("@"));
+  return untaggedLocalPart(local) !== local;
+}
+
 /**
  * The inbox an address delivers to, for counting only: "a+x@b.com" and
  * "a@b.com" are one person's mail. Gmail also ignores dots, and googlemail.com
@@ -92,8 +110,7 @@ export function baseMailbox(email: string): string {
   const givenLocal = email.slice(0, at).toLowerCase();
   const givenDomain = email.slice(at + 1).toLowerCase();
   const domain = givenDomain === "googlemail.com" ? "gmail.com" : givenDomain;
-  // An address that starts with the plus has no name in front of the tag.
-  const local = givenLocal.split("+")[0] || givenLocal;
+  const local = untaggedLocalPart(givenLocal);
   return `${domain === "gmail.com" ? local.replace(/\./g, "") : local}@${domain}`;
 }
 

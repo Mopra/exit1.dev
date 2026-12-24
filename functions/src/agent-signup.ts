@@ -44,9 +44,11 @@ import {
   buildClaimEmail,
   buildSignupVolumeEmail,
   emailDomain,
+  hasPlusTag,
   isUndeliverableAddress,
   maskAddressesIn,
   MAX_SIGNUPS_PER_MAILBOX_PER_DAY,
+  MAX_TAGGED_SIGNUPS_PER_DOMAIN_PER_DAY,
   normalizeSignupEmail,
   PERSON_SIGNUP_HINT,
   sanitizeAgentName,
@@ -274,6 +276,19 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
   if (!instance || !clerk || !emailSend().isTransactionalEmailConfigured()) {
     logger.error("Agent signup unavailable: Clerk or email not configured", { instance });
     fail(res, 503, "temporarily_unavailable", "Signup is unavailable right now.");
+    return;
+  }
+
+  // First of the stored limits: a script's tagged addresses are the bulk of
+  // what gets refused, and here that costs one read and spends no other budget.
+  if (
+    hasPlusTag(email) &&
+    !(await consumeDailyCounter(`tagged_${emailDomain(email)}`, MAX_TAGGED_SIGNUPS_PER_DOMAIN_PER_DAY))
+  ) {
+    failLimit(
+      res,
+      "Agent signups with a +tag in the address are at today's limit for this email domain. Use the address without the +tag."
+    );
     return;
   }
 
