@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/Button"
 import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/Label"
 import { Spinner } from '../ui';
-import { trackSignUpError, type SignUpSurface } from '@/lib/analytics';
+import { trackSignUpCodeResend, trackSignUpEmailChange, trackSignUpError, type SignUpSurface } from '@/lib/analytics';
 import { clerkErrorCode } from '@/lib/clerk-errors';
 import {
   RESEND_WAIT_SECONDS,
@@ -82,6 +82,7 @@ export function EmailCodeStep({ signUp, surface, onComplete, onChangeEmail, chil
     setError(null);
     setNotice(null);
     setBusy('send');
+    trackSignUpCodeResend(surface);
     try {
       await signUp.prepareEmailAddressVerification({ strategy: 'email_code' });
       setCode('');
@@ -150,7 +151,10 @@ export function EmailCodeStep({ signUp, surface, onComplete, onChangeEmail, chil
           Wrong address?{" "}
           <button
             type="button"
-            onClick={onChangeEmail}
+            onClick={() => {
+              trackSignUpEmailChange(surface);
+              onChangeEmail();
+            }}
             disabled={!!busy}
             className="cursor-pointer underline underline-offset-4"
           >

@@ -23,12 +23,16 @@ import { isConsentPath, postAuthFrom, resolvePostAuthDestination } from '@/lib/p
 import {
   signUpMethodFromStrategy,
   trackSignUpError,
+  trackSignUpProviderReturn,
   trackSignUpSubmit,
   trackSignUpTermsAgreed,
+  trackSignUpTimeLimit,
   trackSignUpVerifyShown,
 } from '@/lib/analytics';
 import { awaitsEmailCode } from '@/lib/email-code';
-import { CAPTCHA_ERROR_MESSAGE, CLERK_CAPTCHA_PROPS, clerkErrorCode, isCaptchaError } from '@/lib/clerk-errors';
+import { LOOKUP_LIMIT_MS, createSignUpAttempts, withLimit } from '@/lib/sign-up-attempts';
+import { usePageRestored } from '@/hooks/usePageRestored';
+import { CAPTCHA_ERROR_MESSAGE, CLERK_CAPTCHA_PROPS, clerkErrorCode, isCaptchaError, isCaptchaShown } from '@/lib/clerk-errors';
 
 type Phase = 'initial' | 'verifying';
 
@@ -47,6 +51,13 @@ type SignUpButton = OAuthStrategy | 'email';
 // audit trail of which version they accepted.
 const LEGAL_VERSION = '2026-05-02';
 
+/** Loaded anew by the back button, for browsers that do not restore the page. */
+const loadedByBackButton = () =>
+  (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined)?.type === 'back_forward';
+
+// The form can mount more than once in a page load. One return counts once.
+let providerReturnCounted = false;
+
 export function SignUpForm({
   className,
   ...props
@@ -63,7 +74,7 @@ export function SignUpForm({
   const [phase, setPhase] = useState<Phase>('initial');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [oauthLoading, setOauthLoading] = useState<string | null>(null);
+  const [oauthLoading, setOauthLoading] = useState<OAuthStrategy | null>(null);
   const [emailError, setEmailError] = useState<string | undefined>(undefined);
   const [passwordError, setPasswordError] = useState<string | undefined>(undefined);
   const [agreed, setAgreed] = useState(false);
@@ -71,18 +82,35 @@ export function SignUpForm({
   const [termsPromptFor, setTermsPromptFor] = useState<SignUpButton | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const resumedRef = useRef(false);
+  const [attempts] = useState(() => createSignUpAttempts());
+
+  // A late answer must not send a code for a form that is no longer there.
+  useEffect(() => () => void attempts.drop(), [attempts]);
+
+  // The back button from Google, GitHub or Discord.
+  usePageRestored(() => {
+    if (!oauthLoading) return;
+    trackSignUpProviderReturn(signUpMethodFromStrategy(oauthLoading));
+    setOauthLoading(null);
+  });
 
   // What a reload or the way back from Google left behind. A phone often drops
   // this page while the person reads the mail, and the code is still good then.
   useEffect(() => {
     if (!isLoaded || resumedRef.current) return;
     resumedRef.current = true;
+    const provider = signUp.verifications.externalAccount;
+    const providerFailed = new URLSearchParams(location.search).get('sso') === 'failed';
+    if (!providerReturnCounted && (providerFailed || (provider.status === 'unverified' && loadedByBackButton()))) {
+      providerReturnCounted = true;
+      trackSignUpProviderReturn(signUpMethodFromStrategy(provider.strategy ?? ''));
+    }
     if (awaitsEmailCode(signUp)) {
       setEmail(signUp.emailAddress ?? '');
       setPhase('verifying');
-    } else if (new URLSearchParams(location.search).get('sso') === 'failed') {
+    } else if (providerFailed) {
       setError(
-        signUp.verifications.externalAccount.error?.longMessage ||
+        provider.error?.longMessage ||
           'That sign-up was not finished. Try again, or use your email address.',
       );
     }
@@ -119,6 +147,12 @@ export function SignUpForm({
     return undefined;
   };
 
+  // Changed details after the time limit: the sign-up that is still out was for
+  // the old ones.
+  const dropLateSignUp = () => {
+    if (!loading && attempts.drop()) setError(null);
+  };
+
   const signUpWithEmail = async (termsAccepted: boolean) => {
     if (loading || oauthLoading) return;
     setError(null);
@@ -148,22 +182,38 @@ export function SignUpForm({
 
     setTermsPromptFor(null);
     setLoading(true);
+    const outcome = await attempts.press(createAccount);
+    setLoading(false);
+    if (outcome === 'late') {
+      const captchaShown = isCaptchaShown();
+      trackSignUpTimeLimit(captchaShown);
+      setError(
+        captchaShown
+          ? 'Finish the check below. Your sign-up then goes on by itself.'
+          : 'This is taking longer than usual. Wait a little, or press Sign Up again. If nothing happens, reload the page.',
+      );
+    }
+  };
 
+  // May end long after the form stopped waiting for it. True once an account exists.
+  const createAccount = async (isDropped: () => boolean): Promise<boolean> => {
+    let accountExists = false;
     try {
       // Check migration table to see if user already exists in dev instance
       const normalizedEmail = email.toLowerCase().trim();
       
       try {
         const migrationDocRef = doc(db, 'userMigrations', normalizedEmail);
-        const migrationDoc = await getDoc(migrationDocRef);
+        const migrationDoc = await withLimit(getDoc(migrationDocRef), LOOKUP_LIMIT_MS);
         
         if (migrationDoc.exists()) {
           const migrationData = migrationDoc.data();
           if (migrationData.instance === 'dev' && !migrationData.migrated) {
+            if (isDropped()) return false;
             // User exists in dev instance - block sign-up
             setError('An account with this email already exists. Please sign in instead.');
             trackSignUpError('email', 'client_dev_instance_account', 'create');
-            return;
+            return false;
           }
           // If migrated, allow sign-up (though this shouldn't happen normally)
         }
@@ -173,8 +223,10 @@ export function SignUpForm({
         console.warn('[SignUpForm] Migration table check failed:', firestoreError);
       }
       
+      if (isDropped()) return false;
+      const address = email.trim();
       const result = await signUp!.create({
-        emailAddress: email.trim(),
+        emailAddress: address,
         password,
         unsafeMetadata: {
           legalAcceptedAt: Date.now(),
@@ -183,10 +235,18 @@ export function SignUpForm({
       });
 
       if (result.status === 'complete') {
+        accountExists = true;
         await setActive!({ session: result.createdSessionId });
         navigate(destination, { replace: true });
-      } else if (result.status === 'missing_requirements') {
+        return true;
+      }
+      if (isDropped()) return false;
+      if (result.status === 'missing_requirements') {
         await signUp!.prepareEmailAddressVerification({ strategy: 'email_code' });
+        if (isDropped()) return false;
+        setError(null);
+        setEmail(address);
+        setTermsPromptFor(null);
         setPhase('verifying');
         trackSignUpVerifyShown();
       } else {
@@ -207,11 +267,12 @@ export function SignUpForm({
       const errorMessage = error?.errors?.[0]?.message;
       const errorCode = clerkErrorCode(err);
       trackSignUpError('email', errorCode, 'create');
+      if (isDropped()) return accountExists;
 
       if (isCaptchaError(err)) {
         setError(CAPTCHA_ERROR_MESSAGE);
       } else if (errorCode === 'form_identifier_exists' || errorMessage?.toLowerCase().includes('already exists')) {
-        setError('An account with this email already exists. Please sign in instead.');
+        setError('An account with this email already exists. Please sign in instead. You may have signed up with Google, GitHub or Discord.');
       } else if (errorCode === 'form_password_pwned') {
         setError('This password has been found in a data breach. Please choose a different password.');
       } else if (errorCode === 'form_password_length_too_short') {
@@ -221,9 +282,8 @@ export function SignUpForm({
       } else {
         setError('An error occurred during sign up. Please try again.');
       }
-    } finally {
-      setLoading(false);
     }
+    return accountExists;
   };
 
   const finishSignUp = async (sessionId: string | null) => {
@@ -253,6 +313,7 @@ export function SignUpForm({
     }
 
     setTermsPromptFor(null);
+    attempts.drop();
     setOauthLoading(strategy);
     setError(null);
 
@@ -287,7 +348,7 @@ export function SignUpForm({
 
       setOauthLoading(null);
     }
-  }, [signUp, destination, oauthLoading, loading]);
+  }, [signUp, destination, oauthLoading, loading, attempts]);
 
   // Ticks the box and goes on with the method that was pressed, in the same
   // click, so the browser still sees the redirect as the person's own action.
@@ -382,6 +443,7 @@ export function SignUpForm({
                       value={email}
                       onChange={(e) => {
                         setEmail(e.target.value);
+                        dropLateSignUp();
                         if (emailError) {
                           setEmailError(emailFormatError(e.target.value));
                         }
@@ -409,6 +471,7 @@ export function SignUpForm({
                       value={password}
                       onChange={(e) => {
                         setPassword(e.target.value);
+                        dropLateSignUp();
                         if (passwordError) {
                           setPasswordError(validatePassword(e.target.value));
                         }

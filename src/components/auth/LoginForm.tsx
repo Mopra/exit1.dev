@@ -19,6 +19,7 @@ import { db } from '../../firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import { isConsentPath, postAuthFrom, resolvePostAuthDestination } from '@/lib/post-auth';
 import { trackSignUpError, trackSignUpSubmit, trackSignUpVerifyShown } from '@/lib/analytics';
+import { usePageRestored } from '@/hooks/usePageRestored';
 import { awaitsEmailCode } from '@/lib/email-code';
 import { CAPTCHA_ERROR_MESSAGE, CLERK_CAPTCHA_PROPS, clerkErrorCode, isCaptchaError } from '@/lib/clerk-errors';
 
@@ -111,6 +112,9 @@ export function LoginForm({
       setOauthLoading(null);
     }
   }, [signIn, destination, oauthLoading, loading]);
+
+  // The back button from Google, GitHub or Discord.
+  usePageRestored(() => setOauthLoading(null));
 
   useEffect(() => {
     if (phase !== 'sign-in') return;

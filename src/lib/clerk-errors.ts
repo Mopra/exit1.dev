@@ -42,3 +42,8 @@ export const CLERK_CAPTCHA_PROPS = {
   'data-cl-theme': 'dark',
   'data-cl-size': 'flexible',
 } as const;
+
+/** True while a challenge is on screen. Clerk gives the element a height only then. */
+export function isCaptchaShown(): boolean {
+  return (document.getElementById(CLERK_CAPTCHA_PROPS.id)?.offsetHeight ?? 0) > 0;
+}

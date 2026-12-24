@@ -142,6 +142,26 @@ export function trackSignUpVerifyShown(surface: SignUpSurface = 'sign_up'): void
   trackEvent('sign_up_verify_shown', { method: 'email', surface });
 }
 
+/** A new email code was asked for. */
+export function trackSignUpCodeResend(surface: SignUpSurface = 'sign_up'): void {
+  trackEvent('sign_up_code_resend', { method: 'email', surface });
+}
+
+/** "Change it" was pressed on the email code step. */
+export function trackSignUpEmailChange(surface: SignUpSurface = 'sign_up'): void {
+  trackEvent('sign_up_email_change', { method: 'email', surface });
+}
+
+/** Back from Google, GitHub or Discord without an account. */
+export function trackSignUpProviderReturn(method: SignUpMethod): void {
+  trackEvent('sign_up_provider_return', { method, surface: 'sign_up' });
+}
+
+/** The form stopped waiting. `captchaShown` when a challenge was on screen at that moment. */
+export function trackSignUpTimeLimit(captchaShown: boolean): void {
+  trackEvent('sign_up_time_limit', { method: 'email', surface: 'sign_up', step: captchaShown ? 'captcha' : 'create' });
+}
+
 // ---------------------------------------------------------------------------
 // Onboarding funnel
 // ---------------------------------------------------------------------------
