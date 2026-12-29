@@ -1,10 +1,12 @@
 import * as logger from "firebase-functions/logger";
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { createClerkClient } from "@clerk/backend";
-import { firestore, tierFromPlanKey, TIER_RANK } from "./init";
+import { firestore, PLAN_RULES } from "./init";
 import type { UserTier } from "./init";
 import { backfillCheckUserTier } from "./plan-enforcement";
 import { applyReverseTrial, readReverseTrial } from "./reverse-trial-policy";
+import { fetchEntitlement, isClerkOutage } from "./clerk-entitlement";
+import { OUTAGE_STREAK } from "./lookup-cooldown";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 
 // Per-invocation user cap. Clerk page fetches dominate wall time; 200 users
@@ -103,54 +105,15 @@ export const recomputeAllTiers = onCall({
   };
   const errors: Array<{ userId: string; error: string }> = [];
 
+  // The strict lookup: any failed read, unreadable answer or unknown plan
+  // throws, and the user is skipped instead of being stored as Free.
   const resolveForUser = async (userId: string): Promise<{ tier: UserTier; planKey: string | null }> => {
-    // Mirror fetchTierFromClerk semantics without the Firestore write (we own that here).
-    try {
-      const user = await clerk.users.getUser(userId);
-      if (user.publicMetadata?.admin === true) {
-        return { tier: "pro", planKey: null };
-      }
-      if (user.publicMetadata?.lifetimeNano === true) {
-        return { tier: "pro", planKey: "nano" };
-      }
-    } catch (e) {
-      logger.debug(`recomputeAllTiers: metadata lookup failed for ${userId}`, e);
-    }
-
-    try {
-      const subscription: unknown = await clerk.billing.getUserBillingSubscription(userId);
-      if (!subscription || typeof subscription !== "object") {
-        return { tier: "free", planKey: null };
-      }
-      const sub = subscription as {
-        subscriptionItems?: Array<{
-          status?: unknown;
-          plan?: { slug?: unknown } | null;
-        }>;
-      };
-      const items = Array.isArray(sub.subscriptionItems) ? sub.subscriptionItems : [];
-      const rank = TIER_RANK;
-      let best: UserTier = "free";
-      let bestKey: string | null = null;
-      for (const item of items) {
-        const statusStr = typeof item?.status === "string" ? item.status.toLowerCase() : "";
-        if (statusStr !== "active" && statusStr !== "upcoming" && statusStr !== "past_due") continue;
-        const slug = typeof item.plan?.slug === "string" ? item.plan.slug.trim() : "";
-        if (!slug) continue;
-        const resolved = tierFromPlanKey(slug);
-        if (rank[resolved] > rank[best]) {
-          best = resolved;
-          bestKey = slug;
-        } else if (rank[resolved] === rank[best] && bestKey === null) {
-          bestKey = slug;
-        }
-      }
-      return { tier: best, planKey: bestKey };
-    } catch (e) {
-      logger.warn(`recomputeAllTiers: billing lookup failed for ${userId}`, e);
-      throw e;
-    }
+    const found = await fetchEntitlement(userId, PLAN_RULES, Date.now(), { clients: [clerk] });
+    if (!found) throw new Error("Clerk does not know this user");
+    if (found.kind !== "known") throw new Error(`No tier for running Clerk plan ${found.slugs.join(", ")}`);
+    return { tier: found.tier, planKey: found.planKey };
   };
+  let outageStreak = 0;
 
   try {
     const targetTotal = normalizedOffset + normalizedBatchSize;
@@ -174,6 +137,7 @@ export const recomputeAllTiers = onCall({
 
         try {
           const paid = await resolveForUser(userId);
+          outageStreak = 0;
           const planKey = paid.planKey;
 
           // Read the current cached doc to detect changes without writing.
@@ -232,6 +196,10 @@ export const recomputeAllTiers = onCall({
         } catch (e) {
           stats.errors++;
           errors.push({ userId, error: e instanceof Error ? e.message : String(e) });
+          // Clerk is down: stop, rather than wait for every user in turn.
+          if (isClerkOutage(e) && ++outageStreak >= OUTAGE_STREAK) {
+            throw new HttpsError("unavailable", `Clerk stopped answering. Run it again later; everything before user ${offset + 1} was handled.`);
+          }
         }
       }
 
@@ -252,6 +220,10 @@ export const recomputeAllTiers = onCall({
       errors: errors.slice(0, 20),
     };
   } catch (err) {
+    if (err instanceof HttpsError) {
+      logger.error("recomputeAllTiers stopped", { ...stats, error: err.message });
+      throw err;
+    }
     const message = err instanceof Error ? err.message : "recomputeAllTiers failed";
     logger.error("recomputeAllTiers failed", { error: message });
     throw new HttpsError("internal", message);

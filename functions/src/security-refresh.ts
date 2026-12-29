@@ -5,11 +5,13 @@ import { checkSecurityAndExpiry } from "./security-utils.js";
 import { triggerSSLAlert } from "./alert";
 import { CONFIG } from "./config";
 import { checkFromDoc } from "./check-doc";
+import { forEachLimited, pagedDocs } from "./paged-docs";
 
 // Reliability constants (reused from status-buffer.ts patterns)
 const FIRESTORE_BATCH_SIZE = 400;
 const MAX_PARALLEL_CHECKS = 20;
-const MAX_WEBSITES = 10000;
+// Checks held in memory at a time. The sweep pages through all of them.
+const CHECK_PAGE_SIZE = 1000;
 
 interface PendingUpdate {
   docId: string;
@@ -275,33 +277,23 @@ export async function runSecurityMetadataRefresh(): Promise<void> {
     await currentFlushPromise;
   }
   
+  let scanned = 0;
   try {
-    // Memory guard: limit query size
-    const snapshot = await firestore.collection("checks")
-      .where("disabled", "!=", true)
-      .limit(MAX_WEBSITES)
-      .get();
-      
-    if (snapshot.size >= MAX_WEBSITES) {
-      logger.warn(`Security refresh hit MAX_WEBSITES limit (${MAX_WEBSITES}), some checks may be skipped`);
-    }
-
-    logger.info(`Found ${snapshot.size} active checks to refresh.`);
-
-    // Process with bounded concurrency
-    const docs = snapshot.docs;
-    for (let i = 0; i < docs.length; i += MAX_PARALLEL_CHECKS) {
-      const chunk = docs.slice(i, i + MAX_PARALLEL_CHECKS);
-      await Promise.all(chunk.map(processWebsite));
+    const enabledChecks = firestore.collection("checks").where("disabled", "!=", true);
+    for await (const docs of pagedDocs(enabledChecks, CHECK_PAGE_SIZE)) {
+      if (isShuttingDown) break;
+      scanned += docs.length;
+      await forEachLimited(docs, MAX_PARALLEL_CHECKS, processWebsite);
     }
 
     // Flush remaining updates
     await flushPendingUpdates();
 
-    logger.info(`Security metadata refresh completed. Checks scanned: ${snapshot.size}, Successful updates: ${successfulUpdateCount}, Skipped (not due): ${skippedNotDueCount}, Skipped (non-HTTPS): ${skippedNonHttpsCount}, Check failures: ${checkFailureCount}, Write failures: ${writeFailureCount}`);
+    logger.info(`Security metadata refresh completed. Checks scanned: ${scanned}, Successful updates: ${successfulUpdateCount}, Skipped (not due): ${skippedNotDueCount}, Skipped (non-HTTPS): ${skippedNonHttpsCount}, Check failures: ${checkFailureCount}, Write failures: ${writeFailureCount}`);
 
   } catch (error) {
     logger.error("Fatal error in refreshSecurityMetadata:", {
+      scannedBeforeError: scanned,
       error: error instanceof Error ? error.message : String(error),
       code: (error as { code?: number | string })?.code,
       stack: error instanceof Error ? error.stack : undefined,

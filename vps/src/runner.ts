@@ -67,7 +67,10 @@ const { CONFIG } = await import('../../functions/lib/config.js');
 const { publicCurrentStatus } = await import('../../functions/lib/public-monitor-blocked.js');
 import { CheckSchedule } from './check-schedule.js';
 import { InFlightGuard } from './in-flight-guard.js';
+import { SlotLimiter, describeSlotLimits, readSlotLimits, slotLimitWarnings, type SlotLease } from './slot-limiter.js';
 import { FORWARDED_HEADER, createHeartbeatForwarder } from './heartbeat-forward.js';
+import { pingWasReset } from './heartbeat-reset.js';
+import { isUnconfirmedTier, tierCacheTtlMs, tierToStamp, TIMED_OUT_TIER_LOOKUP, type TierLookup } from './tier-cache-ttl.js';
 import { startCronHost } from './cron.js';
 import { attachWsServer, broadcastState, broadcastUpdate, getDeepWsStats, getWsStats } from './ws-server.js';
 import { LIVE_FIELD_NAMES, type ChartPoint, type CheckStateKind, type LiveCheck, type LiveFields, type StateSegment } from './ws-protocol.js';
@@ -487,6 +490,18 @@ const sem = new Semaphore(MAX_CONCURRENT);
 // an abandoned invocation cannot drop the guard of the invocation that
 // replaced it.
 const inFlight = new InFlightGuard();
+// Shares the pool between accounts (slot-limiter.ts). Off unless
+// RUNNER_SLOT_LIMITS_MODE is set, see .env.example.
+const warnSlotLimits = (message: string) => console.warn(`[SlotLimits] ${message}`);
+const slotLimits = readSlotLimits(process.env, warnSlotLimits);
+console.info(`[SlotLimits] ${describeSlotLimits(slotLimits, MAX_CONCURRENT)}`);
+slotLimitWarnings(slotLimits, MAX_CONCURRENT).forEach(warnSlotLimits);
+const slotLimiter = new SlotLimiter({
+  limits: slotLimits,
+  poolSize: MAX_CONCURRENT,
+  confirmWindowMs: CONFIG.DOWN_CONFIRMATION_WINDOW_MS,
+  onError: (message) => console.error(`[SlotLimits] ${message}`),
+});
 // Checks whose processOneCheck invocation is still running (checkId -> task).
 // The status hook deliberately releases a check from inFlight as
 // soon as nextCheckAt is known (so a buffer-flush stall can't block
@@ -511,6 +526,8 @@ interface WorkerTask {
   controller: AbortController;
   /** The inFlight claim this invocation owns. */
   inFlightToken: number;
+  /** The account slot this invocation holds. null when slot limits are off. */
+  slotLease: SlotLease | null;
 }
 const executing = new Map<string, WorkerTask>();
 // Which invocation the current async call chain belongs to. The status hook
@@ -536,6 +553,7 @@ function releaseSlot(task: WorkerTask): boolean {
   if (task.released) return false;
   task.released = true;
   sem.release();
+  slotLimiter.release(task.slotLease, Date.now());
   // Owner-checked, like `executing` below: a no-op when the status hook
   // already released this claim or a newer invocation holds the check.
   inFlight.release(task.id, task.inFlightToken);
@@ -580,6 +598,8 @@ setInterval(() => {
   thisMinuteChecks = 0;
   thisMinuteTotalMs = 0;
   thisMinuteMaxMs = 0;
+  const slotLine = slotLimiter.closeWindow(Date.now());
+  if (slotLine) console.info(slotLine);
 }, 60_000);
 
 // ── Liveness watchdog ──────────────────────────────────────────────────
@@ -833,27 +853,43 @@ const TIER_CACHE_TTL_MS = Number(process.env.TIER_CACHE_TTL_MS) || 60 * 60 * 100
 // processOneCheck persists that onto the check doc. Keep such a fallback
 // briefly so a paying user isn't pinned to free-tier behavior for the full
 // TTL. A real 'free' answer is cached like any other tier.
+//
+// The same short TTL holds for a last known tier that Clerk could not refresh
+// (`confirmed` false, `failedOpen` false): it may be hours old, and an hour
+// more on top would keep a new payer on the old tier long after Clerk is back.
+// The retry is cheap. It costs one users-doc read and no write, at most 30 per
+// user per hour, and during an outage the Clerk call itself is skipped by the
+// cool-down in functions (lookup-cooldown.ts) or capped at 5 s.
 const TIER_FAILED_OPEN_TTL_MS = 2 * 60 * 1000;
-const tierCache = new Map<string, { value: Promise<unknown>; expiresAt: number }>();
+const tierCache = new Map<string, { value: Promise<TierLookup>; expiresAt: number }>();
 
-function getEffectiveTierForUser(uid: string): Promise<unknown> {
+// Resolves the whole lookup, not the bare tier: the caller has to know when
+// the tier is only a safe default, so it can keep what the check already has
+// (tierToStamp in tier-cache-ttl.ts).
+function lookupTierForUser(uid: string): Promise<TierLookup> {
   const cached = tierCache.get(uid);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
-  const raw = withTimeout(getUserTierDetailed(uid), USER_READ_TIMEOUT_MS, `getUserTier(${uid})`) as Promise<{ tier: unknown; failedOpen: boolean }>;
-  // getUserTier's contract is fail-open — 'free' on any Firestore/Clerk
-  // error — and the timeout must honor it, not break it. The tier lookup runs
-  // AFTER a successful probe (checks.ts, denormalised-tier fallthrough), so a
-  // rejection here would land in processOneCheck's catch and record a false
-  // check failure for an endpoint that just answered fine. Serve 'free' to
-  // whoever is already waiting; the rejection handler below still evicts the
-  // entry so the next probe retries the real read.
-  const p = raw.then((r) => r.tier as unknown, () => 'free' as unknown);
+  const raw = withTimeout(getUserTierDetailed(uid), USER_READ_TIMEOUT_MS, `getUserTier(${uid})`) as Promise<TierLookup>;
+  // getUserTier's contract is fail-open, and the timeout must honor it, not
+  // break it. The tier lookup runs AFTER a successful probe (checks.ts,
+  // denormalised-tier fallthrough), so a rejection here would land in
+  // processOneCheck's catch and record a false check failure for an endpoint
+  // that just answered fine. Serve a fail-open result to whoever is already
+  // waiting; the rejection handler below still evicts the entry so the next
+  // probe retries the real read.
+  //
+  // A timeout is not an answer. The read can be slow for a good reason: for a
+  // returning customer it restores a large account before it returns
+  // (persistTierAndSyncChecks in functions/src/init.ts), and that work goes on
+  // after we stop waiting. A bare 'free' here was stamped on the checks of a
+  // customer who had just paid.
+  const p = raw.then((r) => r, () => TIMED_OUT_TIER_LOOKUP);
   const entry = { value: p, expiresAt: Date.now() + TIER_CACHE_TTL_MS };
   tierCache.set(uid, entry);
   raw.then(
     (r) => {
-      if (r.failedOpen && tierCache.get(uid) === entry) {
-        entry.expiresAt = Math.min(entry.expiresAt, Date.now() + TIER_FAILED_OPEN_TTL_MS);
+      if (isUnconfirmedTier(r) && tierCache.get(uid) === entry) {
+        entry.expiresAt = Math.min(entry.expiresAt, Date.now() + tierCacheTtlMs(r, TIER_CACHE_TTL_MS, TIER_FAILED_OPEN_TTL_MS));
       }
     },
     // Timeout: a memoized dead read must not poison every probe of this user
@@ -863,6 +899,12 @@ function getEffectiveTierForUser(uid: string): Promise<unknown> {
     },
   );
   return p;
+}
+
+// For a caller that has no check at hand. processOneCheck never gets this one:
+// buildCheckCtx replaces it with a version that knows the check.
+function getEffectiveTierForUser(uid: string): Promise<unknown> {
+  return lookupTierForUser(uid).then((r) => r.tier);
 }
 
 // Settings edits evict this cache immediately (setSettingsEditCallback below,
@@ -1059,13 +1101,19 @@ const checkCtx: Record<string, unknown> = {
 // before dispatch() proceeds within the same tick, and no checks are dispatched
 // while deploy mode is active — so a snapshot taken here is always the
 // post-lift value, and it stays consistent for the whole invocation.
-function buildCheckCtx(signal: AbortSignal): Record<string, unknown> {
+//
+// `check` is the check this invocation probes. A tier lookup that failed or
+// timed out resolves to the tier the check already carries, so processOneCheck
+// sees no drift and writes no other tier. The stored tier is read when the
+// lookup settles: processOneCheck only overwrites `check.userTier` after this
+// promise resolves, and a tier that arrived meanwhile through check_edits wins.
+function buildCheckCtx(signal: AbortSignal, check: { userTier?: unknown }): Record<string, unknown> {
   return {
     ...checkCtx,
     signal,
     getEffectiveTierForUser: (uid: string) => {
       if (signal.aborted) return Promise.reject(new Error('check invocation aborted'));
-      return getEffectiveTierForUser(uid);
+      return lookupTierForUser(uid).then((r) => tierToStamp(r, check.userTier));
     },
     getUserSettings: (uid: string) => {
       if (signal.aborted) return Promise.reject(new Error('check invocation aborted'));
@@ -1154,6 +1202,8 @@ const handleRequest = (req: IncomingMessage, res: ServerResponse) => {
         // early-released by the status hook before the worker finishes).
         executing: executing.size,
       },
+      // Slots per account and who is waiting (slot-limiter.ts).
+      slotLimits: slotLimiter.snapshot(),
       schedule: stats,
       // Checks whose own processing (not the target) keeps failing. They keep
       // their status and nobody is alerted, so this is where it shows.
@@ -1587,6 +1637,14 @@ schedule.setHeartbeatChangeCallback((action, checkId, check) => {
       }
     }
     heartbeatTokenIndex.set(check.heartbeatToken, checkId);
+    if (pingWasReset(check, {
+      heldAt: heartbeatPingState.get(checkId)?.lastPingAt,
+      storedAt: heartbeatLastWritten.get(checkId)?.lastPingAt,
+      pending: heartbeatPingPendingWrites.has(checkId),
+    })) {
+      heartbeatPingState.delete(checkId);
+      heartbeatLastWritten.delete(checkId);
+    }
   }
 });
 
@@ -1635,6 +1693,7 @@ schedule.setSettingsEditCallback((userId) => {
 // buffer last wrote for it so the next flush writes through instead of
 // steady-skipping over the edited doc.
 schedule.setCheckEditedCallback((checkId, gone) => {
+  slotLimiter.forgetCheck(checkId);
   if (gone) discardPendingStatus(checkId);
   else forgetWrittenState(checkId);
 });
@@ -2177,10 +2236,21 @@ async function dispatch() {
   if (shuttingDown) return;
   try {
     // Deploy mode: skip all check processing when active
-    if (await checkDeployMode()) return; // finally re-arms the next tick
+    if (await checkDeployMode()) {
+      slotLimiter.forgetWaits();
+      return; // finally re-arms the next tick
+    }
 
-    const due = schedule.getDueChecks(Date.now());
+    const now = Date.now();
     const effectiveCap = getEffectiveConcurrency();
+    // With slot limits enforced this is the part of the due list that may start
+    // now. The rest stays in the schedule and is offered again next tick.
+    const due = slotLimiter.order(schedule.getDueChecks(now), {
+      now,
+      freeSlots: Math.min(effectiveCap - inFlight.size, sem.available - sem.queued),
+      effectivePool: effectiveCap,
+      isBusy: (id) => inFlight.has(id) || executing.has(id),
+    });
 
     for (const check of due) {
       if (inFlight.has(check.id) || executing.has(check.id)) continue;
@@ -2189,6 +2259,7 @@ async function dispatch() {
       // due checks stay queued in the schedule and are picked up next tick.
       if (inFlight.size >= effectiveCap) break;
       const inFlightToken = inFlight.claim(check.id);
+      const slotLease = slotLimiter.take(check, now);
 
       // Fire-and-forget — semaphore controls concurrency
       sem.acquire().then(async () => {
@@ -2196,15 +2267,19 @@ async function dispatch() {
           // SIGTERM landed while this task sat in the semaphore queue —
           // don't start a fresh probe mid-drain.
           sem.release();
+          slotLimiter.release(slotLease, Date.now());
           inFlight.release(check.id, inFlightToken);
           return;
         }
         const start = Date.now();
         const task: WorkerTask = {
-          id: check.id, start, released: false, controller: new AbortController(), inFlightToken,
+          id: check.id, start, released: false, controller: new AbortController(), inFlightToken, slotLease,
         };
         executing.set(check.id, task);
         try {
+          // Waiting for a slot must not shorten down confirmation.
+          const failureStart = slotLimiter.failureStart(check, slotLease);
+          if (failureStart !== null) check.lastFailureTime = failureStart;
           // Inject heartbeat ping state into check object for processOneCheck to evaluate
           if (check.type === 'heartbeat') {
             const pingData = heartbeatPingState.get(check.id);
@@ -2224,7 +2299,7 @@ async function dispatch() {
           // invocation a status update comes from, also after this await has
           // given up on it.
           await withTimeout(
-            invocationContext.run(task, () => processOneCheck(check, buildCheckCtx(task.controller.signal))),
+            invocationContext.run(task, () => processOneCheck(check, buildCheckCtx(task.controller.signal, check))),
             CHECK_INVOCATION_TIMEOUT_MS,
             `check ${check.id}`,
           );
@@ -2261,6 +2336,7 @@ async function dispatch() {
         }
       }).catch((err: unknown) => {
         // Semaphore acquire itself failed (should not happen): clean up
+        slotLimiter.release(slotLease, Date.now());
         inFlight.release(check.id, inFlightToken);
         executing.delete(check.id);
         console.error(`[Worker] Semaphore error for ${check.id}:`, err);

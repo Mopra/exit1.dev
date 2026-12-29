@@ -112,51 +112,31 @@ export async function deleteAllUserData(userId: string): Promise<{
   allRefs.push(firestore.collection("user_check_stats").doc(userId));
   allRefs.push(firestore.collection("users").doc(userId));
 
-  // 3. Delete rate-limit / budget docs tied to this user
-
-  // Rate-limit docs for checks owned by this user (keyed by checkId)
-  const checkIds = checksSnap.docs.map(doc => doc.id);
-  if (checkIds.length > 0) {
-    // emailRateLimits and smsRateLimits are keyed by `checkId:eventType`
-    // Query them by checking doc IDs that start with each checkId
-    for (const throttleCollection of [CONFIG.EMAIL_THROTTLE_COLLECTION, CONFIG.SMS_THROTTLE_COLLECTION]) {
-      for (const checkId of checkIds) {
-        const throttleSnap = await firestore.collection(throttleCollection)
-          .where(FieldPath.documentId(), '>=', checkId + ':')
-          .where(FieldPath.documentId(), '<=', checkId + ':\uf8ff')
-          .get();
-        throttleSnap.docs.forEach(doc => allRefs.push(doc.ref));
-      }
-    }
-  }
-
-  // Budget docs keyed as `uid__windowStart`
-  for (const col of [
-    CONFIG.EMAIL_USER_BUDGET_COLLECTION,
-    CONFIG.EMAIL_USER_MONTHLY_BUDGET_COLLECTION,
-    CONFIG.SMS_USER_BUDGET_COLLECTION,
-    CONFIG.SMS_USER_MONTHLY_BUDGET_COLLECTION,
-  ]) {
-    const budgetSnap = await firestore.collection(col)
-      .where(FieldPath.documentId(), '>=', userId + '__')
-      .where(FieldPath.documentId(), '<=', userId + '__\uf8ff')
-      .get();
-    budgetSnap.docs.forEach(doc => allRefs.push(doc.ref));
-  }
+  // 3. Rate-limit, budget and stats cache docs of this user.
+  // All keyed by a uid prefix: `uid__checkId__event__window` for the throttles,
+  // `uid__windowStart` for the budgets, `uid_...` for the stats cache.
+  const uidPrefixed = [
+    [CONFIG.EMAIL_THROTTLE_COLLECTION, '__'],
+    [CONFIG.SMS_THROTTLE_COLLECTION, '__'],
+    [CONFIG.EMAIL_USER_BUDGET_COLLECTION, '__'],
+    [CONFIG.EMAIL_USER_MONTHLY_BUDGET_COLLECTION, '__'],
+    [CONFIG.SMS_USER_BUDGET_COLLECTION, '__'],
+    [CONFIG.SMS_USER_MONTHLY_BUDGET_COLLECTION, '__'],
+    ['stats_cache', '_'],
+  ];
+  const prefixedSnaps = await Promise.all(uidPrefixed.map(([collection, separator]) =>
+    firestore.collection(collection)
+      .where(FieldPath.documentId(), '>=', userId + separator)
+      .where(FieldPath.documentId(), '<=', userId + separator + '\uf8ff')
+      .get()));
+  prefixedSnaps.forEach(snap => snap.docs.forEach(doc => allRefs.push(doc.ref)));
 
   // 4. Delete status page cache docs for user's status pages
   for (const spDoc of statusPagesSnap.docs) {
     allRefs.push(firestore.collection("status_page_cache").doc(spDoc.id));
   }
 
-  // 5. Delete stats cache docs keyed by userId prefix
-  const statsCacheSnap = await firestore.collection("stats_cache")
-    .where(FieldPath.documentId(), '>=', userId + '_')
-    .where(FieldPath.documentId(), '<=', userId + '_\uf8ff')
-    .get();
-  statsCacheSnap.docs.forEach(doc => allRefs.push(doc.ref));
-
-  // 6. Batch-delete everything (Firestore limit: 500 ops per batch)
+  // 5. Batch-delete everything (Firestore limit: 500 ops per batch)
   for (let i = 0; i < allRefs.length; i += BATCH_MAX) {
     const batch = firestore.batch();
     allRefs.slice(i, i + BATCH_MAX).forEach(ref => batch.delete(ref));
@@ -183,11 +163,12 @@ const isClerkNotFound = (e: unknown): boolean => {
  * never look the same to a deletion.
  */
 async function findClerkInstance(uid: string) {
+  // Without the production key a paying user would look like "in neither".
+  if (!CLERK_SECRET_KEY_PROD.value()) throw new Error('No production Clerk key available');
   const keys = [
     { key: CLERK_SECRET_KEY_PROD.value(), label: 'prod' },
     { key: CLERK_SECRET_KEY_DEV.value(), label: 'dev' },
   ].filter((k) => !!k.key);
-  if (keys.length === 0) throw new Error('No Clerk secret key available');
 
   for (const { key, label } of keys) {
     const client = createClerkClient({ secretKey: key });

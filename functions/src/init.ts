@@ -14,6 +14,12 @@ import {
   trialCacheExpired,
   type ReverseTrialState,
 } from "./reverse-trial-policy";
+import { fetchEntitlement, isClerkOutage } from "./clerk-entitlement";
+import { PLAN_CUT_TIER_FIELD } from "./plan-cut-policy";
+import { LookupCooldown } from "./lookup-cooldown";
+import { storeTierIfUnchanged, TierConflictError, tierVersion } from "./tier-store";
+import { losesPlanUnsettled, type PlanRules } from "./subscription-tier-policy";
+import { planHoldUntil } from "./plan-hold-policy";
 
 // Initialize Firebase Admin
 initializeApp({
@@ -145,147 +151,57 @@ export const PLAN_KEY_TO_TIER: Record<string, UserTier> = {
 // not check interval — Indie is cheaper than Nano but probes faster.
 export const TIER_RANK: Record<UserTier, number> = { free: 0, indie: 1, nano: 2, pro: 3 };
 
+export const PLAN_RULES: PlanRules = { planTiers: PLAN_KEY_TO_TIER, rank: TIER_RANK };
+
 export function tierFromPlanKey(planKey: string | null | undefined): UserTier {
   if (!planKey) return 'free';
   return PLAN_KEY_TO_TIER[planKey] ?? 'free';
 }
 
-function safeSecretValue(secret: { value: () => string }): string | null {
-  try {
-    const v = secret.value();
-    return v ? String(v) : null;
-  } catch {
-    return null;
-  }
-}
+const lookupCooldown = new LookupCooldown();
 
+/**
+ * What Clerk says this user pays for. Null when Clerk does not know them.
+ *
+ * Throws on anything short of a real answer: a failed or slow read, a missing
+ * key, a running plan we have no tier for. It must never answer "free" then:
+ * that would be stored as real, and other code acts on a stored Free. Callers
+ * use the last known tier instead.
+ *
+ * After a failure the next calls throw at once for a few seconds, so an outage
+ * slows nobody down and does not flood Clerk.
+ */
 async function fetchTierFromClerk(
   uid: string,
-  opts: { strict?: boolean } = {},
-): Promise<{ tier: UserTier; planKey: string | null }> {
-  // Try prod first, then dev (mirrors other code paths in this repo).
-  const prodSecretKey = safeSecretValue(CLERK_SECRET_KEY_PROD);
-  const devSecretKey = safeSecretValue(CLERK_SECRET_KEY_DEV);
-
-  // If no Clerk secrets are available, throw instead of returning 'free'.
-  // This prevents caching a wrong tier when secrets aren't configured
-  // (e.g. scheduler functions missing secrets in their config).
-  if (!prodSecretKey && !devSecretKey) {
-    throw new Error('No Clerk secret keys available — cannot determine tier');
+  { retryUser = false }: { retryUser?: boolean } = {},
+): Promise<{ tier: UserTier; planKey: string | null; settled: boolean } | null> {
+  const now = Date.now();
+  if (retryUser ? lookupCooldown.outage(now) : lookupCooldown.blocked(uid, now)) {
+    throw new Error('Clerk lookup skipped: it failed a moment ago');
   }
-
-  const tryFetch = async (secretKey: string, instance: string): Promise<{ tier: UserTier; planKey: string | null }> => {
-    const client = createClerkClient({ secretKey });
-
-    // Check for admin/lifetime overrides in public metadata before billing lookup
-    try {
-      const user = await client.users.getUser(uid);
-      if (user.publicMetadata?.admin === true) {
-        logger.debug(`Admin detected for ${uid} via publicMetadata in ${instance} — granting pro tier`);
-        return { tier: 'pro', planKey: null };
-      }
-      // Legacy lifetime-deal flag — grandfather onto Pro for parity with the
-      // Founders `nano` plan-key path. Emit a debug log so we can track usage.
-      if (user.publicMetadata?.lifetimeNano === true) {
-        logger.debug(`Legacy lifetimeNano metadata detected for ${uid} in ${instance} — mapping to pro tier`);
-        return { tier: 'pro', planKey: 'nano' };
-      }
-    } catch (e) {
-      logger.warn(`Failed to fetch user metadata for ${uid} in ${instance}, continuing to billing check`, e);
+  try {
+    const found = await fetchEntitlement(uid, PLAN_RULES, Date.now(), { noSubscriptionIsFree: true });
+    if (found?.kind === 'unknown_plan') {
+      throw new Error(`No tier for running Clerk plan ${found.slugs.join(', ')}`);
     }
-
-    const subscription: unknown = await client.billing.getUserBillingSubscription(uid);
-    logger.debug(`Clerk ${instance} subscription lookup for ${uid}:`, {
-      hasSubscription: !!subscription,
-      subscriptionType: typeof subscription
-    });
-    if (!subscription || typeof subscription !== "object") {
-      logger.debug(`No subscription found for ${uid} in ${instance}`);
-      return { tier: "free", planKey: null };
-    }
-
-    const sub = subscription as {
-      subscriptionItems?: Array<{
-        status?: unknown;
-        plan?: { slug?: unknown; name?: unknown } | null;
-      }>;
-    };
-
-    const items = Array.isArray(sub.subscriptionItems) ? sub.subscriptionItems : [];
-    const activeLike = items.filter((item) => {
-      const s = typeof item?.status === "string" ? item.status.toLowerCase() : "";
-      return s === "active" || s === "upcoming" || s === "past_due";
-    });
-
-    const planSlugOf = (plan: { slug?: unknown } | null | undefined): string | null => {
-      const raw = typeof plan?.slug === 'string' ? plan.slug.trim() : '';
-      return raw ? raw : null;
-    };
-
-    logger.debug(`Clerk ${instance} subscription items for ${uid}:`, {
-      totalItems: items.length,
-      activeLikeCount: activeLike.length,
-      activeItems: activeLike.map(item => ({
-        status: item.status,
-        planSlug: planSlugOf(item.plan),
-        planName: typeof item.plan?.name === "string" ? item.plan.name : undefined,
-      }))
-    });
-
-    // Tier ranking so we pick the strongest active subscription when a user has multiple.
-    const rank = TIER_RANK;
-    let bestTier: UserTier = 'free';
-    let bestPlanKey: string | null = null;
-    for (const item of activeLike) {
-      const slug = planSlugOf(item.plan);
-      if (!slug) continue;
-      const resolved = tierFromPlanKey(slug);
-      if (rank[resolved] > rank[bestTier]) {
-        bestTier = resolved;
-        bestPlanKey = slug;
-      } else if (rank[resolved] === rank[bestTier] && bestPlanKey === null) {
-        bestPlanKey = slug;
-      }
-    }
-
-    logger.debug(`Detected tier for ${uid} in ${instance}: ${bestTier}`, {
-      planKey: bestPlanKey,
-    });
-    return { tier: bestTier, planKey: bestPlanKey };
-  };
-
-  if (prodSecretKey) {
-    try {
-      const result = await tryFetch(prodSecretKey, "prod");
-      return result;
-    } catch (e) {
-      logger.warn(`Clerk prod billing lookup failed for ${uid}, trying dev...`, e);
-    }
+    lookupCooldown.succeeded(uid);
+    return found && { tier: found.tier, planKey: found.planKey, settled: found.settled };
+  } catch (e) {
+    lookupCooldown.failed(uid, isClerkOutage(e), Date.now());
+    throw e;
   }
-
-  if (devSecretKey) {
-    try {
-      const result = await tryFetch(devSecretKey, "dev");
-      return result;
-    } catch (e) {
-      logger.warn(`Clerk dev billing lookup failed for ${uid}`, e);
-    }
-  }
-
-  // Strict callers (the reverse-trial expiry) must never read a failed lookup
-  // as "free": that is the difference between leaving a paying customer alone
-  // and downgrading them.
-  if (opts.strict) {
-    throw new Error(`Clerk billing lookup failed in every instance for ${uid}`);
-  }
-  return { tier: 'free', planKey: null };
 }
 
 /**
- * The Clerk tier with no fallbacks: throws unless a Clerk instance actually
- * answered. Used where a wrong 'free' would downgrade someone.
+ * The Clerk tier with no fallbacks: throws unless Clerk answered for a user it
+ * knows. Used where a wrong 'free' would take something away from someone. Has
+ * no last known tier to offer, so a user who tries again gets a new lookup.
  */
-export const fetchTierFromClerkStrict = (uid: string) => fetchTierFromClerk(uid, { strict: true });
+export const fetchTierFromClerkStrict = async (uid: string): Promise<{ tier: UserTier; planKey: string | null }> => {
+  const paid = await fetchTierFromClerk(uid, { retryUser: true });
+  if (!paid) throw new Error(`Clerk does not know ${uid}`);
+  return { tier: paid.tier, planKey: paid.planKey };
+};
 
 type FreshTier = {
   tier: UserTier;
@@ -293,17 +209,79 @@ type FreshTier = {
   /** What Clerk alone says, before the reverse trial is laid on top. */
   paidTier: UserTier;
   source: 'reverse_trial' | 'clerk';
+  /** False when Clerk's answer is not one to switch anything off on (KnownEntitlement.settled). */
+  settled: boolean;
 };
+
+/** The parts of a user doc that tier resolution works on. */
+interface TierCache {
+  exists: boolean;
+  tier: UserTier | null;
+  planKey: string | null;
+  updatedAt: number;
+  /** Tier the resources were last cut to by plan enforcement, null when nothing is left to put back. */
+  cutTo: UserTier | null;
+  /** The stored tier came from an answer that was not settled. */
+  unsettled: boolean;
+  /** When a hold on plan enforcement ends, 0 without one (plan-hold-policy.ts). */
+  holdUntil: number;
+  trial: ReverseTrialState;
+}
+
+function readTierCache(snap: FirebaseFirestore.DocumentSnapshot): TierCache {
+  const data = snap.data();
+  return {
+    exists: snap.exists,
+    tier: normalizeTier(data?.tier),
+    planKey: typeof data?.subscribedPlanKey === 'string' ? data.subscribedPlanKey || null : null,
+    updatedAt: tierVersion(data),
+    cutTo: normalizeTier(data?.[PLAN_CUT_TIER_FIELD]),
+    unsettled: data?.[TIER_UNSETTLED_FIELD] === true,
+    holdUntil: planHoldUntil(data),
+    trial: readReverseTrial(data),
+  };
+}
+
+/**
+ * On the user doc, true while the stored tier comes from an answer that was not
+ * settled: Clerk listed nothing that runs, or a charge was still going through.
+ * Good enough to serve, never grounds for switching something off.
+ */
+const TIER_UNSETTLED_FIELD = 'tierUnsettled';
+
+/** An account on hold loses nothing because of its plan, so its tier is never confirmed. */
+const notOnHold = (cache: TierCache): boolean => Date.now() >= cache.holdUntil;
+
+/** The part of a lookup result that says the tier comes from an answer that was not settled. Absent when it was. */
+const unsettledMark = (settled: boolean): { unsettled?: true } => (settled ? {} : { unsettled: true });
+
+/** A tier cached from a trial that has since ended is stale however new it is. */
+const isFresh = (cache: TierCache): boolean =>
+  cache.tier !== null && cache.updatedAt > Date.now() - USER_TIER_CACHE_MS && !trialCacheExpired(cache.trial, Date.now());
+
+/**
+ * What to serve when Clerk does not answer: the last known tier. Without one,
+ * Free, or the trial's tier while a trial runs. That guess is never stored.
+ */
+const lastKnownTier = (cache: TierCache): UserTier =>
+  cache.tier ? effectiveCachedTier(cache.tier, cache.trial) : applyReverseTrial('free', cache.trial, Date.now()).tier;
 
 /**
  * Clerk's tier with the reverse trial laid on top. Every tier resolution goes
  * through here, so the trial is honoured wherever tier matters and only ever
  * lifts Free (see reverse-trial-policy.ts).
  */
-async function resolveFreshTier(uid: string, trial: ReverseTrialState): Promise<FreshTier> {
+async function resolveFreshTier(uid: string, cache: TierCache): Promise<FreshTier | null> {
   const paid = await fetchTierFromClerk(uid);
-  const eff = applyReverseTrial(paid.tier, trial, Date.now());
-  return { tier: eff.tier, planKey: paid.planKey, paidTier: paid.tier, source: eff.source };
+  if (!paid) return null;
+  // Throws, so every caller falls back to the last known tier and stores
+  // nothing. Clerk is asked again after the cool-down, until it is clear.
+  if (losesPlanUnsettled(paid, cache.tier && cachedPaidTier(cache.tier, cache.trial), PLAN_RULES)) {
+    lookupCooldown.failed(uid, false, Date.now());
+    throw new Error(`Clerk's answer for ${uid} is not settled; the last known tier stands`);
+  }
+  const eff = applyReverseTrial(paid.tier, cache.trial, Date.now());
+  return { tier: eff.tier, planKey: paid.planKey, paidTier: paid.tier, source: eff.source, settled: paid.settled };
 }
 
 /** A cached tier as it should be served now: the trial applied, or taken off once it is over. */
@@ -328,44 +306,52 @@ function effectiveCachedTier(cachedTier: UserTier, trial: ReverseTrialState): Us
  * subscription, metadata, admin flag, manual edit — including any future one,
  * rather than enumerating them.
  *
- * Deliberately UPGRADE-ONLY, for two reasons:
- *   1. Downgrades already have a dedicated path (clerkWebhook →
- *      enforceTierCeiling / handlePlanDowngrade), which does far more than
- *      stamp a tier — it prunes checks, webhooks, status pages and API keys.
- *      Duplicating just the stamp here would fight that.
- *   2. fetchTierFromClerk RETURNS 'free' on total failure rather than throwing
- *      (see its final return). Syncing downward would let a Clerk outage
- *      mass-stamp 'free' across every check doc in the fleet. Restricting to
- *      upgrades makes a spurious 'free' a no-op here.
+ * Deliberately UPGRADE-ONLY: downgrades have a dedicated path (clerkWebhook →
+ * enforceTierCeiling / handlePlanDowngrade), which does far more than stamp a
+ * tier. Duplicating just the stamp here would fight that.
+ *
+ * It also finishes a restore after a cut-back (plan-restore.ts) that a better
+ * plan has made due, whichever path found the better plan.
  *
  * The backfill is awaited rather than fire-and-forget: a floating promise can be
  * frozen with the instance before it lands. It only runs on an actual upgrade,
- * so the hot path is unaffected, and a failure is swallowed — tier resolution
+ * so the hot path is unaffected, and a failure is swallowed: tier resolution
  * must never fail because a cache sync did.
+ *
+ * Returns the tier to serve. Somebody else may have stored one while we asked
+ * Clerk (the webhook, right after a purchase); theirs then stands.
  */
 const persistTierAndSyncChecks = async (
   userRef: FirebaseFirestore.DocumentReference,
   uid: string,
   fresh: FreshTier,
-  previousTier: UserTier | null,
-  trial: ReverseTrialState,
-): Promise<void> => {
-  await userRef.set(
-    {
+  cache: TierCache,
+): Promise<UserTier> => {
+  try {
+    await storeTierIfUnchanged(firestore, uid, {
       tier: fresh.tier,
       subscribedPlanKey: fresh.planKey,
-      tierUpdatedAt: Date.now(),
       tierSource: fresh.source,
+      // Written only when it is set or has to be cleared, so most docs never get the field.
+      ...(fresh.settled === cache.unsettled ? { [TIER_UNSETTLED_FIELD]: !fresh.settled } : {}),
       // A paid plan seen on a trial account ends the trial for good.
-      ...(shouldStampConversion(fresh.paidTier, trial) ? { reverseTrialConvertedAt: Date.now() } : {}),
-    },
-    { merge: true },
-  );
+      ...(shouldStampConversion(fresh.paidTier, cache.trial) ? { reverseTrialConvertedAt: Date.now() } : {}),
+    }, { version: cache.updatedAt, createDoc: !cache.exists });
+  } catch (e) {
+    if (!(e instanceof TierConflictError)) {
+      // Clerk's answer is real, also when we fail to write it down.
+      logger.warn(`Storing the tier of ${uid} failed`, e);
+      return fresh.tier;
+    }
+    const stored = readTierCache(await userRef.get());
+    return stored.tier ? effectiveCachedTier(stored.tier, stored.trial) : fresh.tier;
+  }
 
-  // Unknown previous tier is not treated as an upgrade — we cannot tell a real
+  // Unknown previous tier is not treated as an upgrade: we cannot tell a real
   // grant from a failed read, and guessing wrong writes the wrong tier fleet-wide.
-  if (previousTier === null) return;
-  if (TIER_RANK[fresh.tier] <= TIER_RANK[previousTier]) return;
+  const upgraded = cache.tier !== null && TIER_RANK[fresh.tier] > TIER_RANK[cache.tier];
+  const restoreDue = cache.cutTo !== null && TIER_RANK[fresh.tier] > TIER_RANK[cache.cutTo];
+  if (!upgraded && !restoreDue) return fresh.tier;
 
   try {
     // Dynamic import: plan-enforcement imports from this module, so a static
@@ -374,13 +360,14 @@ const persistTierAndSyncChecks = async (
     const updated = await backfillCheckUserTier(uid, fresh.tier);
     if (updated > 0) {
       logger.info(
-        `Tier upgrade for ${uid}: ${previousTier} → ${fresh.tier} — ` +
+        `Tier upgrade for ${uid}: ${cache.tier} → ${fresh.tier}, ` +
         `re-denormalised userTier onto ${updated} check(s)`,
       );
     }
   } catch (e) {
     logger.warn(`Failed to sync userTier onto checks for ${uid} after tier change`, e);
   }
+  return fresh.tier;
 };
 
 // Helper function to get user tier (cached in Firestore, falls back safely to free)
@@ -389,51 +376,56 @@ export const getUserTier = async (uid: string): Promise<UserTier> =>
 
 /**
  * getUserTier plus whether the answer is real. `failedOpen` is true when
- * Firestore or Clerk failed and 'free' is only the safe default, so callers
- * that cache the result (the VPS runner) can keep that answer briefly and
- * cache a real one for much longer.
+ * Firestore failed, or Clerk failed for a user with no tier on record, and the
+ * tier is only a safe default. Callers must not act on it: keep it briefly (the
+ * VPS runner) and take nothing away because of it.
+ *
+ * `confirmed` is false for that guess and also for a last known tier we could
+ * not refresh, which may be hours old, and for an account on hold
+ * (`planHoldUntil`). The hold costs no read: it sits on the user doc this
+ * reads anyway.
+ *
+ * `unsettled` is set when Clerk answered, but with nothing clear: no item that
+ * runs, or a charge still going through. Such a tier is fine for limits on
+ * what a user may create. Code that switches something off needs a tier that
+ * is confirmed and not unsettled. It is its own flag because the VPS runner
+ * asks again within minutes after `confirmed: false`, which would be a wasted
+ * users-doc read here: the stored answer stays the same until its next refresh.
  */
 export const getUserTierDetailed = async (
   uid: string,
-): Promise<{ tier: UserTier; failedOpen: boolean }> => {
+): Promise<{ tier: UserTier; failedOpen: boolean; confirmed: boolean; unsettled?: true }> => {
   const userRef = firestore.collection('users').doc(uid);
+  let cache: TierCache;
+  try {
+    cache = readTierCache(await userRef.get());
+  } catch (error) {
+    logger.warn(`Reading the tier of ${uid} failed, defaulting to free:`, error);
+    return { tier: 'free', failedOpen: true, confirmed: false };
+  }
+  if (cache.tier && isFresh(cache)) {
+    return {
+      tier: effectiveCachedTier(cache.tier, cache.trial),
+      failedOpen: false,
+      confirmed: notOnHold(cache),
+      ...unsettledMark(!cache.unsettled),
+    };
+  }
 
   try {
-    const snap = await userRef.get();
-    const trial = readReverseTrial(snap.exists ? snap.data() : null);
-    if (snap.exists) {
-      const data = snap.data() || {};
-      const cachedTier = normalizeTier((data as { tier?: unknown }).tier);
-      const cachedAt = Number((data as { tierUpdatedAt?: unknown }).tierUpdatedAt || 0);
-
-      // A tier cached from a trial that has since ended is stale however new it is.
-      if (cachedTier && cachedAt > Date.now() - USER_TIER_CACHE_MS && !trialCacheExpired(trial, Date.now())) {
-        return { tier: effectiveCachedTier(cachedTier, trial), failedOpen: false };
-      }
-
-      // If we have any cached tier at all, keep it as a safe fallback if Clerk is unavailable.
-      if (cachedTier) {
-        try {
-          const fresh = await resolveFreshTier(uid, trial);
-          await persistTierAndSyncChecks(userRef, uid, fresh, cachedTier, trial);
-          return { tier: fresh.tier, failedOpen: false };
-        } catch (e) {
-          const fallback = effectiveCachedTier(cachedTier, trial);
-          logger.warn(`Tier refresh failed for ${uid}, using cached tier: ${fallback}`, e);
-          return { tier: fallback, failedOpen: false };
-        }
-      }
-    }
-
-    const fresh = await resolveFreshTier(uid, trial);
-    // No cached tier to compare against — pass null so the sync runs. It is
-    // idempotent (docs already holding the value are skipped), and this is the
-    // path a user takes at most once.
-    await persistTierAndSyncChecks(userRef, uid, fresh, null, trial);
-    return { tier: fresh.tier, failedOpen: false };
-  } catch (error) {
-    logger.warn(`Error getting user tier for ${uid}, defaulting to free:`, error);
-    return { tier: 'free', failedOpen: true };
+    const fresh = await resolveFreshTier(uid, cache);
+    // Deleted from Clerk: Free is true, but storing it would bring a deleted account's doc back.
+    if (!fresh) return { tier: 'free', failedOpen: false, confirmed: true };
+    return {
+      tier: await persistTierAndSyncChecks(userRef, uid, fresh, cache),
+      failedOpen: false,
+      confirmed: notOnHold(cache),
+      ...unsettledMark(fresh.settled),
+    };
+  } catch (e) {
+    const tier = lastKnownTier(cache);
+    logger.warn(`Tier refresh failed for ${uid}, using ${cache.tier ? 'the last known tier' : 'a default'}: ${tier}`, e);
+    return { tier, failedOpen: cache.tier === null, confirmed: false };
   }
 };
 
@@ -441,42 +433,21 @@ export const getUserTierDetailed = async (
 // Used for user-initiated tier-gated actions to match billing page behavior.
 export const getUserTierLive = async (uid: string): Promise<UserTier> => {
   const userRef = firestore.collection('users').doc(uid);
+  let cache: TierCache;
+  try {
+    cache = readTierCache(await userRef.get());
+  } catch (error) {
+    // Without the doc we can neither store an answer nor see a trial.
+    logger.warn(`Live tier lookup for ${uid}: reading the user doc failed`, error);
+    return fetchTierFromClerk(uid).then((paid) => paid?.tier ?? 'free', () => 'free' as const);
+  }
 
   try {
-    // Read the cached tier first so the check-doc sync can tell whether this
-    // resolution actually changed anything.
-    let previousTier: UserTier | null = null;
-    let trial = readReverseTrial(null);
-    try {
-      const snap = await userRef.get();
-      if (snap.exists) {
-        const data = snap.data() || {};
-        previousTier = normalizeTier((data as { tier?: unknown }).tier);
-        trial = readReverseTrial(data);
-      }
-    } catch {
-      // Leave null — persistTierAndSyncChecks treats unknown as "do not sync"
-      // rather than guessing at an upgrade.
-    }
-
-    const fresh = await resolveFreshTier(uid, trial);
-    await persistTierAndSyncChecks(userRef, uid, fresh, previousTier, trial);
-    return fresh.tier;
+    const fresh = await resolveFreshTier(uid, cache);
+    return fresh ? await persistTierAndSyncChecks(userRef, uid, fresh, cache) : 'free';
   } catch (error) {
-    logger.warn(`Live tier lookup failed for ${uid}, falling back to cached tier`, error);
-    try {
-      const snap = await userRef.get();
-      if (snap.exists) {
-        const data = snap.data() || {};
-        const cachedTier = normalizeTier((data as { tier?: unknown }).tier);
-        if (cachedTier) {
-          return effectiveCachedTier(cachedTier, readReverseTrial(data));
-        }
-      }
-    } catch (readError) {
-      logger.warn(`Failed to read cached tier for ${uid}`, readError);
-    }
-    return 'free';
+    logger.warn(`Live tier lookup failed for ${uid}, falling back to the last known tier`, error);
+    return lastKnownTier(cache);
   }
 };
 
@@ -507,40 +478,16 @@ export const getUserPlanInfo = async (
   let subscribedPlanKey: string | null = null;
 
   try {
-    const snap = await userRef.get();
-    const data = snap.exists ? (snap.data() || {}) : {};
-    const cachedTier = normalizeTier((data as { tier?: unknown }).tier);
-    const cachedPlanKey = typeof (data as { subscribedPlanKey?: unknown }).subscribedPlanKey === 'string'
-      ? ((data as { subscribedPlanKey: string }).subscribedPlanKey || null)
-      : null;
-    const cachedAt = Number((data as { tierUpdatedAt?: unknown }).tierUpdatedAt || 0);
-
-    const trial = readReverseTrial(data);
-    const isFresh = cachedTier && cachedAt > Date.now() - USER_TIER_CACHE_MS && !trialCacheExpired(trial, Date.now());
-    if (isFresh && cachedTier) {
-      tier = effectiveCachedTier(cachedTier, trial);
-      subscribedPlanKey = cachedPlanKey;
-    } else {
+    const cache = readTierCache(await userRef.get());
+    tier = lastKnownTier(cache);
+    subscribedPlanKey = cache.planKey;
+    if (!isFresh(cache)) {
       try {
-        const fresh = await resolveFreshTier(uid, trial);
-        tier = fresh.tier;
-        subscribedPlanKey = fresh.planKey;
-        await userRef.set(
-          {
-            tier,
-            subscribedPlanKey,
-            tierUpdatedAt: Date.now(),
-            tierSource: fresh.source,
-            ...(shouldStampConversion(fresh.paidTier, trial) ? { reverseTrialConvertedAt: Date.now() } : {}),
-          },
-          { merge: true },
-        );
+        const fresh = await resolveFreshTier(uid, cache);
+        tier = fresh ? await persistTierAndSyncChecks(userRef, uid, fresh, cache) : 'free';
+        subscribedPlanKey = fresh?.planKey ?? null;
       } catch (e) {
-        logger.warn(`getUserPlanInfo: Clerk lookup failed for ${uid}, using cache`, e);
-        if (cachedTier) {
-          tier = effectiveCachedTier(cachedTier, trial);
-          subscribedPlanKey = cachedPlanKey;
-        }
+        logger.warn(`getUserPlanInfo: Clerk lookup failed for ${uid}, using the last known tier`, e);
       }
     }
   } catch (error) {

@@ -126,6 +126,11 @@ export type TierLimitsRow = {
   emailsPerMonth: number
   maxStatusPages: number
   minCheckIntervalSeconds: number
+  /**
+   * Fastest DNS check, or null where new DNS checks need a paid plan. Mirrors
+   * getMinDnsCheckIntervalMinutesForTier in functions/src/config.ts.
+   */
+  minDnsIntervalSeconds: number | null
   maxChecks: number
   maxWebhooks: number
   maxApiKeys: number
@@ -150,7 +155,7 @@ export type TierLimitsRow = {
 const TIER_LIMITS_MIRROR: Record<TierKey, TierLimitsRow> = {
   free: {
     emailsPerHour: 50, emailsPerMonth: 300, maxStatusPages: 1,
-    minCheckIntervalSeconds: 300, maxChecks: 50, maxWebhooks: 1, maxApiKeys: 1,
+    minCheckIntervalSeconds: 300, minDnsIntervalSeconds: null, maxChecks: 50, maxWebhooks: 1, maxApiKeys: 1,
     retentionDays: 60,
     apiAccess: true, statusPageBuilder: false, domainIntel: false,
     maintenanceMode: false, smsAlerts: false, csvExport: false,
@@ -160,7 +165,7 @@ const TIER_LIMITS_MIRROR: Record<TierKey, TierLimitsRow> = {
   },
   indie: {
     emailsPerHour: 100, emailsPerMonth: 800, maxStatusPages: 1,
-    minCheckIntervalSeconds: 60, maxChecks: 100, maxWebhooks: 3, maxApiKeys: 3,
+    minCheckIntervalSeconds: 60, minDnsIntervalSeconds: 300, maxChecks: 100, maxWebhooks: 3, maxApiKeys: 3,
     retentionDays: 90,
     apiAccess: true, statusPageBuilder: true, domainIntel: false,
     maintenanceMode: false, smsAlerts: false, csvExport: false,
@@ -170,7 +175,7 @@ const TIER_LIMITS_MIRROR: Record<TierKey, TierLimitsRow> = {
   },
   nano: {
     emailsPerHour: 250, emailsPerMonth: 2500, maxStatusPages: 5,
-    minCheckIntervalSeconds: 30, maxChecks: 250, maxWebhooks: 10, maxApiKeys: 10,
+    minCheckIntervalSeconds: 30, minDnsIntervalSeconds: 300, maxChecks: 250, maxWebhooks: 10, maxApiKeys: 10,
     retentionDays: 365,
     apiAccess: true, statusPageBuilder: true, domainIntel: true,
     maintenanceMode: true, smsAlerts: false, csvExport: false,
@@ -180,7 +185,7 @@ const TIER_LIMITS_MIRROR: Record<TierKey, TierLimitsRow> = {
   },
   pro: {
     emailsPerHour: 1000, emailsPerMonth: 10000, maxStatusPages: 50,
-    minCheckIntervalSeconds: 15, maxChecks: 1000, maxWebhooks: 100, maxApiKeys: 100,
+    minCheckIntervalSeconds: 15, minDnsIntervalSeconds: 60, maxChecks: 1000, maxWebhooks: 100, maxApiKeys: 100,
     retentionDays: 1095,
     apiAccess: true, statusPageBuilder: true, domainIntel: true,
     maintenanceMode: true, smsAlerts: true, csvExport: true,
@@ -317,6 +322,17 @@ export function nextTierWithFlag(
  */
 export function getMinCheckIntervalSecondsForTier(tier: TierKey): number {
   return getTierLimits(tier).minCheckIntervalSeconds
+}
+
+/** Cheapest tier with DNS checks as fast as `seconds`, or null when none is. */
+export function cheapestDnsTier(seconds = Infinity): { tier: TierKey; name: string } | null {
+  for (const candidate of TIER_LADDER) {
+    const fastest = TIER_LIMITS_MIRROR[candidate].minDnsIntervalSeconds
+    if (fastest !== null && fastest <= seconds) {
+      return { tier: candidate, name: TIER_DISPLAY_NAME[candidate] }
+    }
+  }
+  return null
 }
 
 /**

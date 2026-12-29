@@ -10,8 +10,13 @@
  * nightly lifecycle sweep (lifecycle.ts).
  */
 import * as logger from "firebase-functions/logger";
-import { firestore, fetchTierFromClerkStrict, normalizeTier, type UserTier } from "./init";
-import { ceilingTightens, enforceTierCeiling, handlePlanDowngrade } from "./plan-enforcement";
+import { firestore, normalizeTier, PLAN_RULES } from "./init";
+import { applyTierChange, backfillCheckUserTier, ceilingTightens, handlePlanDowngrade } from "./plan-enforcement";
+import { requireStoredTier, runGuarded } from "./plan-batches";
+import { fetchEntitlement } from "./clerk-entitlement";
+import { CONFIRM_DELAY_MS } from "./subscription-sync";
+import { isConfirmed, type KnownEntitlement } from "./subscription-tier-policy";
+import { storeTierIfUnchanged, tierVersion } from "./tier-store";
 import { TIER_LIMITS } from "./config";
 import {
   decideReverseTrialExpiry,
@@ -164,11 +169,32 @@ async function sendEndedEmail(uid: string, changes: DowngradeChanges): Promise<"
   return "sent";
 }
 
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * What the account pays for, as sure as we can be. A paid plan counts at once.
+ * Free only counts when a second look says the same and no charge is settling:
+ * somebody may be paying right now. Throws on any doubt.
+ */
+async function lookUpPaidPlan(uid: string): Promise<KnownEntitlement> {
+  const look = () => fetchEntitlement(uid, PLAN_RULES, Date.now());
+  const first = await look();
+  if (!first) throw new Error("Clerk does not know this user");
+  if (first.kind !== "known") throw new Error(`no tier for running Clerk plan ${first.slugs.join(", ")}`);
+  if (first.tier !== "free") return first;
+  await wait(CONFIRM_DELAY_MS);
+  if (!isConfirmed(first, await look())) throw new Error("a second Clerk lookup did not confirm Free");
+  return first;
+}
+
 /**
  * Close out every trial whose week is over. For each:
- *   - a STRICT Clerk lookup (a failure is retried next hour, never read as Free)
+ *   - a STRICT Clerk lookup, twice when it says Free (any doubt is retried next hour, never read as Free)
  *   - paid: the trial is marked converted and the account stays on its plan
  *   - free: the same enforcement a lapsed subscription gets, then the email
+ * The tier is only stored when nobody stored another one since we read the
+ * account, and the enforcement stops when the customer buys meanwhile. Both
+ * leave the trial open, so the next run sees the new plan.
  */
 export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult> {
   const now = Date.now();
@@ -186,17 +212,22 @@ export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult>
 
   for (const doc of snap.docs) {
     const uid = doc.id;
-    const data = doc.data() || {};
+    let data = doc.data() || {};
     let s = readReverseTrial(data);
     result.examined++;
 
     if (s.expiredAt === 0) {
-      let paid: { tier: UserTier; planKey: string | null } | null = null;
+      let paid: KnownEntitlement | null = null;
       if (s.convertedAt === 0) {
         try {
-          paid = await fetchTierFromClerkStrict(uid);
+          // The query may be minutes old by now, and the version below must be current.
+          const current = await doc.ref.get();
+          if (!current.exists) continue; // deleted meanwhile
+          data = current.data() || {};
+          s = readReverseTrial(data);
+          paid = await lookUpPaidPlan(uid);
         } catch (e) {
-          logger.warn("[reverse-trial] Clerk lookup failed; will retry", { uid, error: (e as Error)?.message ?? String(e) });
+          logger.warn("[reverse-trial] no sure answer from Clerk; will retry", { uid, error: (e as Error)?.message ?? String(e) });
         }
       }
       const decision = decideReverseTrialExpiry({ s, now, paid });
@@ -211,31 +242,33 @@ export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult>
       const previousTier = normalizeTier(data.tier) ?? "nano";
       try {
         if (decision.action === "close_converted") {
-          await doc.ref.set({ reverseTrialExpiredAt: Date.now(), reverseTrialOutcome: "paid" }, { merge: true });
+          await doc.ref.update({ reverseTrialExpiredAt: Date.now(), reverseTrialOutcome: "paid" });
           result.keptPaid++;
           continue;
         }
         if (decision.action === "keep_paid") {
           // Paying: never downgraded by this code. Only the ceiling for the plan
-          // they actually bought applies (Nano trial, then Indie bought: Indie).
-          await doc.ref.set({
+          // they actually bought applies (Nano trial, then Indie bought: Indie),
+          // and only when the cached tier still came from the trial, i.e. the
+          // subscription webhook that normally does this never landed.
+          const overLimits = s.tierSource === "reverse_trial"
+            && previousTier !== decision.tier
+            && ceilingTightens(previousTier, decision.tier);
+          await storeTierIfUnchanged(firestore, uid, {
             tier: decision.tier,
             subscribedPlanKey: paid?.planKey ?? null,
             tierSource: "clerk",
-            tierUpdatedAt: Date.now(),
+            ...(s.convertedAt === 0 ? { reverseTrialConvertedAt: Date.now() } : {}),
+            // Finished by the next subscription event if we fail below.
+            ...(overLimits ? { planEnforcementFrom: previousTier } : {}),
+          }, { version: tierVersion(data), createDoc: false });
+          if (overLimits) await applyTierChange(uid, decision.tier);
+          else await backfillCheckUserTier(uid, decision.tier);
+          await doc.ref.update({
             reverseTrialExpiredAt: Date.now(),
             reverseTrialOutcome: "paid",
-            ...(s.convertedAt === 0 ? { reverseTrialConvertedAt: Date.now() } : {}),
-          }, { merge: true });
-          // Only when the cached tier still came from the trial, i.e. the
-          // subscription webhook that normally does this never landed.
-          if (
-            s.tierSource === "reverse_trial"
-            && previousTier !== decision.tier
-            && ceilingTightens(previousTier, decision.tier)
-          ) {
-            await enforceTierCeiling(uid, decision.tier);
-          }
+            ...(overLimits ? { planEnforcementFrom: null } : {}),
+          });
           result.keptPaid++;
           logger.info("[reverse-trial] ended on a paid plan", { uid, tier: decision.tier });
           continue;
@@ -244,12 +277,11 @@ export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult>
         // Free. Record what the account had before enforcement changes it, so
         // the email can say what moved.
         const before = await loadTrialChecks(uid);
-        await doc.ref.set({
+        await storeTierIfUnchanged(firestore, uid, {
           tier: "free",
           subscribedPlanKey: paid?.planKey ?? null,
           tierSource: "clerk",
-          tierUpdatedAt: Date.now(),
-        }, { merge: true });
+        }, { version: tierVersion(data), createDoc: false });
         // The lapsed-subscription path: clamp to the Free floor, prune to the
         // Free caps oldest-first, reset pinned regions. Disables, never deletes.
         const enforced = await handlePlanDowngrade(uid);
@@ -262,11 +294,14 @@ export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult>
           freeMaxChecks: TIER_LIMITS.free.maxChecks,
         };
         const expiredAt = Date.now();
-        await doc.ref.set({
-          reverseTrialExpiredAt: expiredAt,
-          reverseTrialOutcome: "free",
-          reverseTrialChanges: changes,
-        }, { merge: true });
+        // Not when they bought a plan while we were busy: no "trial ended" mail then.
+        await runGuarded(uid, requireStoredTier((stored) => stored === "free"), (tx) => {
+          tx.update(doc.ref, {
+            reverseTrialExpiredAt: expiredAt,
+            reverseTrialOutcome: "free",
+            reverseTrialChanges: changes,
+          });
+        });
         s = { ...s, expiredAt, outcome: "free" };
         result.downgraded++;
         logger.info("[reverse-trial] dropped to free", { uid, previousTier, ...changes });

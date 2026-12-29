@@ -61,13 +61,17 @@ export function buildSlaEmailFor(
 }
 
 /**
- * True or false only for a confirmed tier; null when Firestore or Clerk
- * failed, so a blip on the 1st makes the report wait instead of losing its
- * month (getUserTier would have said 'free' and the job would skip).
+ * True when the owner's tier has SLA reporting, also when that tier could not
+ * be confirmed: an account on hold (plan-hold-policy.ts) is never confirmed,
+ * and would otherwise wait past the late window and lose its month. False only
+ * on a clear answer. Null for everything else, so a blip on the 1st makes the
+ * report wait instead of losing its month.
  */
-async function ownerSlaEntitlement(uid: string): Promise<boolean | null> {
+export async function ownerSlaEntitlement(uid: string): Promise<boolean | null> {
   try {
-    return slaEntitlementOf(await getUserTierDetailed(uid));
+    const { tier, confirmed, unsettled } = await getUserTierDetailed(uid);
+    if (slaEntitlementOf({ tier, failedOpen: false })) return true;
+    return confirmed && !unsettled ? false : null;
   } catch {
     return null;
   }

@@ -1,6 +1,7 @@
 "use client"
 
 import { useCallback, useMemo, useRef, useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { useFieldArray, useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { cn } from '@/lib/utils';
@@ -61,6 +62,7 @@ import {
   HeartPulse,
   FileBadge,
   Sparkles,
+  Lock,
   X,
 } from 'lucide-react';
 import { BadgeEmbed } from './BadgeEmbed';
@@ -75,7 +77,8 @@ import { LLM_PRESETS, getLlmPreset } from '../../lib/llm-presets';
 import { CHECK_INTERVALS, heartbeatAlertText } from '../../lib/check-intervals';
 import { usePlan } from '../../hooks/usePlan';
 import { useAdmin } from '@/hooks/useAdmin';
-import { getMinCheckIntervalSecondsForTier } from '../../lib/subscription';
+import { cheapestDnsTier, getMinCheckIntervalSecondsForTier } from '../../lib/subscription';
+import { billingPlansHref } from '../../lib/billing-links';
 import { CopyGlyph } from "@/components/ui/CopyGlyph"
 
 // Common IANA timezones grouped by region for the notification timezone selector
@@ -436,9 +439,18 @@ export default function CheckForm({
   const userEditedName = useRef(false);
 
   // Get user's subscription tier for check interval limits
-  const { tier, paid, regionChoice } = usePlan();
+  const { tier, limits, paid, regionChoice, isLoading: planLoading } = usePlan();
   const { isAdmin } = useAdmin();
   const minCheckIntervalSeconds = getMinCheckIntervalSecondsForTier(tier);
+  // New DNS checks need a plan with DNS monitoring, and DNS has its own, slower
+  // interval floor. A check that already is DNS stays editable on every plan.
+  const dnsMinSeconds = limits.minDnsIntervalSeconds;
+  const dnsFormFloor = Math.max(minCheckIntervalSeconds, dnsMinSeconds ?? 0);
+  const editingDnsCheck = mode === 'edit' && initialCheck?.type === 'dns';
+  const dnsLocked = !planLoading && dnsMinSeconds === null && !editingDnsCheck;
+  const dnsUpgrade = cheapestDnsTier();
+  const [dnsHintOpen, setDnsHintOpen] = useState(false);
+  const [refusal, setRefusal] = useState<string | null>(null);
   // Region pinning is Nano and up (TIER_LIMITS.regionChoice). Everyone else is
   // locked to vps-eu-1 — this used to read `pro`, which hid the picker from the
   // Nano users the entitlement moved down to.
@@ -511,6 +523,8 @@ export default function CheckForm({
       setUrlProtocol(DEFAULT_URL_PROTOCOL);
       setSettingsOpen(false);
       setHttpConfigOpen(false);
+      setDnsHintOpen(false);
+      setRefusal(null);
     }
   }, [isOpen, form]);
 
@@ -566,7 +580,9 @@ export default function CheckForm({
     const validIntervals: number[] = [...CHECK_INTERVALS.map((i) => i.value), seconds];
     const isValidInterval = validIntervals.includes(seconds);
     // Clamp to tier minimum if needed (e.g., if check was created on nano but user is now on free)
-    const clampedSeconds = Math.max(seconds, minCheckIntervalSeconds);
+    // An existing DNS check keeps the interval it runs at: saving another field must not change it.
+    const floorSeconds = type !== 'dns' ? minCheckIntervalSeconds : mode === 'edit' ? 0 : dnsFormFloor;
+    const clampedSeconds = Math.max(seconds, floorSeconds);
     const safeSeconds = isValidInterval && clampedSeconds === seconds ? seconds :
                         validIntervals.includes(clampedSeconds) ? clampedSeconds : 3600;
 
@@ -633,7 +649,7 @@ export default function CheckForm({
     });
 
     userEditedName.current = true;
-  }, [form, minCheckIntervalSeconds]);
+  }, [form, minCheckIntervalSeconds, dnsFormFloor, mode]);
 
   // Prefill the form when editing an existing check
   useEffect(() => {
@@ -813,6 +829,13 @@ export default function CheckForm({
 
   // Reset HTTP method and status codes when type changes
   const handleTypeChange = (newType: 'website' | 'rest_endpoint' | 'llm' | 'tcp' | 'udp' | 'ping' | 'websocket' | 'redirect' | 'dns' | 'heartbeat' | 'domain') => {
+    if (newType === 'dns' && dnsLocked) {
+      // Not applied: the hint under the types says which plan has it.
+      setDnsHintOpen(true);
+      return;
+    }
+    setDnsHintOpen(false);
+    setRefusal(null);
     form.setValue('type', newType);
     if (newType === 'llm') {
       // LLM checks are HTTPS POSTs; default to a 200-only success and POST method.
@@ -839,7 +862,10 @@ export default function CheckForm({
       setUrlProtocol(DEFAULT_URL_PROTOCOL); // Not actually used for DNS
       form.setValue('httpMethod', undefined);
       form.setValue('expectedStatusCodes', '');
-      form.setValue('dnsRecordTypes', ['A']);
+      form.setValue('dnsRecordTypes', effectiveCheck?.dnsMonitoring?.recordTypes ?? ['A']);
+      if (form.getValues('checkFrequency') < dnsFormFloor) {
+        form.setValue('checkFrequency', dnsFormFloor as CheckFormData['checkFrequency']);
+      }
     } else if (newType === 'heartbeat') {
       form.setValue('httpMethod', undefined);
       form.setValue('expectedStatusCodes', '');
@@ -1012,7 +1038,7 @@ export default function CheckForm({
       peerConfirmDisabled: data.peerConfirmDisabled === true,
       responseTimeLimit: typeof data.responseTimeLimit === 'number' && data.responseTimeLimit > 0 ? data.responseTimeLimit : null,
       ...(isPingCheck && typeof data.pingPackets === 'number' ? { pingPackets: data.pingPackets } : {}),
-      ...(isDnsCheck && data.dnsRecordTypes?.length ? { dnsRecordTypes: data.dnsRecordTypes } : {}),
+      ...(isDnsCheck && !editingDnsCheck && data.dnsRecordTypes?.length ? { dnsRecordTypes: data.dnsRecordTypes } : {}),
       checkRegionOverride: data.checkRegionOverride ?? 'vps-eu-1',
       timezone: data.timezone && data.timezone !== '_utc' ? data.timezone : null,
       // null = "use default priority" (clears any stored severity on edit).
@@ -1028,12 +1054,18 @@ export default function CheckForm({
       ...(mode === 'create' && emailMe && !isDomainCheck ? { emailAlerts: true } : {}),
     };
 
+    setRefusal(null);
     try {
       await onSubmit(submitData);
       form.reset();
       onClose();
-    } catch {
-      // Parent shows error UI (e.g. ErrorModal). Keep the sheet open.
+    } catch (error) {
+      // Parent shows error UI (e.g. ErrorModal). Keep the sheet open, and say
+      // what the server refused next to the button.
+      const { code, message } = (error ?? {}) as { code?: string; message?: string };
+      if (message && (code === 'functions/permission-denied' || code === 'functions/invalid-argument')) {
+        setRefusal(message);
+      }
     }
   };
 
@@ -1185,15 +1217,14 @@ export default function CheckForm({
                       <div className="flex flex-wrap gap-1.5">
                         {CHECK_TYPES.filter(({ value }) =>
                           (value !== 'llm' || isAdmin) && (mode !== 'edit' || value !== 'domain')
+                          // A heartbeat needs a ping token, which only a new check gets.
+                          && (mode !== 'edit' || value !== 'heartbeat' || effectiveCheck?.type === 'heartbeat' || !!effectiveCheck?.heartbeatToken)
                         ).map(({ value, label, icon: Icon }) => (
                           <Tooltip key={value}>
                             <TooltipTrigger asChild>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  field.onChange(value);
-                                  handleTypeChange(value);
-                                }}
+                                onClick={() => handleTypeChange(value)}
                                 className={`min-w-[60px] flex flex-col items-center gap-1 py-2.5 px-3 rounded-xl text-xs font-medium transition-all cursor-pointer ${
                                   field.value === value
                                     ? 'bg-primary text-primary-foreground shadow-sm'
@@ -1202,7 +1233,13 @@ export default function CheckForm({
                               >
                                 <Icon className="w-4 h-4" />
                                 <span className="leading-none">{label}</span>
-                                {value === 'dns' && (
+                                {value === 'dns' && dnsLocked && dnsUpgrade && (
+                                  <span className="flex items-center gap-0.5 text-[9px] leading-none font-semibold px-1 py-0.5 rounded-full bg-primary/10 text-primary">
+                                    <Lock className="size-2" />
+                                    {dnsUpgrade.name}
+                                  </span>
+                                )}
+                                {value === 'dns' && !dnsLocked && (
                                   <span className="text-[9px] leading-none font-semibold px-1 py-0.5 rounded-full bg-success/15 text-success">New</span>
                                 )}
                                 {value === 'heartbeat' && (
@@ -1232,6 +1269,15 @@ export default function CheckForm({
                           </Tooltip>
                         ))}
                       </div>
+                      {dnsLocked && dnsUpgrade && (dnsHintOpen || field.value === 'dns') && (
+                        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-primary/25 bg-primary/5 px-3 py-2 text-xs">
+                          <Lock className="size-3.5 shrink-0 text-primary" />
+                          <span className="text-foreground">DNS checks are on {dnsUpgrade.name} and up.</span>
+                          <Button asChild size="sm" variant="link" className="h-auto p-0 text-xs font-semibold cursor-pointer">
+                            <Link to={billingPlansHref(dnsUpgrade.tier)}>See plans</Link>
+                          </Button>
+                        </div>
+                      )}
                       {mode === 'edit' && field.value !== (effectiveCheck?.type ?? 'website') && (
                         <div className="rounded-lg border border-warning/30 bg-warning/10 p-3 mt-2">
                           <p className="text-xs text-warning">
@@ -1448,7 +1494,9 @@ export default function CheckForm({
                             <button
                               key={rt}
                               type="button"
-                              className={`px-2.5 py-1 rounded-md text-xs font-mono border transition-colors ${
+                              disabled={editingDnsCheck}
+                              aria-pressed={selected}
+                              className={`px-2.5 py-1 rounded-md text-xs font-mono border transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                                 selected
                                   ? 'bg-primary text-primary-foreground border-primary'
                                   : 'bg-muted text-muted-foreground border-border hover:border-primary/50'
@@ -1468,7 +1516,11 @@ export default function CheckForm({
                           );
                         })}
                       </div>
-                      <p className="text-xs text-muted-foreground">Select which DNS record types to monitor for changes</p>
+                      <p className="text-xs text-muted-foreground">
+                        {editingDnsCheck
+                          ? "Record types can't be changed on an existing check yet."
+                          : 'Select which DNS record types to monitor for changes'}
+                      </p>
                     </div>
                   )}
                 </div>
@@ -1477,10 +1529,16 @@ export default function CheckForm({
                   <NewCheckAlerts {...newCheckAlerts} emailMe={emailMe} onEmailMeChange={setEmailMe} />
                 )}
 
+                {refusal && (
+                  <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                    {refusal}
+                  </p>
+                )}
+
                 {/* ── Submit Button (primary action, above the fold) ── */}
                 <Button
                   type="submit"
-                  disabled={loading}
+                  disabled={loading || (isDnsType && dnsLocked)}
                   className="w-full h-11 text-sm font-medium"
                 >
                   {loading ? (
@@ -1594,7 +1652,8 @@ export default function CheckForm({
                                   ? heartbeatAlertText(field.value, form.watch('downConfirmationAttempts') || undefined, form.watch('immediateRecheckEnabled') !== false)
                                   : undefined}
                                 label=""
-                                minSeconds={minCheckIntervalSeconds}
+                                minSeconds={isDnsType ? dnsFormFloor : minCheckIntervalSeconds}
+                                tierForInterval={isDnsType ? cheapestDnsTier : undefined}
                               />
                             </FormControl>
                             <FormMessage />

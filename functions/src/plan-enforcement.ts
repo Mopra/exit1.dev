@@ -1,16 +1,91 @@
 import * as logger from "firebase-functions/logger";
 import { onCall, HttpsError } from "firebase-functions/v2/https";
-import { firestore } from "./init";
+import { firestore, normalizeTier } from "./init";
 import type { UserTier } from "./init";
 import { CONFIG } from "./config";
 import { FieldValue } from "firebase-admin/firestore";
 import { notifySettingsEdit } from "./check-helpers";
+import { assertNotOnHold, PlanHoldError } from "./plan-hold-policy";
+import { createGuardedBatcher, PlanChangedError, requireStoredTier, runGuarded, type AccountGuard } from "./plan-batches";
+import { PLAN_CUT_TIER_FIELD, recordCut, stripPage, switchedOffByCut, type CutChange } from "./plan-cut-policy";
+import { restorePlanCut } from "./plan-restore";
 
 /**
  * Shard a check falls back to when its tier does not include region pinning.
  * Mirrors the `?? "vps-eu-1"` default used across checks.ts / public-api.ts.
  */
 const DEFAULT_CHECK_REGION = "vps-eu-1";
+
+/**
+ * Read again before every batch of a cut-back to `target`. Stops it with
+ * PlanHoldError while the account is on hold, and with PlanChangedError as soon
+ * as the stored plan allows more than `target`: the customer bought meanwhile.
+ */
+const cutBackGuard = (target: UserTier): AccountGuard => {
+  const tierAllows = requireStoredTier((stored) => !ceilingTightens(stored, target));
+  return (userDoc) => {
+    assertNotOnHold(userDoc, Date.now());
+    tierAllows(userDoc);
+  };
+};
+
+/**
+ * Every cut-back starts here. Writes down which tier the account is cut to, so
+ * a better plan later knows there is something to put back. A lower tier that
+ * is already there stays: what it cut is still to be put back.
+ */
+async function beginCutBack(userId: string, target: UserTier): Promise<AccountGuard> {
+  const guard = cutBackGuard(target);
+  await runGuarded(userId, guard, (tx, userDoc) => {
+    const cutTo = normalizeTier(userDoc?.[PLAN_CUT_TIER_FIELD]);
+    if (cutTo && !ceilingTightens(cutTo, target)) return;
+    tx.update(firestore.collection('users').doc(userId), { [PLAN_CUT_TIER_FIELD]: target });
+  });
+  return guard;
+}
+
+/** Put back what an earlier cut-back to a lower tier changed, as far as `tier` allows. */
+async function restoreIfCutLower(userId: string, tier: UserTier): Promise<void> {
+  const snap = await firestore.collection('users').doc(userId).get();
+  const cutTo = normalizeTier(snap.data()?.[PLAN_CUT_TIER_FIELD]);
+  if (cutTo && ceilingTightens(tier, cutTo)) await restorePlanCut(userId, tier);
+}
+
+/**
+ * What the plan takes from one check: speed, region, domain monitoring and,
+ * when asked, the check itself (`pause`) and its recurring maintenance
+ * schedule (`schedule`). `planCut` records the old values for a restore.
+ */
+function cutCheck(
+  data: FirebaseFirestore.DocumentData,
+  limits: TierLimits,
+  { pause, schedule = false }: { pause: boolean; schedule?: boolean },
+): Record<string, unknown> {
+  const change: CutChange = {};
+  const frequency = Number(data.checkFrequency) || CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES;
+  if (frequency < limits.minCheckIntervalMinutes) {
+    change.speed = { from: frequency, to: limits.minCheckIntervalMinutes };
+  }
+  // Region pinning: reset the EFFECTIVE shard only. `checkRegionOverride`, the
+  // user's stored preference, is deliberately left alone.
+  if (!limits.regionChoice && data.checkRegion && data.checkRegion !== DEFAULT_CHECK_REGION) {
+    change.region = { from: data.checkRegion, to: DEFAULT_CHECK_REGION };
+  }
+  if (pause) change.pausedAt = Date.now();
+  if (schedule && !limits.maintenanceMode && data.maintenanceRecurring) change.recurring = data.maintenanceRecurring;
+  if (!limits.domainIntel && data.domainExpiry?.enabled) change.domainIntel = true;
+  if (Object.keys(change).length === 0) return {};
+  return {
+    ...(change.speed ? { checkFrequency: change.speed.to } : {}),
+    ...(change.region ? { checkRegion: change.region.to } : {}),
+    ...(change.recurring ? { maintenanceRecurring: null, maintenanceRecurringActiveUntil: null } : {}),
+    ...(change.domainIntel ? { 'domainExpiry.enabled': false } : {}),
+    ...(change.pausedAt ? { disabled: true, disabledAt: change.pausedAt, disabledReason: 'plan_downgrade' } : {}),
+    planCut: recordCut(data, change),
+  };
+}
+
+type TierLimits = ReturnType<typeof CONFIG.getTierLimits>;
 
 type EnforcementResult = {
   elapsed: number;
@@ -23,53 +98,16 @@ type EnforcementResult = {
   totalBatches: number;
 };
 
-// Small batched-writer that splits a single logical update into multiple
-// 500-op Firestore batches. Sequentially committed so a failure isolates the
-// failing batch.
-function createBatcher() {
-  const batches: FirebaseFirestore.WriteBatch[] = [];
-  let current = firestore.batch();
-  let ops = 0;
-
-  function add(
-    ref: FirebaseFirestore.DocumentReference,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    data: Record<string, any>,
-  ) {
-    if (ops >= 500) {
-      batches.push(current);
-      current = firestore.batch();
-      ops = 0;
-    }
-    current.update(ref, data);
-    ops++;
-  }
-
-  async function commit(label: string, userId: string): Promise<number> {
-    if (ops > 0) batches.push(current);
-    for (let i = 0; i < batches.length; i++) {
-      try {
-        await batches[i].commit();
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : 'Unknown error';
-        logger.error(`[plan-enforcement] ${label} batch ${i + 1}/${batches.length} failed for ${userId}`, { error: msg });
-        throw e;
-      }
-    }
-    return batches.length;
-  }
-
-  return { add, commit };
-}
-
 /**
  * Write `userTier: newTier` onto every check owned by a user. Used after any
  * subscription change so the denormalised cache stays in sync. Skips docs that
- * already hold the right value.
+ * already hold the right value, and stops when another tier is stored meanwhile.
+ *
+ * Every upgrade comes through here, so this is also where a cut-back is undone.
  */
 export async function backfillCheckUserTier(userId: string, newTier: UserTier): Promise<number> {
   const checksSnap = await firestore.collection('checks').where('userId', '==', userId).get();
-  const batcher = createBatcher();
+  const batcher = createGuardedBatcher(requireStoredTier((stored) => stored === newTier));
   let updated = 0;
 
   for (const doc of checksSnap.docs) {
@@ -79,6 +117,7 @@ export async function backfillCheckUserTier(userId: string, newTier: UserTier): 
   }
 
   await batcher.commit('backfillCheckUserTier', userId);
+  await restoreIfCutLower(userId, newTier);
   return updated;
 }
 
@@ -97,12 +136,12 @@ export async function backfillCheckUserTier(userId: string, newTier: UserTier): 
  * 14-day grace period so Reconnect after a re-upgrade is instant, then the
  * hourly reconciler (runCustomDomainReconcile) deletes it.
  */
-async function disableCustomStatusDomain(userId: string): Promise<{ statusPagesUpdated: number; domainsDisabled: number }> {
+async function disableCustomStatusDomain(userId: string, guard: AccountGuard): Promise<{ statusPagesUpdated: number; domainsDisabled: number }> {
   const [statusSnap, domainSnap] = await Promise.all([
     firestore.collection('status_pages').where('userId', '==', userId).get(),
     firestore.collection('custom_domains').where('userId', '==', userId).get(),
   ]);
-  const batcher = createBatcher();
+  const batcher = createGuardedBatcher(guard);
   const now = Date.now();
   let statusPagesUpdated = 0;
   let domainsDisabled = 0;
@@ -144,30 +183,23 @@ async function disableCustomStatusDomain(userId: string): Promise<{ statusPagesU
 }
 
 /**
- * Strip persisted branding and custom layouts from a user's status pages when
- * they land on a tier without `statusPageBuilder`.
+ * Strip branding and custom layouts from a user's status pages when they land
+ * on a tier without `statusPageBuilder`. Each page keeps them for a restore.
  *
  * The builder is gated in the UI at save time, but the saved document outlives
- * the subscription — without this, a downgraded page keeps rendering its custom
+ * the subscription: without this, a downgraded page keeps rendering its custom
  * logo and colours forever. Idempotent: pages with nothing to strip are skipped.
  */
-async function stripStatusPageBranding(userId: string): Promise<number> {
+async function stripStatusPageBranding(userId: string, guard: AccountGuard): Promise<number> {
   const snap = await firestore.collection('status_pages').where('userId', '==', userId).get();
-  const batcher = createBatcher();
+  const batcher = createGuardedBatcher(guard);
   let stripped = 0;
 
   for (const doc of snap.docs) {
-    const data = doc.data();
-    const updates: Record<string, unknown> = {};
-    if (data.branding) updates.branding = null;
-    if (data.customLayout) updates.customLayout = null;
-    // 'custom' layout is builder-only; collapse to the simplest preset, which
-    // is the same fallback the save path uses for unentitled tiers.
-    if (data.layout === 'custom') updates.layout = 'grid-2';
-    if (Object.keys(updates).length > 0) {
-      batcher.add(doc.ref, updates);
-      stripped++;
-    }
+    const updates = stripPage(doc.data());
+    if (!updates) continue;
+    batcher.add(doc.ref, updates);
+    stripped++;
   }
 
   await batcher.commit('stripStatusPageBranding', userId);
@@ -179,7 +211,9 @@ async function stripStatusPageBranding(userId: string): Promise<number> {
  * createdAt). Disables — does not delete — so history and BigQuery retention
  * behave normally.
  */
-async function pruneChecksToLimit(userId: string, maxAllowed: number, newTier: UserTier): Promise<number> {
+async function pruneChecksToLimit(userId: string, newTier: UserTier, guard: AccountGuard): Promise<number> {
+  const limits = CONFIG.getTierLimits(newTier);
+  const maxAllowed = limits.maxChecks;
   const enabledSnap = await firestore.collection('checks')
     .where('userId', '==', userId)
     .where('disabled', '==', false)
@@ -187,18 +221,13 @@ async function pruneChecksToLimit(userId: string, maxAllowed: number, newTier: U
   if (enabledSnap.size <= maxAllowed) return 0;
 
   const sorted = enabledSnap.docs
-    .map((d) => ({ ref: d.ref, createdAt: Number(d.data().createdAt) || 0 }))
+    .map((d) => ({ ref: d.ref, data: d.data(), createdAt: Number(d.data().createdAt) || 0 }))
     .sort((a, b) => a.createdAt - b.createdAt); // oldest first
 
   const excess = sorted.slice(0, sorted.length - maxAllowed);
-  const batcher = createBatcher();
-  for (const { ref } of excess) {
-    batcher.add(ref, {
-      disabled: true,
-      disabledAt: Date.now(),
-      disabledReason: 'plan_downgrade',
-      userTier: newTier,
-    });
+  const batcher = createGuardedBatcher(guard);
+  for (const { ref, data } of excess) {
+    batcher.addCheck(ref, { ...cutCheck(data, limits, { pause: true }), userTier: newTier });
   }
   await batcher.commit(`pruneChecksToLimit(${maxAllowed})`, userId);
   return excess.length;
@@ -208,7 +237,7 @@ async function pruneChecksToLimit(userId: string, maxAllowed: number, newTier: U
  * Disable the oldest enabled webhooks beyond `maxAllowed`. Oldest-first by
  * createdAt.
  */
-async function pruneWebhooksToLimit(userId: string, maxAllowed: number): Promise<number> {
+async function pruneWebhooksToLimit(userId: string, maxAllowed: number, guard: AccountGuard): Promise<number> {
   const snap = await firestore.collection('webhooks')
     .where('userId', '==', userId)
     .where('enabled', '==', true)
@@ -220,9 +249,9 @@ async function pruneWebhooksToLimit(userId: string, maxAllowed: number): Promise
     .sort((a, b) => a.createdAt - b.createdAt);
 
   const excess = sorted.slice(0, sorted.length - maxAllowed);
-  const batcher = createBatcher();
+  const batcher = createGuardedBatcher(guard);
   for (const { ref } of excess) {
-    batcher.add(ref, { enabled: false, disabledReason: 'plan_downgrade' });
+    batcher.add(ref, switchedOffByCut(Date.now()));
   }
   await batcher.commit(`pruneWebhooksToLimit(${maxAllowed})`, userId);
   return excess.length;
@@ -231,7 +260,7 @@ async function pruneWebhooksToLimit(userId: string, maxAllowed: number): Promise
 /**
  * Disable status pages beyond `maxAllowed`. Oldest-first by createdAt.
  */
-async function pruneStatusPagesToLimit(userId: string, maxAllowed: number): Promise<number> {
+async function pruneStatusPagesToLimit(userId: string, maxAllowed: number, guard: AccountGuard): Promise<number> {
   const snap = await firestore.collection('status_pages').where('userId', '==', userId).get();
   // Prune oldest enabled pages first.
   const enabled = snap.docs.filter((d) => d.data().enabled !== false);
@@ -240,21 +269,21 @@ async function pruneStatusPagesToLimit(userId: string, maxAllowed: number): Prom
     .map((d) => ({ ref: d.ref, createdAt: Number(d.data().createdAt) || 0 }))
     .sort((a, b) => a.createdAt - b.createdAt);
   const excess = sorted.slice(0, sorted.length - maxAllowed);
-  const batcher = createBatcher();
+  const batcher = createGuardedBatcher(guard);
   for (const { ref } of excess) {
-    batcher.add(ref, { enabled: false, disabledReason: 'plan_downgrade' });
+    batcher.add(ref, switchedOffByCut(Date.now()));
   }
   await batcher.commit(`pruneStatusPagesToLimit(${maxAllowed})`, userId);
   return excess.length;
 }
 
-async function disableAllApiKeys(userId: string): Promise<number> {
+async function disableAllApiKeys(userId: string, guard: AccountGuard): Promise<number> {
   const snap = await firestore.collection('apiKeys').where('userId', '==', userId).get();
-  const batcher = createBatcher();
+  const batcher = createGuardedBatcher(guard);
   let n = 0;
   for (const doc of snap.docs) {
     if (doc.data().enabled !== false) {
-      batcher.add(doc.ref, { enabled: false, disabledReason: 'plan_downgrade' });
+      batcher.add(doc.ref, switchedOffByCut(Date.now()));
       n++;
     }
   }
@@ -262,12 +291,12 @@ async function disableAllApiKeys(userId: string): Promise<number> {
   return n;
 }
 
-async function disableSmsSettings(userId: string): Promise<boolean> {
+async function disableSmsSettings(userId: string, guard: AccountGuard): Promise<boolean> {
   const ref = firestore.collection('smsSettings').doc(userId);
   const snap = await ref.get();
   if (!snap.exists) return false;
   if (snap.data()?.enabled === false) return false;
-  await ref.update({ enabled: false, disabledReason: 'plan_downgrade' });
+  await runGuarded(userId, guard, (tx) => { tx.update(ref, switchedOffByCut(Date.now()) as FirebaseFirestore.DocumentData); });
   return true;
 }
 
@@ -285,11 +314,11 @@ async function disableSmsSettings(userId: string): Promise<boolean> {
  * `enforceTierCeiling` does for every other tier.
  */
 export async function handlePlanDowngrade(userId: string): Promise<EnforcementResult> {
+  const guard = await beginCutBack(userId, 'free');
   const startMs = Date.now();
   logger.info(`[plan-enforcement] Starting downgrade enforcement (→ free) for ${userId}`);
 
   const freeLimits = CONFIG.getTierLimits('free');
-  const freeTierMinInterval = freeLimits.minCheckIntervalMinutes;
 
   // Collect all queries in parallel
   const [checksSnap, apiKeysSnap, webhooksSnap, statusPagesSnap, smsSettingsSnap] = await Promise.all([
@@ -300,7 +329,7 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
     firestore.collection("smsSettings").doc(userId).get(),
   ]);
 
-  const batcher = createBatcher();
+  const batcher = createGuardedBatcher(guard);
 
   // Step 1: Clamp every check to the Free interval floor, strip Free-ineligible
   // state, and disable only the overflow beyond the Free check cap.
@@ -322,22 +351,10 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
   let checksClamped = 0;
   for (const doc of checksSnap.docs) {
     const data = doc.data();
-    const updates: Record<string, unknown> = {};
+    const updates = cutCheck(data, freeLimits, { pause: overflowIds.has(doc.id), schedule: true });
 
     if (data.userTier !== "free") updates.userTier = "free";
-
-    if (overflowIds.has(doc.id)) {
-      updates.disabled = true;
-      updates.disabledReason = "plan_downgrade";
-      updates.disabledAt = Date.now();
-      checksDisabled++;
-    }
-
-    // Clamp frequency to Free tier minimum
-    const currentFreq = Number(data.checkFrequency) || CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES;
-    if (currentFreq < freeTierMinInterval) {
-      updates.checkFrequency = freeTierMinInterval;
-    }
+    if (overflowIds.has(doc.id)) checksDisabled++;
 
     // Clear maintenance mode (Free doesn't allow it)
     if (data.maintenanceMode) {
@@ -352,25 +369,10 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
       updates.maintenanceScheduledDuration = null;
       updates.maintenanceScheduledReason = null;
     }
-    if (data.maintenanceRecurring) {
-      updates.maintenanceRecurring = null;
-      updates.maintenanceRecurringActiveUntil = null;
-    }
-
-    // Disable domain intelligence
-    if (data.domainExpiry?.enabled) {
-      updates["domainExpiry.enabled"] = false;
-    }
-
-    // Region pinning is not a Free entitlement — reset the EFFECTIVE shard.
-    // `checkRegionOverride` is left intact so re-upgrading restores the choice;
-    // see the matching note in enforceTierCeiling.
-    if (!freeLimits.regionChoice && data.checkRegion && data.checkRegion !== DEFAULT_CHECK_REGION) {
-      updates.checkRegion = DEFAULT_CHECK_REGION;
-    }
+    // The recurring schedule and domain monitoring went in cutCheck, with a record.
 
     if (Object.keys(updates).length > 0) {
-      batcher.add(doc.ref, updates);
+      batcher.addCheck(doc.ref, updates);
       if (!overflowIds.has(doc.id)) checksClamped++;
     }
   }
@@ -382,10 +384,7 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
     .map((d) => ({ doc: d, createdAt: Number(d.data().createdAt) || 0 }))
     .sort((a, b) => a.createdAt - b.createdAt);
   for (const { doc } of enabledKeys.slice(0, Math.max(0, enabledKeys.length - freeLimits.maxApiKeys))) {
-    batcher.add(doc.ref, {
-      enabled: false,
-      disabledReason: "plan_downgrade",
-    });
+    batcher.add(doc.ref, switchedOffByCut(Date.now()));
     apiKeysDisabled++;
   }
 
@@ -396,10 +395,7 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
     .map((d) => ({ doc: d, createdAt: Number(d.data().createdAt) || 0 }))
     .sort((a, b) => a.createdAt - b.createdAt);
   for (const { doc } of enabledWebhooks.slice(0, Math.max(0, enabledWebhooks.length - freeLimits.maxWebhooks))) {
-    batcher.add(doc.ref, {
-      enabled: false,
-      disabledReason: "plan_downgrade",
-    });
+    batcher.add(doc.ref, switchedOffByCut(Date.now()));
     webhooksDisabled++;
   }
 
@@ -415,7 +411,7 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
   const alreadyDisabled = statusPagesSnap.docs.filter((d) => d.data().enabled === false);
 
   for (const { doc } of toDisable) {
-    batcher.add(doc.ref, { enabled: false, disabledReason: "plan_downgrade" });
+    batcher.add(doc.ref, switchedOffByCut(Date.now()));
     statusPagesDisabled++;
   }
   // Also stamp disabledReason on ones that were already disabled without a reason — idempotent no-op otherwise.
@@ -430,10 +426,7 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
   if (smsSettingsSnap.exists) {
     const smsData = smsSettingsSnap.data();
     if (smsData?.enabled !== false) {
-      batcher.add(smsSettingsSnap.ref, {
-        enabled: false,
-        disabledReason: "plan_downgrade",
-      });
+      batcher.add(smsSettingsSnap.ref, switchedOffByCut(Date.now()));
       smsDisabled = true;
     }
   }
@@ -449,7 +442,7 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
   // here, so they are torn down here too. Own batcher, after the main commit,
   // like the branding strip below. (SLA reporting is runtime-gated.)
   if (!freeLimits.customStatusDomain) {
-    await disableCustomStatusDomain(userId);
+    await disableCustomStatusDomain(userId, guard);
   }
 
   // Free has no status page builder — clear persisted branding / custom layouts
@@ -457,7 +450,7 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
   // Runs on its own batcher, after the main commit, so a failure here cannot
   // roll back the ceiling work above.
   if (!freeLimits.statusPageBuilder) {
-    await stripStatusPageBranding(userId);
+    await stripStatusPageBranding(userId, guard);
   }
 
   const result: EnforcementResult = {
@@ -483,8 +476,8 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
  * Prune enabled API keys down to `maxAllowed`, oldest-first. `maxAllowed === 0`
  * disables every key.
  */
-async function pruneApiKeysToLimit(userId: string, maxAllowed: number): Promise<number> {
-  if (maxAllowed <= 0) return disableAllApiKeys(userId);
+async function pruneApiKeysToLimit(userId: string, maxAllowed: number, guard: AccountGuard): Promise<number> {
+  if (maxAllowed <= 0) return disableAllApiKeys(userId, guard);
 
   const snap = await firestore.collection('apiKeys')
     .where('userId', '==', userId)
@@ -496,9 +489,9 @@ async function pruneApiKeysToLimit(userId: string, maxAllowed: number): Promise<
     .map((d) => ({ ref: d.ref, createdAt: Number(d.data().createdAt) || 0 }))
     .sort((a, b) => a.createdAt - b.createdAt);
   const excess = sorted.slice(0, sorted.length - maxAllowed);
-  const batcher = createBatcher();
+  const batcher = createGuardedBatcher(guard);
   for (const { ref } of excess) {
-    batcher.add(ref, { enabled: false, disabledReason: 'plan_downgrade' });
+    batcher.add(ref, switchedOffByCut(Date.now()));
   }
   await batcher.commit(`pruneApiKeysToLimit(${maxAllowed})`, userId);
   return excess.length;
@@ -566,24 +559,22 @@ export type CeilingResult = {
  * which does the same work plus the Free-only bookkeeping (`downgradedAt`).
  */
 export async function enforceTierCeiling(userId: string, newTier: UserTier): Promise<CeilingResult> {
+  const guard = await beginCutBack(userId, newTier);
   logger.info(`[plan-enforcement] Enforcing ${newTier} ceiling for ${userId}`);
 
   const limits = CONFIG.getTierLimits(newTier);
 
   // 1. Clamp interval + denormalise tier + strip flag-gated per-check state.
   const checksSnap = await firestore.collection('checks').where('userId', '==', userId).get();
-  const clampBatcher = createBatcher();
+  const clampBatcher = createGuardedBatcher(guard);
   let checksClamped = 0;
   let regionsReset = 0;
   for (const doc of checksSnap.docs) {
     const data = doc.data();
-    const currentFreq = Number(data.checkFrequency) || CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES;
-    const updates: Record<string, unknown> = {};
+    const updates = cutCheck(data, limits, { pause: false });
+    if (updates.checkRegion) regionsReset++;
 
     if (data.userTier !== newTier) updates.userTier = newTier;
-    if (currentFreq < limits.minCheckIntervalMinutes) {
-      updates.checkFrequency = limits.minCheckIntervalMinutes;
-    }
     if (!limits.maintenanceMode && data.maintenanceMode) {
       updates.maintenanceMode = false;
       updates.maintenanceStartedAt = null;
@@ -591,37 +582,25 @@ export async function enforceTierCeiling(userId: string, newTier: UserTier): Pro
       updates.maintenanceDuration = null;
       updates.maintenanceReason = null;
     }
-    if (!limits.domainIntel && data.domainExpiry?.enabled) {
-      updates['domainExpiry.enabled'] = false;
-    }
-    // Region pinning: reset the EFFECTIVE shard only. `checkRegionOverride`
-    // (the user's stored preference) is deliberately left alone so re-upgrading
-    // restores their choice — the runner shards on `checkRegion`, and checks.ts
-    // recomputes it from the override under the new tier's `regionChoice`.
-    if (!limits.regionChoice && data.checkRegion && data.checkRegion !== DEFAULT_CHECK_REGION) {
-      updates.checkRegion = DEFAULT_CHECK_REGION;
-      regionsReset++;
-    }
-
     if (Object.keys(updates).length > 0) {
-      clampBatcher.add(doc.ref, updates);
+      clampBatcher.addCheck(doc.ref, updates);
       checksClamped++;
     }
   }
   await clampBatcher.commit(`${newTier} ceiling clamp`, userId);
 
   // 2. Prune every countable resource to its cap.
-  const checksPruned = await pruneChecksToLimit(userId, limits.maxChecks, newTier);
-  const webhooksPruned = await pruneWebhooksToLimit(userId, limits.maxWebhooks);
-  const statusPagesPruned = await pruneStatusPagesToLimit(userId, limits.maxStatusPages);
-  const apiKeysDisabled = await pruneApiKeysToLimit(userId, limits.maxApiKeys);
+  const checksPruned = await pruneChecksToLimit(userId, newTier, guard);
+  const webhooksPruned = await pruneWebhooksToLimit(userId, limits.maxWebhooks, guard);
+  const statusPagesPruned = await pruneStatusPagesToLimit(userId, limits.maxStatusPages, guard);
+  const apiKeysDisabled = await pruneApiKeysToLimit(userId, limits.maxApiKeys, guard);
 
   // 3. Flag-gated features.
-  const smsDisabled = limits.smsAlerts ? false : await disableSmsSettings(userId);
+  const smsDisabled = limits.smsAlerts ? false : await disableSmsSettings(userId, guard);
   if (!limits.customStatusDomain) {
-    await disableCustomStatusDomain(userId);
+    await disableCustomStatusDomain(userId, guard);
   }
-  const brandingStripped = limits.statusPageBuilder ? 0 : await stripStatusPageBranding(userId);
+  const brandingStripped = limits.statusPageBuilder ? 0 : await stripStatusPageBranding(userId, guard);
 
   const result = {
     checksClamped, checksPruned, webhooksPruned, statusPagesPruned,
@@ -634,7 +613,7 @@ export async function enforceTierCeiling(userId: string, newTier: UserTier): Pro
 
 /**
  * Apply the ceiling for whatever tier the user just landed on. Free routes to
- * handlePlanDowngrade (which disables checks outright instead of pruning).
+ * handlePlanDowngrade, which prunes to the Free caps and stamps `downgradedAt`.
  */
 export async function applyTierChange(userId: string, newTier: UserTier): Promise<void> {
   if (newTier === 'free') {
@@ -642,6 +621,8 @@ export async function applyTierChange(userId: string, newTier: UserTier): Promis
     return;
   }
   await enforceTierCeiling(userId, newTier);
+  // From Pro, half cut to Free, and then Nano bought: Nano allows some of it again.
+  await restoreIfCutLower(userId, newTier);
 }
 
 /**
@@ -700,6 +681,11 @@ export const enforcePlanDowngrade = onCall({
     throw new HttpsError("invalid-argument", "userId is required");
   }
 
-  const result = await handlePlanDowngrade(userId);
-  return { success: true, result };
+  try {
+    const result = await handlePlanDowngrade(userId);
+    return { success: true, result };
+  } catch (e) {
+    if (e instanceof PlanHoldError || e instanceof PlanChangedError) throw new HttpsError("failed-precondition", e.message);
+    throw e;
+  }
 });

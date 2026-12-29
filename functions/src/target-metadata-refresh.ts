@@ -6,6 +6,7 @@ import { buildTargetMetadataBestEffort, resolveTarget, TargetMetadata } from "./
 import { CONFIG } from "./config";
 import { resolveAccountId } from "./team-access";
 import { FixedWindowRateLimiter } from "./rate-limit";
+import { pagedDocs } from "./paged-docs";
 
 // Each refresh does a DNS lookup, a GeoIP request and a Firestore write.
 const REFRESH_METADATA_PER_MINUTE = 10;
@@ -13,7 +14,8 @@ const refreshMetadataLimiter = new FixedWindowRateLimiter({ windowMs: 60_000 });
 
 const FIRESTORE_BATCH_SIZE = 400;
 const MAX_PARALLEL_LOOKUPS = 20;
-const MAX_WEBSITES = 10000;
+// Checks held in memory at a time. The sweep pages through all of them.
+const CHECK_PAGE_SIZE = 1000;
 
 interface PendingUpdate {
   docId: string;
@@ -248,42 +250,32 @@ export async function runTargetMetadataRefresh(): Promise<void> {
     await currentFlushPromise;
   }
 
+  let scanned = 0;
+  let stale = 0;
   try {
-    const snapshot = await firestore
-      .collection("checks")
-      .where("disabled", "!=", true)
-      .limit(MAX_WEBSITES)
-      .get();
+    const enabledChecks = firestore.collection("checks").where("disabled", "!=", true);
+    for await (const docs of pagedDocs(enabledChecks, CHECK_PAGE_SIZE)) {
+      if (isShuttingDown) break;
+      const staleDocs = docs.filter((doc) => needsRefresh(doc.data() as Website, now));
+      scanned += docs.length;
+      stale += staleDocs.length;
 
-    if (snapshot.size >= MAX_WEBSITES) {
-      logger.warn(`Target metadata refresh hit MAX_WEBSITES limit (${MAX_WEBSITES})`);
+      // Process with bounded concurrency
+      for (let i = 0; i < staleDocs.length; i += MAX_PARALLEL_LOOKUPS) {
+        const chunk = staleDocs.slice(i, i + MAX_PARALLEL_LOOKUPS);
+        await Promise.all(chunk.map((doc) => processWebsite(doc, now)));
+      }
     }
-
-    // Filter to checks that need a metadata refresh
-    const staleDocs = snapshot.docs.filter((doc) => {
-      const website = doc.data() as Website;
-      return needsRefresh(website, now);
-    });
-    skippedCount = snapshot.size - staleDocs.length;
-
-    if (staleDocs.length === 0) {
-      logger.info(`Target metadata refresh: 0/${snapshot.size} checks need refresh, skipping.`);
-      return;
-    }
-
-    // Process with bounded concurrency
-    for (let i = 0; i < staleDocs.length; i += MAX_PARALLEL_LOOKUPS) {
-      const chunk = staleDocs.slice(i, i + MAX_PARALLEL_LOOKUPS);
-      await Promise.all(chunk.map((doc) => processWebsite(doc, now)));
-    }
+    skippedCount = scanned - stale;
 
     await flushPendingUpdates();
 
     logger.info(
-      `Target metadata refresh completed. Stale: ${staleDocs.length}, Updated: ${successfulUpdateCount}, Skipped: ${skippedCount}, Lookup failures: ${lookupFailureCount}, Write failures: ${writeFailureCount}`
+      `Target metadata refresh completed. Scanned: ${scanned}, Stale: ${stale}, Updated: ${successfulUpdateCount}, Skipped: ${skippedCount}, Lookup failures: ${lookupFailureCount}, Write failures: ${writeFailureCount}`
     );
   } catch (error) {
     logger.error("Fatal error in refreshTargetMetadata:", {
+      scannedBeforeError: scanned,
       error: error instanceof Error ? error.message : String(error),
       stack: error instanceof Error ? error.stack : undefined,
     });

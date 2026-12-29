@@ -18,6 +18,8 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { apiClient } from '../api/client';
 import { checksCache, cacheKeys } from '../utils/cache';
 import type { UpdateWebsiteRequest } from '../api/types';
+import { responseError } from '../lib/callable-error';
+import { putBackFailed, undoChange } from '../lib/optimistic-rollback';
 import { changedSettingsFor, listNames } from '../lib/bulk-region';
 import { normalizeFolder, folderHasPrefix, replaceFolderPrefix, getFolderPathError } from '../lib/folder-utils';
 
@@ -29,8 +31,22 @@ const DEBUG_MODE = import.meta.env.DEV && import.meta.env.VITE_DEBUG_CHECKS === 
 // This allows inserting between items without reindexing all items
 const ORDER_INDEX_GAP = 1000;
 
+// Most checks the bulkDeleteChecks callable takes in one call.
+const BULK_DELETE_MAX = 1000;
+// The same for bulkEnableChecks.
+const BULK_ENABLE_MAX = 1000;
+
 // Debounce delay for folder updates (ms)
 const FOLDER_DEBOUNCE_DELAY = 300;
+
+/** Why the first failed call of a batch failed, in the server's words when it gave any. */
+function firstFailureReason(results: PromiseSettledResult<{ success: boolean; error?: string }>[]): string | undefined {
+  for (const r of results) {
+    if (r.status === 'rejected') return (r.reason as Error | undefined)?.message;
+    if (!r.value.success) return r.value.error;
+  }
+  return undefined;
+}
 
 export interface UseChecksOptions {
   /** If false, fetches checks once instead of subscribing to real-time updates. Default: true */
@@ -303,6 +319,7 @@ export function useChecks(
       ignoreSslErrors,
       timezone,
       checkRegionOverride,
+      dnsRecordTypes,
       severity,
       public: isPublic,
       publicSlug,
@@ -336,45 +353,39 @@ export function useChecks(
       throw new Error("Name must be between 2 and 200 characters");
     }
     
-    // Store original values for rollback
-    const originalCheck = { ...check };
     
     // Optimistically update local state
-    setChecks(prevChecks => 
-      prevChecks.map(c => 
-        c.id === id 
-          ? { 
-              ...c, 
-              name: trimmedName, 
-              url: url.trim(), 
-              checkFrequency: checkFrequency ?? c.checkFrequency ?? 60,
-              responseTimeLimit: responseTimeLimit === null ? undefined : (responseTimeLimit !== undefined ? responseTimeLimit : c.responseTimeLimit),
-              immediateRecheckEnabled: immediateRecheckEnabled !== undefined ? immediateRecheckEnabled : c.immediateRecheckEnabled,
-              downConfirmationAttempts: downConfirmationAttempts !== undefined ? downConfirmationAttempts : c.downConfirmationAttempts,
-              type: targetType,
-              httpMethod: httpMethod !== undefined ? httpMethod : c.httpMethod,
-              expectedStatusCodes: expectedStatusCodes !== undefined ? expectedStatusCodes : c.expectedStatusCodes,
-              requestHeaders: requestHeaders !== undefined ? requestHeaders : c.requestHeaders,
-              requestBody: requestBody !== undefined ? requestBody : c.requestBody,
-              responseValidation: responseValidation !== undefined ? responseValidation : c.responseValidation,
-              redirectValidation: redirectValidation !== undefined ? (redirectValidation ?? undefined) : c.redirectValidation,
-              cacheControlNoCache: cacheControlNoCache !== undefined ? cacheControlNoCache : c.cacheControlNoCache,
-              ignoreSslErrors: ignoreSslErrors !== undefined ? ignoreSslErrors : c.ignoreSslErrors,
-              timezone: timezone !== undefined ? (timezone ?? undefined) : c.timezone,
-              checkRegionOverride: checkRegionOverride !== undefined ? checkRegionOverride : c.checkRegionOverride,
-              severity: severity !== undefined ? severity : c.severity,
-              public: isPublic !== undefined ? isPublic : c.public,
-              publicSlug: publicSlug !== undefined ? (publicSlug ?? undefined) : c.publicSlug,
-              updatedAt: Date.now(),
-              lastChecked: 0 // Force re-check on next scheduled run
-            }
-          : c
-      )
-    );
+    const change = (c: Website): Website => ({
+      ...c,
+      name: trimmedName,
+      // The form has no url for a heartbeat: its url is the ping token.
+      url: targetType === 'heartbeat' ? c.url : url.trim(),
+      checkFrequency: checkFrequency ?? c.checkFrequency ?? 60,
+      responseTimeLimit: responseTimeLimit === null ? undefined : (responseTimeLimit !== undefined ? responseTimeLimit : c.responseTimeLimit),
+      immediateRecheckEnabled: immediateRecheckEnabled !== undefined ? immediateRecheckEnabled : c.immediateRecheckEnabled,
+      downConfirmationAttempts: downConfirmationAttempts !== undefined ? downConfirmationAttempts : c.downConfirmationAttempts,
+      type: targetType,
+      httpMethod: httpMethod !== undefined ? httpMethod : c.httpMethod,
+      expectedStatusCodes: expectedStatusCodes !== undefined ? expectedStatusCodes : c.expectedStatusCodes,
+      requestHeaders: requestHeaders !== undefined ? requestHeaders : c.requestHeaders,
+      requestBody: requestBody !== undefined ? requestBody : c.requestBody,
+      responseValidation: responseValidation !== undefined ? responseValidation : c.responseValidation,
+      redirectValidation: redirectValidation !== undefined ? (redirectValidation ?? undefined) : c.redirectValidation,
+      cacheControlNoCache: cacheControlNoCache !== undefined ? cacheControlNoCache : c.cacheControlNoCache,
+      ignoreSslErrors: ignoreSslErrors !== undefined ? ignoreSslErrors : c.ignoreSslErrors,
+      timezone: timezone !== undefined ? (timezone ?? undefined) : c.timezone,
+      checkRegionOverride: checkRegionOverride !== undefined ? checkRegionOverride : c.checkRegionOverride,
+      severity: severity !== undefined ? severity : c.severity,
+      public: isPublic !== undefined ? isPublic : c.public,
+      publicSlug: publicSlug !== undefined ? (publicSlug ?? undefined) : c.publicSlug,
+      updatedAt: Date.now(),
+      lastChecked: 0 // Force re-check on next scheduled run
+    });
+    setChecks(prev => prev.map(c => (c.id === id ? change(c) : c)));
     optimisticUpdatesRef.current.add(id);
     
     try {
-      await apiClient.updateWebsite({
+      const result = await apiClient.updateWebsite({
         id,
         url: url.trim(),
         name: trimmedName,
@@ -393,19 +404,19 @@ export function useChecks(
         ignoreSslErrors,
         timezone,
         checkRegionOverride,
+        dnsRecordTypes,
         severity,
         public: isPublic,
         publicSlug,
       });
+      if (!result.success) throw responseError(result, 'Failed to update check');
 
       // Remove from optimistic updates and invalidate cache
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
     } catch (error: any) {
       // Revert optimistic update on failure
-      setChecks(prevChecks => 
-        prevChecks.map(c => c.id === id ? originalCheck : c)
-      );
+      setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
       
       if (error.code === 'permission-denied') {
@@ -430,21 +441,15 @@ export function useChecks(
     const folderError = getFolderPathError(normalizedFolder);
     if (folderError) throw new Error(folderError);
 
-    const originalCheck = { ...check };
     const now = Date.now();
 
     // Optimistic local update
-    setChecks(prevChecks =>
-      prevChecks.map(c =>
-        c.id === id
-          ? {
-              ...c,
-              folder: normalizedFolder,
-              updatedAt: now,
-            }
-          : c
-      )
-    );
+    const change = (c: Website): Website => ({
+      ...c,
+      folder: normalizedFolder,
+      updatedAt: now,
+    });
+    setChecks(prev => prev.map(c => (c.id === id ? change(c) : c)));
     folderUpdatesRef.current.add(id);
 
     try {
@@ -458,7 +463,7 @@ export function useChecks(
       invalidateCache();
     } catch (error: any) {
       // Revert optimistic update on failure
-      setChecks(prevChecks => prevChecks.map(c => (c.id === id ? originalCheck : c)));
+      setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       folderUpdatesRef.current.delete(id);
 
       if (error.code === 'permission-denied') {
@@ -594,17 +599,11 @@ export function useChecks(
       nextFolderById.set(c.id, next);
     }
 
-    const originalChecks = [...checks];
 
     // Optimistic update
-    setChecks((prev) =>
-      prev.map((c) => {
-        const nextFolder = nextFolderById.get(c.id);
-        if (nextFolder === undefined) return c;
-        folderUpdatesRef.current.add(c.id);
-        return { ...c, folder: nextFolder, updatedAt: now };
-      })
-    );
+    const change = (c: Website): Website => ({ ...c, folder: nextFolderById.get(c.id) ?? null, updatedAt: now });
+    setChecks((prev) => prev.map((c) => (nextFolderById.has(c.id) ? change(c) : c)));
+    for (const id of nextFolderById.keys()) folderUpdatesRef.current.add(id);
 
     try {
       // Firestore batches max 500 ops; chunk to stay safe
@@ -623,7 +622,7 @@ export function useChecks(
       for (const id of nextFolderById.keys()) folderUpdatesRef.current.delete(id);
       invalidateCache();
     } catch (error: any) {
-      setChecks(originalChecks);
+      setChecks((prev) => undoChange(prev, affected, new Set(nextFolderById.keys()), change));
       for (const id of nextFolderById.keys()) folderUpdatesRef.current.delete(id);
       if (error.code === 'permission-denied') {
         log('Permission denied: Cannot rename folder. Check user authentication and Firestore rules.');
@@ -668,17 +667,11 @@ export function useChecks(
       nextFolderById.set(c.id, next || null);
     }
 
-    const originalChecks = [...checks];
 
     // Optimistic update
-    setChecks((prev) =>
-      prev.map((c) => {
-        const nextFolder = nextFolderById.get(c.id);
-        if (nextFolder === undefined) return c;
-        folderUpdatesRef.current.add(c.id);
-        return { ...c, folder: nextFolder, updatedAt: now };
-      })
-    );
+    const change = (c: Website): Website => ({ ...c, folder: nextFolderById.get(c.id) ?? null, updatedAt: now });
+    setChecks((prev) => prev.map((c) => (nextFolderById.has(c.id) ? change(c) : c)));
+    for (const id of nextFolderById.keys()) folderUpdatesRef.current.add(id);
 
     try {
       const ids = [...nextFolderById.keys()];
@@ -696,7 +689,7 @@ export function useChecks(
       for (const id of nextFolderById.keys()) folderUpdatesRef.current.delete(id);
       invalidateCache();
     } catch (error: any) {
-      setChecks(originalChecks);
+      setChecks((prev) => undoChange(prev, affected, new Set(nextFolderById.keys()), change));
       for (const id of nextFolderById.keys()) folderUpdatesRef.current.delete(id);
       if (error.code === 'permission-denied') {
         log('Permission denied: Cannot delete folder. Check user authentication and Firestore rules.');
@@ -728,7 +721,7 @@ export function useChecks(
       // Use the deleteWebsite callable to properly update user_check_stats
       const result = await apiClient.deleteWebsite(id);
       if (!result.success) {
-        throw new Error(result.error || 'Failed to delete check');
+        throw responseError(result, 'Failed to delete check');
       }
 
       // Remove from optimistic updates and invalidate cache
@@ -737,7 +730,7 @@ export function useChecks(
       invalidateCache();
     } catch (error: any) {
       // Revert optimistic update on failure
-      setChecks(originalChecks);
+      setChecks(prevChecks => putBackFailed(prevChecks, originalChecks, new Set([id])));
       optimisticUpdatesRef.current.delete(id);
       pendingDeletesRef.current.delete(id);
 
@@ -948,25 +941,18 @@ export function useChecks(
     
     const now = Date.now();
     
-    // Store original state for rollback
-    const originalCheck = { ...check };
     
     // Optimistically update local state
-    setChecks(prevChecks => 
-      prevChecks.map(c => 
-        c.id === id 
-          ? {
-              ...c,
-              disabled,
-              disabledAt: disabled ? now : null,
-              disabledReason: disabled ? "Manually disabled by user" : null,
-              consecutiveFailures: disabled ? c.consecutiveFailures : 0,
-              lastFailureTime: disabled ? c.lastFailureTime : null,
-              updatedAt: now
-            }
-          : c
-      )
-    );
+    const change = (c: Website): Website => ({
+      ...c,
+      disabled,
+      disabledAt: disabled ? now : null,
+      disabledReason: disabled ? "Manually disabled by user" : null,
+      consecutiveFailures: disabled ? c.consecutiveFailures : 0,
+      lastFailureTime: disabled ? c.lastFailureTime : null,
+      updatedAt: now
+    });
+    setChecks(prev => prev.map(c => (c.id === id ? change(c) : c)));
     optimisticUpdatesRef.current.add(id);
     
     try {
@@ -974,7 +960,7 @@ export function useChecks(
       // notification and disable-side effects (email, BigQuery history) run.
       const result = await apiClient.toggleWebsiteStatus({ id, disabled });
       if (!result.success) {
-        throw new Error(result.error || (disabled ? 'Failed to disable check' : 'Failed to enable check'));
+        throw responseError(result, disabled ? 'Failed to disable check' : 'Failed to enable check');
       }
 
       // Remove from optimistic updates and invalidate cache
@@ -982,9 +968,7 @@ export function useChecks(
       invalidateCache();
     } catch (error: any) {
       // Revert optimistic update on failure
-      setChecks(prevChecks =>
-        prevChecks.map(c => c.id === id ? originalCheck : c)
-      );
+      setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
 
       if (error.code === 'permission-denied') {
@@ -1007,6 +991,8 @@ export function useChecks(
 
     // Store original state for rollback
     const originalChecks = [...checks];
+    // Every row counts as failed until its own call succeeds.
+    const failedIds = new Set(ids);
 
     // Optimistically remove from local state
     setChecks(prevChecks => prevChecks.filter(c => !ids.includes(c.id)));
@@ -1014,14 +1000,22 @@ export function useChecks(
     ids.forEach(id => pendingDeletesRef.current.add(id));
 
     try {
-      // Use the deleteWebsite callable for each check to properly update user_check_stats
-      const results = await Promise.allSettled(
-        ids.map(id => apiClient.deleteWebsite(id))
-      );
-
-      const failures = results.filter(r => r.status === 'rejected' || (r.status === 'fulfilled' && !r.value.success));
-      if (failures.length > 0) {
-        throw new Error(`Failed to delete ${failures.length} of ${ids.length} checks`);
+      // One call for all of them (the server takes 1,000 at a time): separate
+      // deletes of one account wait for each other on the server, and with a
+      // few hundred rows some of them gave up.
+      let reason: string | undefined;
+      for (let i = 0; i < ids.length; i += BULK_DELETE_MAX) {
+        const result = await apiClient.bulkDeleteChecks(ids.slice(i, i + BULK_DELETE_MAX));
+        if (!result.success || !result.data) throw responseError(result, 'Failed to delete checks');
+        for (const r of result.data.results) {
+          if (r.success) failedIds.delete(r.id);
+          else reason ??= r.error;
+        }
+      }
+      if (failedIds.size > 0) {
+        throw new Error(ids.length === 1 && reason
+          ? reason
+          : `${failedIds.size} of ${ids.length} not deleted${reason ? `: ${reason}` : ''}`);
       }
 
       // Remove from optimistic updates and invalidate cache
@@ -1030,7 +1024,7 @@ export function useChecks(
       invalidateCache();
     } catch (error: any) {
       // Revert optimistic update on failure
-      setChecks(originalChecks);
+      setChecks(prevChecks => putBackFailed(prevChecks, originalChecks, failedIds));
       ids.forEach(id => optimisticUpdatesRef.current.delete(id));
       ids.forEach(id => pendingDeletesRef.current.delete(id));
 
@@ -1054,40 +1048,51 @@ export function useChecks(
     
     const now = Date.now();
     
-    // Store original state for rollback
-    const originalChecks = [...checks];
+    // Every row counts as failed until its own call succeeds.
+    const failedIds = new Set(ids);
     
     // Optimistically update local state
-    setChecks(prevChecks => 
-      prevChecks.map(c => 
-        ids.includes(c.id)
-          ? {
-              ...c,
-              disabled,
-              disabledAt: disabled ? now : null,
-              disabledReason: disabled ? "Bulk disabled by user" : null,
-              consecutiveFailures: disabled ? c.consecutiveFailures : 0,
-              lastFailureTime: disabled ? c.lastFailureTime : null,
-              updatedAt: now
-            }
-          : c
-      )
-    );
+    const change = (c: Website): Website => ({
+      ...c,
+      disabled,
+      disabledAt: disabled ? now : null,
+      disabledReason: disabled ? "Bulk disabled by user" : null,
+      consecutiveFailures: disabled ? c.consecutiveFailures : 0,
+      lastFailureTime: disabled ? c.lastFailureTime : null,
+      updatedAt: now
+    });
+    setChecks(prev => prev.map(c => (ids.includes(c.id) ? change(c) : c)));
     ids.forEach(id => optimisticUpdatesRef.current.add(id));
     
     try {
       // Always go through the callable so the VPS gets a `check_edits`
       // notification and disable-side effects (email, BigQuery history) run.
-      const results = await Promise.allSettled(
-        ids.map(id => apiClient.toggleWebsiteStatus({ id, disabled }))
-      );
-      const failures = results.filter(r => r.status === 'rejected' || (r.status === 'fulfilled' && !r.value.success));
-      if (failures.length > 0) {
-        const firstError = failures[0];
-        const msg = firstError.status === 'rejected'
-          ? firstError.reason?.message
-          : (firstError.status === 'fulfilled' ? firstError.value.error : 'Unknown error');
-        throw new Error(msg || `Failed to ${disabled ? 'disable' : 'enable'} ${failures.length} check(s)`);
+      let reason: string | undefined;
+      if (disabled) {
+        const results = await Promise.allSettled(
+          ids.map(id => apiClient.toggleWebsiteStatus({ id, disabled }))
+        );
+        results.forEach((r, i) => {
+          if (r.status === 'fulfilled' && r.value.success) failedIds.delete(ids[i]);
+        });
+        reason = firstFailureReason(results);
+      } else {
+        // One call for all of them (the server takes 1,000 at a time): separate
+        // enables of one account wait for each other on the server. As many as
+        // fit the plan are enabled.
+        for (let i = 0; i < ids.length; i += BULK_ENABLE_MAX) {
+          const result = await apiClient.bulkEnableChecks(ids.slice(i, i + BULK_ENABLE_MAX));
+          if (!result.success || !result.data) throw responseError(result, 'Failed to enable checks');
+          for (const r of result.data.results) {
+            if (r.success) failedIds.delete(r.id);
+            else reason ??= r.error;
+          }
+        }
+      }
+      if (failedIds.size > 0) {
+        throw new Error(ids.length === 1 && reason
+          ? reason
+          : `${failedIds.size} of ${ids.length} not ${disabled ? 'disabled' : 'enabled'}${reason ? `: ${reason}` : ''}`);
       }
 
       // Remove from optimistic updates and invalidate cache
@@ -1095,7 +1100,7 @@ export function useChecks(
       invalidateCache();
     } catch (error: any) {
       // Revert optimistic update on failure
-      setChecks(originalChecks);
+      setChecks(prev => undoChange(prev, checksToUpdate, failedIds, change));
       ids.forEach(id => optimisticUpdatesRef.current.delete(id));
 
       if (error.code === 'permission-denied') {
@@ -1144,33 +1149,28 @@ export function useChecks(
     const now = Date.now();
 
     // Optimistically update local state
-    setChecks(prevChecks =>
-      prevChecks.map(c =>
-        changedById.has(c.id)
-          ? {
-              ...c,
-              ...(settings.checkFrequency !== undefined && { checkFrequency: settings.checkFrequency }),
-              ...(settings.immediateRecheckEnabled !== undefined && { immediateRecheckEnabled: settings.immediateRecheckEnabled }),
-              ...(settings.downConfirmationAttempts !== undefined && { downConfirmationAttempts: settings.downConfirmationAttempts }),
-              ...(settings.httpMethod !== undefined && { httpMethod: settings.httpMethod }),
-              ...(settings.expectedStatusCodes !== undefined && { expectedStatusCodes: settings.expectedStatusCodes }),
-              ...(changedById.get(c.id)?.checkRegionOverride && {
-                checkRegionOverride: settings.checkRegionOverride,
-                checkRegion: settings.checkRegionOverride ?? undefined,
-              }),
-              ...(settings.timezone !== undefined && { timezone: settings.timezone ?? undefined }),
-              ...(settings.domainAlertThresholds !== undefined && c.domainExpiry?.enabled && {
-                domainExpiry: { ...c.domainExpiry, alertThresholds: settings.domainAlertThresholds }
-              }),
-              ...(settings.severity !== undefined && { severity: settings.severity }),
-              ...(settings.public !== undefined && { public: settings.public }),
-              // Reset nextCheckAt when frequency or region changes so the correct scheduler picks it up
-              ...((settings.checkFrequency !== undefined || changedById.get(c.id)?.checkRegionOverride) && { nextCheckAt: now }),
-              updatedAt: now
-            }
-          : c
-      )
-    );
+    const change = (c: Website): Website => ({
+      ...c,
+      ...(settings.checkFrequency !== undefined && { checkFrequency: settings.checkFrequency }),
+      ...(settings.immediateRecheckEnabled !== undefined && { immediateRecheckEnabled: settings.immediateRecheckEnabled }),
+      ...(settings.downConfirmationAttempts !== undefined && { downConfirmationAttempts: settings.downConfirmationAttempts }),
+      ...(settings.httpMethod !== undefined && { httpMethod: settings.httpMethod }),
+      ...(settings.expectedStatusCodes !== undefined && { expectedStatusCodes: settings.expectedStatusCodes }),
+      ...(changedById.get(c.id)?.checkRegionOverride && {
+        checkRegionOverride: settings.checkRegionOverride,
+        checkRegion: settings.checkRegionOverride ?? undefined,
+      }),
+      ...(settings.timezone !== undefined && { timezone: settings.timezone ?? undefined }),
+      ...(settings.domainAlertThresholds !== undefined && c.domainExpiry?.enabled && {
+        domainExpiry: { ...c.domainExpiry, alertThresholds: settings.domainAlertThresholds }
+      }),
+      ...(settings.severity !== undefined && { severity: settings.severity }),
+      ...(settings.public !== undefined && { public: settings.public }),
+      // Reset nextCheckAt when frequency or region changes so the correct scheduler picks it up
+      ...((settings.checkFrequency !== undefined || changedById.get(c.id)?.checkRegionOverride) && { nextCheckAt: now }),
+      updatedAt: now
+    });
+    setChecks(prev => prev.map(c => (changedById.has(c.id) ? change(c) : c)));
     ids.forEach(id => optimisticUpdatesRef.current.add(id));
 
     // Settings go through the updateCheck callable, one call per check, so
@@ -1184,7 +1184,7 @@ export function useChecks(
       const changed = changedById.get(check.id) ?? {};
       if (Object.keys(changed).length > 0) {
         const result = await apiClient.updateWebsite({ id: check.id, ...changed });
-        if (!result.success) throw new Error(result.error || 'Failed to update check');
+        if (!result.success) throw responseError(result, 'Failed to update check');
       }
       if (domainAlertThresholds !== undefined && check.domainExpiry?.enabled) {
         const result = await apiClient.updateDomainExpiry(check.id, domainAlertThresholds);
@@ -1220,10 +1220,7 @@ export function useChecks(
 
     // Put back only the checks whose call failed. The rest did change on the
     // server, so their optimistic values (or a newer snapshot) stay.
-    const originalById = new Map(checksToUpdate.map(c => [c.id, c] as const));
-    setChecks(prevChecks =>
-      prevChecks.map(c => (failures.has(c.id) ? originalById.get(c.id) ?? c : c))
-    );
+    setChecks(prev => undoChange(prev, checksToUpdate, new Set(failures.keys()), change));
 
     const firstError = failures.values().next().value as { code?: string; message?: string } | undefined;
     const reason = firstError?.message || 'Failed to update check';
@@ -1264,16 +1261,10 @@ export function useChecks(
     const previousFolders = checksToUpdate.map(c => ({ id: c.id, folder: c.folder ?? null }));
 
     const now = Date.now();
-    const originalChecks = [...checks];
 
     // Optimistic local update
-    setChecks(prevChecks =>
-      prevChecks.map(c =>
-        ids.includes(c.id)
-          ? { ...c, folder: normalizedFolder, updatedAt: now }
-          : c
-      )
-    );
+    const change = (c: Website): Website => ({ ...c, folder: normalizedFolder, updatedAt: now });
+    setChecks(prev => prev.map(c => (ids.includes(c.id) ? change(c) : c)));
     ids.forEach(id => folderUpdatesRef.current.add(id));
 
     // Batch update Firestore
@@ -1294,7 +1285,7 @@ export function useChecks(
       return previousFolders;
     } catch (error: any) {
       // Rollback
-      setChecks(originalChecks);
+      setChecks(prev => undoChange(prev, checksToUpdate, new Set(ids), change));
       ids.forEach(id => folderUpdatesRef.current.delete(id));
       if (error.code === 'permission-denied') {
         log('Permission denied: Cannot move checks to folder.');
@@ -1314,16 +1305,10 @@ export function useChecks(
     if (toRestore.length === 0) return;
 
     const now = Date.now();
-    const originalChecks = [...checks];
     const folderById = new Map(toRestore.map(e => [e.id, e.folder]));
 
-    setChecks(prevChecks =>
-      prevChecks.map(c =>
-        folderById.has(c.id)
-          ? { ...c, folder: folderById.get(c.id) ?? null, updatedAt: now }
-          : c
-      )
-    );
+    const change = (c: Website): Website => ({ ...c, folder: folderById.get(c.id) ?? null, updatedAt: now });
+    setChecks(prev => prev.map(c => (folderById.has(c.id) ? change(c) : c)));
     toRestore.forEach(e => folderUpdatesRef.current.add(e.id));
 
     const batch = writeBatch(db);
@@ -1340,7 +1325,7 @@ export function useChecks(
       invalidateCache();
       log(`Restored folders for ${toRestore.length} check(s)`);
     } catch (error: any) {
-      setChecks(originalChecks);
+      setChecks(prev => undoChange(prev, checks, new Set(folderById.keys()), change));
       toRestore.forEach(e => folderUpdatesRef.current.delete(e.id));
       log('Error restoring folders: ' + error.message);
       throw error;
@@ -1359,22 +1344,15 @@ export function useChecks(
     
     const now = Date.now();
     
-    // Store original state for rollback
-    const originalCheck = { ...check };
     
     // Optimistically update local state - show that check is in progress
-    setChecks(prevChecks => 
-      prevChecks.map(c => 
-        c.id === id 
-          ? {
-              ...c,
-              lastChecked: now,
-              status: 'unknown' as const, // Reset to unknown while checking
-              updatedAt: now
-            }
-          : c
-      )
-    );
+    const change = (c: Website): Website => ({
+      ...c,
+      lastChecked: now,
+      status: 'unknown' as const, // Reset to unknown while checking
+      updatedAt: now
+    });
+    setChecks(prev => prev.map(c => (c.id === id ? change(c) : c)));
     optimisticUpdatesRef.current.add(id);
     manualChecksInProgressRef.current.add(id);
     
@@ -1398,9 +1376,7 @@ export function useChecks(
         );
       } else {
         // If API call failed, revert to original state
-        setChecks(prevChecks => 
-          prevChecks.map(c => c.id === id ? originalCheck : c)
-        );
+        setChecks(prev => undoChange(prev, [check], new Set([id]), change));
         throw new Error(result.error || 'Manual check failed');
       }
       
@@ -1410,9 +1386,7 @@ export function useChecks(
       invalidateCache();
     } catch (error: any) {
       // Revert optimistic update on failure
-      setChecks(prevChecks => 
-        prevChecks.map(c => c.id === id ? originalCheck : c)
-      );
+      setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
       manualChecksInProgressRef.current.delete(id);
       
@@ -1437,34 +1411,28 @@ export function useChecks(
     if (!check) throw new Error("Check not found");
 
     const now = Date.now();
-    const originalCheck = { ...check };
 
     // Optimistic update
-    setChecks(prevChecks =>
-      prevChecks.map(c =>
-        c.id === id
-          ? enabled
-            ? {
-                ...c,
-                maintenanceMode: true,
-                maintenanceStartedAt: now,
-                maintenanceExpiresAt: now + (duration || 0),
-                maintenanceDuration: duration || 0,
-                maintenanceReason: reason || undefined,
-                updatedAt: now,
-              }
-            : {
-                ...c,
-                maintenanceMode: false,
-                maintenanceStartedAt: undefined,
-                maintenanceExpiresAt: undefined,
-                maintenanceDuration: undefined,
-                maintenanceReason: undefined,
-                updatedAt: now,
-              }
-          : c
-      )
-    );
+    const change = (c: Website): Website => (enabled
+      ? {
+          ...c,
+          maintenanceMode: true,
+          maintenanceStartedAt: now,
+          maintenanceExpiresAt: now + (duration || 0),
+          maintenanceDuration: duration || 0,
+          maintenanceReason: reason || undefined,
+          updatedAt: now,
+        }
+      : {
+          ...c,
+          maintenanceMode: false,
+          maintenanceStartedAt: undefined,
+          maintenanceExpiresAt: undefined,
+          maintenanceDuration: undefined,
+          maintenanceReason: undefined,
+          updatedAt: now,
+        });
+    setChecks(prev => prev.map(c => (c.id === id ? change(c) : c)));
     optimisticUpdatesRef.current.add(id);
 
     try {
@@ -1483,9 +1451,7 @@ export function useChecks(
       invalidateCache();
     } catch (error: any) {
       // Rollback
-      setChecks(prevChecks =>
-        prevChecks.map(c => c.id === id ? originalCheck : c)
-      );
+      setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
       log('Error toggling maintenance mode: ' + error.message);
       throw error;
@@ -1501,15 +1467,15 @@ export function useChecks(
     if (!userId) throw new Error('Authentication required');
     const check = checks.find(w => w.id === id);
     if (!check) throw new Error("Check not found");
-    const originalCheck = { ...check };
 
-    setChecks(prev => prev.map(c => c.id === id ? {
+    const change = (c: Website): Website => ({
       ...c,
       maintenanceScheduledStart: startTime,
       maintenanceScheduledDuration: duration,
       maintenanceScheduledReason: reason || null,
       updatedAt: Date.now(),
-    } : c));
+    });
+    setChecks(prev => prev.map(c => (c.id === id ? change(c) : c)));
     optimisticUpdatesRef.current.add(id);
 
     try {
@@ -1518,7 +1484,7 @@ export function useChecks(
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
     } catch (error: any) {
-      setChecks(prev => prev.map(c => c.id === id ? originalCheck : c));
+      setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
       log('Error scheduling maintenance: ' + error.message);
       throw error;
@@ -1529,15 +1495,15 @@ export function useChecks(
     if (!userId) throw new Error('Authentication required');
     const check = checks.find(w => w.id === id);
     if (!check) throw new Error("Check not found");
-    const originalCheck = { ...check };
 
-    setChecks(prev => prev.map(c => c.id === id ? {
+    const change = (c: Website): Website => ({
       ...c,
       maintenanceScheduledStart: null,
       maintenanceScheduledDuration: null,
       maintenanceScheduledReason: null,
       updatedAt: Date.now(),
-    } : c));
+    });
+    setChecks(prev => prev.map(c => (c.id === id ? change(c) : c)));
     optimisticUpdatesRef.current.add(id);
 
     try {
@@ -1546,7 +1512,7 @@ export function useChecks(
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
     } catch (error: any) {
-      setChecks(prev => prev.map(c => c.id === id ? originalCheck : c));
+      setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
       log('Error cancelling scheduled maintenance: ' + error.message);
       throw error;
@@ -1564,14 +1530,14 @@ export function useChecks(
     if (!userId) throw new Error('Authentication required');
     const check = checks.find(w => w.id === id);
     if (!check) throw new Error("Check not found");
-    const originalCheck = { ...check };
 
-    setChecks(prev => prev.map(c => c.id === id ? {
+    const change = (c: Website): Website => ({
       ...c,
       maintenanceRecurring: { daysOfWeek, startTimeMinutes, durationMinutes, timezone, reason: reason || null, createdAt: Date.now() },
       maintenanceRecurringActiveUntil: null,
       updatedAt: Date.now(),
-    } : c));
+    });
+    setChecks(prev => prev.map(c => (c.id === id ? change(c) : c)));
     optimisticUpdatesRef.current.add(id);
 
     try {
@@ -1580,7 +1546,7 @@ export function useChecks(
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
     } catch (error: any) {
-      setChecks(prev => prev.map(c => c.id === id ? originalCheck : c));
+      setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
       log('Error setting recurring maintenance: ' + error.message);
       throw error;
@@ -1591,14 +1557,14 @@ export function useChecks(
     if (!userId) throw new Error('Authentication required');
     const check = checks.find(w => w.id === id);
     if (!check) throw new Error("Check not found");
-    const originalCheck = { ...check };
 
-    setChecks(prev => prev.map(c => c.id === id ? {
+    const change = (c: Website): Website => ({
       ...c,
       maintenanceRecurring: null,
       maintenanceRecurringActiveUntil: null,
       updatedAt: Date.now(),
-    } : c));
+    });
+    setChecks(prev => prev.map(c => (c.id === id ? change(c) : c)));
     optimisticUpdatesRef.current.add(id);
 
     try {
@@ -1607,7 +1573,7 @@ export function useChecks(
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
     } catch (error: any) {
-      setChecks(prev => prev.map(c => c.id === id ? originalCheck : c));
+      setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
       log('Error deleting recurring maintenance: ' + error.message);
       throw error;

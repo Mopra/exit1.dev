@@ -9,7 +9,7 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { FieldValue } from "firebase-admin/firestore";
-import { firestore, getUserTier, getUserTierLive } from "./init";
+import { firestore, getUserTierDetailed, getUserTierLive } from "./init";
 import { Website, DomainExpiry } from "./types";
 import { 
   queryRdap, 
@@ -24,10 +24,12 @@ import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { TIER_LIMITS } from "./config";
 import { resolveAccountId } from "./team-access";
 import { checkFromDoc } from "./check-doc";
+import { recordCut } from "./plan-cut-policy";
 
 // Configuration
 const DI_MAX_BATCH_SIZE = 400; // Firestore batch limit is 500
 const DI_TIME_BUDGET_MS = 500 * 1000; // per run; the rest waits for the next run
+const DI_UNCONFIRMED_RETRY_MS = 6 * 60 * 60 * 1000; // an owner whose tier is not confirmed: look again this much later
 const DI_MANUAL_REFRESH_RATE_LIMIT_COLLECTION = 'domainRefreshRateLimits';
 const DI_MANUAL_REFRESH_LIMIT_PER_DAY = 50;
 
@@ -61,16 +63,19 @@ export async function runDomainExpiryCheck(): Promise<void> {
   logger.info(`Processing ${snapshot.docs.length} domains due for checking`);
   
   // Cache user tiers to minimize Clerk API calls
-  const userTierCache = new Map<string, 'free' | 'indie' | 'nano' | 'pro'>();
+  const userTierCache = new Map<string, Awaited<ReturnType<typeof getUserTierDetailed>>>();
 
   // DI is available on any tier where TIER_LIMITS.<tier>.domainIntel is true.
-  async function verifyDomainIntelTier(userId: string): Promise<boolean> {
-    let tier = userTierCache.get(userId);
-    if (!tier) {
-      tier = await getUserTier(userId);
-      userTierCache.set(userId, tier);
+  // Null when the plan seems not to cover it but that could not be confirmed.
+  async function verifyDomainIntelTier(userId: string): Promise<boolean | null> {
+    let lookup = userTierCache.get(userId);
+    if (!lookup) {
+      lookup = await getUserTierDetailed(userId);
+      userTierCache.set(userId, lookup);
     }
-    return TIER_LIMITS[tier].domainIntel;
+    if (TIER_LIMITS[lookup.tier].domainIntel) return true;
+    // Not confirmed covers an account on hold (plan-hold-policy.ts).
+    return lookup.confirmed && !lookup.unsettled ? false : null;
   }
   
   // Batch writes for efficiency
@@ -98,10 +103,21 @@ export async function runDomainExpiryCheck(): Promise<void> {
 
     // Verify user's tier still has Domain Intelligence enabled
     const hasDomainIntel = await verifyDomainIntelTier(check.userId);
+    // Switching it off is for good, so not on a guess. The check stays on and
+    // a later run looks again. It moves back in the queue, though: the run
+    // takes the 500 oldest, and enough of these would keep everybody else out.
+    // update(), not set(): only update() reads a dotted key as a path.
+    if (hasDomainIntel === null) {
+      logger.warn(`Tier of ${check.userId} not confirmed, leaving domain check ${doc.id} for a later run`);
+      batch.update(doc.ref, { 'domainExpiry.nextCheckAt': now + DI_UNCONFIRMED_RETRY_MS });
+      batchCount++;
+      continue;
+    }
     if (!hasDomainIntel) {
       // User downgraded - disable domain expiry
       logger.debug(`User ${check.userId} no longer has Domain Intelligence access, disabling DI for check ${doc.id}`);
-      batch.update(doc.ref, { 'domainExpiry.enabled': false });
+      // With a record, as a cut-back leaves one, so the plan can bring it back.
+      batch.update(doc.ref, { 'domainExpiry.enabled': false, planCut: recordCut(doc.data(), { domainIntel: true }) });
       batchCount++;
       continue;
     }

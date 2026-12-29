@@ -4,6 +4,7 @@ import { CONFIG } from "./config";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { resolveAccount } from "./team-access";
 import { ALL_SCOPES, type ApiScope } from "./api-scopes";
+import { REVOKED_BY_USER } from "./plan-cut-policy";
 import { KeyAccessError, parseExpiresInSeconds, parseKeyAccess, readStoredAccess, type KeyAccess } from "./public-api-access";
 
 const API_KEYS_COLLECTION = 'apiKeys';
@@ -199,7 +200,7 @@ export const revokeApiKey = onCall({
     throw new HttpsError("permission-denied", "Only the account owner can manage keys made by someone else");
   }
 
-  await ref.update({ enabled: false, lastUsedAt: Date.now() });
+  await ref.update({ ...REVOKED_BY_USER, lastUsedAt: Date.now() });
   return { success: true };
 });
 

@@ -16,15 +16,17 @@ import {
   CLERK_SECRET_KEY_PROD,
   CLERK_SECRET_KEY_DEV,
 } from "./env";
-import { firestore, getUserTierLive, tierFromPlanKey, TIER_RANK } from "./init";
+import { firestore, normalizeTier, PLAN_RULES, tierFromPlanKey, TIER_RANK } from "./init";
 import type { UserTier as InitUserTier } from "./init";
-import {
-  handlePlanDowngrade,
-  handleProToFreeDowngrade,
-  enforceTierCeiling,
-  ceilingTightens,
-  backfillCheckUserTier,
-} from "./plan-enforcement";
+import { applyTierChange, backfillCheckUserTier, ceilingTightens } from "./plan-enforcement";
+import { PLAN_CUT_TIER_FIELD } from "./plan-cut-policy";
+import { storeTierIfUnchanged, tierVersion } from "./tier-store";
+import { fetchEntitlement, isGoneFromClerk } from "./clerk-entitlement";
+import { cleanUpDeletedUser } from "./deleted-user-cleanup";
+import { deleteAllUserData } from "./users";
+import { syncSubscription, type SubscriptionSyncDeps } from "./subscription-sync";
+import { endedPlanHint, eventPayer, justEndedPlan } from "./subscription-tier-policy";
+import { readReverseTrial } from "./reverse-trial-policy";
 import {
   loadResendUnsubscribedEmails,
   registerResendSchema,
@@ -165,8 +167,8 @@ async function addContactToResend(
   }
 }
 
-// Try prod Clerk secret first, fall back to dev — mirrors getUserTierLive's
-// behaviour so subscription events from either instance resolve correctly.
+// Try prod Clerk secret first, fall back to dev, so events from either instance
+// resolve correctly.
 async function fetchClerkUserEitherInstance(userId: string): Promise<{
   email: string | null;
   firstName: string | null;
@@ -256,7 +258,8 @@ async function pushTierProperty(userId: string, tier: UserTier): Promise<void> {
  * Webhook endpoint for Clerk events.
  * Handles:
  *   - user.created → adds to Resend Contacts (with signup_date + plan_tier + topic opt-in)
- *   - subscription.* → syncs tier from Clerk billing to Firestore + Resend plan_tier property
+ *   - subscription.* → looks the plan up in Clerk and brings the account in line (subscription-sync.ts)
+ *   - user.deleted → removes the user's data once Clerk confirms they are gone (deleted-user-cleanup.ts)
  */
 /** An agent-created account its owner hasn't claimed: kept out of every provider sync. */
 function isUnclaimedAgentSignup(user: { publicMetadata?: Record<string, unknown> | null }): boolean {
@@ -541,7 +544,38 @@ async function recordGa4Purchase(
   return 'failed';
 }
 
+const subscriptionSyncDeps: SubscriptionSyncDeps = {
+  rules: PLAN_RULES,
+  tightens: ceilingTightens,
+  now: Date.now,
+  sleep,
+  fetchEntitlement: (uid) => fetchEntitlement(uid, PLAN_RULES, Date.now()),
+  readAccount: async (uid) => {
+    const snap = await firestore.collection('users').doc(uid).get();
+    const data = snap.data() ?? {};
+    return {
+      exists: snap.exists,
+      cachedTier: normalizeTier(data.tier),
+      cachedPlanKey: typeof data.subscribedPlanKey === 'string' ? data.subscribedPlanKey : null,
+      enforceFrom: normalizeTier(data.planEnforcementFrom),
+      cutTo: normalizeTier(data[PLAN_CUT_TIER_FIELD]),
+      version: tierVersion(data),
+      trial: readReverseTrial(data),
+    };
+  },
+  storeTier: (uid, { stampConversion, createDoc, version, ...fields }) => storeTierIfUnchanged(firestore, uid, {
+    ...fields,
+    ...(stampConversion ? { reverseTrialConvertedAt: Date.now() } : {}),
+  }, { version, createDoc }),
+  setEnforceFrom: (uid, from) => firestore.collection('users').doc(uid).update({ planEnforcementFrom: from }),
+  enforce: applyTierChange,
+  backfill: backfillCheckUserTier,
+};
+
 export const clerkWebhook = onRequest({
+  // A cut-back or a deletion of a large account must be able to finish. Clerk
+  // stops waiting much sooner and sends the event again; both are safe to repeat.
+  timeoutSeconds: 180,
   secrets: [RESEND_API_KEY, RESEND_FROM, DAY3_API_KEY, CLERK_WEBHOOK_SECRET, CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV, GA4_MP_API_SECRET],
   cors: false,
 }, async (req, res) => {
@@ -587,114 +621,72 @@ export const clerkWebhook = onRequest({
     return;
   }
 
-  // Handle subscription/billing events — sync tier to Firestore immediately
+  // Subscription events: look the plan up in Clerk and bring the account in line.
   if (payload.type.startsWith('subscription.')) {
-    // Clerk subscription events include user_id in the data payload
-    const userId = typeof payload.data.user_id === 'string'
-      ? payload.data.user_id
-      : typeof payload.data.id === 'string'
-        ? payload.data.id
-        : null;
-
-    if (!userId) {
-      logger.warn('Subscription webhook missing user_id', { type: payload.type, data: payload.data });
-      res.status(200).json({ received: true, processed: false, reason: 'no_user_id' });
+    const payer = eventPayer(payload.data);
+    if (!payer) {
+      // Every subscription has a payer, so this means Clerk changed the payload
+      // and downgrades have stopped working. Field names only: no customer data.
+      logger.error('Subscription webhook has no payer we can read', { type: payload.type, fields: Object.keys(payload.data) });
+      res.status(200).json({ received: true, processed: false, reason: 'no_payer' });
+      return;
+    }
+    if (!('userId' in payer)) {
+      logger.warn('Subscription webhook for an organization ignored', { type: payload.type });
+      res.status(200).json({ received: true, processed: false, reason: 'organization_payer' });
       return;
     }
 
-    logger.info('Processing subscription webhook — syncing tier', {
-      type: payload.type,
+    const { userId } = payer;
+    const result = await syncSubscription(
       userId,
-    });
-
-    try {
-      // Read the cached tier directly from Firestore — do NOT call getUserTier()
-      // which may refresh from Clerk and return the new tier before we can compare.
-      // Any legacy values ('scale', 'agency', 'premium') are migrated to the current shape.
-      let previousTier: InitUserTier = 'free';
-      try {
-        const userSnap = await firestore.collection('users').doc(userId).get();
-        if (userSnap.exists) {
-          const cached = userSnap.data()?.tier;
-          if (cached === 'scale' || cached === 'agency') previousTier = 'pro';
-          else if (cached === 'premium') previousTier = 'nano';
-          else if (
-            cached === 'free' || cached === 'indie' || cached === 'nano' || cached === 'pro'
-          ) {
-            previousTier = cached;
-          }
-          // If no cached tier exists, default to 'free' — can't detect a downgrade
-        }
-      } catch (e) {
-        logger.warn(`[plan-enforcement] Failed to read cached tier for ${userId}, defaulting to free`, e);
-      }
-
-      // Now refresh from Clerk — this updates the cache with the new tier + subscribedPlanKey.
-      const newTier = await getUserTierLive(userId);
-
-      logger.info(`Subscription webhook: tier synced for ${userId} → ${newTier}`, {
-        type: payload.type,
-        previousTier,
-      });
-
-      // Push the new tier to both email providers as a contact property.
-      // Best-effort — failures here should not block tier enforcement downstream.
-      if (newTier !== previousTier) {
-        try {
-          await pushTierProperty(userId, newTier);
-        } catch (e) {
-          logger.warn('Failed to push plan_tier property to email providers', {
-            userId,
-            error: e instanceof Error ? e.message : String(e),
-          });
-        }
-      }
-
-      // Enforcement is driven by whether the target tier's limits are tighter in
-      // ANY dimension — not by rank. The ladder is monotonic today so rank would
-      // agree, but a dimension-wise comparison stays correct through a
-      // repricing without anyone having to remember to revisit this.
-      // See ceilingTightens().
-      const needsEnforcement = newTier !== previousTier && ceilingTightens(previousTier, newTier);
-
-      if (needsEnforcement) {
-        logger.info(`[plan-enforcement] Tightening ceiling for ${userId}: ${previousTier} → ${newTier}`);
-        try {
-          if (newTier === 'free') {
-            // Free is special-cased only for the extra bookkeeping
-            // (`downgradedAt`, Pro-only state teardown) — it prunes to the Free
-            // cap like every other tier, it does not blank the account.
-            if (previousTier === 'pro') {
-              await handleProToFreeDowngrade(userId);
-            } else {
-              await handlePlanDowngrade(userId);
-            }
-          } else {
-            await enforceTierCeiling(userId, newTier);
-          }
-          logger.info(`[plan-enforcement] Enforcement completed for ${userId}`);
-        } catch (enforcementError) {
-          const msg = enforcementError instanceof Error ? enforcementError.message : 'Unknown error';
-          logger.error(`[plan-enforcement] Enforcement failed for ${userId}`, { error: msg });
-          res.status(500).json({ received: true, processed: false, error: `Downgrade enforcement failed: ${msg}` });
-          return;
-        }
-      } else if (newTier !== previousTier) {
-        // Pure upgrade — nothing exceeds the new ceiling, but re-denormalise
-        // userTier on all checks so check-doc caches stay in sync.
-        try {
-          await backfillCheckUserTier(userId, newTier);
-        } catch (e) {
-          logger.warn(`[plan-enforcement] Failed to backfill userTier on checks for ${userId}`, e);
-        }
-      }
-
-      res.status(200).json({ received: true, processed: true, tier: newTier, previousTier });
-    } catch (e) {
-      const message = e instanceof Error ? e.message : 'Unknown error';
-      logger.error('Failed to sync tier from subscription webhook', { userId, error: message });
-      res.status(200).json({ received: true, processed: false, error: message });
+      endedPlanHint(payload.data, PLAN_RULES, Date.now()),
+      subscriptionSyncDeps,
+      justEndedPlan(payload.data, PLAN_RULES, Date.now()),
+    );
+    if (result.status === 'retry') {
+      // 500 makes Clerk deliver the event again: after 5 seconds, 5 minutes,
+      // 30 minutes and then hours apart. Waiting for Clerk to settle is no error.
+      const log = result.waiting ? logger.warn : logger.error;
+      log('Subscription webhook: nothing changed, will retry', { type: payload.type, userId, reason: result.reason });
+      res.status(500).json({ received: true, processed: false });
+      return;
     }
+    const { outcome, tier, previousTier, changed } = result;
+    if (outcome === 'unknown_plan') {
+      logger.error('Subscription webhook: running plan has no tier mapping, account left alone', { type: payload.type, userId });
+    } else {
+      logger.info('Subscription webhook: synced', { type: payload.type, userId, outcome, previousTier, tier });
+    }
+
+    // Best effort, after the account itself is right.
+    if (changed && tier) {
+      try {
+        await pushTierProperty(userId, tier);
+      } catch (e) {
+        logger.warn('Failed to push plan_tier property to email providers', {
+          userId,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      }
+    }
+    res.status(200).json({ received: true, processed: true, outcome });
+    return;
+  }
+
+  if (payload.type === 'user.deleted') {
+    const result = await cleanUpDeletedUser(payload.data, { isGone: isGoneFromClerk, deleteData: deleteAllUserData });
+    if (result.status === 'retry') {
+      logger.error('user.deleted webhook: not finished, will retry', { userId: result.uid, reason: result.reason });
+      res.status(500).json({ received: true, processed: false });
+      return;
+    }
+    if (result.status === 'ignored') {
+      logger.error('user.deleted webhook has no user id we can read', { fields: Object.keys(payload.data) });
+    } else {
+      logger.info('user.deleted webhook: data removed', { userId: result.uid, deleted: result.deleted });
+    }
+    res.status(200).json({ received: true, processed: result.status === 'done' });
     return;
   }
 

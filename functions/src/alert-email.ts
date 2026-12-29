@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { getFirestore, Timestamp } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { Website, WebhookEvent, DnsChange } from './types';
@@ -34,7 +35,9 @@ import {
   shouldWarnEmailCap,
 } from './email-cap-warning-policy';
 import { isEmailSuppressedCached } from './email-suppression';
-import { sendTransactionalEmail } from './email-send';
+import { sendTransactionalEmail as sendViaProvider, TransactionalEmailError, type TransactionalEmailInput } from './email-send';
+import { getEmailProviderSettings, resolveProvider } from './email-provider-settings';
+import { isCertainlyUnsent } from './budget-count-policy';
 import { formatDowntime } from './down-reminder';
 
 // ============================================================================
@@ -151,6 +154,33 @@ export const capEmailRecipients = (website: Website, recipients: string[]): stri
   return recipients.slice(0, MAX_EMAIL_RECIPIENTS_PER_ALERT);
 };
 
+// Mails that went out, or may have, during one deliverEmailAlert call. An alert
+// to several addresses throws at the first one that fails, so a failed delivery
+// can still have mailed someone. And a timeout says nothing about whether the
+// provider took the mail. In both cases the budget unit stays spent, so mails
+// that do go out can never escape the limit.
+const possibleMails = new AsyncLocalStorage<{ count: number }>();
+
+const sendTransactionalEmail = async (input: TransactionalEmailInput) => {
+  // Cached, and the send reads the same settings.
+  const primary = resolveProvider(await getEmailProviderSettings(), input.category, input.to);
+  try {
+    const result = await sendViaProvider(input);
+    notePossibleMail();
+    return result;
+  } catch (error) {
+    const refusal = error instanceof TransactionalEmailError ? error : null;
+    if (!isCertainlyUnsent(refusal, primary)) notePossibleMail();
+    throw error;
+  }
+};
+
+/** Counts one mail that may have gone out. Exported for tests with a fake `send`. */
+export const notePossibleMail = (): void => {
+  const scope = possibleMails.getStore();
+  if (scope) scope.count += 1;
+};
+
 export const deliverEmailAlert = async ({
   website,
   eventType,
@@ -246,11 +276,18 @@ export const deliverEmailAlert = async ({
   }
 
   const trackerKey = getEmailTrackerKey(website.userId, website.id, eventType);
-  const deliveryState = await sendEmailWithGuards(trackerKey, eventType, send);
+  const possible = { count: 0 };
+  const deliveryState = await possibleMails.run(possible, () => sendEmailWithGuards(trackerKey, eventType, send));
 
   if (deliveryState === 'sent') {
     return 'sent';
   }
+
+  // Nothing left the building (provider said no, or the target is in backoff),
+  // and the alert is retried on a later probe. Without this, every retry of one
+  // alert spent another unit of the customer's monthly limit. The throttle slot
+  // stays taken: it is what spaces the retries out.
+  if (possible.count === 0) refundEmailBudgetUnits(website.userId, context);
 
   return 'error';
 };

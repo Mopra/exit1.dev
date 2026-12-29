@@ -1,7 +1,7 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import * as crypto from "crypto";
-import { firestore, getUserTier, getUserTierLive, getMaxChecksForUser } from "./init";
+import { firestore, getUserTier, getUserTierDetailed, getUserTierLive, getMaxChecksForUser, type UserTier } from "./init";
 import { CONFIG, TIER_LIMITS } from "./config";
 import { syncAdminStatus } from "./deploy-mode";
 import { Website, DomainExpiry } from "./types";
@@ -46,16 +46,24 @@ import {
   getCanonicalUrlKey,
   getCanonicalUrlKeySafe,
   hashCanonicalUrl,
-  ORDER_INDEX_GAP,
   withFirestoreRetry,
   retryWithBackoff,
   getUserCheckStats,
   findDuplicateCheckId,
-  urlHashSet,
   initializeUserCheckStats,
   refreshRateLimitWindows,
+  createChecksWithinLimits,
+  createChecksBulk,
+  deleteCheckAndCount,
+  deleteChecksAndCount,
+  enableCheckWithinLimits,
+  enableChecksWithinLimits,
+  heartbeatUrlOf,
   type CheckType,
+  type DeleteCheckResult,
+  type NewCheck,
 } from "./check-helpers";
+import { NO_KNOWN_DNS_RECORD_TYPE, bulkAddLimits, decideNewCheck, readDnsRecordTypes, refuseAdd, refuseBulkType, refuseCheckUpdate, singleAddLimits, type AddRefusal } from "./check-limits-policy";
 import { resolveAccountId } from "./team-access";
 import { enforceCallableRateLimit } from "./callable-rate-limit";
 import { FixedWindowRateLimiter } from "./rate-limit";
@@ -2672,6 +2680,30 @@ export const notifyCheckEdit = (checkId: string, action: CheckEditAction): Promi
     expiresAt: new Date(Date.now() + 60 * 60 * 1000),
   });
 
+/** The DNS state a check starts with. The first probe fills the baseline, without an alert. */
+const newDnsMonitoring = (recordTypes: string[]) => ({
+  recordTypes,
+  baseline: {},
+  lastResult: {},
+  changes: [],
+  autoAccept: false,
+  autoAcceptConsecutiveCount: 0,
+});
+
+/**
+ * Whether this account's checks belong in the default region. A plan without
+ * region choice is only held to that when we are sure of the plan: during a
+ * Clerk outage the tier is a guess, and moving a check on it would stick.
+ * `regions` are the ones at stake; when all are the default there is nothing to
+ * be sure about, and no extra read.
+ */
+const regionLockedFor = async (uid: string, tier: UserTier, regions: unknown[]): Promise<boolean> => {
+  if (TIER_LIMITS[tier].regionChoice) return false;
+  if (regions.every((region) => !region || region === "vps-eu-1")) return true;
+  const sure = await getUserTierDetailed(uid);
+  return sure.confirmed && !TIER_LIMITS[sure.tier].regionChoice;
+};
+
 // Callable function to add a check or REST endpoint
 export const addCheck = onCall({
   cors: true,
@@ -2725,27 +2757,22 @@ export const addCheck = onCall({
 
     // Enforce tier-based maximum checks per user (honours the legacy Free cap)
     const maxChecks = await getMaxChecksForUser(uid, userTier);
+    const addLimits = singleAddLimits(maxChecks);
+    const addRefusedError = (reason: AddRefusal): HttpsError => {
+      if (reason === "cap") {
+        return new HttpsError("resource-exhausted", `You have reached the maximum of ${maxChecks} checks for your plan. Please delete some checks or upgrade your plan to add more.`);
+      }
+      const max = { minute: addLimits.perMinute, hour: addLimits.perHour, day: addLimits.perDay }[reason];
+      return new HttpsError("resource-exhausted", `Rate limit exceeded: Maximum ${max} checks per ${reason}. Please wait before adding more.`);
+    };
     if (stats.checkCount >= maxChecks) {
       // Safety check: re-initialize from actual Firestore data in case stats are stale
       // (e.g., checks were deleted without updating user_check_stats)
       stats = await initializeUserCheckStats(uid);
-      if (stats.checkCount >= maxChecks) {
-        throw new HttpsError("resource-exhausted", `You have reached the maximum of ${maxChecks} checks for your plan. Please delete some checks or upgrade your plan to add more.`);
-      }
     }
-
-    // RATE LIMITING: Use cached counters instead of filtering all checks
-    if (stats.checksAddedLastMinute >= CONFIG.RATE_LIMIT_CHECKS_PER_MINUTE) {
-      throw new HttpsError("resource-exhausted", `Rate limit exceeded: Maximum ${CONFIG.RATE_LIMIT_CHECKS_PER_MINUTE} checks per minute. Please wait before adding more.`);
-    }
-
-    if (stats.checksAddedLastHour >= CONFIG.RATE_LIMIT_CHECKS_PER_HOUR) {
-      throw new HttpsError("resource-exhausted", `Rate limit exceeded: Maximum ${CONFIG.RATE_LIMIT_CHECKS_PER_HOUR} checks per hour. Please wait before adding more.`);
-    }
-
-    if (stats.checksAddedLastDay >= CONFIG.RATE_LIMIT_CHECKS_PER_DAY) {
-      throw new HttpsError("resource-exhausted", `Rate limit exceeded: Maximum ${CONFIG.RATE_LIMIT_CHECKS_PER_DAY} checks per day. Please wait before adding more.`);
-    }
+    // The transaction below decides; this only spares a refused call the work.
+    const earlyRefusal = refuseAdd(stats, 1, addLimits);
+    if (earlyRefusal) throw addRefusedError(earlyRefusal);
 
     const resolvedType = normalizeCheckType(type);
 
@@ -2755,10 +2782,17 @@ export const addCheck = onCall({
     }
     const name = nameCheck.name;
 
-    // LLM checks are in admin-only preview.
-    if (resolvedType === 'llm' && !(await callerIsVerifiedAdmin(request))) {
-      throw new HttpsError('permission-denied', 'LLM checks are currently in admin-only preview.');
-    }
+    const decision = decideNewCheck(
+      { url, checkFrequency, httpMethod, requestBody, responseTimeLimit, downConfirmationAttempts, checkRegionOverride, dnsRecordTypes },
+      {
+        type: resolvedType,
+        tier: userTier,
+        callerIsAdmin: resolvedType === 'llm' && await callerIsVerifiedAdmin(request),
+        regionLocked: await regionLockedFor(uid, userTier, [checkRegionOverride]),
+      },
+    );
+    if (!decision.ok) throw new HttpsError(decision.code, decision.reason);
+    const { checkFrequency: finalCheckFrequency, checkRegion, checkRegionOverride: effectiveRegionOverride } = decision;
 
     // Generate heartbeat token and synthetic URL.
     // Domain-only checks (type='domain') also use a synthetic URL form
@@ -2771,12 +2805,6 @@ export const addCheck = onCall({
       heartbeatToken = crypto.randomBytes(32).toString('hex');
       effectiveUrl = `heartbeat://${heartbeatToken}`;
     } else if (resolvedType === 'domain') {
-      if (!TIER_LIMITS[userTier].domainIntel) {
-        throw new HttpsError(
-          'permission-denied',
-          'Domain Intelligence requires a Nano or Pro subscription'
-        );
-      }
       const inputDomain = extractDomain(typeof url === 'string' ? url : '');
       if (!inputDomain) {
         throw new HttpsError(
@@ -2817,12 +2845,6 @@ export const addCheck = onCall({
       };
     }
 
-    // URL VALIDATION: Enhanced validation with spam protection
-    const urlValidation = CONFIG.validateUrl(effectiveUrl, resolvedType);
-    if (!urlValidation.valid) {
-      throw new HttpsError("invalid-argument", `URL validation failed: ${urlValidation.reason}`);
-    }
-
     // Map CheckType to Website["type"] for compatibility with default functions
     const websiteType: Website["type"] = resolvedType === "rest_endpoint" ? "rest" : resolvedType;
     const isHttpCheck = resolvedType === "website" || resolvedType === "rest_endpoint" || resolvedType === "llm" || resolvedType === "redirect";
@@ -2833,49 +2855,6 @@ export const addCheck = onCall({
           ? expectedStatusCodes
           : getDefaultExpectedStatusCodes(websiteType)
         : undefined;
-
-    // Validate REST endpoint parameters
-    if (resolvedType === 'rest_endpoint' || resolvedType === 'llm') {
-      if (!resolvedHttpMethod || !['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(resolvedHttpMethod)) {
-        throw new HttpsError("invalid-argument", "Invalid HTTP method. Must be one of: GET, POST, PUT, PATCH, DELETE, HEAD");
-      }
-
-      if (['POST', 'PUT', 'PATCH'].includes(resolvedHttpMethod) && requestBody) {
-        try {
-          JSON.parse(requestBody);
-        } catch {
-          throw new HttpsError("invalid-argument", "Request body must be valid JSON");
-        }
-      }
-
-      if (!Array.isArray(resolvedExpectedStatusCodes) || resolvedExpectedStatusCodes.length === 0) {
-        throw new HttpsError("invalid-argument", "Expected status codes must be a non-empty array");
-      }
-    }
-
-    if (responseTimeLimit !== undefined && responseTimeLimit !== null) {
-      if (typeof responseTimeLimit !== 'number' || !Number.isFinite(responseTimeLimit) || responseTimeLimit <= 0) {
-        throw new HttpsError("invalid-argument", "Response time limit must be a positive number in milliseconds");
-      }
-      if (responseTimeLimit > CONFIG.RESPONSE_TIME_LIMIT_MAX_MS) {
-        throw new HttpsError(
-          "invalid-argument",
-          `Response time limit cannot exceed ${CONFIG.RESPONSE_TIME_LIMIT_MAX_MS}ms`
-        );
-      }
-    }
-
-    if (downConfirmationAttempts !== undefined && downConfirmationAttempts !== null) {
-      if (typeof downConfirmationAttempts !== 'number' || !Number.isFinite(downConfirmationAttempts)) {
-        throw new HttpsError("invalid-argument", "Down confirmation attempts must be a number");
-      }
-      if (downConfirmationAttempts < 1 || downConfirmationAttempts > 99) {
-        throw new HttpsError(
-          "invalid-argument",
-          "Down confirmation attempts must be between 1 and 99"
-        );
-      }
-    }
 
     if (severity !== undefined && severity !== null) {
       if (!Number.isInteger(severity) || severity < 1 || severity > 5) {
@@ -2889,8 +2868,7 @@ export const addCheck = onCall({
     const urlHash = hashCanonicalUrl(canonicalUrl);
     
     // Check hash index first (O(1) lookup)
-    const existingCheckId = await findDuplicateCheckId(uid, stats, urlHash);
-    if (existingCheckId) {
+    const duplicateError = (): HttpsError => {
       const typeLabel =
         resolvedType === 'rest_endpoint'
           ? 'API'
@@ -2905,37 +2883,9 @@ export const addCheck = onCall({
                   : resolvedType === 'domain'
                     ? 'Domain'
                     : 'website';
-      throw new HttpsError("already-exists", `A ${typeLabel} check already exists for this URL`);
-    }
-
-    // Default to configured frequency for new checks unless user specifies otherwise
-    const finalCheckFrequency = checkFrequency || CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES;
-
-    // Validate check frequency against tier limits
-    const frequencyValidation = CONFIG.validateCheckFrequencyForTier(finalCheckFrequency, userTier);
-    if (!frequencyValidation.valid) {
-      throw new HttpsError("invalid-argument", frequencyValidation.reason || "Check frequency not allowed for your plan");
-    }
-
-    // Use cached maxOrderIndex from stats
-    const maxOrderIndex = stats.maxOrderIndex;
-
-    // Region choice is gated to tiers with regionChoice = true (Pro/Agency).
-    // Free + Nano are locked to vps-eu-1 regardless of what they pass.
-    const effectiveRegionOverride: CheckRegion | undefined | null =
-      TIER_LIMITS[userTier].regionChoice ? checkRegionOverride : "vps-eu-1";
-
-    // Validate checkRegionOverride if provided
-    const VALID_REGIONS_ADD: CheckRegion[] = ["vps-eu-1", "vps-us-1"];
-    if (effectiveRegionOverride !== undefined && effectiveRegionOverride !== null) {
-      if (!VALID_REGIONS_ADD.includes(effectiveRegionOverride)) {
-        throw new HttpsError("invalid-argument", `Invalid region. Must be one of: ${VALID_REGIONS_ADD.join(", ")}`);
-      }
-    }
-
-    // Assign a single owning region for where the check executes.
-    // All users default to vps-eu-1; paid users can override to a different region.
-    const checkRegion: CheckRegion = effectiveRegionOverride ?? "vps-eu-1";
+      return new HttpsError("already-exists", `A ${typeLabel} check already exists for this URL`);
+    };
+    if (await findDuplicateCheckId(uid, stats, urlHash)) throw duplicateError();
 
     // Public landing-page exposure is admin-only (surfaces on exit1.dev/status).
     const adminPublicFields: Record<string, unknown> = {};
@@ -2955,91 +2905,78 @@ export const addCheck = onCall({
       }
     }
 
-    // Add check with new cost optimization fields
-    const docRef = await withFirestoreRetry(() =>
-      firestore.collection("checks").add({
-        url: effectiveUrl,
-        name: name || effectiveUrl,
-        userId: uid,
-        userTier,
-        checkRegion,
-        ...(effectiveRegionOverride ? { checkRegionOverride: effectiveRegionOverride } : {}),
-        checkFrequency: finalCheckFrequency,
-        consecutiveFailures: 0,
-        lastFailureTime: null,
-        disabled: false,
-        immediateRecheckEnabled: true, // Default to enabled for new checks
-        createdAt: now,
-        updatedAt: now,
-        downtimeCount: 0,
-        lastDowntime: null,
-        status: "unknown",
-        lastChecked: 0, // Will be checked on next scheduled run
-        // If we're running the check inline below, push the scheduler's next
-        // pickup to the standard interval so it doesn't race our manual run.
-        // Domain-only checks aren't probed by the uptime scheduler — the DI
-        // scheduler runs them via `domainExpiry.nextCheckAt` instead, so leave
-        // `nextCheckAt` null to keep them out of `paginateDueChecks`.
-        nextCheckAt: resolvedType === 'domain'
-          ? null
-          : runImmediately === true
-            ? CONFIG.getNextCheckAtMs(finalCheckFrequency, now)
-            : now,
-        orderIndex: maxOrderIndex + ORDER_INDEX_GAP, // Sparse indexing - add to bottom with gap
-        type: resolvedType,
-        ...(isHttpCheck
-          ? {
-            httpMethod: resolvedHttpMethod,
-            expectedStatusCodes: resolvedExpectedStatusCodes,
-            requestHeaders,
-            requestBody,
-            responseValidation,
-            cacheControlNoCache: cacheControlNoCache === true,
-            ignoreSslErrors: ignoreSslErrors === true,
-            ...(resolvedType === 'redirect' && redirectValidation && typeof redirectValidation === 'object' && redirectValidation.expectedTarget
-              ? { redirectValidation: { expectedTarget: String(redirectValidation.expectedTarget).slice(0, 2000), matchMode: redirectValidation.matchMode === 'exact' ? 'exact' : 'contains' } }
-              : {}),
-          }
-          : {}),
-        ...(typeof responseTimeLimit === 'number' ? { responseTimeLimit } : {}),
-        ...(typeof downConfirmationAttempts === 'number' ? { downConfirmationAttempts } : {}),
-        ...(typeof pingPackets === 'number' && pingPackets >= 1 && pingPackets <= 5 ? { pingPackets } : {}),
-        ...(typeof severity === 'number' ? { severity } : {}),
-        ...(typeof timezone === 'string' && timezone ? { timezone } : {}),
-        ...(resolvedType === 'dns' ? {
-          dnsMonitoring: {
-            recordTypes: Array.isArray(dnsRecordTypes) && dnsRecordTypes.length > 0 ? dnsRecordTypes : ['A'],
-            baseline: {},
-            lastResult: {},
-            changes: [],
-            autoAccept: false,
-            autoAcceptConsecutiveCount: 0,
-          }
-        } : {}),
-        ...(resolvedType === 'heartbeat' ? {
-          heartbeatToken,
-          lastPingAt: null,
-          lastPingMetadata: null,
-        } : {}),
-        ...(domainExpirySeed ? { domainExpiry: domainExpirySeed } : {}),
-        ...adminPublicFields,
-      })
-    );
+    // Add check with new cost optimization fields. The transaction adds orderIndex.
+    const docRef = firestore.collection("checks").doc();
+    const newCheck = {
+      url: effectiveUrl,
+      name: name || effectiveUrl,
+      userId: uid,
+      userTier,
+      checkRegion,
+      ...(effectiveRegionOverride ? { checkRegionOverride: effectiveRegionOverride } : {}),
+      checkFrequency: finalCheckFrequency,
+      consecutiveFailures: 0,
+      lastFailureTime: null,
+      disabled: false,
+      immediateRecheckEnabled: true, // Default to enabled for new checks
+      createdAt: now,
+      updatedAt: now,
+      downtimeCount: 0,
+      lastDowntime: null,
+      status: "unknown",
+      lastChecked: 0, // Will be checked on next scheduled run
+      // If we're running the check inline below, push the scheduler's next
+      // pickup to the standard interval so it doesn't race our manual run.
+      // Domain-only checks aren't probed by the uptime scheduler. The DI
+      // scheduler runs them via `domainExpiry.nextCheckAt` instead, so leave
+      // `nextCheckAt` null to keep them out of `paginateDueChecks`.
+      nextCheckAt: resolvedType === 'domain'
+        ? null
+        : runImmediately === true
+          ? CONFIG.getNextCheckAtMs(finalCheckFrequency, now)
+          : now,
+      type: resolvedType,
+      ...(isHttpCheck
+        ? {
+          httpMethod: resolvedHttpMethod,
+          expectedStatusCodes: resolvedExpectedStatusCodes,
+          requestHeaders,
+          requestBody,
+          responseValidation,
+          cacheControlNoCache: cacheControlNoCache === true,
+          ignoreSslErrors: ignoreSslErrors === true,
+          ...(resolvedType === 'redirect' && redirectValidation && typeof redirectValidation === 'object' && redirectValidation.expectedTarget
+            ? { redirectValidation: { expectedTarget: String(redirectValidation.expectedTarget).slice(0, 2000), matchMode: redirectValidation.matchMode === 'exact' ? 'exact' : 'contains' } }
+            : {}),
+        }
+        : {}),
+      ...(typeof responseTimeLimit === 'number' ? { responseTimeLimit } : {}),
+      ...(typeof downConfirmationAttempts === 'number' ? { downConfirmationAttempts } : {}),
+      ...(typeof pingPackets === 'number' && pingPackets >= 1 && pingPackets <= 5 ? { pingPackets } : {}),
+      ...(typeof severity === 'number' ? { severity } : {}),
+      ...(typeof timezone === 'string' && timezone ? { timezone } : {}),
+      ...(resolvedType === 'dns' ? {
+        dnsMonitoring: newDnsMonitoring(decision.dnsRecordTypes),
+      } : {}),
+      ...(resolvedType === 'heartbeat' ? {
+        heartbeatToken,
+        lastPingAt: null,
+        lastPingMetadata: null,
+      } : {}),
+      ...(domainExpirySeed ? { domainExpiry: domainExpirySeed } : {}),
+      ...adminPublicFields,
+    };
 
-    // Update user stats atomically (1 write instead of re-reading all checks)
-    // Include URL hash in the index for duplicate detection
-    await firestore.collection("user_check_stats").doc(uid).set({
-      checkCount: stats.checkCount + 1,
-      maxOrderIndex: maxOrderIndex + ORDER_INDEX_GAP,
-      lastCheckAddedAt: now,
-      checksAddedLastMinute: stats.checksAddedLastMinute + 1,
-      checksAddedLastHour: stats.checksAddedLastHour + 1,
-      checksAddedLastDay: stats.checksAddedLastDay + 1,
-      lastMinuteWindowStart: stats.lastMinuteWindowStart,
-      lastHourWindowStart: stats.lastHourWindowStart,
-      lastDayWindowStart: stats.lastDayWindowStart,
-      ...urlHashSet(urlHash, docRef.id),
-    }, { merge: true });
+    // The cap, the rate limits and the counter move in one transaction, so
+    // parallel calls can't all pass on the same count.
+    const created = await createChecksWithinLimits(
+      uid, [{ ref: docRef, urlHash, data: newCheck }], addLimits, now,
+    );
+    if (created.status === "refused") throw addRefusedError(created.reason);
+    if (created.status === "invalid") {
+      throw new HttpsError("invalid-argument", `The check could not be saved: ${created.error}`);
+    }
+    if (created.duplicateIds.has(docRef.id)) throw duplicateError();
 
     // Optional: run the check inline so the caller gets an immediate live
     // status in the same response. Used by the onboarding "first check" step
@@ -3140,7 +3077,7 @@ export const addCheck = onCall({
     }
 
     await notifyCheckEdit(docRef.id, 'added');
-    logger.info(`Check added successfully: ${url} by user ${uid} (${stats.checkCount + 1}/${CONFIG.MAX_CHECKS_PER_USER} total checks)`);
+    logger.info(`Check added successfully: ${url} by user ${uid} (${created.stats.checkCount}/${maxChecks} total checks)`);
 
     return immediateResult
       ? { id: docRef.id, ...immediateResult }
@@ -3154,7 +3091,8 @@ export const addCheck = onCall({
   }
 });
 
-// Callable function to bulk add checks (used by bulk import - bypasses per-minute rate limit)
+// Callable function to bulk add checks (used by bulk import). The per-minute and
+// per-hour limits do not apply here: customers moving in add hundreds in an hour.
 export const bulkAddChecks = onCall({
   cors: true,
   maxInstances: 5,
@@ -3174,6 +3112,16 @@ export const bulkAddChecks = onCall({
       throw new HttpsError("invalid-argument", `Maximum ${MAX_BULK_IMPORT} checks per bulk import`);
     }
 
+    // The import dialog sends 10 checks per call, one call after another, so
+    // this leaves room for a file of 3,000 rows and still stops a loop.
+    await enforceCallableRateLimit({
+      action: "bulkAddChecks",
+      key: uid,
+      limit: 300,
+      windowMs: 10 * 60 * 1000,
+      message: "Too many import requests. Please wait 10 minutes and try again.",
+    });
+
     const now = Date.now();
 
     // Get user stats once for the entire batch
@@ -3189,30 +3137,32 @@ export const bulkAddChecks = onCall({
 
     // Check total capacity (current + new must not exceed tier limit)
     const maxChecks = await getMaxChecksForUser(uid, userTier);
+    const regionLocked = await regionLockedFor(uid, userTier, items.map((item) => item?.checkRegionOverride));
+    const addLimits = bulkAddLimits(maxChecks);
+    const addRefusedError = (reason: AddRefusal, count: number, checkCount: number): HttpsError => new HttpsError(
+      "resource-exhausted",
+      reason === "cap"
+        ? `Adding ${count} checks would exceed the maximum of ${maxChecks} for your plan. You currently have ${checkCount} checks (${Math.max(0, maxChecks - checkCount)} remaining).`
+        : `Rate limit exceeded: Adding ${count} checks would exceed the daily limit of ${CONFIG.RATE_LIMIT_CHECKS_PER_DAY}. Please try again tomorrow.`
+    );
     if (stats.checkCount + items.length > maxChecks) {
       // Safety check: re-initialize from actual Firestore data in case stats are stale
       stats = await initializeUserCheckStats(uid);
-      if (stats.checkCount + items.length > maxChecks) {
-        const remaining = Math.max(0, maxChecks - stats.checkCount);
-        throw new HttpsError(
-          "resource-exhausted",
-          `Adding ${items.length} checks would exceed the maximum of ${maxChecks} for your plan. You currently have ${stats.checkCount} checks (${remaining} remaining).`
-        );
-      }
     }
+    // The transaction below decides, on the rows that pass. This only spares a
+    // call the work when not even one check fits.
+    const earlyRefusal = refuseAdd(stats, 1, addLimits);
+    if (earlyRefusal) throw addRefusedError(earlyRefusal, items.length, stats.checkCount);
 
-    // Enforce per-day rate limit (but skip per-minute since this is a bulk operation)
-    if (stats.checksAddedLastDay + items.length > CONFIG.RATE_LIMIT_CHECKS_PER_DAY) {
-      throw new HttpsError(
-        "resource-exhausted",
-        `Rate limit exceeded: Adding ${items.length} checks would exceed the daily limit of ${CONFIG.RATE_LIMIT_CHECKS_PER_DAY}. Please try again tomorrow.`
-      );
-    }
+    // One lookup for the whole call, and only when a row needs it.
+    const callerIsAdmin =
+      items.some((item) => normalizeCheckType(item?.type) === 'llm') && await callerIsVerifiedAdmin(request);
 
-    let currentOrderIndex = stats.maxOrderIndex;
-    let addedCount = 0;
-    const urlHashUpdates: Record<string, string> = {};
-    const results: Array<{ url: string; name?: string; success: boolean; id?: string; error?: string }> = [];
+    type ItemResult = { url: string; name?: string; success: boolean; id?: string; error?: string };
+    const results: ItemResult[] = [];
+    // Rows that passed validation, with the result each one gets if it is created.
+    const pending: Array<NewCheck & { result: ItemResult }> = [];
+    const seenHashes = new Set<string>();
 
     for (const item of items) {
       try {
@@ -3231,6 +3181,8 @@ export const bulkAddChecks = onCall({
           downConfirmationAttempts,
           cacheControlNoCache,
           ignoreSslErrors,
+          checkRegionOverride,
+          dnsRecordTypes,
         } = item;
 
         const resolvedType = normalizeCheckType(type);
@@ -3242,15 +3194,18 @@ export const bulkAddChecks = onCall({
         }
         const name = nameCheck.name;
 
-        if (resolvedType === 'domain') {
-          results.push({ url, name, success: false, error: "Domain-only checks aren't supported via bulk import. Add them from the Domain Intelligence page." });
+        const bulkRefusal = refuseBulkType(resolvedType);
+        if (bulkRefusal) {
+          results.push({ url, name, success: false, error: bulkRefusal });
           continue;
         }
 
-        // URL validation
-        const urlValidation = CONFIG.validateUrl(url, resolvedType);
-        if (!urlValidation.valid) {
-          results.push({ url, name, success: false, error: `URL validation failed: ${urlValidation.reason}` });
+        const decision = decideNewCheck(
+          { url, checkFrequency, httpMethod, requestBody, responseTimeLimit, downConfirmationAttempts, checkRegionOverride, dnsRecordTypes },
+          { type: resolvedType, tier: userTier, callerIsAdmin, regionLocked },
+        );
+        if (!decision.ok) {
+          results.push({ url, name, success: false, error: decision.reason });
           continue;
         }
 
@@ -3258,7 +3213,7 @@ export const bulkAddChecks = onCall({
         const canonicalUrl = getCanonicalUrlKey(url);
         const urlHash = hashCanonicalUrl(canonicalUrl);
 
-        if (urlHashUpdates[urlHash] || await findDuplicateCheckId(uid, stats, urlHash)) {
+        if (seenHashes.has(urlHash) || await findDuplicateCheckId(uid, stats, urlHash)) {
           results.push({ url, name, success: false, error: "A check already exists for this URL" });
           continue;
         }
@@ -3286,128 +3241,80 @@ export const bulkAddChecks = onCall({
           }
         }
 
-        // Validate REST params
-        if (resolvedType === 'rest_endpoint') {
-          if (!resolvedHttpMethod || !['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(resolvedHttpMethod)) {
-            results.push({ url, name, success: false, error: "Invalid HTTP method" });
-            continue;
-          }
-          if (['POST', 'PUT', 'PATCH'].includes(resolvedHttpMethod) && requestBody) {
-            try { JSON.parse(requestBody); } catch {
-              results.push({ url, name, success: false, error: "Request body must be valid JSON" });
-              continue;
+        const ref = firestore.collection("checks").doc();
+        const data = {
+          url,
+          name: name || url,
+          userId: uid,
+          userTier,
+          checkRegion: decision.checkRegion,
+          ...(decision.checkRegionOverride ? { checkRegionOverride: decision.checkRegionOverride } : {}),
+          checkFrequency: decision.checkFrequency,
+          consecutiveFailures: 0,
+          lastFailureTime: null,
+          disabled: false,
+          immediateRecheckEnabled: true,
+          createdAt: now,
+          updatedAt: now,
+          downtimeCount: 0,
+          lastDowntime: null,
+          status: "unknown",
+          lastChecked: 0,
+          nextCheckAt: now,
+          type: resolvedType,
+          ...(isHttpCheck
+            ? {
+              httpMethod: resolvedHttpMethod,
+              expectedStatusCodes: resolvedExpectedStatusCodes,
+              requestHeaders,
+              requestBody,
+              responseValidation,
+              cacheControlNoCache: cacheControlNoCache === true,
+              ignoreSslErrors: ignoreSslErrors === true,
+              ...(validatedRedirectValidation ? { redirectValidation: validatedRedirectValidation } : {}),
             }
-          }
-          if (!Array.isArray(resolvedExpectedStatusCodes) || resolvedExpectedStatusCodes.length === 0) {
-            results.push({ url, name, success: false, error: "Expected status codes must be a non-empty array" });
-            continue;
-          }
-        }
+            : {}),
+          ...(typeof responseTimeLimit === 'number' ? { responseTimeLimit } : {}),
+          ...(typeof downConfirmationAttempts === 'number' ? { downConfirmationAttempts } : {}),
+          ...(resolvedType === 'dns' ? { dnsMonitoring: newDnsMonitoring(decision.dnsRecordTypes) } : {}),
+        };
 
-        // Validate response time limit
-        if (responseTimeLimit !== undefined && responseTimeLimit !== null) {
-          if (typeof responseTimeLimit !== 'number' || !Number.isFinite(responseTimeLimit) || responseTimeLimit <= 0) {
-            results.push({ url, name, success: false, error: "Response time limit must be a positive number" });
-            continue;
-          }
-          if (responseTimeLimit > CONFIG.RESPONSE_TIME_LIMIT_MAX_MS) {
-            results.push({ url, name, success: false, error: `Response time limit cannot exceed ${CONFIG.RESPONSE_TIME_LIMIT_MAX_MS}ms` });
-            continue;
-          }
-        }
-
-        // Validate down confirmation attempts
-        if (downConfirmationAttempts !== undefined && downConfirmationAttempts !== null) {
-          if (typeof downConfirmationAttempts !== 'number' || !Number.isFinite(downConfirmationAttempts)) {
-            results.push({ url, name, success: false, error: "Down confirmation attempts must be a number" });
-            continue;
-          }
-          if (downConfirmationAttempts < 1 || downConfirmationAttempts > 99) {
-            results.push({ url, name, success: false, error: "Down confirmation attempts must be between 1 and 99" });
-            continue;
-          }
-        }
-
-        // Check frequency validation
-        const finalCheckFrequency = checkFrequency || CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES;
-        const frequencyValidation = CONFIG.validateCheckFrequencyForTier(finalCheckFrequency, userTier);
-        if (!frequencyValidation.valid) {
-          results.push({ url, name, success: false, error: frequencyValidation.reason || "Check frequency not allowed for your plan" });
-          continue;
-        }
-
-        currentOrderIndex += ORDER_INDEX_GAP;
-        // All users default to vps-eu-1
-        const checkRegion: CheckRegion = "vps-eu-1";
-
-        const docRef = await withFirestoreRetry(() =>
-          firestore.collection("checks").add({
-            url,
-            name: name || url,
-            userId: uid,
-            userTier,
-            checkRegion,
-            ...(userTier === "free" ? { checkRegionOverride: "vps-eu-1" as CheckRegion } : {}),
-            checkFrequency: finalCheckFrequency,
-            consecutiveFailures: 0,
-            lastFailureTime: null,
-            disabled: false,
-            immediateRecheckEnabled: true,
-            createdAt: now,
-            updatedAt: now,
-            downtimeCount: 0,
-            lastDowntime: null,
-            status: "unknown",
-            lastChecked: 0,
-            nextCheckAt: now,
-            orderIndex: currentOrderIndex,
-            type: resolvedType,
-            ...(isHttpCheck
-              ? {
-                httpMethod: resolvedHttpMethod,
-                expectedStatusCodes: resolvedExpectedStatusCodes,
-                requestHeaders,
-                requestBody,
-                responseValidation,
-                cacheControlNoCache: cacheControlNoCache === true,
-                ignoreSslErrors: ignoreSslErrors === true,
-                ...(validatedRedirectValidation ? { redirectValidation: validatedRedirectValidation } : {}),
-              }
-              : {}),
-            ...(typeof responseTimeLimit === 'number' ? { responseTimeLimit } : {}),
-            ...(typeof downConfirmationAttempts === 'number' ? { downConfirmationAttempts } : {}),
-          })
-        );
-
-        urlHashUpdates[urlHash] = docRef.id;
-        addedCount++;
-        await notifyCheckEdit(docRef.id, 'added');
-        results.push({ url, name, success: true, id: docRef.id });
+        seenHashes.add(urlHash);
+        const result: ItemResult = { url, name, success: true, id: ref.id };
+        pending.push({ ref, urlHash, data, result });
+        results.push(result);
       } catch (itemError) {
         results.push({
-          url: item.url || 'unknown',
-          name: item.name,
+          url: item?.url || 'unknown',
+          name: item?.name,
           success: false,
           error: itemError instanceof Error ? itemError.message : 'Unknown error',
         });
       }
     }
 
-    // Update user stats once for the entire batch
-    if (addedCount > 0) {
-      await firestore.collection("user_check_stats").doc(uid).set({
-        checkCount: stats.checkCount + addedCount,
-        maxOrderIndex: currentOrderIndex,
-        lastCheckAddedAt: now,
-        checksAddedLastMinute: stats.checksAddedLastMinute + addedCount,
-        checksAddedLastHour: stats.checksAddedLastHour + addedCount,
-        checksAddedLastDay: stats.checksAddedLastDay + addedCount,
-        lastMinuteWindowStart: stats.lastMinuteWindowStart,
-        lastHourWindowStart: stats.lastHourWindowStart,
-        lastDayWindowStart: stats.lastDayWindowStart,
-        urlHashes: urlHashUpdates,
-      }, { merge: true });
+    // Checks and counters commit together, so a row that fails is never counted
+    // and parallel imports can't pass the cap or the daily limit.
+    const outcome = await createChecksBulk(uid, pending, addLimits, now);
+    if (outcome.status === "refused") throw addRefusedError(outcome.reason, pending.length, outcome.stats.checkCount);
+
+    for (const { ref, result } of pending) {
+      const failure = outcome.failed.get(ref.id);
+      if (!failure) continue;
+      result.success = false;
+      delete result.id;
+      result.error =
+        failure === "duplicate" ? "A check already exists for this URL"
+          : typeof failure === "string" ? addRefusedError(failure, 1, maxChecks).message
+            : failure.error;
     }
+
+    const added = pending.filter(({ result }) => result.success);
+    const addedCount = added.length;
+    // The checks exist whatever happens here; the runner's resync finds them.
+    const notified = await Promise.allSettled(added.map(({ ref }) => notifyCheckEdit(ref.id, 'added')));
+    const missed = notified.filter((n) => n.status === "rejected").length;
+    if (missed > 0) logger.warn(`Bulk import: ${missed} check edit notices failed for user ${uid}`);
 
     logger.info(`Bulk import: ${addedCount}/${items.length} checks added for user ${uid}`);
 
@@ -3487,6 +3394,7 @@ export const updateCheck = onCall({
     ignoreSslErrors,
     checkRegionOverride,
     pingPackets,
+    dnsRecordTypes,
     timezone,
     severity,
     public: isPublic,
@@ -3569,6 +3477,14 @@ export const updateCheck = onCall({
       name = nameCheck.name ?? checkData.name;
     }
 
+    // Plan rules for the type and interval, held only against what changes.
+    const planRefusal = refuseCheckUpdate(
+      { type: existingType, checkFrequency: checkData.checkFrequency },
+      { type: targetType, checkFrequency },
+      userTierForUpdate,
+    );
+    if (planRefusal) throw new HttpsError(planRefusal.code, planRefusal.reason);
+
     // LLM checks are in admin-only preview — gate setting/keeping the type.
     if (targetType === 'llm' && !(await callerIsVerifiedAdmin(request))) {
       throw new HttpsError('permission-denied', 'LLM checks are currently in admin-only preview.');
@@ -3590,13 +3506,24 @@ export const updateCheck = onCall({
       );
     }
 
+    // A heartbeat needs the ping token that only create hands out.
+    const heartbeatUrl = targetType === 'heartbeat' ? heartbeatUrlOf(checkData) : null;
+    if (targetType === 'heartbeat' && existingType !== 'heartbeat' && !heartbeatUrl) {
+      throw new HttpsError(
+        "failed-precondition",
+        "A check can't be converted into a heartbeat check. Create a new heartbeat check instead."
+      );
+    }
+
     // Domain-only checks have a synthetic URL keyed off the registered domain;
     // the user can't change the domain via update (delete + recreate instead).
     // Force-preserve the existing URL so we don't desync the dedup hash from
     // `domainExpiry.domain`.
     // Partial input is accepted: a call that names no url keeps the stored one.
+    // A heartbeat's url is its ping token: the form has no url to send for it.
     const effectiveUrlForUpdate =
-      existingType === 'domain' || url === undefined || url === null ? checkData.url : url;
+      targetType === 'heartbeat' ? heartbeatUrl ?? checkData.url
+        : existingType === 'domain' || url === undefined || url === null ? checkData.url : url;
     const urlProvidedAndDiffers = effectiveUrlForUpdate !== checkData.url;
     const typeChanged = targetType !== existingType;
 
@@ -3670,14 +3597,6 @@ export const updateCheck = onCall({
       }
     }
 
-  // Validate check frequency against tier limits if frequency is being updated
-  if (checkFrequency !== undefined) {
-    const frequencyValidation = CONFIG.validateCheckFrequencyForTier(checkFrequency, userTierForUpdate);
-    if (!frequencyValidation.valid) {
-      throw new HttpsError("invalid-argument", frequencyValidation.reason || "Check frequency not allowed for your plan");
-    }
-  }
-
   // Does this update change what the probe does or when it runs? Only then is
   // the check re-probed at once and its region re-evaluated. A change of name,
   // severity, timezone or alert-side settings leaves the schedule alone, so
@@ -3703,11 +3622,15 @@ export const updateCheck = onCall({
   // Region choice is gated to tiers with regionChoice = true (Pro/Agency).
   // Other tiers are locked to vps-eu-1 whatever they pass, enforced whenever
   // the update names a region or changes the probe. An update that does
-  // neither leaves both region fields as they are.
+  // neither leaves both region fields as they are, and so does one made while
+  // we can't be sure of the plan.
   const effectiveRegionOverride: typeof checkRegionOverride =
     TIER_LIMITS[userTierForUpdate].regionChoice
       ? checkRegionOverride
-      : (checkRegionOverride !== undefined || probeChanged) ? "vps-eu-1" : undefined;
+      : (checkRegionOverride !== undefined || probeChanged)
+        && await regionLockedFor(uid, userTierForUpdate, [checkRegionOverride, checkData.checkRegionOverride, checkData.checkRegion])
+        ? "vps-eu-1"
+        : undefined;
 
   // Prepare update data.
   // Domain-only checks: keep the synthetic URL untouched and don't reschedule
@@ -3738,6 +3661,17 @@ export const updateCheck = onCall({
   if (peerConfirmDisabled !== undefined) updateData.peerConfirmDisabled = peerConfirmDisabled === true;
 
   if (responseTimeLimit !== undefined) updateData.responseTimeLimit = responseTimeLimit;
+
+  // Becoming DNS starts the same DNS state a new check gets. Leaving DNS drops
+  // it, so a later switch back can't be compared with the old records.
+  if (typeChanged && targetType === 'dns') {
+    const recordTypes = readDnsRecordTypes(dnsRecordTypes);
+    if (!recordTypes) throw new HttpsError("invalid-argument", NO_KNOWN_DNS_RECORD_TYPE);
+    updateData.dnsMonitoring = newDnsMonitoring(recordTypes);
+  } else if (typeChanged && existingType === 'dns') {
+    const { FieldValue } = await import("firebase-admin/firestore");
+    updateData.dnsMonitoring = FieldValue.delete();
+  }
 
   // Add REST endpoint fields if provided
   if (type !== undefined) updateData.type = type;
@@ -3817,6 +3751,39 @@ export const updateCheck = onCall({
   }
 });
 
+/**
+ * Take checks off every status page of the account that shows them. One check
+ * is looked up by itself. For several, the account's pages are read once.
+ */
+const removeChecksFromStatusPages = async (uid: string, checkIds: string[]): Promise<void> => {
+  if (checkIds.length === 0) return;
+  const pages = firestore.collection("status_pages").where("userId", "==", uid);
+  const snapshot = checkIds.length === 1
+    ? await pages.where("checkIds", "array-contains", checkIds[0]).get()
+    : await pages.get();
+  const wanted = new Set(checkIds);
+  const changes = snapshot.docs.flatMap((doc) => {
+    const shown: unknown = doc.data().checkIds;
+    const onPage = Array.isArray(shown) ? shown.filter((id): id is string => typeof id === "string" && wanted.has(id)) : [];
+    return onPage.length > 0 ? [{ ref: doc.ref, onPage }] : [];
+  });
+  if (changes.length === 0) return;
+
+  const { FieldValue } = await import("firebase-admin/firestore");
+  const BATCH_SIZE = 400;
+  for (let i = 0; i < changes.length; i += BATCH_SIZE) {
+    const batch = firestore.batch();
+    changes.slice(i, i + BATCH_SIZE).forEach(({ ref, onPage }) => {
+      batch.update(ref, {
+        checkIds: FieldValue.arrayRemove(...onPage),
+        updatedAt: Date.now(),
+      });
+    });
+    await batch.commit();
+  }
+  logger.info(`Removed ${checkIds.length} check(s) from ${changes.length} status page(s) of ${uid}`);
+};
+
 // Callable function to delete a website
 export const deleteWebsite = onCall({
   cors: true,
@@ -3838,45 +3805,158 @@ export const deleteWebsite = onCall({
   }
 
   // Remove check from all status pages that reference it
-  const statusPagesSnapshot = await firestore
-    .collection("status_pages")
-    .where("userId", "==", uid)
-    .where("checkIds", "array-contains", id)
-    .get();
+  await removeChecksFromStatusPages(uid, [id]);
 
-  if (!statusPagesSnapshot.empty) {
-    const { FieldValue } = await import("firebase-admin/firestore");
-    const batch = firestore.batch();
-    statusPagesSnapshot.docs.forEach((doc) => {
-      batch.update(doc.ref, {
-        checkIds: FieldValue.arrayRemove(id),
-        updatedAt: Date.now(),
-      });
-    });
-    await batch.commit();
-    logger.info(`[deleteWebsite] Removed check ${id} from ${statusPagesSnapshot.size} status page(s)`);
-  }
-
-  // Get URL hash before deleting to remove from index
-  const urlToDelete = websiteData?.url;
-  const canonicalUrlToDelete = urlToDelete ? getCanonicalUrlKeySafe(urlToDelete) : null;
-  const urlHashToDelete = canonicalUrlToDelete ? hashCanonicalUrl(canonicalUrlToDelete) : null;
-
-  // Delete website
-  await withFirestoreRetry(() => firestore.collection("checks").doc(id).delete());
+  // Delete the check and give its slot back in one transaction
+  await deleteCheckAndCount(uid, id);
   await notifyCheckEdit(id, 'removed');
 
-  // Update user stats to decrement check count and remove URL hash
-  const { FieldValue: FV } = await import("firebase-admin/firestore");
-  const statsUpdate: Record<string, unknown> = {
-    checkCount: FV.increment(-1),
-  };
-  if (urlHashToDelete) {
-    statsUpdate.urlHashes = { [urlHashToDelete]: FV.delete() };
-  }
-  await firestore.collection("user_check_stats").doc(uid).set(statsUpdate, { merge: true });
-  
   return { success: true };
+});
+
+/** A list of check ids from a callable's data, or an invalid-argument error. */
+const readBulkIds = (ids: unknown, max: number): string[] => {
+  if (!Array.isArray(ids) || ids.length === 0 || !ids.every((id) => typeof id === "string" && id && !id.includes("/"))) {
+    throw new HttpsError("invalid-argument", "ids must be a list of check IDs");
+  }
+  if (ids.length > max) {
+    throw new HttpsError("invalid-argument", `Maximum ${max} checks at once`);
+  }
+  return [...new Set<string>(ids)];
+};
+
+// A bulk call may name 1,000 checks, so the limit counts checks, not calls: a
+// caller in a loop can't make us read or write more than this a minute, while
+// selecting every check of the largest plan a few times in a row still works.
+const BULK_CHECKS_PER_MINUTE = 5000;
+// What a call counts for at least, so a loop of one-check calls (each one a
+// limiter write) stops at 200 a minute instead of 5,000.
+const BULK_MIN_COST = 25;
+
+/**
+ * Tell the runner about these checks. Never throws: the checks are changed
+ * whatever happens here, and the runner's resync finds what a notice missed.
+ */
+const notifyBulkEdit = async (uid: string, ids: string[], action: 'modified' | 'removed'): Promise<void> => {
+  const notified = await Promise.allSettled(ids.map((id) => withFirestoreRetry(() => notifyCheckEdit(id, action))));
+  const missed = notified.filter((n) => n.status === "rejected").length;
+  if (missed > 0) logger.warn(`Bulk ${action}: ${missed} check edit notices failed for user ${uid}`);
+};
+
+const enforceBulkRateLimit = (action: string, uid: string, checkCount: number): Promise<void> =>
+  enforceCallableRateLimit({
+    action,
+    key: uid,
+    limit: BULK_CHECKS_PER_MINUTE,
+    windowMs: 60_000,
+    cost: Math.max(checkCount, BULK_MIN_COST),
+    message: "Too many checks changed at once. Please wait a minute and try again.",
+  });
+
+const MAX_BULK_DELETE = 1000;
+
+/**
+ * Delete many checks in one call, with everything deleteWebsite does for one:
+ * off the account's status pages, deleted and counted, and the runner told.
+ * Every id gets its own result.
+ */
+export const bulkDeleteChecks = onCall({
+  cors: true,
+  maxInstances: 10,
+}, async (request) => {
+  const uid = await resolveAccountId(request, "write");
+  const ids = readBulkIds(request.data?.ids, MAX_BULK_DELETE);
+  await enforceBulkRateLimit("bulkDeleteChecks", uid, ids.length);
+
+  // As in deleteWebsite, only the account's own checks go any further.
+  const snaps = await firestore.getAll(...ids.map((id) => firestore.collection("checks").doc(id)));
+  const owned = snaps.filter((snap) => snap.data()?.userId === uid).map((snap) => snap.id);
+
+  await removeChecksFromStatusPages(uid, owned);
+  // The account's check a moment ago and not there when its part was written:
+  // an earlier attempt of the same write deleted it and lost the reply. That
+  // is still deleted, so it gets its notice and its success like the others.
+  // Notices go out part by part, so a call that dies midway leaves few behind.
+  const outcome = owned.length > 0
+    ? await deleteChecksAndCount(uid, owned, firestore, (part) => notifyBulkEdit(uid, part, 'removed'))
+    : new Map<string, DeleteCheckResult>();
+
+  return {
+    results: ids.map((id) => {
+      const result = outcome.get(id) ?? "never_owned";
+      if (result === "deleted" || result === "not_found") return { id, success: true };
+      return {
+        id,
+        success: false,
+        error: result === "failed" ? "Could not delete this check right now. Try again." : "Check not found",
+      };
+    }),
+  };
+});
+
+/**
+ * What an account may enable. Must use the *effective* cap: a grandfathered
+ * Free user whose checks were all disabled (e.g. by handlePlanDowngrade) would
+ * otherwise be stranded with no way to recover the slots they already owned.
+ */
+const enableLimitsFor = async (uid: string) => {
+  const userTier = await getUserTier(uid);
+  return {
+    maxChecks: await getMaxChecksForUser(uid, userTier),
+    minIntervalMinutes: CONFIG.getMinCheckIntervalMinutesForTier(userTier),
+  };
+};
+
+// The same words the public API uses. The top plan is not told to upgrade.
+const enableRefusedMessage = (enabledCount: number, maxChecks: number): string => {
+  const proMax = CONFIG.getMaxChecksForTier('pro');
+  return `Plan limit reached: ${enabledCount} checks are enabled and your plan allows ${maxChecks}. ` +
+    'Disable or delete another check first' +
+    (maxChecks < proMax ? `, or upgrade for up to ${proMax} checks.` : '.');
+};
+
+const MAX_BULK_ENABLE = 1000;
+
+/**
+ * Enable many checks in one call. As many as fit the plan are enabled, in the
+ * order given, and every id gets its own result.
+ */
+export const bulkEnableChecks = onCall({
+  cors: true,
+  maxInstances: 10,
+  // Same as toggleCheckStatus: the cap needs a real tier.
+  secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
+}, async (request) => {
+  const uid = await resolveAccountId(request, "write");
+  const ids = readBulkIds(request.data?.ids, MAX_BULK_ENABLE);
+  await enforceBulkRateLimit("bulkEnableChecks", uid, ids.length);
+
+  const limits = await enableLimitsFor(uid);
+  // As in the single toggle, a check that was on already gets its notice only
+  // while it is unprobed: the reply or the notices of an earlier call may have
+  // been lost, and the runner would not probe it until its resync. One the
+  // runner has probed is left alone: a notice makes the runner reload it from
+  // its doc, which can be an hour behind what the runner holds, and that can
+  // repeat or drop an alert. Notices go out part by part, so a call that dies
+  // midway leaves few checks enabled but unannounced.
+  const outcome = await enableChecksWithinLimits(uid, ids, limits, Date.now(), firestore, (part) =>
+    notifyBulkEdit(uid, [...part].filter(([, r]) => r.status === "enabled" || (r.status === "already_enabled" && r.unprobed)).map(([id]) => id), 'modified'));
+
+  return {
+    results: [...outcome].map(([id, result]) => {
+      switch (result.status) {
+        case "enabled":
+        case "already_enabled":
+          return { id, success: true };
+        case "refused":
+          return { id, success: false, error: enableRefusedMessage(result.enabledCount, limits.maxChecks) };
+        case "not_found":
+          return { id, success: false, error: "Check not found" };
+        case "failed":
+          return { id, success: false, error: "Could not enable this check right now. Try again." };
+      }
+    }),
+  };
 });
 
 // Function to enable/disable a check manually
@@ -3910,53 +3990,31 @@ export const toggleCheckStatus = onCall({
 
   const now = Date.now();
   const disabledReason = reason || "Manually disabled by user";
-  const updateData: Record<string, unknown> = {
-    disabled: disabled,
-    updatedAt: now
-  };
 
   if (disabled) {
-    updateData.disabledAt = now;
-    updateData.disabledReason = disabledReason;
+    await withFirestoreRetry(() => firestore.collection("checks").doc(id).update({
+      disabled,
+      updatedAt: now,
+      disabledAt: now,
+      disabledReason,
+    }));
+    await notifyCheckEdit(id, 'modified');
   } else {
-    // When enabling, enforce tier-based check limit. Must use the *effective*
-    // cap: a grandfathered Free user whose checks were all disabled (e.g. by
-    // handlePlanDowngrade) would otherwise be stranded at 5 with no way to
-    // recover the slots they already owned.
-    const userTier = await getUserTier(uid);
-    const maxChecks = await getMaxChecksForUser(uid, userTier);
-    const enabledChecksSnap = await firestore.collection("checks")
-      .where("userId", "==", uid)
-      .where("disabled", "==", false)
-      .count()
-      .get();
-    const enabledCount = enabledChecksSnap.data().count;
-    if (enabledCount >= maxChecks) {
-      throw new HttpsError(
-        "resource-exhausted",
-        `Plan limit reached (${enabledCount}/${maxChecks}). Upgrade for up to ${CONFIG.getMaxChecksForTier('pro')} checks.`
-      );
+    const limits = await enableLimitsFor(uid);
+    const result = await enableCheckWithinLimits(uid, id, limits, now);
+    if (result.status === "not_found") {
+      throw new HttpsError("not-found", "Check not found");
     }
-
-    // Clamp frequency to tier minimum when re-enabling
-    const minInterval = CONFIG.getMinCheckIntervalMinutesForTier(userTier);
-    const currentFreq = Number(checkData?.checkFrequency) || CONFIG.DEFAULT_CHECK_FREQUENCY_MINUTES;
-    if (currentFreq < minInterval) {
-      updateData.checkFrequency = minInterval;
+    if (result.status === "refused") {
+      throw new HttpsError("resource-exhausted", enableRefusedMessage(result.enabledCount, limits.maxChecks));
     }
-
-    updateData.disabledAt = null;
-    updateData.disabledReason = null;
-    // Reset failure tracking when re-enabling to ensure immediate checking
-    updateData.consecutiveFailures = 0;
-    updateData.lastFailureTime = null;
-    updateData.lastChecked = 0; // Force immediate check on next run
-    updateData.nextCheckAt = Date.now(); // Check immediately on next scheduler run
-    updateData.status = "unknown"; // Reset status to trigger fresh check
+    // Also when it was enabled already but never probed since: the reply or
+    // the notice of an earlier call may have been lost, and the runner would
+    // not probe it until its resync. One the runner has probed gets no notice:
+    // it would make the runner reload the check from a doc that can be an hour
+    // behind, which can repeat or drop an alert.
+    if (result.status === "enabled" || result.unprobed) await notifyCheckEdit(id, 'modified');
   }
-
-  await withFirestoreRetry(() => firestore.collection("checks").doc(id).update(updateData));
-  await notifyCheckEdit(id, 'modified');
 
   // If disabling, record history to BigQuery and send notification email
   // (replaces the old logCheckDisabled Firestore trigger)
@@ -4395,7 +4453,9 @@ export const manualCheck = onCall({
 
       const now = Date.now();
       // Use live tier to avoid stale cached tier on the check doc (e.g., after upgrades).
-      const effectiveTier = await getUserTier(uid);
+      // A default served because the lookup failed never replaces the stored one.
+      const { tier, failedOpen } = await getUserTierDetailed(uid);
+      const effectiveTier = failedOpen ? website.userTier ?? tier : tier;
       website.userTier = effectiveTier as Website["userTier"];
       const targetLat = checkResult.targetLatitude ?? website.targetLatitude;
       const targetLon = checkResult.targetLongitude ?? website.targetLongitude;
@@ -4648,12 +4708,9 @@ export const updateCheckRegions = onCall({
   const uid = await resolveAccountId(request, "write");
 
   try {
-    // Get user tier first - force refresh by clearing cache
-    // First, clear the cached tier to force a fresh lookup
-    const userRef = firestore.collection('users').doc(uid);
-    await userRef.set({ tier: null, tierUpdatedAt: 0 }, { merge: true });
-
-    const userTier = await getUserTier(uid);
+    // A live lookup that keeps the last known tier when Clerk does not answer.
+    // The stored tier is never cleared first: other calls read it meanwhile.
+    const userTier = await getUserTierLive(uid);
     logger.info(`Updating check regions for user ${uid}, tier: ${userTier}`);
 
     // Get all user's checks

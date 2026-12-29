@@ -341,6 +341,23 @@ const Checks: React.FC = () => {
     });
   }, [manualCheck]);
 
+  // The hook puts the rows back when the server refuses. Say why.
+  const sayWhy = useCallback((title: string) => (error: unknown) => {
+    toast.error(title, { description: error instanceof Error ? error.message : 'Please try again.' });
+  }, []);
+  const handleDelete = useCallback((id: string) => {
+    deleteCheck(id).catch(sayWhy('Check not deleted'));
+  }, [deleteCheck, sayWhy]);
+  const handleBulkDelete = useCallback((ids: string[]) => {
+    bulkDeleteChecks(ids).catch(sayWhy('Some checks were not deleted'));
+  }, [bulkDeleteChecks, sayWhy]);
+  const handleToggleStatus = useCallback((id: string, disabled: boolean) => {
+    toggleCheckStatus(id, disabled).catch(sayWhy(disabled ? 'Check not disabled' : 'Check not enabled'));
+  }, [toggleCheckStatus, sayWhy]);
+  const handleBulkToggleStatus = useCallback((ids: string[], disabled: boolean) => {
+    bulkToggleCheckStatus(ids, disabled).catch(sayWhy(disabled ? 'Some checks were not disabled' : 'Some checks were not enabled'));
+  }, [bulkToggleCheckStatus, sayWhy]);
+
   const handleUseGet = useCallback((id: string) => {
     // On failure bulkUpdateSettings puts the old value back and says why.
     bulkUpdateSettings([id], { httpMethod: 'GET' }).then(
@@ -826,16 +843,16 @@ const Checks: React.FC = () => {
                 onTurnOnEmail={alerts.canTurnOn ? (id) => { void turnOnEmailFor([id]); } : undefined}
                 onUseGet={canWrite ? handleUseGet : undefined}
                 bulkEmailTo={alerts.canTurnOn && !alerts.bouncedTo ? alerts.emailTo : undefined}
-                onDelete={deleteCheck}
-                onBulkDelete={bulkDeleteChecks}
+                onDelete={handleDelete}
+                onBulkDelete={handleBulkDelete}
                 onReorderAndCommit={reorderAndCommit}
-                onToggleStatus={toggleCheckStatus}
+                onToggleStatus={handleToggleStatus}
                 onToggleMaintenance={handleToggleMaintenance}
                 onBulkToggleMaintenance={handleBulkToggleMaintenance}
                 onCancelScheduledMaintenance={handleCancelScheduledMaintenance}
                 onEditRecurringMaintenance={handleEditRecurringMaintenance}
                 onDeleteRecurringMaintenance={handleDeleteRecurringMaintenance}
-                onBulkToggleStatus={bulkToggleCheckStatus}
+                onBulkToggleStatus={handleBulkToggleStatus}
                 allChecks={firestoreChecks}
                 onBulkUpdateSettings={async (ids, { emailAlerts, ...settings }, onProgress) => {
                   if (emailAlerts) {

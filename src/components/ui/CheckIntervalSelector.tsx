@@ -26,6 +26,11 @@ interface CheckIntervalSelectorProps {
    * pay for it.
    */
   minSeconds?: number;
+  /**
+   * Which plan unlocks a locked interval, for check types with a floor of their
+   * own (DNS). Intervals no plan offers are left out.
+   */
+  tierForInterval?: (seconds: number) => { tier: TierKey; name: string } | null;
   /** Slower ceiling. A real constraint, not an upsell: nothing sells slower checks. */
   maxSeconds?: number;
 }
@@ -38,13 +43,16 @@ const CheckIntervalSelector: React.FC<CheckIntervalSelectorProps> = ({
   className = '',
   disabled = false,
   minSeconds,
+  tierForInterval = cheapestTierForIntervalSeconds,
   maxSeconds,
 }) => {
   const [locked, setLocked] = useState<{ seconds: number; tierName: string; tier: TierKey | null } | null>(null);
 
   const isLocked = (seconds: number) => minSeconds !== undefined && seconds < minSeconds;
 
-  const options = CHECK_INTERVALS.filter((i) => maxSeconds === undefined || i.value <= maxSeconds);
+  const options = CHECK_INTERVALS.filter((i) =>
+    (maxSeconds === undefined || i.value <= maxSeconds) &&
+    (!isLocked(i.value) || tierForInterval(i.value) !== null));
 
   return (
     <div className={`space-y-2 ${className}`}>
@@ -58,7 +66,7 @@ const CheckIntervalSelector: React.FC<CheckIntervalSelectorProps> = ({
           if (isLocked(seconds)) {
             // Do NOT apply it. Radix has already closed the menu, so the hint below
             // explains the gate and the field keeps its previous value.
-            const tier = cheapestTierForIntervalSeconds(seconds);
+            const tier = tierForInterval(seconds);
             setLocked({ seconds, tierName: tier?.name ?? 'a paid plan', tier: tier?.tier ?? null });
             return;
           }
@@ -75,7 +83,7 @@ const CheckIntervalSelector: React.FC<CheckIntervalSelectorProps> = ({
         <SelectContent>
           {options.map((interval) => {
             const lockedOption = isLocked(interval.value);
-            const tier = lockedOption ? cheapestTierForIntervalSeconds(interval.value) : null;
+            const tier = lockedOption ? tierForInterval(interval.value) : null;
             return (
               <SelectItem key={interval.value} value={interval.value.toString()}>
                 <span className="flex w-full items-center justify-between gap-3">

@@ -25,15 +25,26 @@ import {
   normalizeCheckType,
   getCanonicalUrlKeySafe,
   hashCanonicalUrl,
-  ORDER_INDEX_GAP,
   withFirestoreRetry,
   getUserCheckStats,
   findDuplicateCheckId,
-  urlHashSet,
   initializeUserCheckStats,
   refreshRateLimitWindows,
+  createChecksWithinLimits,
+  deleteCheckAndCount,
+  enableCheckWithinLimits,
+  heartbeatUrlOf,
   notifySettingsEdit,
 } from "./check-helpers";
+import {
+  UNCLAIMED_MIN_INTERVAL_MINUTES,
+  accountMaxChecks,
+  accountMinIntervalMinutes,
+  refuseAdd,
+  refuseCheckUpdate,
+  singleAddLimits,
+  type AddRefusal,
+} from "./check-limits-policy";
 import type { DomainExpiry } from "./types";
 // Loaded on first use: these pull in the alerting/Resend/BigQuery chain, which
 // would otherwise run on every publicapi cold start.
@@ -910,12 +921,6 @@ async function getOwnedCheck(
 // Write endpoint handlers
 // ============================================================
 
-// An account made by POST /oauth/agent-signup that nobody has claimed yet has
-// no proven owner. It can probe from our IPs, so it gets a small allowance
-// until a person signs in: a handful of checks, at a slower pace. Both lift
-// the moment the account is claimed (the principal stops carrying the flag).
-const UNCLAIMED_MAX_CHECKS = 5;
-const UNCLAIMED_MIN_INTERVAL_MINUTES = 15;
 // A shorter interval asked for by an unclaimed account is raised to the floor,
 // not refused: an agent mid-onboarding should not lose a round trip to it. The
 // response carries the interval actually used.
@@ -1019,7 +1024,7 @@ async function handleCreateCheck(
   }
 
   const now = Date.now();
-  const userTier = await getUserTier(userId);
+  const { tier: userTier, confirmed: tierConfirmed } = await getUserTierDetailed(userId);
   let stats = await getUserCheckStats(userId);
   if (!stats) {
     stats = await initializeUserCheckStats(userId);
@@ -1051,7 +1056,7 @@ async function handleCreateCheck(
 
   // Tier-based max checks (honours the legacy Free cap)
   const planMaxChecks = await getMaxChecksForUser(userId, userTier);
-  const maxChecks = accountUnclaimed ? Math.min(planMaxChecks, UNCLAIMED_MAX_CHECKS) : planMaxChecks;
+  const maxChecks = accountMaxChecks(planMaxChecks, accountUnclaimed);
   const maxChecksError = accountUnclaimed
     ? `An unclaimed account can hold ${maxChecks} checks. Have the owner open the claim link to lift this.`
     : `Maximum of ${maxChecks} checks reached for your plan.`;
@@ -1063,17 +1068,19 @@ async function handleCreateCheck(
     }
   }
 
-  // Check-creation rate limits (per-minute / per-hour / per-day)
-  if (stats.checksAddedLastMinute >= CONFIG.RATE_LIMIT_CHECKS_PER_MINUTE) {
-    res.status(429).json({ error: `Rate limit: max ${CONFIG.RATE_LIMIT_CHECKS_PER_MINUTE} checks/minute.` });
-    return;
-  }
-  if (stats.checksAddedLastHour >= CONFIG.RATE_LIMIT_CHECKS_PER_HOUR) {
-    res.status(429).json({ error: `Rate limit: max ${CONFIG.RATE_LIMIT_CHECKS_PER_HOUR} checks/hour.` });
-    return;
-  }
-  if (stats.checksAddedLastDay >= CONFIG.RATE_LIMIT_CHECKS_PER_DAY) {
-    res.status(429).json({ error: `Rate limit: max ${CONFIG.RATE_LIMIT_CHECKS_PER_DAY} checks/day.` });
+  // The transaction below decides; this only spares a refused call the work.
+  const addLimits = singleAddLimits(maxChecks);
+  const sendAddRefusal = (reason: AddRefusal): void => {
+    if (reason === 'cap') {
+      res.status(409).json({ error: maxChecksError });
+      return;
+    }
+    const max = { minute: addLimits.perMinute, hour: addLimits.perHour, day: addLimits.perDay }[reason];
+    res.status(429).json({ error: `Rate limit: max ${max} checks/${reason}.` });
+  };
+  const earlyRefusal = refuseAdd(stats, 1, addLimits);
+  if (earlyRefusal) {
+    sendAddRefusal(earlyRefusal);
     return;
   }
 
@@ -1279,8 +1286,9 @@ async function handleCreateCheck(
 
   // Region choice is gated to tiers with regionChoice = true (Pro/Agency).
   // Free + Nano are locked to vps-eu-1 regardless of what they pass.
+  // While we can't be sure of the plan, the check gets the region asked for.
   const effectiveRegionOverride: CheckRegion | undefined | null =
-    TIER_LIMITS[userTier].regionChoice ? checkRegionOverride : "vps-eu-1";
+    TIER_LIMITS[userTier].regionChoice || !tierConfirmed ? checkRegionOverride : "vps-eu-1";
   const VALID_REGIONS_ADD: CheckRegion[] = ["vps-eu-1", "vps-us-1"];
   if (effectiveRegionOverride !== undefined && effectiveRegionOverride !== null) {
     if (!VALID_REGIONS_ADD.includes(effectiveRegionOverride)) {
@@ -1291,7 +1299,6 @@ async function handleCreateCheck(
   const checkRegion: CheckRegion = effectiveRegionOverride ?? "vps-eu-1";
 
   const docRef = firestore.collection("checks").doc();
-  const statsRef = firestore.collection("user_check_stats").doc(userId);
   const newCheck = {
       url: effectiveUrl,
       // Never default a heartbeat's name to its url: the url is the ping token.
@@ -1347,56 +1354,19 @@ async function handleCreateCheck(
   };
 
   // The cap, the creation limits and the counter move in one transaction.
-  // Read-then-write let parallel POSTs all pass the same count and overshoot
-  // the plan's check limit by however many ran at once.
-  const refusal = await withFirestoreRetry(() => firestore.runTransaction(async (tx) => {
-    const statsSnap = await tx.get(statsRef);
-    const fresh = refreshRateLimitWindows(
-      statsSnap.exists ? { ...(statsSnap.data() as typeof stats) } : { ...stats },
-      now,
-    );
-    // withFirestoreRetry may run this again after an attempt whose commit
-    // went through but whose reply was lost. The index then already maps this
-    // URL to the id we generated: the check exists, so report success and do
-    // not count it twice or call it a duplicate.
-    if (fresh.urlHashes?.[urlHash] === docRef.id) {
-      return null;
-    }
-    if (fresh.checkCount >= maxChecks) {
-      return { status: 409, error: maxChecksError };
-    }
-    if (fresh.checksAddedLastMinute >= CONFIG.RATE_LIMIT_CHECKS_PER_MINUTE) {
-      return { status: 429, error: `Rate limit: max ${CONFIG.RATE_LIMIT_CHECKS_PER_MINUTE} checks/minute.` };
-    }
-    if (fresh.checksAddedLastHour >= CONFIG.RATE_LIMIT_CHECKS_PER_HOUR) {
-      return { status: 429, error: `Rate limit: max ${CONFIG.RATE_LIMIT_CHECKS_PER_HOUR} checks/hour.` };
-    }
-    if (fresh.checksAddedLastDay >= CONFIG.RATE_LIMIT_CHECKS_PER_DAY) {
-      return { status: 429, error: `Rate limit: max ${CONFIG.RATE_LIMIT_CHECKS_PER_DAY} checks/day.` };
-    }
-    // Stale entries were cleared by findDuplicateCheckId above, so a hit here
-    // is a check for the same URL created since.
-    if (fresh.urlHashes?.[urlHash]) {
-      return { status: 409, error: 'A check already exists for this URL' };
-    }
-    const orderIndex = (fresh.maxOrderIndex || 0) + ORDER_INDEX_GAP;
-    tx.set(docRef, { ...newCheck, orderIndex });
-    tx.set(statsRef, {
-      checkCount: fresh.checkCount + 1,
-      maxOrderIndex: orderIndex,
-      lastCheckAddedAt: now,
-      checksAddedLastMinute: fresh.checksAddedLastMinute + 1,
-      checksAddedLastHour: fresh.checksAddedLastHour + 1,
-      checksAddedLastDay: fresh.checksAddedLastDay + 1,
-      lastMinuteWindowStart: fresh.lastMinuteWindowStart,
-      lastHourWindowStart: fresh.lastHourWindowStart,
-      lastDayWindowStart: fresh.lastDayWindowStart,
-      ...urlHashSet(urlHash, docRef.id),
-    }, { merge: true });
-    return null;
-  }));
-  if (refusal) {
-    res.status(refusal.status).json({ error: refusal.error });
+  const created = await createChecksWithinLimits(
+    userId, [{ ref: docRef, urlHash, data: newCheck }], addLimits, now,
+  );
+  if (created.status === 'refused') {
+    sendAddRefusal(created.reason);
+    return;
+  }
+  if (created.status === 'invalid') {
+    res.status(400).json({ error: `The check could not be saved: ${created.error}` });
+    return;
+  }
+  if (created.duplicateIds.has(docRef.id)) {
+    res.status(409).json({ error: 'A check already exists for this URL' });
     return;
   }
 
@@ -1485,12 +1455,13 @@ async function handleUpdateCheck(
     return;
   }
 
-  const userTier = await getUserTier(userId);
+  const { tier: userTier, confirmed: tierConfirmed } = await getUserTierDetailed(userId);
 
   // Region choice is gated to tiers with regionChoice = true (Pro/Agency).
   // Free + Nano are locked to vps-eu-1 regardless of what they pass.
+  // While we can't be sure of the plan, the region stays as it is.
   const effectiveRegionOverride =
-    TIER_LIMITS[userTier].regionChoice ? checkRegionOverride : "vps-eu-1";
+    TIER_LIMITS[userTier].regionChoice ? checkRegionOverride : tierConfirmed ? "vps-eu-1" : undefined;
   const VALID_REGIONS: CheckRegion[] = ["vps-eu-1", "vps-us-1"];
   if (effectiveRegionOverride !== undefined && effectiveRegionOverride !== null) {
     if (!VALID_REGIONS.includes(effectiveRegionOverride)) {
@@ -1552,7 +1523,8 @@ async function handleUpdateCheck(
   // domain can't change via update (delete + re-create instead).
   // Heartbeat: the url is the ping token, which only regenerate-token changes.
   const urlIsFixed = existingType === 'domain' || existingType === 'heartbeat';
-  const effectiveUrl = urlIsFixed ? existing.url : (url ?? existing.url);
+  const effectiveUrl = existingType === 'heartbeat' ? heartbeatUrlOf(existing) ?? existing.url
+    : urlIsFixed ? existing.url : (url ?? existing.url);
 
   const urlValidation = CONFIG.validateUrl(effectiveUrl, targetType);
   if (!urlValidation.valid) {
@@ -1630,19 +1602,16 @@ async function handleUpdateCheck(
       checkFrequency = UNCLAIMED_MIN_INTERVAL_MINUTES;
       frequencyRaised = true;
     }
-    const freqValidation = CONFIG.validateCheckFrequencyForTier(checkFrequency, userTier);
-    if (!freqValidation.valid) {
-      res.status(400).json({ error: freqValidation.reason || 'Check frequency not allowed for your plan' });
-      return;
-    }
-    // DNS checks have their own, higher floor. Create enforced it; PATCH did not.
-    if (targetType === 'dns') {
-      const minDnsInterval = CONFIG.getMinDnsCheckIntervalMinutesForTier(userTier);
-      if (checkFrequency < minDnsInterval) {
-        res.status(400).json({ error: `DNS check interval too short. Minimum for your plan: ${minDnsInterval} minutes.` });
-        return;
-      }
-    }
+  }
+  // Same rule as the app: only what the call changes is held to the plan.
+  const planRefusal = refuseCheckUpdate(
+    { type: existingType, checkFrequency: existing.checkFrequency },
+    { type: targetType, checkFrequency },
+    userTier,
+  );
+  if (planRefusal) {
+    res.status(planRefusal.code === 'permission-denied' ? 403 : 400).json({ error: planRefusal.reason });
+    return;
   }
 
   // Build update payload
@@ -1666,6 +1635,8 @@ async function handleUpdateCheck(
 
   // Skip url overwrite for domain-only checks (synthetic URL is read-only).
   if (url !== undefined && !urlIsFixed) updateData.url = url;
+  // A heartbeat that lost its url gets it back from its token.
+  if (existingType === 'heartbeat' && effectiveUrl !== existing.url) updateData.url = effectiveUrl;
   if (name !== undefined) updateData.name = name || (existingType === 'heartbeat' ? 'Heartbeat' : effectiveUrl);
   if (checkFrequency !== undefined) updateData.checkFrequency = checkFrequency;
   if (immediateRecheckEnabled !== undefined) updateData.immediateRecheckEnabled = immediateRecheckEnabled;
@@ -1751,21 +1722,8 @@ async function handleDeleteCheck(
     await batch.commit();
   }
 
-  // Remove URL hash
-  const urlToDelete = existing.url;
-  const canonicalUrlToDelete = urlToDelete ? getCanonicalUrlKeySafe(urlToDelete) : null;
-  const urlHashToDelete = canonicalUrlToDelete ? hashCanonicalUrl(canonicalUrlToDelete) : null;
-
-  await withFirestoreRetry(() => firestore.collection("checks").doc(checkId).delete());
+  await deleteCheckAndCount(userId, checkId);
   await checksModule().notifyCheckEdit(checkId, 'removed');
-
-  const statsUpdate: Record<string, unknown> = {
-    checkCount: FieldValue.increment(-1),
-  };
-  if (urlHashToDelete) {
-    statsUpdate.urlHashes = { [urlHashToDelete]: FieldValue.delete() };
-  }
-  await firestore.collection("user_check_stats").doc(userId).set(statsUpdate, { merge: true });
 
   res.json({ data: { success: true } });
 }
@@ -1774,7 +1732,8 @@ async function handleToggleCheck(
   req: Parameters<Parameters<typeof onRequest>[0]>[0],
   res: Parameters<Parameters<typeof onRequest>[0]>[1],
   userId: string,
-  checkId: string
+  checkId: string,
+  accountUnclaimed = false
 ): Promise<void> {
   const existing = await getOwnedCheck(checkId, userId, res);
   if (!existing) return;
@@ -1792,48 +1751,72 @@ async function handleToggleCheck(
   }
 
   const now = Date.now();
+  if (!disabled) {
+    const userTier = await getUserTier(userId);
+    const maxChecks = accountMaxChecks(await getMaxChecksForUser(userId, userTier), accountUnclaimed);
+    const minIntervalMinutes = accountMinIntervalMinutes(
+      CONFIG.getMinCheckIntervalMinutesForTier(userTier), accountUnclaimed,
+    );
+    const result = await enableCheckWithinLimits(userId, checkId, { maxChecks, minIntervalMinutes }, now);
+    if (result.status === 'not_found') {
+      res.status(404).json({ error: 'Check not found' });
+      return;
+    }
+    if (result.status === 'refused') {
+      const proMax = CONFIG.getMaxChecksForTier('pro');
+      res.status(409).json({
+        error: accountUnclaimed
+          ? `An unclaimed account can have ${maxChecks} checks enabled. Have the owner open the claim link to lift this.`
+          : `Plan limit reached: ${result.enabledCount} checks are enabled and your plan allows ${maxChecks}. ` +
+            'Disable or delete another check first' +
+            (maxChecks < proMax ? `, or upgrade for up to ${proMax} checks.` : '.'),
+      });
+      return;
+    }
+    const raisedInterval = result.status === 'enabled' ? result.raisedInterval : null;
+    // Also when it was enabled already but never probed since: an earlier
+    // call's notice may be lost. A check the runner has probed gets none, as a
+    // notice makes the runner reload it from a doc that can be an hour behind.
+    if (result.status === 'enabled' || result.unprobed) await checksModule().notifyCheckEdit(checkId, 'modified');
+    res.json({
+      data: {
+        success: true,
+        disabled,
+        message: 'Check enabled',
+        ...(raisedInterval !== null
+          ? {
+            checkFrequency: raisedInterval,
+            notice: accountUnclaimed
+              ? UNCLAIMED_INTERVAL_NOTE
+              : `checkFrequency was raised to ${raisedInterval}, the shortest interval on your plan (in minutes).`,
+          }
+          : {}),
+      },
+    });
+    return;
+  }
+
   const disabledReason = (typeof reason === 'string' && reason) ? reason : "Disabled via API";
-  const updateData: Record<string, unknown> = {
+  await withFirestoreRetry(() => firestore.collection("checks").doc(checkId).update({
     disabled,
     updatedAt: now,
-  };
-
-  if (disabled) {
-    updateData.disabledAt = now;
-    updateData.disabledReason = disabledReason;
-  } else {
-    updateData.disabledAt = null;
-    updateData.disabledReason = null;
-    updateData.consecutiveFailures = 0;
-    updateData.lastFailureTime = null;
-    updateData.lastChecked = 0;
-    updateData.nextCheckAt = now;
-    updateData.status = "unknown";
-  }
-
-  await withFirestoreRetry(() => firestore.collection("checks").doc(checkId).update(updateData));
+    disabledAt: now,
+    disabledReason,
+  }));
   await checksModule().notifyCheckEdit(checkId, 'modified');
 
-  // If disabling, record history + send notification
-  if (disabled) {
-    try {
-      const { handleCheckDisabled } = await import('./check-events.js');
-      const { flushBigQueryInserts } = await import('./bigquery.js');
-      const website: Website = { ...existing, id: checkId };
-      await handleCheckDisabled(website, disabledReason, now);
-      await flushBigQueryInserts();
-    } catch (e) {
-      logger.warn('Failed to handle check disabled side-effects via API', e);
-    }
+  // Record history + send notification
+  try {
+    const { handleCheckDisabled } = await import('./check-events.js');
+    const { flushBigQueryInserts } = await import('./bigquery.js');
+    const website: Website = { ...existing, id: checkId };
+    await handleCheckDisabled(website, disabledReason, now);
+    await flushBigQueryInserts();
+  } catch (e) {
+    logger.warn('Failed to handle check disabled side-effects via API', e);
   }
 
-  res.json({
-    data: {
-      success: true,
-      disabled,
-      message: disabled ? "Check disabled" : "Check enabled",
-    },
-  });
+  res.json({ data: { success: true, disabled, message: 'Check disabled' } });
 }
 
 async function handleRegenerateHeartbeatToken(
@@ -2859,7 +2842,7 @@ export const publicApi = onRequest({
 
     // POST /v1/public/checks/:id/toggle - Enable/disable check
     if (req.method === 'POST' && segments.length === 5 && segments[0] === 'v1' && segments[1] === 'public' && segments[2] === 'checks' && segments[4] === 'toggle') {
-      await handleToggleCheck(req, res, userId, segments[3]);
+      await handleToggleCheck(req, res, userId, segments[3], accountUnclaimed);
       return;
     }
 

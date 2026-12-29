@@ -1,4 +1,5 @@
 import { httpsCallable } from "@/lib/callable";
+import { getErrorMessage, type CallableError, type ErrorWording } from "@/lib/callable-error";
 import { functions } from '../firebase';
 import { statsCache, historyCache, reportMetricsCache, cacheKeys } from '../utils/cache';
 import type {
@@ -41,49 +42,6 @@ export type ManageIncidentRequest =
   | { action: 'editUpdate'; statusPageId: string; incidentId: string; updateId: string; update: Partial<IncidentUpdateInput> }
   | { action: 'deleteUpdate'; statusPageId: string; incidentId: string; updateId: string };
 
-// ---------- shared error handling ----------
-
-interface FirebaseFunctionsError {
-  message?: string;
-  code?: string;
-  details?: { retryAfterSeconds?: number };
-}
-
-const FIREBASE_ERROR_MESSAGES: Record<string, string> = {
-  'functions/cors': 'CORS error: Please check your browser settings or try again later',
-  'functions/unauthenticated': 'Authentication required. Please sign in again',
-  'functions/permission-denied': 'Permission denied. You may not have access to this resource',
-  'functions/deadline-exceeded': 'Request timed out. Please try a shorter time range',
-  'functions/resource-exhausted': 'Service temporarily unavailable. Please try again in a moment',
-  'functions/invalid-argument': 'Invalid request. Please try again',
-  'functions/not-found': 'Requested data was not found',
-};
-
-function getErrorMessage(
-  error: unknown,
-  fallback: string,
-  overrides?: Record<string, string>,
-): string {
-  if (!error || typeof error !== 'object') return fallback;
-  const e = error as FirebaseFunctionsError;
-
-  // Rate-limit with retry header
-  const retryAfter = Number(e.details?.retryAfterSeconds);
-  if (Number.isFinite(retryAfter) && retryAfter > 0) {
-    return `Rate limit exceeded. Try again in ${retryAfter}s.`;
-  }
-
-  // Per-method overrides → shared map → raw message
-  if (e.code) {
-    const override = overrides?.[e.code];
-    if (override) return override;
-    const mapped = FIREBASE_ERROR_MESSAGES[e.code];
-    if (mapped) return mapped;
-  }
-
-  return e.message || fallback;
-}
-
 // ---------- domain-intelligence types ----------
 
 interface RdapDomainInfo {
@@ -109,14 +67,14 @@ export class Exit1ApiClient {
     name: string,
     args?: unknown,
     fallback = 'Request failed',
-    errorOverrides?: Record<string, string>,
+    wording?: ErrorWording,
   ): Promise<ApiResponse<T>> {
     try {
       const fn = httpsCallable(this.functions, name);
       const result = await fn(args ?? {});
       return { success: true, data: result.data as T };
     } catch (error: unknown) {
-      return { success: false, error: getErrorMessage(error, fallback, errorOverrides) };
+      return { success: false, error: getErrorMessage(error, fallback, wording), code: (error as CallableError | null)?.code };
     }
   }
 
@@ -125,7 +83,7 @@ export class Exit1ApiClient {
     name: string,
     args?: unknown,
     fallback = 'Request failed',
-    errorOverrides?: Record<string, string>,
+    wording?: ErrorWording,
   ): Promise<ApiResponse<T>> {
     try {
       const fn = httpsCallable(this.functions, name);
@@ -136,7 +94,7 @@ export class Exit1ApiClient {
       }
       return { success: false, error: 'No data received' };
     } catch (error: unknown) {
-      return { success: false, error: getErrorMessage(error, fallback, errorOverrides) };
+      return { success: false, error: getErrorMessage(error, fallback, wording), code: (error as CallableError | null)?.code };
     }
   }
 
@@ -145,14 +103,14 @@ export class Exit1ApiClient {
     name: string,
     args?: unknown,
     fallback = 'Request failed',
-    errorOverrides?: Record<string, string>,
+    wording?: ErrorWording,
   ): Promise<ApiResponse> {
     try {
       const fn = httpsCallable(this.functions, name);
       await fn(args ?? {});
       return { success: true };
     } catch (error: unknown) {
-      return { success: false, error: getErrorMessage(error, fallback, errorOverrides) };
+      return { success: false, error: getErrorMessage(error, fallback, wording), code: (error as CallableError | null)?.code };
     }
   }
 
@@ -164,12 +122,12 @@ export class Exit1ApiClient {
       status?: 'online' | 'offline' | 'degraded';
       responseTime?: number;
       detailedStatus?: string;
-    }>("addCheck", request, 'Failed to add website');
+    }>("addCheck", request, 'Failed to add website', 'server');
   }
 
   bulkAddChecks(checks: AddWebsiteRequest[]) {
     return this.call<{ results: Array<{ url: string; name?: string; success: boolean; id?: string; error?: string }> }>(
-      "bulkAddChecks", { checks }, 'Failed to bulk import checks',
+      "bulkAddChecks", { checks }, 'Failed to bulk import checks', 'server',
     );
   }
 
@@ -202,16 +160,30 @@ export class Exit1ApiClient {
 
   // url and name may be left out: updateCheck keeps the stored ones.
   updateWebsite(request: Partial<UpdateWebsiteRequest> & { id: string }) {
-    return this.callVoid("updateCheck", request, 'Failed to update website');
+    return this.callVoid("updateCheck", request, 'Failed to update website', 'server');
   }
 
   deleteWebsite(id: string) {
-    return this.callVoid("deleteWebsite", { id }, 'Failed to delete website');
+    return this.callVoid("deleteWebsite", { id }, 'Failed to delete website', 'server');
   }
 
   toggleWebsiteStatus(request: ToggleWebsiteStatusRequest) {
     return this.call<{ disabled: boolean; message: string }>(
-      "toggleCheckStatus", request, 'Failed to toggle website status',
+      "toggleCheckStatus", request, 'Failed to toggle website status', 'server',
+    );
+  }
+
+  /** Enable many checks in one call. Each id gets its own result. */
+  bulkEnableChecks(ids: string[]) {
+    return this.call<{ results: Array<{ id: string; success: boolean; error?: string }> }>(
+      "bulkEnableChecks", { ids }, 'Failed to enable checks', 'server',
+    );
+  }
+
+  /** Delete many checks in one call (at most 1,000). Each id gets its own result. */
+  bulkDeleteChecks(ids: string[]) {
+    return this.call<{ results: Array<{ id: string; success: boolean; error?: string }> }>(
+      "bulkDeleteChecks", { ids }, 'Failed to delete checks', 'server',
     );
   }
 
@@ -416,7 +388,7 @@ export class Exit1ApiClient {
    * backend's message unless it is a bare transport error.
    */
   private static customDomainError(error: unknown, fallback: string): string {
-    const e = (error ?? {}) as FirebaseFunctionsError;
+    const e = (error ?? {}) as CallableError;
     const retryAfter = Number(e.details?.retryAfterSeconds);
     const transport = !e.code || e.code === 'functions/internal' || e.code === 'functions/unavailable'
       || e.code === 'functions/unauthenticated' || e.code === 'functions/deadline-exceeded';

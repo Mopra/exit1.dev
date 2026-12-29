@@ -309,6 +309,8 @@ export interface ApiResponse<T = any> {
   success: boolean;
   data?: T;
   error?: string;
+  /** The callable's error code, like functions/permission-denied. */
+  code?: string;
   message?: string;
 }
 

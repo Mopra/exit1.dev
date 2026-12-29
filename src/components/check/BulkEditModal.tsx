@@ -18,7 +18,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '../ui/Select';
-import CheckIntervalSelector from '../ui/CheckIntervalSelector';
+import CheckIntervalSelector, { formatIntervalLabel } from '../ui/CheckIntervalSelector';
+import { cheapestDnsTier } from '@/lib/subscription';
 import { Input } from '../ui/Input';
 import { Badge } from '../ui/Badge';
 import { Slider } from '../ui/slider';
@@ -73,7 +74,11 @@ export function BulkEditModal({
 }: BulkEditModalProps) {
   const { isAdmin } = useAdmin();
   // Same rule as the single check form. The server enforces it again.
-  const { regionChoice: canPickRegion } = usePlan();
+  const { regionChoice: canPickRegion, limits } = usePlan();
+  // DNS has its own, slower floor. One DNS check in the selection sets it for all.
+  const dnsFloor = selectedChecks.some((c) => c.type === 'dns') ? limits.minDnsIntervalSeconds ?? 0 : 0;
+  const intervalFloor = Math.max(minIntervalSeconds, dnsFloor);
+  const dnsLimitsInterval = intervalFloor > minIntervalSeconds;
   // Track which fields should be updated
   const [turnOnEmail, setTurnOnEmail] = useState(false);
   const [updateInterval, setUpdateInterval] = useState(false);
@@ -88,7 +93,8 @@ export function BulkEditModal({
   const [publicEnabled, setPublicEnabled] = useState(true);
 
   // Field values
-  const [interval, setInterval] = useState(300); // 5 minutes default
+  const [pickedInterval, setInterval] = useState(300); // 5 minutes default
+  const interval = Math.max(pickedInterval, intervalFloor);
   const [recheckEnabled, setRecheckEnabled] = useState(true);
   const [retries, setRetries] = useState<number | ''>(4);
   const [statusCodesInput, setStatusCodesInput] = useState('200, 201, 204, 301, 302');
@@ -235,7 +241,9 @@ export function BulkEditModal({
                   value={interval}
                   onChange={setInterval}
                   label=""
-                  minSeconds={minIntervalSeconds}
+                  minSeconds={intervalFloor}
+                  tierForInterval={dnsLimitsInterval ? cheapestDnsTier : undefined}
+                  helperText={dnsLimitsInterval ? `The selection has DNS checks. The fastest DNS interval on your plan is ${formatIntervalLabel(intervalFloor)}.` : undefined}
                 />
               </div>
             )}

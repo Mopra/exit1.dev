@@ -5,6 +5,29 @@ type Doc = Record<string, unknown>;
 // A field that is not a string is FieldPath.documentId().
 type Filter = [field: unknown, op: string, value: unknown];
 
+const isMap = (v: unknown): v is Doc =>
+  !!v && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype;
+
+/**
+ * What a write leaves behind. FieldValue sentinels are told apart by class
+ * name. With `deep`, maps are merged key by key, as set() with merge does.
+ */
+const applyWrite = (target: Doc, patch: Doc, deep: boolean): Doc => {
+  const out = { ...target };
+  for (const [key, value] of Object.entries(patch)) {
+    const sentinel = value && typeof value === "object" ? value.constructor.name : "";
+    if (sentinel === "DeleteTransform") delete out[key];
+    else if (sentinel === "NumericIncrementTransform") {
+      out[key] = Number(out[key] ?? 0) + Number((value as { operand: number }).operand);
+    } else if (sentinel === "ArrayRemoveTransform") {
+      const gone = (value as { elements: unknown[] }).elements;
+      out[key] = (Array.isArray(out[key]) ? (out[key] as unknown[]) : []).filter((v) => !gone.includes(v));
+    } else if (isMap(value)) out[key] = applyWrite(deep && isMap(out[key]) ? (out[key] as Doc) : {}, value, deep);
+    else out[key] = value;
+  }
+  return out;
+};
+
 export class FakeFirestore {
   readonly data = new Map<string, Map<string, Doc>>();
   /** Collections read since the last clear, in order. */
@@ -50,6 +73,7 @@ export class FakeFirestore {
   install(target: object): void {
     Object.assign(target, {
       collection: (name: string) => this.collection(name),
+      doc: (path: string) => this.doc(path.slice(0, path.lastIndexOf("/")), path.slice(path.lastIndexOf("/") + 1)),
       getAll: (...args: Array<{ get(fields?: string[]): unknown } | { fieldMask: string[] }>) => {
         const options = args.find((a): a is { fieldMask: string[] } => "fieldMask" in a);
         return Promise.all(args.flatMap((a) => ("get" in a ? [a.get(options?.fieldMask)] : [])));
@@ -64,6 +88,10 @@ export class FakeFirestore {
             get: (source: { collectionName: string; get(): unknown }) => {
               seen.set(source.collectionName, this.versions.get(source.collectionName) ?? 0);
               return source.get();
+            },
+            getAll: (...refs: Array<{ collectionName: string; get(): unknown }>) => {
+              for (const ref of refs) seen.set(ref.collectionName, this.versions.get(ref.collectionName) ?? 0);
+              return Promise.all(refs.map((ref) => ref.get()));
             },
             set: writes.set, update: writes.update, delete: writes.delete,
           });
@@ -89,7 +117,7 @@ export class FakeFirestore {
     };
     const apply = () => ops.forEach((op) => op.run());
     return {
-      set: (ref: Ref, doc: Doc, options?: { merge?: boolean }) => add(ref, () => this.write(ref.collectionName, ref.id, doc, options?.merge)),
+      set: (ref: Ref, doc: Doc, options?: { merge?: boolean }) => add(ref, () => this.write(ref.collectionName, ref.id, doc, options?.merge, true)),
       update: (ref: Ref, doc: Doc) => add(ref, () => this.write(ref.collectionName, ref.id, doc, true)),
       delete: (ref: Ref) => add(ref, () => this.remove(ref.collectionName, ref.id)),
       interrupt,
@@ -98,8 +126,9 @@ export class FakeFirestore {
     };
   }
 
-  private write(collection: string, id: string, doc: Doc, merge?: boolean): void {
-    this.put(collection, id, merge ? { ...this.peek(collection, id), ...doc } : doc);
+  /** `deep` is set() with merge: maps are merged. update() replaces them. */
+  private write(collection: string, id: string, doc: Doc, merge?: boolean, deep = false): void {
+    this.put(collection, id, applyWrite(merge ? this.peek(collection, id) ?? {} : {}, doc, deep && !!merge));
   }
 
   private remove(collection: string, id: string): void {
@@ -110,7 +139,7 @@ export class FakeFirestore {
   private snapshot(collection: string, id: string, fields?: string[]) {
     const doc = this.peek(collection, id);
     const shown = doc && fields ? Object.fromEntries(Object.entries(doc).filter(([k]) => fields.includes(k))) : doc;
-    return { id, exists: !!doc, ref: this.doc(collection, id), data: () => (shown ? structuredClone(shown) : undefined) };
+    return { id, exists: !!doc, ref: this.doc(collection, id), data: () => (shown ? structuredClone(shown) : undefined), get: (field: string) => shown?.[field] };
   }
 
   private doc(collection: string, id: string) {
@@ -122,7 +151,7 @@ export class FakeFirestore {
         this.reads.push(collection);
         return this.snapshot(collection, id, fields);
       },
-      set: async (doc: Doc, options?: { merge?: boolean }) => this.write(collection, id, doc, options?.merge),
+      set: async (doc: Doc, options?: { merge?: boolean }) => this.write(collection, id, doc, options?.merge, true),
       update: async (doc: Doc) => this.write(collection, id, doc, true),
       delete: async () => this.remove(collection, id),
     };
@@ -131,6 +160,11 @@ export class FakeFirestore {
   private collection(name: string) {
     return {
       doc: (id?: string) => this.doc(name, id ?? `auto${this.nextId++}`),
+      add: async (doc: Doc) => {
+        const ref = this.doc(name, `auto${this.nextId++}`);
+        this.write(name, ref.id, doc);
+        return ref;
+      },
       ...this.query(name, []),
     };
   }
@@ -140,6 +174,7 @@ export class FakeFirestore {
       const v = (typeof field === "string" ? doc[field] : id) as string;
       if (op === "==") return v === value;
       if (op === "in") return (value as unknown[]).includes(v);
+      if (op === "array-contains") return Array.isArray(v) && (v as unknown[]).includes(value);
       if (op === ">=") return v !== undefined && v >= (value as string);
       if (op === "<=") return v !== undefined && v <= (value as string);
       if (op === "<") return v !== undefined && v < (value as string);
@@ -151,6 +186,14 @@ export class FakeFirestore {
       select: (...names: string[]) => {
         this.selects.push({ collection: name, fields: names });
         return this.query(name, filters, names);
+      },
+      orderBy: () => this.query(name, filters, fields), // documents come in the order they were put
+      limit: (max: number) => {
+        const inner = this.query(name, filters, fields) as { get: () => Promise<{ docs: unknown[] }> };
+        return { ...inner, get: async () => {
+          const docs = (await inner.get()).docs.slice(0, max);
+          return { docs, size: docs.length, empty: docs.length === 0 };
+        } };
       },
       get: async () => {
         this.reads.push(name);

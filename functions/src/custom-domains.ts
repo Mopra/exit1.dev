@@ -628,8 +628,10 @@ async function dailySweep(now: number, client: CloudflareSaasClient | null, stat
   }
   const entitled = new Map<string, boolean | null>();
   for (const uid of new Set([...docs.values()].map((d) => d.userId))) {
-    const { tier, failedOpen } = await getUserTierDetailed(uid);
-    entitled.set(uid, failedOpen ? null : tierHasCustomDomain(TIER_LIMITS, tier));
+    // Only a confirmed, settled tier may take a domain down. An account on
+    // hold (plan-hold-policy.ts) is never confirmed.
+    const { tier, confirmed, unsettled } = await getUserTierDetailed(uid);
+    entitled.set(uid, confirmed && !unsettled ? tierHasCustomDomain(TIER_LIMITS, tier) : null);
   }
 
   for (const [hostname, doc] of [...docs]) {

@@ -51,6 +51,8 @@ lazy((): typeof import('./checks') => require('./checks'), [
   'updateCheck',
   'deleteWebsite',
   'toggleCheckStatus',
+  'bulkEnableChecks',
+  'bulkDeleteChecks',
   'toggleMaintenanceMode',
   'scheduleMaintenanceWindow',
   'cancelScheduledMaintenance',

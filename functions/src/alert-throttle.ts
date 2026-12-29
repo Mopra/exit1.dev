@@ -1,4 +1,4 @@
-import { getFirestore, Timestamp } from "firebase-admin/firestore";
+import { FieldValue, getFirestore, Timestamp } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { WebhookEvent } from './types';
 import { CONFIG } from './config';
@@ -13,6 +13,12 @@ import {
   getThrottleWindowStart,
   CACHE_PRUNE_INTERVAL_MS,
 } from './alert-helpers';
+import {
+  addPendingCount,
+  windowCount,
+  type BudgetWindow,
+  type PendingBudgetWrite,
+} from './budget-count-policy';
 
 // ============================================================================
 // IN-MEMORY WINDOW CACHES
@@ -45,15 +51,7 @@ export const smsMonthlyBudgetGuardTracker = new Map<string, DeliveryFailureMeta>
 
 // OPTIMIZATION: Deferred budget writes - track pending writes in memory, flush at end of run
 // This reduces Firestore writes from O(alerts) to O(unique users)
-interface DeferredBudgetWrite {
-  userId: string;
-  collection: string;
-  windowStart: number;
-  windowEnd: number;
-  count: number;
-  ttlBufferMs: number;
-}
-const deferredBudgetWrites = new Map<string, DeferredBudgetWrite>();
+const deferredBudgetWrites = new Map<string, PendingBudgetWrite>();
 
 // Track if we're in deferred write mode (during scheduler runs)
 let deferredWriteMode = false;
@@ -66,43 +64,50 @@ export const disableDeferredBudgetWrites = () => {
   deferredWriteMode = false;
 };
 
-export const flushDeferredBudgetWrites = async (): Promise<void> => {
+/** Commits one batch of pending counts. Injectable so the flush is testable without Firestore. */
+type BudgetBatchCommitter = (writes: PendingBudgetWrite[]) => Promise<unknown>;
+
+// Adds to the stored count instead of overwriting it. Both runners alert for an
+// account with checks in both regions, each with its own memory, so writing an
+// absolute count made the last runner to flush erase the other one's alerts.
+const commitBudgetBatch: BudgetBatchCommitter = (writes) => {
+  const firestore = getFirestore();
+  const batch = firestore.batch();
+  for (const write of writes) {
+    const docRef = firestore.collection(write.collection).doc(`${write.userId}__${write.windowStart}`);
+    batch.set(docRef, {
+      userId: write.userId,
+      count: FieldValue.increment(write.delta),
+      windowStart: write.windowStart,
+      windowEnd: write.windowEnd,
+      updatedAt: Date.now(),
+      expireAt: Timestamp.fromMillis(write.windowEnd + write.ttlBufferMs),
+    }, { merge: true });
+  }
+  return batch.commit();
+};
+
+export const flushDeferredBudgetWrites = async (
+  commitBatch: BudgetBatchCommitter = commitBudgetBatch,
+): Promise<void> => {
   if (deferredBudgetWrites.size === 0) {
     return;
   }
 
-  const writes = Array.from(deferredBudgetWrites.values());
+  const writes = Array.from(deferredBudgetWrites.values()).filter((w) => w.delta !== 0);
   deferredBudgetWrites.clear();
 
-  const firestore = getFirestore();
   const BATCH_SIZE = 400;
 
   for (let i = 0; i < writes.length; i += BATCH_SIZE) {
-    const batch = firestore.batch();
     const batchWrites = writes.slice(i, i + BATCH_SIZE);
-
-    for (const write of batchWrites) {
-      const docId = `${write.userId}__${write.windowStart}`;
-      const docRef = firestore.collection(write.collection).doc(docId);
-      batch.set(docRef, {
-        userId: write.userId,
-        count: write.count,
-        windowStart: write.windowStart,
-        windowEnd: write.windowEnd,
-        updatedAt: Date.now(),
-        expireAt: Timestamp.fromMillis(write.windowEnd + write.ttlBufferMs),
-      }, { merge: true });
-    }
-
     try {
-      await batch.commit();
+      await commitBatch(batchWrites);
     } catch (error) {
       logger.error(`Failed to flush deferred budget writes batch`, error);
-      // Re-add failed writes for next flush attempt
-      for (const write of batchWrites) {
-        const key = `${write.collection}:${write.userId}:${write.windowStart}`;
-        deferredBudgetWrites.set(key, write);
-      }
+      // Put the counts back for the next flush, on top of anything counted
+      // while this one was in flight.
+      for (const write of batchWrites) addPendingCount(deferredBudgetWrites, write);
     }
   }
 };
@@ -112,22 +117,28 @@ const addDeferredBudgetWrite = (
   userId: string,
   windowStart: number,
   windowEnd: number,
-  count: number,
+  delta: number,
   ttlBufferMs: number
 ) => {
-  const key = `${collection}:${userId}:${windowStart}`;
-  deferredBudgetWrites.set(key, {
-    userId,
-    collection,
-    windowStart,
-    windowEnd,
-    count,
-    ttlBufferMs,
-  });
+  addPendingCount(deferredBudgetWrites, { collection, userId, windowStart, windowEnd, delta, ttlBufferMs });
+};
+
+/**
+ * The per-run count map has no window of its own and the runner only clears it
+ * every 10 minutes. Forget its entry when the window it was counted in is over,
+ * or a new month (or hour) starts at the old total.
+ */
+const dropStaleRunCount = (
+  cache: Map<string, number> | undefined,
+  windowCache: Map<string, BudgetWindow>,
+  userId: string,
+  windowStart: number,
+): void => {
+  if (windowCount(windowCache.get(userId), windowStart) === undefined) cache?.delete(userId);
 };
 
 // Seed a budget count from Firestore when in-memory caches miss (e.g. after cold start).
-// Without this, deferred-mode budget tracking starts from 0 and overwrites the real count.
+// Without this, deferred-mode budget tracking starts from 0 and the cap is applied to a count that is too low.
 async function seedBudgetCountFromFirestore(
   collection: string,
   userId: string,
@@ -220,7 +231,7 @@ const refundBudgetUnit = (
   windowCache.set(userId, { ...entry, count });
   if (cache?.has(userId)) cache.set(userId, count);
   if (deferredWriteMode) {
-    addDeferredBudgetWrite(collection, userId, entry.windowStart, entry.windowEnd, count, ttlBufferMs);
+    addDeferredBudgetWrite(collection, userId, entry.windowStart, entry.windowEnd, -1, ttlBufferMs);
   }
 };
 
@@ -416,6 +427,7 @@ export async function acquireUserEmailBudget(
   const windowStart = getThrottleWindowStart(now, windowMs);
   const windowEnd = windowStart + windowMs;
 
+  dropStaleRunCount(cache, budgetWindowCache, userId, windowStart);
   const cachedBudget = budgetWindowCache.get(userId);
   if (cachedBudget && cachedBudget.windowStart === windowStart && cachedBudget.count >= maxCount) {
     cache?.set(userId, cachedBudget.count);
@@ -444,9 +456,11 @@ export async function acquireUserEmailBudget(
   // OPTIMIZATION: In deferred write mode, use memory-only tracking
   // Firestore writes will be batched at end of scheduler run
   if (deferredWriteMode && cache) {
-    let currentCount = cache.get(userId) ?? cachedBudget?.count ?? undefined;
+    let currentCount = cache.get(userId) ?? windowCount(cachedBudget, windowStart);
     if (currentCount === undefined) {
       currentCount = await seedBudgetCountFromFirestore(CONFIG.EMAIL_USER_BUDGET_COLLECTION, userId, windowStart);
+      // Another alert may have seeded and counted while this read was pending.
+      currentCount = windowCount(budgetWindowCache.get(userId), windowStart) ?? currentCount;
       cache.set(userId, currentCount);
       budgetWindowCache.set(userId, { windowStart, windowEnd, count: currentCount });
     }
@@ -457,7 +471,7 @@ export async function acquireUserEmailBudget(
     const newCount = currentCount + 1;
     cache.set(userId, newCount);
     budgetWindowCache.set(userId, { windowStart, windowEnd, count: newCount });
-    addDeferredBudgetWrite(CONFIG.EMAIL_USER_BUDGET_COLLECTION, userId, windowStart, windowEnd, newCount, ttlBufferMs);
+    addDeferredBudgetWrite(CONFIG.EMAIL_USER_BUDGET_COLLECTION, userId, windowStart, windowEnd, 1, ttlBufferMs);
     markDeliverySuccess(budgetGuardTracker, guardKey);
     return true;
   }
@@ -540,6 +554,7 @@ export async function acquireUserEmailMonthlyBudget(
   const windowStart = getThrottleWindowStart(now, windowMs);
   const windowEnd = windowStart + windowMs;
 
+  dropStaleRunCount(cache, emailMonthlyBudgetWindowCache, userId, windowStart);
   const cachedBudget = emailMonthlyBudgetWindowCache.get(userId);
   if (cachedBudget && cachedBudget.windowStart === windowStart && cachedBudget.count >= maxCount) {
     cache?.set(userId, cachedBudget.count);
@@ -566,9 +581,11 @@ export async function acquireUserEmailMonthlyBudget(
 
   // OPTIMIZATION: In deferred write mode, use memory-only tracking
   if (deferredWriteMode && cache) {
-    let currentCount = cache.get(userId) ?? cachedBudget?.count ?? undefined;
+    let currentCount = cache.get(userId) ?? windowCount(cachedBudget, windowStart);
     if (currentCount === undefined) {
       currentCount = await seedBudgetCountFromFirestore(CONFIG.EMAIL_USER_MONTHLY_BUDGET_COLLECTION, userId, windowStart);
+      // Another alert may have seeded and counted while this read was pending.
+      currentCount = windowCount(emailMonthlyBudgetWindowCache.get(userId), windowStart) ?? currentCount;
       cache.set(userId, currentCount);
       emailMonthlyBudgetWindowCache.set(userId, { windowStart, windowEnd, count: currentCount });
     }
@@ -579,7 +596,7 @@ export async function acquireUserEmailMonthlyBudget(
     const newCount = currentCount + 1;
     cache.set(userId, newCount);
     emailMonthlyBudgetWindowCache.set(userId, { windowStart, windowEnd, count: newCount });
-    addDeferredBudgetWrite(CONFIG.EMAIL_USER_MONTHLY_BUDGET_COLLECTION, userId, windowStart, windowEnd, newCount, ttlBufferMs);
+    addDeferredBudgetWrite(CONFIG.EMAIL_USER_MONTHLY_BUDGET_COLLECTION, userId, windowStart, windowEnd, 1, ttlBufferMs);
     markDeliverySuccess(emailMonthlyBudgetGuardTracker, guardKey);
     return true;
   }
@@ -738,6 +755,7 @@ export async function acquireUserSmsBudget(
   const windowStart = getThrottleWindowStart(now, windowMs);
   const windowEnd = windowStart + windowMs;
 
+  dropStaleRunCount(cache, smsBudgetWindowCache, userId, windowStart);
   const cachedBudget = smsBudgetWindowCache.get(userId);
   if (cachedBudget && cachedBudget.windowStart === windowStart && cachedBudget.count >= maxCount) {
     cache?.set(userId, cachedBudget.count);
@@ -764,9 +782,11 @@ export async function acquireUserSmsBudget(
 
   // OPTIMIZATION: In deferred write mode, use memory-only tracking
   if (deferredWriteMode && cache) {
-    let currentCount = cache.get(userId) ?? cachedBudget?.count ?? undefined;
+    let currentCount = cache.get(userId) ?? windowCount(cachedBudget, windowStart);
     if (currentCount === undefined) {
       currentCount = await seedBudgetCountFromFirestore(CONFIG.SMS_USER_BUDGET_COLLECTION, userId, windowStart);
+      // Another alert may have seeded and counted while this read was pending.
+      currentCount = windowCount(smsBudgetWindowCache.get(userId), windowStart) ?? currentCount;
       cache.set(userId, currentCount);
       smsBudgetWindowCache.set(userId, { windowStart, windowEnd, count: currentCount });
     }
@@ -777,7 +797,7 @@ export async function acquireUserSmsBudget(
     const newCount = currentCount + 1;
     cache.set(userId, newCount);
     smsBudgetWindowCache.set(userId, { windowStart, windowEnd, count: newCount });
-    addDeferredBudgetWrite(CONFIG.SMS_USER_BUDGET_COLLECTION, userId, windowStart, windowEnd, newCount, ttlBufferMs);
+    addDeferredBudgetWrite(CONFIG.SMS_USER_BUDGET_COLLECTION, userId, windowStart, windowEnd, 1, ttlBufferMs);
     markDeliverySuccess(smsBudgetGuardTracker, guardKey);
     return true;
   }
@@ -848,6 +868,7 @@ export async function acquireUserSmsMonthlyBudget(
   const windowStart = getThrottleWindowStart(now, windowMs);
   const windowEnd = windowStart + windowMs;
 
+  dropStaleRunCount(cache, smsMonthlyBudgetWindowCache, userId, windowStart);
   const cachedBudget = smsMonthlyBudgetWindowCache.get(userId);
   if (cachedBudget && cachedBudget.windowStart === windowStart && cachedBudget.count >= maxCount) {
     cache?.set(userId, cachedBudget.count);
@@ -874,9 +895,11 @@ export async function acquireUserSmsMonthlyBudget(
 
   // OPTIMIZATION: In deferred write mode, use memory-only tracking
   if (deferredWriteMode && cache) {
-    let currentCount = cache.get(userId) ?? cachedBudget?.count ?? undefined;
+    let currentCount = cache.get(userId) ?? windowCount(cachedBudget, windowStart);
     if (currentCount === undefined) {
       currentCount = await seedBudgetCountFromFirestore(CONFIG.SMS_USER_MONTHLY_BUDGET_COLLECTION, userId, windowStart);
+      // Another alert may have seeded and counted while this read was pending.
+      currentCount = windowCount(smsMonthlyBudgetWindowCache.get(userId), windowStart) ?? currentCount;
       cache.set(userId, currentCount);
       smsMonthlyBudgetWindowCache.set(userId, { windowStart, windowEnd, count: currentCount });
     }
@@ -887,7 +910,7 @@ export async function acquireUserSmsMonthlyBudget(
     const newCount = currentCount + 1;
     cache.set(userId, newCount);
     smsMonthlyBudgetWindowCache.set(userId, { windowStart, windowEnd, count: newCount });
-    addDeferredBudgetWrite(CONFIG.SMS_USER_MONTHLY_BUDGET_COLLECTION, userId, windowStart, windowEnd, newCount, ttlBufferMs);
+    addDeferredBudgetWrite(CONFIG.SMS_USER_MONTHLY_BUDGET_COLLECTION, userId, windowStart, windowEnd, 1, ttlBufferMs);
     markDeliverySuccess(smsMonthlyBudgetGuardTracker, guardKey);
     return true;
   }

@@ -1,3 +1,5 @@
+import { serverReason } from '../lib/callable-error.ts';
+
 export interface ParsedError {
   title: string;
   message: string;
@@ -8,6 +10,17 @@ export interface ParsedError {
 export function parseFirebaseError(error: any): ParsedError {
   const errorMessage = error?.message || 'Unknown error occurred';
   
+  // The server refused and said why. A plan limit gets its own title.
+  const reason = serverReason(error);
+  if (reason && /\b(plan|subscription|upgrade)\b/i.test(reason)) {
+    return {
+      title: 'Not on Your Plan',
+      message: reason,
+      details: errorMessage,
+      suggestions: ['See the plans on the Billing page']
+    };
+  }
+
   // Firestore connection errors
   if (errorMessage.includes('400 (Bad Request)') || errorMessage.includes('firestore.googleapis.com')) {
     return {
@@ -170,10 +183,19 @@ export function parseFirebaseError(error: any): ParsedError {
     };
   }
 
+  // Any other refusal, in the server's own words
+  if (reason) {
+    return {
+      title: 'Check Not Saved',
+      message: reason,
+      details: errorMessage
+    };
+  }
+
   // Default error
   return {
-    title: 'Error Adding Check',
-    message: 'Something went wrong while adding your check.',
+    title: 'Check Not Saved',
+    message: 'Something went wrong while saving your check.',
     details: errorMessage,
     suggestions: [
       'Try again in a moment',
