@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { collection, doc, onSnapshot, orderBy, query, where } from 'firebase/firestore';
+import { collection, doc, getDocs, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { db } from '@/firebase';
-import type { SlaPeriod, SlaReport } from '@/types';
+import type { SlaPeriod, SlaReport, StatusPage } from '@/types';
 
 const REPORTS = 'sla_reports';
 const PERIODS = 'periods';
@@ -92,4 +92,29 @@ export function useSlaPeriod(reportId: string | undefined, period: string | null
   if (!key) return null;
   // Ignore a stale value from the previous report or month while the new one loads.
   return state && state.key === key ? state.value : undefined;
+}
+
+/**
+ * The account's status pages, for "Copy from status page" in the report
+ * sheet. One read the first time `enabled` is true with an account, then
+ * kept for the life of the component. `null` until loaded, `[]` on error.
+ */
+export function useSlaBrandingStatusPages(enabled: boolean, accountId: string | null) {
+  const [statusPages, setStatusPages] = useState<StatusPage[] | null>(null);
+
+  useEffect(() => {
+    if (!enabled || !accountId || statusPages) return;
+    let cancelled = false;
+    getDocs(query(collection(db, 'status_pages'), where('userId', '==', accountId)))
+      .then((snap) => {
+        if (cancelled) return;
+        setStatusPages(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StatusPage, 'id'>) })));
+      })
+      .catch(() => !cancelled && setStatusPages([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, accountId, statusPages]);
+
+  return statusPages;
 }

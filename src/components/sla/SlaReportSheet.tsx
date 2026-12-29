@@ -1,5 +1,4 @@
 import * as React from 'react';
-import { collection, getDocs, query, where } from 'firebase/firestore';
 import { toast } from 'sonner';
 import { Eye, Gauge, Loader2, Mail, X } from 'lucide-react';
 import {
@@ -26,8 +25,8 @@ import ConfirmationModal from '@/components/ui/ConfirmationModal';
 import { TimezonePicker } from '@/components/ui/TimezonePicker';
 import KeyAccessPicker from '@/components/api-keys/KeyAccessPicker';
 import { apiClient } from '@/api/client';
-import { db } from '@/firebase';
 import { useAccountId } from '@/AccountProvider';
+import { useSlaBrandingStatusPages } from '@/hooks/useSlaReports';
 import { cn } from '@/lib/utils';
 import { detectedTimeZone } from '@/lib/timezones';
 import {
@@ -144,7 +143,6 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
   const [confirmTz, setConfirmTz] = React.useState(false);
   const [recipientDraft, setRecipientDraft] = React.useState('');
   const [recipientError, setRecipientError] = React.useState<string | null>(null);
-  const [statusPages, setStatusPages] = React.useState<StatusPage[] | null>(null);
   const [preview, setPreview] = React.useState<{ html: string; subject?: string } | null>(null);
   const [previewing, setPreviewing] = React.useState(false);
 
@@ -161,19 +159,7 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
   }, [open]);
 
   // Status pages for "Copy from status page", fetched once per open.
-  React.useEffect(() => {
-    if (!open || !accountId || statusPages) return;
-    let cancelled = false;
-    getDocs(query(collection(db, 'status_pages'), where('userId', '==', accountId)))
-      .then((snap) => {
-        if (cancelled) return;
-        setStatusPages(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StatusPage, 'id'>) })));
-      })
-      .catch(() => !cancelled && setStatusPages([]));
-    return () => {
-      cancelled = true;
-    };
-  }, [open, accountId, statusPages]);
+  const statusPages = useSlaBrandingStatusPages(open, accountId);
 
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm((f) => ({ ...f, [key]: value }));
   const { input, errors } = validate(form);
