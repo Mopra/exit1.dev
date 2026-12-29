@@ -6,7 +6,8 @@ import { accountGetsTrial } from "./trial-eligibility.ts"
  * 10 uses, new subscribers only), so nothing here can see when it runs out.
  *
  * Set NEW_YEAR_OFFER_ON to false when the uses are gone. Delete this file and
- * components/billing/NewYearOffer.tsx after the end date.
+ * components/billing/NewYearOffer.tsx and components/layout/NewYearBanner.tsx
+ * after the end date.
  */
 export const NEW_YEAR_OFFER_ON = true
 
@@ -17,6 +18,9 @@ export const NEW_YEAR_OFFER_CODE = "NEWYEAR27"
 
 /** The only checkout with a field for the code. The one in the app has none. */
 export const NEW_YEAR_OFFER_URL = "https://accounts.exit1.dev/user/billing"
+
+/** Where the app sends people for the code and the steps. */
+export const NEW_YEAR_OFFER_HREF = "/billing?tab=plans&plan=nano&period=annual"
 
 /**
  * Only for people the code works for: on Free, and never subscribed. Clerk

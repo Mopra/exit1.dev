@@ -4,6 +4,7 @@ import { AppSidebar } from './AppSidebar';
 import { SystemAlert } from './SystemAlert';
 import { PastDueBanner } from './PastDueBanner';
 import { ReverseTrialBanner } from './ReverseTrialBanner';
+import { NewYearBanner } from './NewYearBanner';
 import { TeamAccountBanner } from './TeamAccountBanner';
 import { DeployModeBanner } from './DeployModeBanner';
 import NotificationBell from './NotificationBell';
@@ -130,6 +131,7 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
               <SystemAlert />
               {isSignedIn && <PastDueBanner />}
               {isSignedIn && <ReverseTrialBanner />}
+              {isSignedIn && <NewYearBanner />}
               {isSignedIn && <TeamAccountBanner />}
               <TrialEligibleContext.Provider value={trialEligible}>
                 {children}
