@@ -6,7 +6,9 @@
 // mirror):
 //
 //   claimStatusPageDomain   reserve the hostname (custom_domains/{host}, txn)
-//   checkStatusPageDomain   TXT, CNAME and Cloudflare checks; also Retry/Reconnect
+//   checkStatusPageDomain   a command despite its name: refresh the domain now
+//                           (TXT, CNAME and Cloudflare checks, saved); also
+//                           Retry/Reconnect. See refreshDomain below.
 //   releaseStatusPageDomain Cloudflare delete, both docs cleared
 //   resolveStatusPageHost   public: hostname to its public status page id
 //
@@ -144,7 +146,8 @@ async function lookupCname(hostname: string): Promise<string | null | undefined>
 
 /**
  * Move a pending, verifying or active domain one step forward with fresh
- * observations. Pure apart from DNS and Cloudflare calls; the caller persists.
+ * observations. No Firestore here, the caller persists. It does act on
+ * Cloudflare: a verified domain with no hostname there gets one created.
  */
 export async function advanceDomain(
   start: CustomDomainDoc,
@@ -421,13 +424,101 @@ export const claimStatusPageDomain = onCall(CALLABLE_OPTS, async (request) => {
   return { customDomain: buildMirror(doc) };
 });
 
+// ── Refresh (the command behind the checkStatusPageDomain wire name) ──
+
+/** What one refresh request does. `start` is the doc the step begins from. */
+export type DomainRefreshPlan =
+  | { kind: "throttled" }
+  | { kind: "check"; start: CustomDomainDoc; needsEntitlement: false }
+  | { kind: "retry" | "reconnect"; start: CustomDomainDoc; needsEntitlement: true };
+
+/**
+ * Decide what a refresh request does. A plain function: no Firestore, DNS or
+ * HTTP, so it is tested directly (__tests__/custom-domain-refresh.test.ts).
+ *
+ *   pending/verifying/active  check DNS and Cloudflare now, unless this
+ *                             instance checked the hostname under
+ *                             checkThrottleMs ago (then nothing happens)
+ *   failed                    Retry: back to pending, same TXT
+ *   disabled                  Reconnect: verifying, or pending when the TXT
+ *                             was last seen over 30 days ago
+ *
+ * Retry and Reconnect are never throttled and need the Pro entitlement.
+ */
+export function planDomainRefresh(
+  before: CustomDomainDoc,
+  now: number,
+  lastCheckAt: number,
+  throttleMs: number = CUSTOM_DOMAIN.checkThrottleMs,
+): DomainRefreshPlan {
+  if (before.status === "failed") {
+    return {
+      kind: "retry", needsEntitlement: true,
+      start: transition(before, { status: "pending", lastError: null, movedSince: null }, now),
+    };
+  }
+  if (before.status === "disabled") {
+    return {
+      kind: "reconnect", needsEntitlement: true,
+      start: transition(before, {
+        status: needsReverify(before, now) ? "pending" : "verifying", lastError: null, movedSince: null,
+      }, now),
+    };
+  }
+  if (now - lastCheckAt < throttleMs) return { kind: "throttled" };
+  return { kind: "check", start: before, needsEntitlement: false };
+}
+
+/**
+ * The refresh command: ask DNS and Cloudflare about one domain now and save
+ * what changed (custom_domains doc plus the status_pages.customDomain mirror,
+ * one transaction, only on a meaningful change). Returns the doc as it now
+ * stands; when throttled, the doc as it was read.
+ */
+async function refreshDomain(
+  before: CustomDomainDoc,
+  actor: { accountId: string; actorUid: string },
+): Promise<CustomDomainDoc> {
+  const { hostname } = before;
+  const now = Date.now();
+  const plan = planDomainRefresh(before, now, checkThrottle.get(hostname) ?? 0);
+  if (plan.kind === "throttled") return before;
+
+  checkThrottle.set(hostname, now);
+  if (checkThrottle.size > 5000) checkThrottle.clear();
+
+  if (plan.needsEntitlement) {
+    await assertEntitled(actor.accountId);
+    log(plan.kind, {
+      hostname, accountId: actor.accountId, actorUid: actor.actorUid,
+      ...(plan.kind === "reconnect" ? { reverify: plan.start.status === "pending" } : {}),
+    });
+  }
+
+  const client = getCloudflareSaasClient();
+  const after = await advanceDomain(plan.start, now, client);
+  // Persist against `before`, so a retry or reconnect that changed nothing
+  // else still writes the new status.
+  return persistDomain(before, after, client);
+}
+
 /**
  * checkStatusPageDomain({ statusPageId, accountId? })
  *   -> { customDomain: StatusPageCustomDomain }
  *
- * pending/verifying/active: check DNS and Cloudflare now.
- * failed: Retry (back to pending, same TXT).
- * disabled: Reconnect (needs Pro; TXT again if last verified over 30 days ago).
+ * A COMMAND. The wire name is historical: "check" reads like a query, but this
+ * is the "Check now" / Retry / Reconnect button and the editor's 15 s poll,
+ * and it saves what it finds (refreshDomain above). It needs write access.
+ * Not renamed, because a new callable name breaks tabs that are still open and
+ * needs an index.ts export and a deploy of its own.
+ *
+ * It also repairs a page mirror that has no reservation behind it.
+ *
+ * Deprecated 2026-12-30: the returned `customDomain`. A command should not
+ * hand back a read. It stays on the wire because deployed clients unwrap it
+ * (src/api/client.ts), but no screen uses it: the editor gets the same mirror
+ * from its onSnapshot on status_pages, which is the query side. New code must
+ * read from there, not from this result.
  */
 export const checkStatusPageDomain = onCall(CALLABLE_OPTS, async (request) => {
   const ctx = await resolveAccount(request, "write");
@@ -451,33 +542,7 @@ export const checkStatusPageDomain = onCall(CALLABLE_OPTS, async (request) => {
     throw new HttpsError("permission-denied", "This hostname is connected to another status page");
   }
 
-  const now = Date.now();
-  const isAction = before.status === "failed" || before.status === "disabled";
-  const last = checkThrottle.get(hostname) ?? 0;
-  if (!isAction && now - last < CUSTOM_DOMAIN.checkThrottleMs) {
-    return { customDomain: buildMirror(before) };
-  }
-  checkThrottle.set(hostname, now);
-  if (checkThrottle.size > 5000) checkThrottle.clear();
-
-  let start = before;
-  if (before.status === "failed") {
-    await assertEntitled(accountId);
-    start = transition(before, { status: "pending", lastError: null, movedSince: null }, now);
-    log("retry", { hostname, accountId, actorUid: ctx.actorUid });
-  } else if (before.status === "disabled") {
-    await assertEntitled(accountId);
-    start = transition(before, {
-      status: needsReverify(before, now) ? "pending" : "verifying", lastError: null, movedSince: null,
-    }, now);
-    log("reconnect", { hostname, accountId, actorUid: ctx.actorUid, reverify: start.status === "pending" });
-  }
-
-  const client = getCloudflareSaasClient();
-  const after = await advanceDomain(start, now, client);
-  // Persist against `before`, so a retry or reconnect that changed nothing
-  // else still writes the new status.
-  const saved = await persistDomain(before, after, client);
+  const saved = await refreshDomain(before, { accountId, actorUid: ctx.actorUid });
   return { customDomain: buildMirror(saved) };
 });
 
