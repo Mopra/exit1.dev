@@ -7,6 +7,7 @@
  */
 
 import { getDomain } from 'tldts';
+import * as logger from 'firebase-functions/logger';
 import { firestore } from './init';
 import { queryWhois } from './whois-client';
 import { guardedFetch } from './guarded-fetch';
@@ -101,11 +102,11 @@ async function getCachedBootstrap(): Promise<RdapBootstrapData> {
       }
     }
   } catch (error) {
-    console.warn('Failed to read RDAP bootstrap from Firestore:', error);
+    logger.warn('Failed to read RDAP bootstrap from Firestore:', error);
   }
   
   // 3. Fetch fresh from IANA
-  console.log('Fetching fresh RDAP bootstrap from IANA...');
+  logger.info('Fetching fresh RDAP bootstrap from IANA...');
   const response = await fetch(RDAP_BOOTSTRAP_URL, {
     headers: { 'Accept': 'application/json' },
   });
@@ -130,7 +131,7 @@ async function getCachedBootstrap(): Promise<RdapBootstrapData> {
     expiresAt: now + BOOTSTRAP_CACHE_TTL_MS,
   };
   firestore.doc('system/rdapBootstrap').set(firestoreCache).catch((err: unknown) => {
-    console.warn('Failed to cache RDAP bootstrap to Firestore:', err);
+    logger.warn('Failed to cache RDAP bootstrap to Firestore:', err);
   });
 
   return data;
@@ -333,7 +334,7 @@ export async function queryRdap(domain: string, retries = 3): Promise<RdapDomain
 
           // If the server asks us to wait longer than our cap, fall back to WHOIS
           if (requestedMs > MAX_BACKOFF_MS) {
-            console.warn(
+            logger.warn(
               `RDAP rate limited for ${domain} (Retry-After: ${retryAfter}s), falling back to WHOIS`
             );
             try {
@@ -345,7 +346,7 @@ export async function queryRdap(domain: string, retries = 3): Promise<RdapDomain
             }
           }
 
-          console.warn(`Rate limited for ${domain}, retrying after ${requestedMs}ms (attempt ${attempt + 1}/${retries})`);
+          logger.warn(`Rate limited for ${domain}, retrying after ${requestedMs}ms (attempt ${attempt + 1}/${retries})`);
 
           if (attempt < retries - 1) {
             await sleep(requestedMs);

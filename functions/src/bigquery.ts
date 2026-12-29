@@ -1054,7 +1054,7 @@ export const getCheckHistory = async (
     const [rows] = await bigquery.query(options);
     return rows;
   } catch (error) {
-    console.error('Error querying check history from BigQuery:', error);
+    logger.error('Error querying check history from BigQuery:', error);
     throw error;
   }
 };
@@ -1104,7 +1104,7 @@ export const getUserCheckHistoryForExport = async (
     });
     return rows;
   } catch (error) {
-    console.error('Error querying user check history for export:', error);
+    logger.error('Error querying user check history for export:', error);
     throw error;
   }
 };
@@ -1277,7 +1277,7 @@ export const getCheckHistoryDailySummary = async (
     
     return summaries;
   } catch (error) {
-    console.error('Error querying daily summary from BigQuery:', error);
+    logger.error('Error querying daily summary from BigQuery:', error);
     throw error;
   }
 };
@@ -1332,7 +1332,7 @@ export const getCheckHistoryCount = async (
     const [rows] = await bigquery.query(options);
     return Number(rows[0]?.count || 0);
   } catch (error) {
-    console.error('Error querying check history count from BigQuery:', error);
+    logger.error('Error querying check history count from BigQuery:', error);
     throw error;
   }
 };
@@ -1497,7 +1497,7 @@ export const getCheckStats = async (
       maxResponseTime: Number(row.maxResponseTime) || 0
     };
   } catch (error) {
-    console.error('Error querying check stats from BigQuery:', error);
+    logger.error('Error querying check stats from BigQuery:', error);
     throw error;
   }
 };
@@ -1711,7 +1711,7 @@ const _runMultiRangeRawScan = async (
     }
     return result;
   } catch (error) {
-    console.error('Error querying multi-range check stats from BigQuery:', error);
+    logger.error('Error querying multi-range check stats from BigQuery:', error);
     throw error;
   }
 };
@@ -2031,7 +2031,7 @@ export const getCheckStatsBatch = async (
       };
     });
   } catch (error) {
-    console.error('Error querying batch check stats from BigQuery:', error);
+    logger.error('Error querying batch check stats from BigQuery:', error);
     throw error;
   }
 };
@@ -2221,7 +2221,7 @@ export const getCheckHistoryForStats = async (
     const [rows] = await bigquery.query(options);
     return rows;
   } catch (error) {
-    console.error('Error querying check history for stats from BigQuery:', error);
+    logger.error('Error querying check history for stats from BigQuery:', error);
     throw error;
   }
 };
@@ -2335,7 +2335,7 @@ export const getIncidentIntervals = async (
     const [rows] = await bigquery.query({ query, params });
     return rows as BigQueryIncidentIntervalRow[];
   } catch (error) {
-    console.error('Error querying incident intervals from BigQuery:', error);
+    logger.error('Error querying incident intervals from BigQuery:', error);
     throw error;
   }
 };
@@ -2381,7 +2381,7 @@ export const getResponseTimeBuckets = async (
     const [rows] = await bigquery.query({ query, params });
     return rows as BigQueryResponseTimeBucketRow[];
   } catch (error) {
-    console.error('Error querying response time buckets from BigQuery:', error);
+    logger.error('Error querying response time buckets from BigQuery:', error);
     throw error;
   }
 };
@@ -2633,7 +2633,7 @@ export const getReportMetricsCombined = async (
       })),
     };
   } catch (error) {
-    console.error('Error querying combined report metrics from BigQuery:', error);
+    logger.error('Error querying combined report metrics from BigQuery:', error);
     throw error;
   }
 };
@@ -2686,7 +2686,7 @@ export const getIncidentsForHour = async (
     const [rows] = await bigquery.query(options);
     return rows;
   } catch (error) {
-    console.error('Error querying incidents from BigQuery:', error);
+    logger.error('Error querying incidents from BigQuery:', error);
     throw error;
   }
 };
@@ -2783,7 +2783,7 @@ export const getDatabaseUsage = async (): Promise<{
       longTermBytes: Number(row?.long_term_bytes) || 0
     };
   } catch (error) {
-    console.error('Error querying database usage:', error);
+    logger.error('Error querying database usage:', error);
     // Return zeros instead of throwing to allow partial stats
     return { totalRows: 0, totalBytes: 0, activeBytes: 0, longTermBytes: 0 };
   }
@@ -2816,7 +2816,7 @@ export const getQueryUsage = async (): Promise<{
         const billed = Number(row.total_bytes_billed) || 0;
         const processed = Number(row.total_bytes_processed) || 0;
         
-        console.log(`Region ${region}: ${billed} billed, ${processed} processed`);
+        logger.info(`Region ${region}: ${billed} billed, ${processed} processed`);
         
         // If we found usage, assume this is the active region and return
         if (billed > 0 || processed > 0) {
@@ -2836,7 +2836,7 @@ export const getQueryUsage = async (): Promise<{
       const msg = error instanceof Error ? error.message : String(error);
       // Don't spam logs with "Not found" errors which are expected for unused regions
       if (!msg.includes('Not found') && !msg.includes('404')) {
-        console.warn(`Error querying usage in ${region}:`, msg);
+        logger.warn(`Error querying usage in ${region}:`, msg);
       }
     }
   }
@@ -3017,7 +3017,7 @@ export const getCheckHistoryDailySummaryBatch = async (
     logger.info(`Batch daily summary query returned data for ${resultMap.size} websites`);
     return resultMap;
   } catch (error) {
-    console.error('Error querying batch daily summary from BigQuery:', error);
+    logger.error('Error querying batch daily summary from BigQuery:', error);
     throw error;
   }
 };
