@@ -1,10 +1,8 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useCallback, useMemo } from 'react';
 import { useAuth } from '@clerk/clerk-react';
 import { useAccount } from '@/AccountProvider';
 import { getFunctions } from 'firebase/functions';
 import { httpsCallable } from '@/lib/callable';
-import { collection, query, where, onSnapshot, orderBy } from 'firebase/firestore';
-import { db } from '../firebase';
 
 import { Link } from 'react-router-dom';
 import { Button, Input, Card, CardHeader, CardTitle, CardDescription, CardContent, Collapsible, CollapsibleTrigger, CollapsibleContent, DowngradeBanner, UpgradeBanner } from '../components/ui';
@@ -13,6 +11,7 @@ import { Plus, Webhook, Info, Search, ChevronDown, Plug, ArrowRight } from 'luci
 import { toast } from 'sonner';
 import type { WebhookCheckFilter, WebhookSettings, TestResult, WebhookEvent } from '../api/types';
 import { useChecks } from '../hooks/useChecks';
+import { useWebhooksData } from '../hooks/useWebhooksData';
 import { useUserPreferences } from '../hooks/useUserPreferences';
 import { usePlan } from '@/hooks/usePlan';
 import { getMaxWebhooksForTier, nextTierWithMore } from '../lib/subscription';
@@ -50,7 +49,6 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
   const labels = labelsForScope(scope);
   const allowedPlatformTypes = platformTypesForScope(scope);
   const scopeIcon = scope === 'webhook' ? Webhook : Plug;
-  const [webhooks, setWebhooks] = useState<WebhookSettings[]>([]);
   const [showForm, setShowForm] = useState(false);
   const [editingWebhook, setEditingWebhook] = useState<WebhookSettings | null>(null);
   const [testingWebhook, setTestingWebhook] = useState<string | null>(null);
@@ -63,6 +61,35 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
   // instantly instead of waiting for the callable + snapshot round-trip.
   // A patch is dropped once the snapshot reflects it, or on write error.
   const [optimisticPatches, setOptimisticPatches] = useState<Record<string, Partial<Pick<WebhookSettings, 'enabled' | 'events'>>>>({});
+
+  const log = useCallback((_msg: string) => {}, []);
+  // Use non-realtime mode to reduce Firestore reads - checks are only needed for the form dropdown
+  const { checks } = useChecks(accountId, log, { realtime: false });
+
+  // Runs inside the snapshot callback, right after the hook stores the list.
+  const handleWebhooksSnapshot = useCallback((webhookData: WebhookSettings[]) => {
+    // Drop optimistic patches the server now reflects (or whose doc is gone)
+    setOptimisticPatches((prev) => {
+      const ids = Object.keys(prev);
+      if (ids.length === 0) return prev;
+      const byId = new Map(webhookData.map((w) => [w.id, w]));
+      const next = { ...prev };
+      let changed = false;
+      for (const id of ids) {
+        const docData = byId.get(id);
+        const patch = prev[id];
+        const confirmed = !docData || (
+          (patch.enabled === undefined || docData.enabled === patch.enabled) &&
+          (patch.events === undefined || JSON.stringify(docData.events) === JSON.stringify(patch.events))
+        );
+        if (confirmed) { delete next[id]; changed = true; }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  // Subscribed after useChecks so the effects keep their old order.
+  const { webhooks } = useWebhooksData(accountId, handleWebhooksSnapshot);
   const [isInfoOpen, setIsInfoOpen] = useState(false);
 
   // Plan limit is counted across BOTH scopes (one Firestore collection, one
@@ -81,10 +108,6 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
       w.disabledReason === 'plan_downgrade' &&
       scopeOfWebhookType(w.webhookType) === scope,
   );
-
-  const log = useCallback((_msg: string) => {}, []);
-  // Use non-realtime mode to reduce Firestore reads - checks are only needed for the form dropdown
-  const { checks } = useChecks(accountId, log, { realtime: false });
 
   // Snapshot data with optimistic patches applied — what the UI renders.
   const patchedWebhooks = useMemo(
@@ -110,66 +133,6 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
       webhook.events.some(event => event.toLowerCase().includes(q)))
     );
   }, [scopedWebhooks, searchQuery, optimisticDeletes]);
-
-  const unsubscribeRef = useRef<any>(null);
-
-  useEffect(() => {
-    if (!accountId) return;
-
-    const subscribe = () => {
-      const q = query(
-        collection(db, 'webhooks'),
-        where('userId', '==', accountId),
-        orderBy('createdAt', 'desc')
-      );
-      return onSnapshot(q, (snapshot) => {
-        const webhookData = snapshot.docs.map(doc => ({
-          id: doc.id,
-          ...doc.data()
-        })) as WebhookSettings[];
-        setWebhooks(webhookData);
-        // Drop optimistic patches the server now reflects (or whose doc is gone)
-        setOptimisticPatches((prev) => {
-          const ids = Object.keys(prev);
-          if (ids.length === 0) return prev;
-          const byId = new Map(webhookData.map((w) => [w.id, w]));
-          const next = { ...prev };
-          let changed = false;
-          for (const id of ids) {
-            const docData = byId.get(id);
-            const patch = prev[id];
-            const confirmed = !docData || (
-              (patch.enabled === undefined || docData.enabled === patch.enabled) &&
-              (patch.events === undefined || JSON.stringify(docData.events) === JSON.stringify(patch.events))
-            );
-            if (confirmed) { delete next[id]; changed = true; }
-          }
-          return changed ? next : prev;
-        });
-      });
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.hidden) {
-        if (unsubscribeRef.current) {
-          unsubscribeRef.current();
-          unsubscribeRef.current = null;
-        }
-      } else if (!unsubscribeRef.current) {
-        unsubscribeRef.current = subscribe();
-      }
-    };
-
-    unsubscribeRef.current = subscribe();
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    return () => {
-      if (unsubscribeRef.current) {
-        unsubscribeRef.current();
-      }
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [accountId]);
 
   const handleFormSubmit = async (data: {
     name: string;
