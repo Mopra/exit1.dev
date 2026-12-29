@@ -15,13 +15,12 @@ import { PageContainer, PageHeader } from '../components/layout';
 import { ActiveIncidents, CustomLayoutEditor, IncidentManagerSheet, MaintenanceNotice, PastIncidents, WidgetGrid, useStatusViewer } from '../components/status';
 import { toast } from 'sonner';
 import { copyToClipboard } from '../utils/clipboard';
-import { db } from '../firebase';
-import { doc, onSnapshot, updateDoc } from 'firebase/firestore';
 import { apiClient } from '../api/client';
 import type { StatusPage, StatusPageLayout, CustomLayoutConfig, Website } from '../types';
 import { format } from 'date-fns';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { useChecks } from '../hooks/useChecks';
+import { saveStatusPageCustomLayout, useStatusPageDocListener } from '../hooks/usePublicStatusData';
 import { getFolderGroupClasses } from '../lib/folder-utils';
 import { Logo } from "@/components/ui/Logo"
 import { customHostFromLocation } from '../lib/app-hosts';
@@ -451,44 +450,39 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
 
   const statusPageId = checkId ?? null;
 
-  useEffect(() => {
-    if (!statusPageId) {
-      setMode('certificate');
-      setStatusDocLoading(false);
-      return;
-    }
-
-    setStatusDocLoading(true);
-    setStatusPage(null);
-    setStatusPageError(null);
-
-    const docRef = doc(db, 'status_pages', statusPageId);
-    const unsubscribe = onSnapshot(
-      docRef,
-      (snapshot) => {
-        if (snapshot.exists()) {
-          setMode('status');
-          setStatusPage({ id: snapshot.id, ...(snapshot.data() as Omit<StatusPage, 'id'>) });
-          setBadgeData(null);
-          setBadgeError(null);
-        } else {
-          setMode('certificate');
-        }
+  useStatusPageDocListener(statusPageId, (event) => {
+    switch (event.type) {
+      case 'no-id':
+        setMode('certificate');
         setStatusDocLoading(false);
-      },
-      (error) => {
-        if ((error as { code?: string })?.code === 'permission-denied') {
+        return;
+      case 'subscribing':
+        setStatusDocLoading(true);
+        setStatusPage(null);
+        setStatusPageError(null);
+        return;
+      case 'found':
+        setMode('status');
+        setStatusPage(event.statusPage);
+        setBadgeData(null);
+        setBadgeError(null);
+        setStatusDocLoading(false);
+        return;
+      case 'missing':
+        setMode('certificate');
+        setStatusDocLoading(false);
+        return;
+      case 'error':
+        if (event.permissionDenied) {
           setMode('status');
           setStatusPageError('This status page is private.');
         } else {
           setMode('certificate');
         }
         setStatusDocLoading(false);
-      }
-    );
-
-    return () => unsubscribe();
-  }, [statusPageId]);
+        return;
+    }
+  });
 
   useEffect(() => {
     const handleFullscreenChange = () => {
@@ -911,10 +905,7 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
     if (!statusPage || !isOwner || !canWrite) return;
 
     try {
-      await updateDoc(doc(db, 'status_pages', statusPage.id), {
-        customLayout: newLayout,
-        updatedAt: Date.now(),
-      });
+      await saveStatusPageCustomLayout(statusPage.id, newLayout);
       toast.success('Layout saved');
       setEditMode(false);
     } catch (error) {
