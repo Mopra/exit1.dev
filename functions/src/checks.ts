@@ -68,6 +68,17 @@ import { resolveAccountId } from "./team-access";
 import { enforceCallableRateLimit } from "./callable-rate-limit";
 import { FixedWindowRateLimiter } from "./rate-limit";
 import { validateCheckName } from "./check-name";
+import {
+  findCheckByMonitoredDomain,
+  getCheckById,
+  getChecksByIds,
+  listChecksForAccount,
+  listChecksForAccountInOrder,
+  moveCheckUrlHash,
+  newCheckBatch,
+  newCheckRef,
+  updateCheckFields,
+} from "./checks-repo";
 
 // AlertReason, shouldRetryAlert and applyPendingRetryFlags are pure and live in
 // ./alert-retry-flags so they can be unit-tested in isolation.
@@ -2819,14 +2830,8 @@ export const addCheck = onCall({
       // Refuse if any other check (including a regular HTTP check with DI
       // enabled) already monitors this domain — the DI scheduler would
       // otherwise run RDAP for both rows and double-alert on expiry.
-      const existingMonitor = await firestore.collection('checks')
-        .where('userId', '==', uid)
-        .where('domainExpiry.enabled', '==', true)
-        .where('domainExpiry.domain', '==', inputDomain)
-        .limit(1)
-        .get();
-      if (!existingMonitor.empty) {
-        const existing = existingMonitor.docs[0].data() as Website;
+      const existing = await findCheckByMonitoredDomain(uid, inputDomain);
+      if (existing) {
         throw new HttpsError(
           'already-exists',
           `Domain "${inputDomain}" is already monitored on check "${existing.name}"`
@@ -2906,7 +2911,7 @@ export const addCheck = onCall({
     }
 
     // Add check with new cost optimization fields. The transaction adds orderIndex.
-    const docRef = firestore.collection("checks").doc();
+    const docRef = newCheckRef();
     const newCheck = {
       url: effectiveUrl,
       name: name || effectiveUrl,
@@ -3241,7 +3246,7 @@ export const bulkAddChecks = onCall({
           }
         }
 
-        const ref = firestore.collection("checks").doc();
+        const ref = newCheckRef();
         const data = {
           url,
           name: name || url,
@@ -3334,16 +3339,7 @@ export const getChecks = onCall({
   const uid = await resolveAccountId(request, "read");
 
   try {
-    const checksSnapshot = await firestore
-      .collection("checks")
-      .where("userId", "==", uid)
-      .orderBy("orderIndex", "asc")
-      .get();
-
-    const checks = checksSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    })) as Website[];
+    const checks = await listChecksForAccountInOrder(uid);
 
     // Sort checks: those with orderIndex first, then by createdAt
     const sortedChecks = checks.sort((a, b) => {
@@ -3448,14 +3444,15 @@ export const updateCheck = onCall({
   }
 
   // Check if check exists and belongs to user
-  const checkDoc = await firestore.collection("checks").doc(id).get();
-  if (!checkDoc.exists) {
+  const storedCheck = await getCheckById(id);
+  if (!storedCheck) {
     throw new HttpsError("not-found", "Check not found");
   }
-  const checkData = checkDoc.data();
-  if (checkData?.userId !== uid) {
+  if (storedCheck.userId !== uid) {
     throw new HttpsError("permission-denied", "Insufficient permissions");
   }
+  // The rules below read the stored fields loosely, as they always have.
+  const checkData: FirebaseFirestore.DocumentData = storedCheck;
 
     const existingType = normalizeCheckType(checkData.type);
     const targetType = normalizeCheckType(type ?? checkData.type);
@@ -3728,17 +3725,12 @@ export const updateCheck = onCall({
 
   // Update check directly so caller gets immediate error feedback
   try {
-    await withFirestoreRetry(() => firestore.collection("checks").doc(id).update(updateData));
+    await withFirestoreRetry(() => updateCheckFields(id, updateData));
     await notifyCheckEdit(id, 'modified');
 
     // Update URL hash index if URL changed
     if (urlChanged) {
-      const { FieldValue } = await import("firebase-admin/firestore");
-      const urlHashes: Record<string, unknown> = { [newUrlHash]: id };
-      if (oldUrlHash) {
-        urlHashes[oldUrlHash] = FieldValue.delete();
-      }
-      await firestore.collection("user_check_stats").doc(uid).set({ urlHashes }, { merge: true });
+      await moveCheckUrlHash(uid, id, newUrlHash, oldUrlHash);
     }
     
     return { success: true };
@@ -3795,12 +3787,11 @@ export const deleteWebsite = onCall({
     throw new HttpsError("invalid-argument", "Website ID required");
   }
   // Check if website exists and belongs to user
-  const websiteDoc = await firestore.collection("checks").doc(id).get();
-  if (!websiteDoc.exists) {
+  const website = await getCheckById(id);
+  if (!website) {
     throw new HttpsError("not-found", "Website not found");
   }
-  const websiteData = websiteDoc.data();
-  if (websiteData?.userId !== uid) {
+  if (website.userId !== uid) {
     throw new HttpsError("permission-denied", "Insufficient permissions");
   }
 
@@ -3869,8 +3860,8 @@ export const bulkDeleteChecks = onCall({
   await enforceBulkRateLimit("bulkDeleteChecks", uid, ids.length);
 
   // As in deleteWebsite, only the account's own checks go any further.
-  const snaps = await firestore.getAll(...ids.map((id) => firestore.collection("checks").doc(id)));
-  const owned = snaps.filter((snap) => snap.data()?.userId === uid).map((snap) => snap.id);
+  const found = await getChecksByIds(ids);
+  const owned = found.flatMap((check) => (check?.userId === uid ? [check.id] : []));
 
   await removeChecksFromStatusPages(uid, owned);
   // The account's check a moment ago and not there when its part was written:
@@ -3979,12 +3970,11 @@ export const toggleCheckStatus = onCall({
   }
 
   // Check if check exists and belongs to user
-  const checkDoc = await firestore.collection("checks").doc(id).get();
-  if (!checkDoc.exists) {
+  const checkData = await getCheckById(id);
+  if (!checkData) {
     throw new HttpsError("not-found", "Check not found");
   }
-  const checkData = checkDoc.data();
-  if (checkData?.userId !== uid) {
+  if (checkData.userId !== uid) {
     throw new HttpsError("permission-denied", "Insufficient permissions");
   }
 
@@ -3992,7 +3982,7 @@ export const toggleCheckStatus = onCall({
   const disabledReason = reason || "Manually disabled by user";
 
   if (disabled) {
-    await withFirestoreRetry(() => firestore.collection("checks").doc(id).update({
+    await withFirestoreRetry(() => updateCheckFields(id, {
       disabled,
       updatedAt: now,
       disabledAt: now,
@@ -4019,7 +4009,7 @@ export const toggleCheckStatus = onCall({
   // If disabling, record history to BigQuery and send notification email
   // (replaces the old logCheckDisabled Firestore trigger)
   if (disabled) {
-    const website: Website = { ...(checkData as Website), id };
+    const website: Website = { ...checkData, id };
     await handleCheckDisabled(website, disabledReason, now);
     await flushBigQueryInserts(); // Ensure history is persisted immediately
   }
@@ -4054,12 +4044,11 @@ export const toggleMaintenanceMode = onCall({
   }
 
   // Check if check exists and belongs to user
-  const checkDoc = await firestore.collection("checks").doc(checkId).get();
-  if (!checkDoc.exists) {
+  const checkData = await getCheckById(checkId);
+  if (!checkData) {
     throw new HttpsError("not-found", "Check not found");
   }
-  const checkData = checkDoc.data();
-  if (checkData?.userId !== uid) {
+  if (checkData.userId !== uid) {
     throw new HttpsError("permission-denied", "Insufficient permissions");
   }
 
@@ -4078,7 +4067,7 @@ export const toggleMaintenanceMode = onCall({
   }
 
   const now = Date.now();
-  const website: Website = { ...(checkData as Website), id: checkId };
+  const website: Website = { ...checkData, id: checkId };
 
   if (enabled) {
     const updateData: Record<string, unknown> = {
@@ -4089,7 +4078,7 @@ export const toggleMaintenanceMode = onCall({
       maintenanceReason: reason || null,
       updatedAt: now,
     };
-    await withFirestoreRetry(() => firestore.collection("checks").doc(checkId).update(updateData));
+    await withFirestoreRetry(() => updateCheckFields(checkId, updateData));
     await notifyCheckEdit(checkId, 'modified');
     await createMaintenanceLog({ ...website, maintenanceReason: reason || null }, "maintenance_start");
   } else {
@@ -4104,7 +4093,7 @@ export const toggleMaintenanceMode = onCall({
       updatedAt: now,
       nextCheckAt: now, // Trigger immediate verification check
     };
-    await withFirestoreRetry(() => firestore.collection("checks").doc(checkId).update(updateData));
+    await withFirestoreRetry(() => updateCheckFields(checkId, updateData));
     await notifyCheckEdit(checkId, 'modified');
     await createMaintenanceLog(website, "maintenance_end", maintDuration);
   }
@@ -4123,11 +4112,10 @@ const VALID_RECURRING_DURATION_MINUTES = [5, 15, 30, 60, 120, 240];
 const validateCheckOwnership = async (uid: string | undefined, checkId: string) => {
   if (!uid) throw new HttpsError("unauthenticated", "Authentication required");
   if (!checkId) throw new HttpsError("invalid-argument", "Check ID required");
-  const checkDoc = await firestore.collection("checks").doc(checkId).get();
-  if (!checkDoc.exists) throw new HttpsError("not-found", "Check not found");
-  const checkData = checkDoc.data();
-  if (checkData?.userId !== uid) throw new HttpsError("permission-denied", "Insufficient permissions");
-  return { checkData, checkDoc };
+  const checkData = await getCheckById(checkId);
+  if (!checkData) throw new HttpsError("not-found", "Check not found");
+  if (checkData.userId !== uid) throw new HttpsError("permission-denied", "Insufficient permissions");
+  return { checkData };
 };
 
 export const scheduleMaintenanceWindow = onCall({
@@ -4160,7 +4148,7 @@ export const scheduleMaintenanceWindow = onCall({
     throw new HttpsError("failed-precondition", "Cannot schedule maintenance on a disabled check");
   }
 
-  await withFirestoreRetry(() => firestore.collection("checks").doc(checkId).update({
+  await withFirestoreRetry(() => updateCheckFields(checkId, {
     maintenanceScheduledStart: startTime,
     maintenanceScheduledDuration: duration,
     maintenanceScheduledReason: reason || null,
@@ -4168,7 +4156,7 @@ export const scheduleMaintenanceWindow = onCall({
   }));
   await notifyCheckEdit(checkId, 'modified');
 
-  const website: Website = { ...(checkData as Website), id: checkId, maintenanceReason: reason || null };
+  const website: Website = { ...checkData, id: checkId, maintenanceReason: reason || null };
   try { await createMaintenanceLog(website, "maintenance_scheduled"); } catch { /* best-effort */ }
 
   return { success: true, message: "Maintenance window scheduled" };
@@ -4186,7 +4174,7 @@ export const cancelScheduledMaintenance = onCall({
     throw new HttpsError("failed-precondition", "No scheduled maintenance to cancel");
   }
 
-  await withFirestoreRetry(() => firestore.collection("checks").doc(checkId).update({
+  await withFirestoreRetry(() => updateCheckFields(checkId, {
     maintenanceScheduledStart: null,
     maintenanceScheduledDuration: null,
     maintenanceScheduledReason: null,
@@ -4194,7 +4182,7 @@ export const cancelScheduledMaintenance = onCall({
   }));
   await notifyCheckEdit(checkId, 'modified');
 
-  const website: Website = { ...(checkData as Website), id: checkId };
+  const website: Website = { ...checkData, id: checkId };
   try { await createMaintenanceLog(website, "maintenance_schedule_cancelled"); } catch { /* best-effort */ }
 
   return { success: true, message: "Scheduled maintenance cancelled" };
@@ -4229,7 +4217,7 @@ export const setRecurringMaintenance = onCall({
   }
 
   const now = Date.now();
-  await withFirestoreRetry(() => firestore.collection("checks").doc(checkId).update({
+  await withFirestoreRetry(() => updateCheckFields(checkId, {
     maintenanceRecurring: {
       daysOfWeek: [...new Set(daysOfWeek as number[])].sort(),
       startTimeMinutes,
@@ -4254,7 +4242,7 @@ export const deleteRecurringMaintenance = onCall({
   const uid = await resolveAccountId(request, "write");
   await validateCheckOwnership(uid, checkId);
 
-  await withFirestoreRetry(() => firestore.collection("checks").doc(checkId).update({
+  await withFirestoreRetry(() => updateCheckFields(checkId, {
     maintenanceRecurring: null,
     maintenanceRecurringActiveUntil: null,
     updatedAt: Date.now(),
@@ -4714,31 +4702,27 @@ export const updateCheckRegions = onCall({
     logger.info(`Updating check regions for user ${uid}, tier: ${userTier}`);
 
     // Get all user's checks
-    const checksSnapshot = await firestore
-      .collection("checks")
-      .where("userId", "==", uid)
-      .get();
+    const accountChecks = await listChecksForAccount(uid);
 
-    if (checksSnapshot.empty) {
+    if (accountChecks.length === 0) {
       return { success: true, updated: 0, message: "No checks found" };
     }
 
-    logger.info(`Found ${checksSnapshot.size} checks for user ${uid}`);
+    logger.info(`Found ${accountChecks.length} checks for user ${uid}`);
 
     const updates: Array<{ id: string; from: CheckRegion; to: CheckRegion }> = [];
-    const checksNeedingGeo: Array<{ doc: FirebaseFirestore.QueryDocumentSnapshot; check: Website }> = [];
-    let batch = firestore.batch();
+    const checksNeedingGeo: Website[] = [];
+    let batch = newCheckBatch();
     let batchCount = 0;
     const skippedChecks: Array<{ id: string; reason: string }> = [];
 
     // First pass: process checks that already have geo data
-    for (const doc of checksSnapshot.docs) {
-      const check = doc.data() as Website;
+    for (const check of accountChecks) {
       const currentRegion: CheckRegion = (check.checkRegion as CheckRegion | undefined) ?? "vps-eu-1";
 
       // Skip checks with a manual region override — user has pinned the region
       if (check.checkRegionOverride) {
-        skippedChecks.push({ id: doc.id, reason: `Manual region override (${check.checkRegionOverride})` });
+        skippedChecks.push({ id: check.id, reason: `Manual region override (${check.checkRegionOverride})` });
         continue;
       }
 
@@ -4749,30 +4733,30 @@ export const updateCheckRegions = onCall({
       if (typeof targetLat === "number" && typeof targetLon === "number") {
         const desiredRegion = pickNearestRegion(targetLat, targetLon);
 
-        logger.info(`Check ${doc.id} (${check.url}): current=${currentRegion}, desired=${desiredRegion}, lat=${targetLat}, lon=${targetLon}`);
+        logger.info(`Check ${check.id} (${check.url}): current=${currentRegion}, desired=${desiredRegion}, lat=${targetLat}, lon=${targetLon}`);
 
         if (currentRegion !== desiredRegion) {
-          logger.info(`Updating check ${doc.id} from ${currentRegion} to ${desiredRegion}`);
-          batch.update(doc.ref, {
+          logger.info(`Updating check ${check.id} from ${currentRegion} to ${desiredRegion}`);
+          updateCheckFields(check.id, {
             checkRegion: desiredRegion,
             updatedAt: Date.now()
-          });
-          updates.push({ id: doc.id, from: currentRegion, to: desiredRegion });
+          }, batch);
+          updates.push({ id: check.id, from: currentRegion, to: desiredRegion });
           batchCount++;
 
           // Firestore batch limit is 500, commit and start new batch if needed
           if (batchCount >= 500) {
             await batch.commit();
-            batch = firestore.batch(); // Create new batch for next set of updates
+            batch = newCheckBatch(); // Create new batch for next set of updates
             batchCount = 0;
           }
         } else {
-          skippedChecks.push({ id: doc.id, reason: `Already correct region (${currentRegion})` });
+          skippedChecks.push({ id: check.id, reason: `Already correct region (${currentRegion})` });
         }
       } else {
         // Collect checks that need geo data from history
-        logger.debug(`Check ${doc.id} (${check.url}) missing geo data on document, will check BigQuery`);
-        checksNeedingGeo.push({ doc, check });
+        logger.debug(`Check ${check.id} (${check.url}) missing geo data on document, will check BigQuery`);
+        checksNeedingGeo.push(check);
       }
     }
 
@@ -4783,17 +4767,17 @@ export const updateCheckRegions = onCall({
       const { getCheckHistory } = await import('./bigquery.js');
 
       // Query BigQuery for the most recent entry with geo data for each check
-      for (const { doc, check } of checksNeedingGeo) {
+      for (const check of checksNeedingGeo) {
         try {
-          logger.info(`Fetching BigQuery history for check ${doc.id} (${check.url})`);
+          logger.info(`Fetching BigQuery history for check ${check.id} (${check.url})`);
           // Get the most recent check history entry (limit 1, sorted by timestamp desc)
           // Bounded on purpose: BigQuery bills by day partition, and without a
           // start this read defaulted to 90 days (about 1.5 GB per check). The
           // newest row is all that is wanted; two days covers every interval.
-          const history = await getCheckHistory(doc.id, uid, 1, 0, Date.now() - 2 * 24 * 60 * 60 * 1000);
+          const history = await getCheckHistory(check.id, uid, 1, 0, Date.now() - 2 * 24 * 60 * 60 * 1000);
           const historyArray = Array.isArray(history) ? history : [];
 
-          logger.info(`BigQuery returned ${historyArray.length} history entries for check ${doc.id}`);
+          logger.info(`BigQuery returned ${historyArray.length} history entries for check ${check.id}`);
 
           if (historyArray.length > 0) {
             const latest = historyArray[0] as {
@@ -4804,57 +4788,57 @@ export const updateCheckRegions = onCall({
             const targetLat = latest.target_latitude ?? undefined;
             const targetLon = latest.target_longitude ?? undefined;
 
-            logger.info(`Check ${doc.id} history geo: lat=${targetLat}, lon=${targetLon}`);
+            logger.info(`Check ${check.id} history geo: lat=${targetLat}, lon=${targetLon}`);
 
             if (typeof targetLat === "number" && typeof targetLon === "number") {
               const currentRegion: CheckRegion = (check.checkRegion as CheckRegion | undefined) ?? "vps-eu-1";
               const desiredRegion = pickNearestRegion(targetLat, targetLon);
 
-              logger.info(`Check ${doc.id} (${check.url}) from BigQuery: current=${currentRegion}, desired=${desiredRegion}, lat=${targetLat}, lon=${targetLon}`);
+              logger.info(`Check ${check.id} (${check.url}) from BigQuery: current=${currentRegion}, desired=${desiredRegion}, lat=${targetLat}, lon=${targetLon}`);
 
               if (currentRegion !== desiredRegion) {
-                logger.info(`Updating check ${doc.id} from ${currentRegion} to ${desiredRegion} (from BigQuery)`);
-                batch.update(doc.ref, {
+                logger.info(`Updating check ${check.id} from ${currentRegion} to ${desiredRegion} (from BigQuery)`);
+                updateCheckFields(check.id, {
                   checkRegion: desiredRegion,
                   targetLatitude: targetLat, // Also update the check doc with geo data
                   targetLongitude: targetLon,
                   updatedAt: Date.now()
-                });
-                updates.push({ id: doc.id, from: currentRegion, to: desiredRegion });
+                }, batch);
+                updates.push({ id: check.id, from: currentRegion, to: desiredRegion });
                 batchCount++;
 
                 // Firestore batch limit is 500, commit and start new batch if needed
                 if (batchCount >= 500) {
                   await batch.commit();
-                  batch = firestore.batch();
+                  batch = newCheckBatch();
                   batchCount = 0;
                 }
               } else {
-                logger.info(`Check ${doc.id} already has correct region ${currentRegion}, but updating geo data on document`);
+                logger.info(`Check ${check.id} already has correct region ${currentRegion}, but updating geo data on document`);
                 // Even if region is correct, update the check doc with geo data for future use
-                batch.update(doc.ref, {
+                updateCheckFields(check.id, {
                   targetLatitude: targetLat,
                   targetLongitude: targetLon,
                   updatedAt: Date.now()
-                });
+                }, batch);
                 batchCount++;
                 if (batchCount >= 500) {
                   await batch.commit();
-                  batch = firestore.batch();
+                  batch = newCheckBatch();
                   batchCount = 0;
                 }
               }
             } else {
-              logger.warn(`Check ${doc.id} (${check.url}) has no geo data in history (lat=${targetLat}, lon=${targetLon})`);
-              skippedChecks.push({ id: doc.id, reason: `No geo data in BigQuery history` });
+              logger.warn(`Check ${check.id} (${check.url}) has no geo data in history (lat=${targetLat}, lon=${targetLon})`);
+              skippedChecks.push({ id: check.id, reason: `No geo data in BigQuery history` });
             }
           } else {
-            logger.warn(`Check ${doc.id} (${check.url}) has no history entries in BigQuery`);
-            skippedChecks.push({ id: doc.id, reason: `No history entries in BigQuery` });
+            logger.warn(`Check ${check.id} (${check.url}) has no history entries in BigQuery`);
+            skippedChecks.push({ id: check.id, reason: `No history entries in BigQuery` });
           }
         } catch (error) {
-          logger.error(`Failed to fetch geo data from BigQuery for check ${doc.id}:`, error);
-          skippedChecks.push({ id: doc.id, reason: `BigQuery error: ${error instanceof Error ? error.message : String(error)}` });
+          logger.error(`Failed to fetch geo data from BigQuery for check ${check.id}:`, error);
+          skippedChecks.push({ id: check.id, reason: `BigQuery error: ${error instanceof Error ? error.message : String(error)}` });
           // Continue with other checks
         }
       }
@@ -4880,8 +4864,8 @@ export const updateCheckRegions = onCall({
       updates: updates.map(u => ({ id: u.id, from: u.from, to: u.to })),
       skipped: skippedChecks.length,
       debug: {
-        totalChecks: checksSnapshot.size,
-        checksWithGeo: checksSnapshot.size - checksNeedingGeo.length,
+        totalChecks: accountChecks.length,
+        checksWithGeo: accountChecks.length - checksNeedingGeo.length,
         checksNeedingGeo: checksNeedingGeo.length,
         skipped: skippedChecks.slice(0, 10) // First 10 for debugging
       }
