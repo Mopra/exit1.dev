@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAuth } from '@clerk/clerk-react';
 import { useAccount } from '@/AccountProvider';
-import { addDoc, collection, deleteDoc, doc, onSnapshot, orderBy, query, updateDoc, where } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { BarChart3, Eye, HelpCircle, MoreVertical, Plus, Settings, Trash2, Edit, Search, Sparkles, Folder, ChevronRight, ChevronDown, Check, Zap, AlertTriangle, Globe, LayoutGrid } from 'lucide-react';
@@ -49,13 +48,14 @@ import {
   CollapsibleTrigger,
   CollapsibleContent,
 } from '../components/ui';
-import { db, storage } from '../firebase';
+import { storage } from '../firebase';
 import { IncidentManagerSheet } from '../components/status';
 import { CustomDomainSection } from '../components/status/CustomDomainSection';
 import { CUSTOM_DOMAINS_ENABLED } from '../lib/custom-domains';
 import { apiClient } from '../api/client';
 import { useChecks } from '../hooks/useChecks';
 import { usePlan } from '../hooks/usePlan';
+import { createStatusPage, deleteStatusPage, updateStatusPage, useStatusPages } from '../hooks/useStatusPages';
 import { toast } from 'sonner';
 import type { StatusPage, StatusPageDisplay, StatusPageFont, StatusPageLayout, StatusPageVisibility, Website, CustomLayoutConfig } from '../types';
 import { buildFolderList, normalizeFolder } from '../lib/folder-utils';
@@ -149,8 +149,7 @@ const Status: React.FC = () => {
   // Domain-only checks have no uptime data — they make no sense on a status page.
   const checks = useMemo(() => rawChecks.filter((c) => c.type !== 'domain'), [rawChecks]);
 
-  const [statusPages, setStatusPages] = useState<StatusPage[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { statusPages, loading } = useStatusPages(accountId);
   const [formOpen, setFormOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editingPage, setEditingPage] = useState<StatusPage | null>(null);
@@ -218,40 +217,6 @@ const Status: React.FC = () => {
       </Badge>
     );
   };
-
-  useEffect(() => {
-    if (!accountId) {
-      setStatusPages([]);
-      setLoading(false);
-      return;
-    }
-
-    setLoading(true);
-    const q = query(
-      collection(db, 'status_pages'),
-      where('userId', '==', accountId),
-      orderBy('createdAt', 'desc')
-    );
-
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const data = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...(docSnap.data() as Omit<StatusPage, 'id'>),
-        }));
-        setStatusPages(data);
-        setLoading(false);
-      },
-      (error) => {
-        console.error('[Status] Failed to load status pages:', error);
-        toast.error('Failed to load status pages');
-        setLoading(false);
-      }
-    );
-
-    return () => unsubscribe();
-  }, [accountId]);
 
   const sortedChecks = useMemo(() => {
     return [...checks].sort((a: Website, b: Website) => a.name.localeCompare(b.name));
@@ -497,7 +462,7 @@ const Status: React.FC = () => {
 
     try {
       if (editingPage) {
-        await updateDoc(doc(db, 'status_pages', editingPage.id), payload);
+        await updateStatusPage(editingPage.id, payload);
         if (effectiveLayout === 'custom' && editingPage.layout !== 'custom') {
           // Just switched to a custom layout: go design it.
           setFormOpen(false);
@@ -508,20 +473,16 @@ const Status: React.FC = () => {
         }
         toast.success('Status page updated.');
       } else {
-        const created = await addDoc(collection(db, 'status_pages'), {
-          ...payload,
-          userId: accountId,
-          createdAt: now,
-        });
+        const createdId = await createStatusPage(accountId, payload);
         setFormOpen(false);
         setEditingPage(null);
         if (effectiveLayout === 'custom') {
           // A custom page starts empty: go straight to its layout editor.
           toast.success('Status page created. Add your first widgets.');
-          navigate(`/status/${created.id}?edit=1`);
+          navigate(`/status/${createdId}?edit=1`);
         } else {
           toast.success('Status page created.', {
-            action: { label: 'View page', onClick: () => window.open(`/status/${created.id}`, '_blank', 'noopener') },
+            action: { label: 'View page', onClick: () => window.open(`/status/${createdId}`, '_blank', 'noopener') },
           });
         }
         return;
@@ -548,7 +509,7 @@ const Status: React.FC = () => {
           return;
         }
       }
-      await deleteDoc(doc(db, 'status_pages', deleteTarget.id));
+      await deleteStatusPage(deleteTarget.id);
       toast.success('Status page deleted.');
     } catch (error) {
       console.error('[Status] Failed to delete status page:', error);
