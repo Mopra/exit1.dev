@@ -39,8 +39,7 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { useAuth, useUser } from '@clerk/clerk-react';
 import { CheckoutButton, usePaymentAttempts, usePlans } from '@clerk/clerk-react/experimental';
-import { collection, doc, getDoc, getDocs, limit, query, where } from 'firebase/firestore';
-import { db } from '@/firebase';
+import { useOnboardingProbes } from '@/hooks/useOnboardingData';
 import { apiClient } from '@/api/client';
 import { generateFriendlyName } from '@/lib/check-utils';
 import { getDefaultExpectedStatusCodes } from '@/lib/check-defaults';
@@ -60,7 +59,7 @@ import {
   type PlanKey,
   type PlanMatrixEntry,
 } from '@/components/billing/plan-matrix-data';
-import { DEFAULT_NOTIFICATION_EVENTS, coversNewChecks, type GateSettings } from '@/lib/notification-shared';
+import { DEFAULT_NOTIFICATION_EVENTS } from '@/lib/notification-shared';
 import { getMinCheckIntervalSecondsForTier } from '@/lib/subscription';
 import { cn } from '@/lib/utils';
 import { safeRedirectPath } from '@/lib/safe-redirect';
@@ -334,49 +333,10 @@ export default function Onboarding() {
     }
   });
 
-  // Skip the "add your first check" step for users who already have checks
-  // (returning users in force=1 preview, or users who signed up, bounced, and
-  // came back after adding a check elsewhere). Null = still probing.
-  const [hasExistingChecks, setHasExistingChecks] = useState<boolean | null>(null);
-  // Same idea for the alert step: someone who already put an address on the Emails
-  // page does not need to be asked again. Read direct from Firestore rather than
-  // through a callable so the probe finishes inside the survey, before the step
-  // could render. Null = still probing.
-  const [hasExistingAlertChannel, setHasExistingAlertChannel] = useState<boolean | null>(null);
-
-  useEffect(() => {
-    if (!userId) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const snap = await getDocs(
-          query(collection(db, 'checks'), where('userId', '==', userId), limit(1))
-        );
-        if (!cancelled) setHasExistingChecks(!snap.empty);
-      } catch {
-        if (!cancelled) setHasExistingChecks(false);
-      }
-    })();
-    (async () => {
-      try {
-        const snap = await getDoc(doc(db, 'emailSettings', userId));
-        const data = snap.exists() ? (snap.data() as GateSettings) : null;
-        // The real question, asked with the real gate: would a check created right
-        // now get a down email? An earlier version tested "has an address on file",
-        // which is exactly the trap this step exists to fix: 386 of 404 settings
-        // documents had an address and were in 'Selected only' mode, delivering
-        // nothing, and this probe skipped the alert step for every one of them.
-        if (!cancelled) setHasExistingAlertChannel(coversNewChecks(data, 'website_down'));
-      } catch {
-        // Fail open: showing the alert step to someone who already set it up is a
-        // wasted click. Skipping it for someone who has not is a silent monitor.
-        if (!cancelled) setHasExistingAlertChannel(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [userId]);
+  // Skip the "add your first check" step for users who already have checks, and
+  // the alert step for users whose new checks would already get a down email.
+  // Null = still probing. The Firestore reads live in the hook.
+  const { hasExistingChecks, hasExistingAlertChannel } = useOnboardingProbes(userId);
 
   const steps = useMemo<readonly number[]>(
     () => ALL_STEPS.filter((s) => {
