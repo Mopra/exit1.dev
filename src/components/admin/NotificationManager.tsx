@@ -1,9 +1,7 @@
-import React, { useState, useEffect } from 'react';
-import { collection, query, onSnapshot } from 'firebase/firestore';
+import React from 'react';
 import { getFunctions } from 'firebase/functions';
 import { httpsCallable } from '@/lib/callable';
-import { db } from '@/firebase';
-import type { SystemNotification } from '@/hooks/useNotifications';
+import { useAdminNotifications } from '@/hooks/useAdminNotifications';
 import { 
   Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
   Switch, GlowCard, ScrollArea, EmptyState, Tooltip, TooltipContent, TooltipTrigger
@@ -18,45 +16,8 @@ interface NotificationManagerProps {
 }
 
 export const NotificationManager: React.FC<NotificationManagerProps> = ({ onCreateClick }) => {
-  const [notifications, setNotifications] = useState<SystemNotification[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { notifications, loading } = useAdminNotifications();
   const { handleMouseDown: handleHorizontalScroll } = useHorizontalScroll();
-
-  useEffect(() => {
-    // Query all notifications - we'll sort client-side to avoid index requirement
-    // This works even when the collection is empty or index isn't deployed yet
-    const q = query(collection(db, 'system_notifications'));
-
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const notifs = snapshot.docs
-          .map(doc => {
-            const data = doc.data();
-            return { 
-              id: doc.id, 
-              ...data,
-              createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
-            } as SystemNotification;
-          })
-          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)); // Sort client-side
-        setNotifications(notifs);
-        setLoading(false);
-      },
-      (error: any) => {
-        console.error("Error fetching notifications:", error);
-        // Only show error if it's not a permission/index issue that might resolve
-        if (error?.code !== 'permission-denied' && error?.code !== 'failed-precondition') {
-          toast.error(`Failed to fetch notifications: ${error?.message || 'Unknown error'}`);
-        } else if (error?.code === 'failed-precondition') {
-          console.warn("Firestore index may be required. Deploy with: firebase deploy --only firestore:indexes");
-        }
-        setLoading(false);
-      }
-    );
-
-    return () => unsubscribe();
-  }, []);
 
   const handleToggle = async (id: string, currentStatus: boolean) => {
     try {
