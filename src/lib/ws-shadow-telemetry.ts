@@ -36,7 +36,7 @@
  *   - Pending → unmatched after 10s → wsOnly / firestoreOnly.
  *   - Both arrived in-window with different hashes → hashDiverged.
  *
- * Bake target ([Docs/vps-live-primary.md] Phase 4): <0.1% mismatch
+ * Bake target: <0.1% mismatch
  * sustained 24h across all regions.
  */
 

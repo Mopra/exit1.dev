@@ -1,8 +1,8 @@
 /**
  * WebSocket endpoint resolution per check region.
  *
- * Each `checkRegion` value maps to a specific live-stream hostname. The
- * plan ([Docs/vps-live-primary.md]) calls out explicit per-region subdomains
+ * Each `checkRegion` value maps to a specific live-stream hostname. We
+ * use explicit per-region subdomains (see docs/live-charts.md)
  * over a single geo-routed hostname so the frontend can address each
  * region deterministically (a US-based user with EU checks still needs to
  * hit live-eu).
@@ -28,7 +28,7 @@ export function getWsEndpoint(region: CheckRegion): string | null {
     case 'vps-us-1':
       return import.meta.env.VITE_WS_LIVE_US ?? 'wss://live-us.exit1.dev/ws';
     // Pre-VPS regions: no WS endpoint. Production has zero checks here per
-    // the pre-flight survey (see vps-live-primary.md). Returning null lets
+    // the survey done before the switch in May 2026. Returning null lets
     // useCheckStream skip them silently rather than throwing.
     case 'us-central1':
     case 'europe-west1':

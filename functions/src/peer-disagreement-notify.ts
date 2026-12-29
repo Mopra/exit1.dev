@@ -81,7 +81,7 @@ function buildEmail(
 // is structurally noisy: any momentary UP/peer-flap clears the streak, so a
 // sawtooth disagreement re-emails every 2h. The streak-tracking fields in
 // checks.ts still update so we don't get a backlog spike when we turn it
-// back on. See Docs/EMAIL_AUDIT.md "Known issues" for the fix plan.
+// back on. See docs/open-items.md, section "Email", for the fix options.
 const PEER_DISAGREEMENT_EMAIL_ENABLED = false;
 
 export async function sendPeerDisagreementEmail(

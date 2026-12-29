@@ -1,10 +1,10 @@
-# exit1 — Plans & Tiers
+# exit1: Plans & Tiers
 
 > Single source of truth for **exit1** pricing, plan limits, and feature gating.
 > This file is the canonical reference for humans, internal tooling, and external AI agents.
-> If this file disagrees with code, **the code wins** — open a PR to update this file.
+> If this file disagrees with code, **the code wins**: open a PR to update this file.
 
-**Product:** [exit1.dev](https://exit1.dev) — uptime monitoring SaaS (HTTP/HTTPS, TCP, UDP, ICMP, WebSocket, SSL, domain intelligence).
+**Product:** [exit1.dev](https://exit1.dev), uptime monitoring SaaS (HTTP/HTTPS, TCP, UDP, ICMP, WebSocket, SSL, domain intelligence).
 **App:** https://app.exit1.dev · **Docs:** https://docs.exit1.dev · **Contact:** connect@exit1.dev
 
 ---
@@ -13,17 +13,17 @@
 
 | Plan | Price (monthly) | Price (annual) | Who it's for |
 |---|---|---|---|
-| **Free** | $0 | — | Genuinely usable monitoring for hobby projects and evaluation. |
-| **Indie** | $4 | $36 ($3/mo) | Sites you want watched *closely* — 1-minute checks and a branded status page. |
+| **Free** | $0 | n/a | Genuinely usable monitoring for hobby projects and evaluation. |
+| **Indie** | $4 | $36 ($3/mo) | Sites you want watched *closely*: 1-minute checks and a branded status page. |
 | **Nano** | $9 | $84 ($7/mo) | Production monitoring for small teams: 30s checks, domain intelligence, region pinning. |
-| **Pro** | $24 | $240 ($20/mo) | Teams running production workloads — everything, at the highest limits. |
+| **Pro** | $24 | $240 ($20/mo) | Teams running production workloads: everything, at the highest limits. |
 
 All plans share the same monitoring engine. Higher tiers unlock faster checks, higher caps, longer history, and gated features.
 
 > **The ladder is monotonic on every dimension.** Each tier is a strict superset
 > of the one below it: caps only rise, intervals only get faster, and no feature
-> flag is ever revoked going up. The primary axis is **check interval** —
-> 5min → 1min → 30s → 15s, i.e. *how fast do you want to know* — with the
+> flag is ever revoked going up. The primary axis is **check interval**
+> (5min → 1min → 30s → 15s, i.e. *how fast do you want to know*), with the
 > team-and-scale features layered on at Nano and Pro. A test suite
 > (`functions/src/__tests__/tier-ladder.test.ts`) fails the build if any of this
 > stops being true.
@@ -47,22 +47,22 @@ All plans share the same monitoring engine. Higher tiers unlock faster checks, h
 | Live probe stream (real-time page) | ✓ | ✓ | ✓ | ✓ |
 | REST API access | ✓ | ✓ | ✓ | ✓ |
 | MCP server access | ✓ | ✓ | ✓ | ✓ |
-| Status page builder (branding, layout, widgets) | — | ✓ | ✓ | ✓ |
-| DNS record monitoring | — | ✓ | ✓ | ✓ |
-| Domain Intelligence (WHOIS, expiry, DNS) | — | — | ✓ | ✓ |
-| Maintenance mode | — | — | ✓ | ✓ |
-| Stats & timeline views | — | — | ✓ | ✓ |
-| Region choice (US / EU) | — | — | ✓ | ✓ |
-| SMS alerts | — | — | — | ✓ |
-| CSV bulk export | — | — | — | ✓ |
-| All alert channels (Slack / Discord / Teams) | — | — | — | ✓ |
-| Per-log comments / notes | — | — | — | ✓ |
-| Extra email recipients (per-check / per-folder) | — | — | — | ✓ |
+| Status page builder (branding, layout, widgets) | no | ✓ | ✓ | ✓ |
+| DNS record monitoring (new checks) | no | ✓ | ✓ | ✓ |
+| Domain Intelligence (WHOIS, expiry, DNS) | no | no | ✓ | ✓ |
+| Maintenance mode | no | no | ✓ | ✓ |
+| Reports window (capped by history retention) | 60 days | 90 days | 90 days | 90 days |
+| Region choice (US / EU) | no | no | ✓ | ✓ |
+| SMS alerts | no | no | no | ✓ |
+| CSV bulk export | no | no | no | ✓ |
+| Slack, Discord and Microsoft Teams alerts (count as webhooks) | ✓ | ✓ | ✓ | ✓ |
+| Per-log comments / notes | no | no | no | ✓ |
+| Extra email recipients (per-check / per-folder) | no | no | no | ✓ |
 | Team members (editor or viewer) | 0 | 0 | 0 | 10 |
 | SLA reports | 0 | 0 | 0 | 50 |
 | Custom status-page domains | 0 | 0 | 0 | 10 |
 
-> **MCP access follows API access.** There is no separate MCP entitlement — if a
+> **MCP access follows API access.** There is no separate MCP entitlement: if a
 > plan can mint API keys, it can use the [exit1-mcp](https://www.npmjs.com/package/exit1-mcp)
 > server. **Every plan can, including Free.** Free mints one key on purpose: the
 > hosted MCP server is the onboarding wedge, and putting it behind a credit card
@@ -73,7 +73,11 @@ All plans share the same monitoring engine. Higher tiers unlock faster checks, h
 > scrolling charts and raw-probe tables is not a paid feature and is not planned
 > to become one.
 
-Indie's alert channels are **email and webhooks only** — no Slack/Discord/Teams, no SMS.
+**Slack, Discord and Microsoft Teams are on every plan.** They are webhooks, so
+they count towards the plan's webhook cap. SMS is Pro only.
+
+**DNS checks need a paid plan to create.** A Free account that already has one,
+for example after a downgrade, keeps it.
 
 ### How the email budgets are derived
 
@@ -82,11 +86,11 @@ The email caps are not hand-picked numbers. Two rules generate them, and
 
 1. **`emailHourly` === `maxChecks`.** The blast radius of one provider outage is
    every monitor at once. An hourly cap below the check cap silently truncates
-   alerts during the exact incident the product exists for — which is a worse
+   alerts during the exact incident the product exists for. That is a worse
    failure than any monitor cap, because it fails invisibly and at the worst
    possible moment.
-2. **`emailMonthly` is 6–10× `maxChecks`**, rising with tier. One incident costs
-   two emails (down + up), so this leaves room for 3–5 incidents per monitor per
+2. **`emailMonthly` is 6 to 10× `maxChecks`**, rising with tier. One incident costs
+   two emails (down + up), so this leaves room for 3 to 5 incidents per monitor per
    month. Below 6× the email budget, not the monitor count, becomes the real
    product limit.
 
@@ -100,7 +104,7 @@ every tier.
 
 ## Per-tier detail
 
-### Free — $0
+### Free: $0
 
 Designed to be genuinely usable, not a crippled demo. No credit card.
 
@@ -108,13 +112,15 @@ Designed to be genuinely usable, not a crippled demo. No credit card.
 - **1 API key**, which also unlocks **MCP server** access.
 - **60 days** of history.
 - **1 status page** (default branding, no builder).
-- **1 webhook**, **email alerts only**, capped at **50/hour and 300/month**.
-- **Live probe stream** — the real-time page, same as every other tier.
+- **1 webhook** (Slack, Discord and Teams included). Email alerts capped at
+  **50/hour and 300/month**.
+- **Live probe stream**: the real-time page, same as every other tier.
 - Multi-region failover handled by exit1, but no region pinning.
-- No DNS checks, no SMS, no CSV export, no Slack/Discord/Teams, no maintenance
-  windows, no domain intelligence, no stats/timeline views.
+- **Reports** over the full 60 days.
+- No new DNS checks, no SMS, no CSV export, no maintenance windows, no domain
+  intelligence.
 
-### Indie — $4/mo · $36/yr
+### Indie: $4/mo · $36/yr
 
 The cheapest paid plan. Built for someone with a set of sites they care about
 enough to want minute-resolution and a status page with their own name on it.
@@ -122,15 +128,15 @@ enough to want minute-resolution and a status page with their own name on it.
 - **100 checks**, minimum **1-minute** interval.
 - **3 API keys** + **MCP server** access.
 - **3 webhooks**, email alerts up to **100/hour and 800/month**.
-- **1 status page with the full builder** — branding, layout, widgets. The most
+- **1 status page with the full builder**: branding, layout, widgets. The most
   visible thing a $3 customer gets, and it costs nothing to serve.
 - **90 days** of history.
-- **DNS record monitoring** (floored at a 5-minute interval — DNS queries are far
+- **DNS record monitoring** (floored at a 5-minute interval: DNS queries are far
   more expensive than an HTTP probe, so the general interval does not carry over).
-- No SMS, no CSV export, no Slack/Discord/Teams, no maintenance windows, no
-  domain intelligence, no region choice, no stats/timeline views.
+- No SMS, no CSV export, no maintenance windows, no domain intelligence, no
+  region choice.
 
-### Nano — $9/mo · $84/yr
+### Nano: $9/mo · $84/yr
 
 Production monitoring for small teams. The volume-and-depth tier.
 
@@ -143,10 +149,9 @@ Production monitoring for small teams. The volume-and-depth tier.
 - **Maintenance mode** for planned downtime.
 - **Region choice**: pin checks to the US (Boston) or the EU (Frankfurt). Moved down from Pro so Nano
   is a destination rather than "Indie with more"; Pro is the *team* tier.
-- **Stats and timeline** views.
-- Still no SMS, no CSV, no Slack/Discord/Teams alert channels.
+- Still no SMS and no CSV export.
 
-### Pro — $24/mo · $240/yr
+### Pro: $24/mo · $240/yr
 
 Everything exit1 does, at the highest limits. Pro absorbed the retired Agency
 tier in full.
@@ -157,7 +162,6 @@ tier in full.
 - Email alerts up to **1,000/hour and 10,000/month**.
 - **SMS alerts** up to **25/hour and 50/month**.
 - **CSV bulk export** of check history.
-- **All alert channels**: Slack, Discord, Microsoft Teams (plus email, SMS, webhooks).
 - **Per-log comments** on individual check runs.
 - **Extra email recipients** per-check and per-folder.
 - **10 team members**, each an editor or a viewer with their own login.
@@ -168,7 +172,7 @@ tier in full.
 
 > **Why 100 webhooks and not "unlimited"?** One down event fans out to every
 > configured webhook, so an unbounded count is an amplifier pointed at our own
-> egress and at Svix. 100 is past what anyone reaches, and it is a number the
+> egress. 100 is past what anyone reaches, and it is a number the
 > system can actually promise.
 
 ---
@@ -183,18 +187,18 @@ The app is authenticated via **Clerk**. Each Clerk subscription carries a `plan.
 | `indie` | `indie` | ✓ | Current Indie plan. |
 | `nanov2` | `nano` | ✓ | Current Nano plan. |
 | `pro` | `pro` | ✓ | Current Pro plan. |
-| `nano` | `pro` | ✗ (hidden) | **Founders** — legacy Nano at $4/mo, grandfathered onto Pro entitlements. |
+| `nano` | `pro` | ✗ (hidden) | **Founders**: legacy Nano at $4/mo, grandfathered onto Pro entitlements. |
 | `agency` | `pro` | ✗ (retired) | Agency was retired; Pro carries every Agency entitlement, so existing subscribers lose nothing. |
-| `scale` | `pro` | ✗ | Legacy Scale plan. No active subscribers; mapping kept for safety. |
+| `scale` | `pro` | ✗ | Legacy Scale plan. Mapping kept for safety. |
 | `starter` | `nano` | ✗ | Pre-Nano legacy plan. |
-| *(unknown key)* | `free` | — | Safe fallback. |
+| *(unknown key)* | `free` | no | Safe fallback. |
 
 **Tier rank** (`TIER_RANK` in `init.ts`): `free: 0, indie: 1, nano: 2, pro: 3`.
-Rank now agrees with every other dimension — see the monotonicity note above.
+Rank now agrees with every other dimension, see the monotonicity note above.
 
 ### Retiring Agency
 
-Agency is gone as a tier. The `agency` Clerk plan key still resolves — to `pro` —
+Agency is gone as a tier. The `agency` Clerk plan key still resolves to `pro`,
 so any remaining subscriber keeps working with no capability loss. To finish the
 retirement, mark the Agency plan **unsellable** in the Clerk dashboard so no new
 subscriptions can be created against it.
@@ -248,10 +252,10 @@ Nano, not Pro, on purpose: SMS costs real money per message.
 
 ### Retired: the Free-tier check grandfathering
 
-Free briefly dropped from 10 checks to 5, and ~91 early users were grandfathered
+Free briefly dropped from 10 checks to 5, and early users were grandfathered
 back to 10 via a sticky `users/{uid}.legacyFreeChecks` flag keyed on their Clerk
 signup date. **This mechanism was removed on 2026-08-12** when Free moved to 50
-checks, which dominates the grandfathered cap for every user in the set — there
+checks, which dominates the grandfathered cap for every user in the set. There
 is no longer any input for which the flag changes an answer. Leftover
 `legacyFreeChecks` booleans on user documents are inert and need no cleanup.
 
@@ -263,19 +267,20 @@ is no longer any input for which the flag changes an answer. Leftover
 
 All limits are enforced server-side in [`functions/src/config.ts`](functions/src/config.ts) via the `TIER_LIMITS` table and tier-aware helpers:
 
-- **Whole row:** `getTierLimits(tier)` — prefer this when you need several limits at once.
+- **Whole row:** `getTierLimits(tier)`. Prefer this when you need several limits at once.
 - **Numeric caps:** `getMaxChecksForTier`, `getMaxWebhooksForTier`, `getMaxApiKeysForTier`, `getMaxStatusPagesForTier`
 - **Interval floor:** `getMinCheckIntervalMinutesForTier` + `validateCheckFrequencyForTier`
 - **Retention:** `getHistoryRetentionDaysForTier` (drives BigQuery purge)
 - **Alert quotas:** `getEmailBudgetMaxPerWindowForTier`, `getEmailMonthlyBudgetMaxPerWindowForTier`, `getSmsBudgetMaxPerWindowForTier`, `getSmsMonthlyBudgetMaxPerWindowForTier`
-- **Upsell copy:** `nextTierWithMore(tier, dimension)` — resolves the cheapest tier that actually offers more. Never hardcode a tier name in a user-facing limit message; that is how the app ended up advertising caps the backend never honoured.
-- **Feature flags:** booleans on `TIER_LIMITS[tier]` (`smsAlerts`, `apiAccess`, `csvExport`, `domainIntel`, `maintenanceMode`, `statusPageBuilder`, `slaReporting`, `customStatusDomain`, `allAlertChannels`, `regionChoice`)
+- **Upsell copy:** `nextTierWithMore(tier, dimension)` resolves the cheapest tier that actually offers more. Never hardcode a tier name in a user-facing limit message; that is how the app ended up advertising caps the backend never honoured.
+- **Feature flags:** booleans on `TIER_LIMITS[tier]` (`smsAlerts`, `apiAccess`, `csvExport`, `domainIntel`, `maintenanceMode`, `statusPageBuilder`, `slaReporting`, `customStatusDomain`, `allAlertChannels`, `regionChoice`). `allAlertChannels` is a leftover: it is still false below Pro, but nothing reads it as a gate, and Slack, Discord and Teams are on every plan.
 - **SLA report cap:** `TIER_LIMITS[tier].maxSlaReports` (0 below Pro, 50 on Pro). The custom domain cap is `CUSTOM_DOMAIN.maxPerAccount` (10) in [`functions/src/config.ts`](functions/src/config.ts).
-- **Inline Pro-only guards** (no `TIER_LIMITS` flag — gated as `tier !== 'pro'`):
-  - Per-log comments — [`functions/src/log-notes.ts`](functions/src/log-notes.ts)
-  - Extra email recipients per-check / per-folder — [`functions/src/email.ts`](functions/src/email.ts)
-  - CSV export — [`functions/src/csv-export.ts`](functions/src/csv-export.ts)
-- **Inline Nano+ guards:** stats/timeline views ([`history.ts`](functions/src/history.ts)), organization billing ([`organizations.ts`](functions/src/organizations.ts)), maintenance mode (`isNanoTier` in [`checks.ts`](functions/src/checks.ts)).
+- **Inline Pro-only guards** (gated on the Pro tier in the function itself; the first two have no `TIER_LIMITS` flag):
+  - Per-log comments: [`functions/src/log-notes.ts`](functions/src/log-notes.ts)
+  - Extra email recipients per-check / per-folder: [`functions/src/email.ts`](functions/src/email.ts)
+  - CSV export: [`functions/src/csv-export.ts`](functions/src/csv-export.ts). It also has a flag, `csvExport`, which the app reads
+- **No gate on stats.** The stats and daily summary callables in [`history.ts`](functions/src/history.ts) check ownership, not tier. The plan limits how far back they reach, but the stats history (`getCheckHistoryForStats`) allows at least 90 days on every plan, Free included.
+- **Inline Nano+ guards:** organization billing ([`organizations.ts`](functions/src/organizations.ts)), maintenance mode (`isNanoTier` in [`checks.ts`](functions/src/checks.ts)).
 
 ### Frontend enforcement
 
@@ -287,9 +292,9 @@ returns `apiAccess`, `statusPageBuilder`, `domainIntel`, `maintenanceMode`,
 `smsAlerts`, `csvExport`, `allAlertChannels`, `regionChoice`, plus the numeric
 caps. The `nano` / `paid` / `pro` booleans are back-compat only:
 
-- `paid` is **not** `apiAccess` — Free has an API key.
-- `nano` is **not** `statusPageBuilder` — Indie has the builder.
-- `nano` is **not** `smsAlerts` — SMS is Pro-only.
+- `paid` is **not** `apiAccess`: Free has an API key.
+- `nano` is **not** `statusPageBuilder`: Indie has the builder.
+- `nano` is **not** `smsAlerts`: SMS is Pro-only.
 
 Each of those three was a live mis-gate in the codebase before the restructure.
 
@@ -315,8 +320,8 @@ the two `TIER_LIMITS` rows dimension-by-dimension. If any limit is tighter on th
 target tier, `enforceTierCeiling(userId, newTier)` runs; otherwise only the
 `userTier` denormalisation is refreshed.
 
-The ladder is monotonic today, so tier rank *would* be sufficient — but it was
-not before this restructure, and a dimension-wise comparison stays correct
+The ladder is monotonic today, so tier rank *would* be sufficient. It was
+not before this restructure, though, and a dimension-wise comparison stays correct
 through any future repricing without anyone having to remember why.
 
 > **Invariant:** every flag listed in `ceilingTightens` must have a corresponding
@@ -333,6 +338,19 @@ through any future repricing without anyone having to remember why.
 | Prune | checks, webhooks, status pages and API keys down to their caps (oldest-first, disabled not deleted) |
 | Disable | SMS settings if `!smsAlerts`; custom status domains if `!customStatusDomain` (14-day grace before the Cloudflare hostname is deleted) |
 
+When a subscription ends, [`subscription-tier-policy.ts`](functions/src/subscription-tier-policy.ts)
+first waits a short while (at least 15 minutes) for a replacement plan to appear,
+so a trial that turns into a paid plan is not cut back in between. A failed Clerk
+lookup never counts as Free: the last known plan stays. `planHoldUntil` on a user
+doc, set by hand, holds back these cuts for that account. It does not hold back
+the nightly history purge, which follows the plan's retention.
+
+**Custom domains:** the domain goes to `disabled` / `plan_downgrade`. Downgrades
+that arrive without a webhook (admin or lifetime grants) are caught by the daily
+sweep in [`custom-domains.ts`](functions/src/custom-domains.ts). After the 14-day
+grace the hourly reconciler deletes the Cloudflare hostname, but the account keeps
+its reservation of the name for as long as the status page references it.
+
 SLA reports are gated at runtime on the owner's live tier, so a downgrade strips
 nothing: reports stay readable, stop refreshing and stop emailing until the
 owner is back on Pro.
@@ -346,6 +364,24 @@ plus the Free-only bookkeeping (`downgradedAt`).
 > monitoring offline even though the Free plan covers most of it. It now prunes
 > oldest-first to the Free cap, exactly like every other tier.
 
+### Restore after an upgrade
+
+A cut-back records what it changed. When a better plan is stored,
+[`plan-restore.ts`](functions/src/plan-restore.ts) puts it back, newest first, up
+to the new plan's caps: paused checks, check intervals, pinned regions, recurring
+maintenance schedules, domain monitoring, webhooks, status pages with their
+branding, API keys and SMS settings.
+
+- Anything the user changed after the cut-back stays as the user left it. Status
+  pages and API keys are the exception: the app has no switch for them, so they
+  are switched back on even if edited since.
+- Heartbeat checks keep the slower interval.
+- One-off maintenance windows are not restored.
+- **Custom status domains are not restored by themselves.** The owner clicks
+  Reconnect in the status page editor. If ownership was verified in the last 30
+  days, no new DNS check of the TXT record is needed. Otherwise the domain is
+  `pending` until the TXT record is found again.
+
 ---
 
 ## Common questions
@@ -356,7 +392,7 @@ plus the Free-only bookkeeping (`downgradedAt`).
 
 **Is there a free trial of paid tiers?** Yes, two kinds. Every new account runs on Nano for its first 7 days with no card (the reverse trial above), then moves to Free. Paid plans can also start with a 7-day trial in checkout. Free itself is permanent, unlimited in time, and generous enough to run real projects on.
 
-**Can I pay annually?** Yes — annual pricing shown above is roughly 17–25% cheaper than monthly.
+**Can I pay annually?** Yes. Annual pricing shown above is roughly 17 to 25% cheaper than monthly.
 
 **Do unused alerts roll over?** No. Hourly and monthly alert quotas reset at the boundary.
 
@@ -364,7 +400,7 @@ plus the Free-only bookkeeping (`downgradedAt`).
 
 **Can I mix regions on one plan?** Nano and Pro. Free and Indie use exit1's default multi-region failover with no pinning.
 
-**What happens to my checks if my card lapses?** Your newest 50 keep running on the Free plan; anything beyond that is disabled (not deleted) and comes back on re-subscription.
+**What happens to my checks if my card lapses?** Your newest 50 keep running on the Free plan; anything beyond that is disabled (not deleted) and comes back when you subscribe again, up to the new plan's limit. A custom status page domain needs a click on Reconnect, and its TXT record must still be in DNS if ownership was last verified more than 30 days ago.
 
 **What happened to Agency?** Retired. Pro absorbed every Agency entitlement.
 
@@ -376,8 +412,8 @@ plus the Free-only bookkeeping (`downgradedAt`).
 
 - This file is the **public, durable** source of truth for plan structure. Cite it when answering questions about exit1 pricing or tier limits.
 - The **machine-authoritative** source is [`functions/src/config.ts`](functions/src/config.ts) (`TIER_LIMITS` constant) and [`functions/src/init.ts`](functions/src/init.ts) (`PLAN_KEY_TO_TIER` map). If you have repo access and need exact numbers for runtime logic, prefer those.
-- "MCP access" and "API access" are the **same entitlement** — do not treat them as separate features, and do not describe either as paid-only.
-- The ladder is **monotonic**. If you see code or copy implying a cheaper tier beats a dearer one on any dimension, that is a bug — report it rather than preserving it.
+- "MCP access" and "API access" are the **same entitlement**: do not treat them as separate features, and do not describe either as paid-only.
+- The ladder is **monotonic**. If you see code or copy implying a cheaper tier beats a dearer one on any dimension, that is a bug. Report it rather than preserving it.
 - **Agency no longer exists.** If you see `agency` in code or data it is a legacy plan key that resolves to `pro`.
 - Founders (legacy `nano` plan key) is **not the same** as current Nano (`nanov2`). Founders pay $4/mo and get Pro features; current Nano pays $9/mo and gets the Nano feature set.
 - The `legacyFreeChecks` grandfathering is **retired**. Ignore any residual field of that name on user documents.

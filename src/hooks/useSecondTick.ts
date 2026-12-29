@@ -11,8 +11,8 @@
  * offscreen countdowns, and the values snap back to current on the next
  * tick when the tab regains focus.
  *
- * Phase 6 of vps-live-primary uses this to drive `CheckCountdown`. Plan
- * called out a single rAF loop; switched to setInterval(1000) because the
+ * `CheckCountdown` uses this. The original plan was a single rAF loop. It
+ * became setInterval(1000) because the
  * display is second-precision text — 60Hz rAF would waste cycles. The
  * visual smoothness of the progress bar comes from CSS transitions, not
  * from a JS tick.

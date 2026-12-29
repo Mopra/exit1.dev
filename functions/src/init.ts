@@ -147,8 +147,8 @@ export const PLAN_KEY_TO_TIER: Record<string, UserTier> = {
 };
 
 // Tier ranking. Used to pick the strongest active subscription when a user has
-// several, and to order upgrade/downgrade decisions. Note this ranks *price*,
-// not check interval — Indie is cheaper than Nano but probes faster.
+// several, and to order upgrade/downgrade decisions. Every limit follows the
+// same order (tier-ladder.test.ts checks it): a higher tier is never slower.
 export const TIER_RANK: Record<UserTier, number> = { free: 0, indie: 1, nano: 2, pro: 3 };
 
 export const PLAN_RULES: PlanRules = { planTiers: PLAN_KEY_TO_TIER, rank: TIER_RANK };

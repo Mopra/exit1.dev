@@ -20,25 +20,23 @@ The feature is dark while either secret holds the placeholder `unset`: `getSmsSe
 
 Not covered yet: domain expiry alerts (`alert-domain.ts`) stay SMS only; there is no inbound webhook, so delivery failures after Meta accepts a message (for example a number without WhatsApp, error 131026) and "STOP" replies are not seen. Users turn WhatsApp off on the SMS page.
 
-## Live setup (2026-11-08)
+## Live setup
 
-- Business portfolio: Pradsgaard Labs (944535408436162), verified.
-- WhatsApp Business Account: Exit1.dev (1877121336312563). Billed afterwards to the card on file; there is no prepaid balance.
-- Sender: Twilio toll-free +1 844 623 5510, phone number ID 1457237300800137, display name Exit1.dev. The old +45 52 51 59 56 on the same account is unverified and must not be used.
-- Meta app: Exit1 Alerts (1392842786259833). System user exit1-whatsapp-alerts (61596546833072, Admin) holds the non-expiring token in `WHATSAPP_ACCESS_TOKEN`.
-- The two-step verification PIN for the number is not stored in the repo; ask Morten.
+Live since 2026-11-08. The account details (Meta business and app, sender number, system user) are kept outside the repo.
 
-## Setup (human steps)
+## Setup, if it must be rebuilt (human steps)
+
+Done in November 2026. Kept in case the account or the number has to be set up again.
 
 1. **Meta Business verification.** business.facebook.com, Security Center, verify the business (exit1 / the legal entity behind it).
 2. **WhatsApp Business Account + phone number.** developers.facebook.com, create an app of type Business, add the WhatsApp product, then in WhatsApp Manager add a phone number. Display name "Exit1".
-   - A number registered on WhatsApp Cloud API can not be used on the WhatsApp apps, but it can still send SMS through Twilio. Registering verifies by SMS or voice call: the Twilio toll-free +18446235510 can receive the code through Twilio's inbound SMS (forwarded by `twilioInboundSms` to morten@exit1.dev), or choose voice and read it from the Twilio call log. A fresh number is the safer choice if unsure.
+   - A number registered on WhatsApp Cloud API can not be used on the WhatsApp apps, but it can still send SMS through Twilio. Registering verifies by SMS or voice call: our Twilio toll-free number can receive the code through Twilio's inbound SMS (forwarded by `twilioInboundSms` to morten@exit1.dev), or choose voice and read it from the Twilio call log. A fresh number is the safer choice if unsure.
 3. **Payment method** in WhatsApp Manager (Meta bills per delivered template).
 4. **Permanent token.** Business Settings, System Users, add a system user (Admin), assign the app and the WhatsApp Business Account, generate a token with `whatsapp_business_messaging` and `whatsapp_business_management`, no expiry.
 5. **Templates.** WhatsApp Manager, Message templates, create the four below. Category **Utility**, language **English (en)**. Names and the order of `{{n}}` must match exactly.
 6. **Hand over** the token and the Phone Number ID (a long number shown next to the phone number in API Setup, not the phone number itself).
 
-## Go-live (a session can do this)
+## Go-live, if it must be rebuilt (a session can do this)
 
 1. `firebase functions:secrets:set WHATSAPP_ACCESS_TOKEN` and `WHATSAPP_PHONE_NUMBER_ID` with the real values.
 2. Redeploy every function that binds them (Gen2 pins secret versions, `deploy:changed` will not see a secret change): `saveSmsSettings`, `getSmsSettings`, `sendTestSms`.

@@ -45,6 +45,11 @@ are not affected. No other user on the box is affected.
 | `pm2-runner` | `/usr/local/bin/pm2-runner`, pm2 for the runner |
 | `deploy.sh` | `/opt/exit1/deploy.sh` |
 | `runner-user.sh` | not installed, run from here |
+| `coolify-env-prune.sh` | EU only: `/etc/cron.weekly/coolify-env-prune`, removes duplicate Coolify `.env` backups |
+| `traefik-exit1-public-status.yaml` | EU only: `/data/coolify/proxy/dynamic/exit1-public-status.yaml`, the route for `/public/status` |
+
+How requests reach the runner (hostnames, routes, the shared secret) is described
+in `docs/runner-ingress.md`. That folder is local and not in git.
 
 ## Day to day
 

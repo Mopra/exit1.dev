@@ -12,11 +12,11 @@ Real-time website and API monitoring with multi-region checks, SSL tracking, and
 
 ## What it does
 
-Exit1 monitors your websites and APIs from multiple global regions every 2 minutes. When something goes down, you get notified via email, SMS, or webhook, with smart throttling so you don't get spammed. exit1's alert and report emails are sent with [Day3](https://day3.app).
+Exit1 monitors your websites and APIs from Frankfurt and Boston, every 15 seconds to 5 minutes depending on your plan. When something goes down, you get notified via email, SMS, WhatsApp, or webhook, with smart throttling so you don't get spammed. exit1's alert and report emails are sent with [Day3](https://day3.app).
 
 - HTTP/HTTPS endpoint monitoring with response validation
 - SSL certificate expiration tracking and alerts
-- Multi-region checks (US, Europe, Asia)
+- Checks from two regions (Europe and US)
 - Performance analytics and uptime history
 - Public status pages
 - Domain intelligence (WHOIS/registration monitoring)
@@ -28,7 +28,7 @@ Exit1 monitors your websites and APIs from multiple global regions every 2 minut
 - **Frontend:** React 19, TypeScript, Vite, Tailwind CSS, shadcn/ui
 - **Backend:** Firebase Cloud Functions (Gen2), Firestore, BigQuery
 - **Auth:** Clerk
-- **Notifications:** Day3 (email), Twilio (SMS), Svix (webhooks)
+- **Notifications:** Day3 (email), Twilio (SMS), Meta WhatsApp Cloud API (WhatsApp), outgoing webhooks
 - **Hosting:** Firebase Hosting
 
 ## Quick Links

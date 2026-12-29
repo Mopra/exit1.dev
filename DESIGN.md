@@ -84,7 +84,7 @@ Status colors are reserved for status. Never use them as decoration.
 
 These exist as full token sets for specific consumers — don't reuse them outside their intended slot.
 
-- **Tier accents** (`--tier-nano` violet, `--tier-pro` amber, `--tier-agency` teal-green): subscription badges and the founders glow.
+- **Tier accents** (`--tier-indie` cyan, `--tier-nano` violet, `--tier-pro` amber): subscription badges and the founders glow.
 - **Folder colors** (`--folder-blue`, `-emerald`, `-amber`, `-rose`, `-violet`, `-slate`): user-assigned folder accents.
 - **HTTP timing stage labels** (`--stage-dns`, `-connect`, `-tls`, `-ttfb`): warm-leaning categorical chips used on Logs page request-timing labels and legends.
 - **Phase chart fills** (`--phase-dns`, `-connect`, `-tls`, `-ttfb`): cool blue ramp (lightest → darkest = smallest → largest band) used by the stacked PhaseStackChart fills. Distinct from `--stage-*` because chart fills need a calmer, monochromatic ramp than label chips. Dark-mode only.
@@ -126,7 +126,7 @@ Inter is preloaded for legacy/marketing material but is **not** the app typeface
 
 - **Letter spacing** is `-0.01em` globally (`--tracking-normal`). Tighter than browser default — preserves the "compact" feel. Don't override per element.
 - **Line height:** 1.5 for body, 1.2 for headlines.
-- **Spacing scale** is `0.26rem` (`--spacing`), slightly tighter than Tailwind's default 0.25. New components inherit this — don't hard-code px gaps.
+- **Spacing scale** is `0.26rem` (`--spacing`), slightly looser than Tailwind's default 0.25. New components inherit this, so don't hard-code px gaps.
 - **Radius** is `0.5rem` (`--radius`). Tailwind utilities `rounded-sm/md/lg/xl` resolve to `radius − 4 / − 2 / radius / + 4`. Don't introduce arbitrary radii.
 - Never use more than 2 weights in one piece of material.
 - Never italicize body copy for emphasis — use **bold** instead.
