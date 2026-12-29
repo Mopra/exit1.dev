@@ -249,6 +249,11 @@ export const upsertSlaReport = onCall({ cors: true, maxInstances: 10, secrets: C
       period = await recomputePeriod(ref.id, doc, currentPeriod(now, doc.timezone), settings.dataThrough, null);
     }
 
+    // The result of this command is `reportId` (and `refreshed`, an outcome flag).
+    // DEPRECATED 2026-12-30: `period` is a read riding on a command. No shipped
+    // client has ever read it: the app gets the month from the Firestore
+    // listener on sla_reports/{id}/periods/{YYYY-MM} (useSlaPeriod). It stays
+    // on the wire for old tabs; drop it in a later release.
     return { reportId: ref.id, period, refreshed: period !== null };
   } catch (err) {
     rethrow(err);
@@ -292,6 +297,10 @@ export const refreshSlaReport = onCall({ cors: true, maxInstances: 10, timeoutSe
     const snap = await periodDocRef(reportId, period).get();
     const existing = snap.exists ? (snap.data() as SlaPeriodDoc) : null;
     const sameZone = existing?.timezone === report.timezone && existing?.rollupVersion === SLA_ROLLUP_VERSION;
+    // DEPRECATED 2026-12-30: `period` in all three returns of this command is a
+    // read riding on a command. The app only uses `rateLimited` and reads the
+    // month from the Firestore listener (useSlaPeriod). Kept for old tabs; the
+    // result to keep is `recomputed` and `rateLimited`.
     if (existing && sameZone && (existing.status === "final" || now - existing.computedAt < OPEN_PERIOD_FRESH_MS)) {
       return { period: existing, recomputed: false };
     }
