@@ -342,8 +342,8 @@ When a subscription ends, [`subscription-tier-policy.ts`](functions/src/subscrip
 first waits a short while (at least 15 minutes) for a replacement plan to appear,
 so a trial that turns into a paid plan is not cut back in between. A failed Clerk
 lookup never counts as Free: the last known plan stays. `planHoldUntil` on a user
-doc, set by hand, holds back these cuts for that account. It does not hold back
-the nightly history purge, which follows the plan's retention.
+doc, set by hand, holds back these cuts for that account. While it runs, the nightly
+history purge deletes nothing for that account either.
 
 **Custom domains:** the domain goes to `disabled` / `plan_downgrade`. Downgrades
 that arrive without a webhook (admin or lifetime grants) are caught by the daily
