@@ -18,6 +18,7 @@ import { Timestamp } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { firestore } from "./init";
 import { recordEmailBounce } from "./email-suppression";
+import { notifyOwnersOfSuppression } from "./email-suppression-notice";
 import { normalizeEmail } from "./email-suppression-policy";
 import { classifyDay3Event, type Day3WebhookEvent } from "./day3-webhook-policy";
 
@@ -146,6 +147,68 @@ export function isClaimable(
   return false;
 }
 
+/** The owner notice, injectable for the same reason. */
+export type NotifyOwnersFn = typeof notifyOwnersOfSuppression;
+
+/** Older blocks are old news: a drain catching up must not send a burst. */
+export const NOTICE_MAX_EVENT_AGE_MS = 24 * 60 * 60 * 1000;
+
+/** The Clerk and mail calls may hang; the drain must move on. */
+const NOTICE_TIMEOUT_MS = 30_000;
+
+/**
+ * Suppression reasons that mean mail to the address failed or was reported.
+ * `unsubscribe` and `manual` are somebody's choice, and the notice says the
+ * address bounced, so it would be wrong for those and for unknown reasons.
+ */
+const NOTICE_REASONS = new Set(["hard_bounce", "provider_suppressed", "complaint"]);
+
+/**
+ * Should the owner be told about this suppression? Pure. `becameSuppressed`
+ * comes from the transaction in recordEmailBounce, so a retry, or a block
+ * Resend reported first, is never announced twice.
+ */
+export function shouldNotifyOwners(input: {
+  becameSuppressed: boolean;
+  reason: string | undefined;
+  /** When Day3 created the event. Falls back to receivedAt if unreadable. */
+  eventCreatedAt: string | undefined;
+  receivedAt: number;
+  now: number;
+}): boolean {
+  if (!input.becameSuppressed) return false;
+  if (!NOTICE_REASONS.has(String(input.reason ?? "").toLowerCase())) return false;
+  const createdAt = Date.parse(input.eventCreatedAt ?? "");
+  const eventAt = Number.isFinite(createdAt) ? createdAt : input.receivedAt;
+  return input.now - eventAt <= NOTICE_MAX_EVENT_AGE_MS;
+}
+
+/**
+ * Send the notice without ever failing the event. A throw here would put the
+ * event back in the queue and count the same bounce again.
+ */
+async function notifyOwnersSafely(
+  notify: NotifyOwnersFn,
+  ...args: Parameters<NotifyOwnersFn>
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      notify(...args),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Notice timed out")), NOTICE_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (error) {
+    logger.error("Failed to notify owners of a Day3 suppression", {
+      email: normalizeEmail(args[0]),
+      error: error instanceof Error ? error.message : String(error),
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Apply one event. Only `suppression.created` writes — see classifyDay3Event
  * for why bounces and complaints are informational.
@@ -153,6 +216,8 @@ export function isClaimable(
 export async function applyDay3Event(
   record: Day3EventRecord,
   recordBounce: RecordBounceFn = recordEmailBounce,
+  notifyOwners: NotifyOwnersFn = notifyOwnersOfSuppression,
+  now: number = Date.now(),
 ): Promise<void> {
   const action = classifyDay3Event(record.payload);
 
@@ -172,11 +237,14 @@ export async function applyDay3Event(
         totalBounces: state.totalBounces,
         becameSuppressed,
       });
-      // Deliberately no owner-notification email here. The Resend path sends
-      // one from resend-webhook.ts, and Day3 emits `suppression.created`
-      // alongside the bounce that Resend would also report — wiring both would
-      // mail the user twice for one dead address. Revisit when Resend stops
-      // carrying alert traffic.
+      const notify = shouldNotifyOwners({
+        becameSuppressed,
+        reason: (record.payload.data as { reason?: string } | undefined)?.reason,
+        eventCreatedAt: record.payload.created_at,
+        receivedAt: record.receivedAt,
+        now,
+      });
+      if (notify) await notifyOwnersSafely(notifyOwners, action.email, state);
       break;
     }
 
@@ -251,8 +319,7 @@ export async function drainDay3WebhookEvents(options?: { force?: boolean }): Pro
 
     for (const doc of snapshot.docs) {
       // Claim first. If another region already took it, skip without touching
-      // it — double-processing a suppression is harmless today, but it would
-      // stop being harmless the moment this path sends a notification.
+      // it: processing a suppression twice counts the bounce twice.
       const claimed = await firestore.runTransaction(async (tx) => {
         const fresh = await tx.get(doc.ref);
         if (!fresh.exists) return null;

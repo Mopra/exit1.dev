@@ -6,6 +6,8 @@ import {
   buildEventRecord,
   enqueueDay3Event,
   isClaimable,
+  NOTICE_MAX_EVENT_AGE_MS,
+  shouldNotifyOwners,
   type ClaimEventFn,
   type Day3EventRecord,
 } from "../day3-webhook-queue";
@@ -54,6 +56,9 @@ const recordingBounceFn = () => {
   return { writes, fn };
 };
 
+/** Keeps the tests away from the real notice (Firestore, Clerk, mail). */
+const noNotice = async (): Promise<void> => {};
+
 // ── Dedupe ──────────────────────────────────────────────────────────────────
 
 test("a replayed event id is a no-op", async () => {
@@ -81,7 +86,7 @@ test("a replay results in one suppression write, not two", async () => {
       claim,
     );
     if (outcome === "queued") {
-      await applyDay3Event(store.get(event.id)!, fn);
+      await applyDay3Event(store.get(event.id)!, fn, noNotice);
     }
   }
 
@@ -112,7 +117,7 @@ test("enqueuing does no suppression work — that is what keeps the 2xx fast", a
   assert.equal(store.size, 1, "but the event is durably persisted");
 
   // The work happens later, off the request path.
-  await applyDay3Event(store.get("evt_1")!, fn);
+  await applyDay3Event(store.get("evt_1")!, fn, noNotice);
   assert.equal(writes.length, 1);
 });
 
@@ -132,7 +137,7 @@ test("a slow suppression write cannot delay the enqueue", async () => {
   assert.equal(applyFinished, false, "enqueue waited on the slow work");
   assert.ok(enqueueMs < 100, `enqueue took ${enqueueMs}ms`);
 
-  await applyDay3Event(store.get("evt_1")!, slowFn);
+  await applyDay3Event(store.get("evt_1")!, slowFn, noNotice);
   assert.equal(applyFinished, true);
 });
 
@@ -152,6 +157,7 @@ test("suppression.created writes the row with the mapped reason", async () => {
     await applyDay3Event(
       buildEventRecord({ event: suppressionEvent(`evt_${reason}`, reason), deliveryAttempt: 1, now: NOW }),
       fn,
+      noNotice,
     );
     assert.equal(writes.length, 1, reason);
     assert.equal(writes[0].kind, expected, reason);
@@ -171,6 +177,7 @@ test("a Transient bounce writes nothing", async () => {
       now: NOW,
     }),
     fn,
+    noNotice,
   );
   assert.equal(writes.length, 0, "a soft bounce must not suppress the address");
 });
@@ -189,6 +196,7 @@ test("a Permanent bounce also writes nothing — suppression.created is the sole
       now: NOW,
     }),
     fn,
+    noNotice,
   );
   assert.equal(writes.length, 0);
 });
@@ -203,7 +211,7 @@ test("bounced and suppression.created in either order produce one write", async 
   for (const order of [[bounce, suppression], [suppression, bounce]]) {
     const { writes, fn } = recordingBounceFn();
     for (const event of order) {
-      await applyDay3Event(buildEventRecord({ event, deliveryAttempt: 1, now: NOW }), fn);
+      await applyDay3Event(buildEventRecord({ event, deliveryAttempt: 1, now: NOW }), fn, noNotice);
     }
     assert.equal(writes.length, 1, "exactly one write regardless of arrival order");
   }
@@ -222,6 +230,7 @@ test("delivery events write nothing and do not throw", async () => {
         now: NOW,
       }),
       fn,
+      noNotice,
     );
     assert.equal(writes.length, 0, type);
   }
@@ -239,6 +248,7 @@ test("a campaign_recipient event is inert", async () => {
       now: NOW,
     }),
     fn,
+    noNotice,
   );
   assert.equal(writes.length, 0);
 });
@@ -275,4 +285,77 @@ test("the persisted record keys on the event id and carries the whole payload", 
   assert.equal(record.deliveryAttempt, 3);
   assert.deepEqual(record.payload, event);
   assert.ok(record.expireAt.toMillis() > NOW, "TTL must be in the future");
+});
+
+// ── Owner notice ────────────────────────────────────────────────────────────
+
+const notice = (over: Partial<Parameters<typeof shouldNotifyOwners>[0]> = {}) =>
+  shouldNotifyOwners({
+    becameSuppressed: true,
+    reason: "hard_bounce",
+    eventCreatedAt: new Date(NOW - 60_000).toISOString(),
+    receivedAt: NOW,
+    now: NOW,
+    ...over,
+  });
+
+test("a new block after a bounce or complaint is announced", () => {
+  for (const reason of ["hard_bounce", "provider_suppressed", "complaint", "HARD_BOUNCE"]) {
+    assert.equal(notice({ reason }), true, reason);
+  }
+});
+
+test("an address that was already blocked is not announced again", () => {
+  assert.equal(notice({ becameSuppressed: false }), false);
+});
+
+test("an unsubscribe, a manual block or an unknown reason is not called a bounce", () => {
+  for (const reason of ["unsubscribe", "manual", "something_new", undefined]) {
+    assert.equal(notice({ reason }), false, String(reason));
+  }
+});
+
+test("a block older than a day is not announced", () => {
+  const at = (ms: number) => new Date(ms).toISOString();
+  assert.equal(notice({ eventCreatedAt: at(NOW - NOTICE_MAX_EVENT_AGE_MS) }), true);
+  assert.equal(notice({ eventCreatedAt: at(NOW - NOTICE_MAX_EVENT_AGE_MS - 1) }), false);
+});
+
+test("an unreadable event time falls back to when we received it", () => {
+  assert.equal(notice({ eventCreatedAt: "", receivedAt: NOW - 1_000 }), true);
+  assert.equal(notice({ eventCreatedAt: undefined, receivedAt: NOW - NOTICE_MAX_EVENT_AGE_MS - 1 }), false);
+});
+
+test("bounce, suppression and a retry give one notice", async () => {
+  // becameSuppressed is true only for the first write, as in recordEmailBounce.
+  let blocked = false;
+  const record = (async (email: string) => {
+    const becameSuppressed = !blocked;
+    blocked = true;
+    return { state: { email, permanent: true }, becameSuppressed };
+  }) as unknown as Parameters<typeof applyDay3Event>[1];
+  const notices: string[] = [];
+  const notify = async (email: string): Promise<void> => { notices.push(email); };
+
+  const at = NOW;
+  const bounce = {
+    id: "evt_b", type: "email.bounced", created_at: new Date(at).toISOString(),
+    data: { object: "email", email: "user@example.com", bounce_type: "Permanent" },
+  } as Day3WebhookEvent;
+  const suppression = { ...suppressionEvent("evt_s"), created_at: new Date(at).toISOString() };
+
+  for (const event of [bounce, suppression, suppression]) {
+    await applyDay3Event(buildEventRecord({ event, deliveryAttempt: 1, now: at }), record, notify, at);
+  }
+  assert.deepEqual(notices, ["user@example.com"]);
+});
+
+test("a failed notice does not fail the event", async () => {
+  const { writes, fn } = recordingBounceFn();
+  let called = 0;
+  const failing = async (): Promise<void> => { called++; throw new Error("Clerk is down"); };
+  const event = { ...suppressionEvent("evt_f"), created_at: new Date(NOW).toISOString() };
+  await applyDay3Event(buildEventRecord({ event, deliveryAttempt: 1, now: NOW }), fn, failing, NOW);
+  assert.equal(called, 1);
+  assert.equal(writes.length, 1);
 });
