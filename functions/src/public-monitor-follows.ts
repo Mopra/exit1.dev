@@ -106,6 +106,74 @@ async function primaryEmailFor(uid: string): Promise<string | null> {
   }
 }
 
+// ── Pure rules (no Firestore, no HTTP) ───────────────────────────────────────
+
+/** What a follow pins: who the service is. Never its live state. */
+export type FollowIdentity = Pick<FollowDoc, "checkId" | "slug" | "name" | "host" | "createdAt">;
+
+/** Live fields from the precomputed public monitor docs. */
+export type PublicMonitorLive = { name?: string; status?: string; uptime30d?: number | null };
+
+/** Only a new follow counts against the cap. Following again is always allowed. */
+export function followLimitReached(alreadyFollowing: boolean, currentCount: number): boolean {
+  return !alreadyFollowing && currentCount >= MAX_FOLLOWS_PER_USER;
+}
+
+/**
+ * One row of the Following page: the pinned identity plus the live state, with
+ * "unknown" and null when the monitor has no live data.
+ */
+export function toFollowView(identity: FollowIdentity, live: PublicMonitorLive | undefined): PublicMonitorFollow {
+  return {
+    checkId: identity.checkId,
+    slug: identity.slug,
+    name: live?.name ?? identity.name,
+    host: identity.host,
+    status: live?.status ?? "unknown",
+    uptime30d: live?.uptime30d ?? null,
+    createdAt: identity.createdAt,
+  };
+}
+
+// ── Query and command behind followPublicMonitor ────────────────────────────
+
+type PublicPage = { checkId: string; name: string; host: string; status?: string; uptime30d?: number | null };
+
+/** Query: the public monitor behind a slug, or null. One Firestore read. */
+async function readPublicPage(slug: string): Promise<PublicPage | null> {
+  const page = await firestore.collection(PAGES).doc(slug).get();
+  return page.exists ? (page.data() as PublicPage) : null;
+}
+
+/**
+ * Command: create the follow, or refresh an existing one (name, host, email).
+ * Returns only the identity it stored, never live state.
+ */
+async function saveFollow(uid: string, slug: string, page: PublicPage): Promise<FollowIdentity> {
+  const ref = firestore.collection(FOLLOWS).doc(followId(uid, page.checkId));
+  const existing = await ref.get();
+  if (!existing.exists) {
+    const count = await firestore.collection(FOLLOWS).where("userId", "==", uid).count().get();
+    if (followLimitReached(false, count.data().count)) {
+      throw new HttpsError("resource-exhausted", `You can follow up to ${MAX_FOLLOWS_PER_USER} services`);
+    }
+  }
+
+  const createdAt = existing.exists ? (existing.data() as FollowDoc).createdAt : Date.now();
+  const doc: FollowDoc = {
+    userId: uid,
+    checkId: page.checkId,
+    slug,
+    name: page.name,
+    host: page.host,
+    email: await primaryEmailFor(uid),
+    createdAt,
+  };
+  await ref.set(doc);
+  if (!existing.exists) logger.info("[follows] followed", { uid, slug });
+  return { checkId: doc.checkId, slug, name: doc.name, host: doc.host, createdAt };
+}
+
 // ── Callables ───────────────────────────────────────────────────────────────
 
 export const followPublicMonitor = onCall(
@@ -115,42 +183,17 @@ export const followPublicMonitor = onCall(
     const slug = slugify(String(request.data?.slug ?? ""));
     if (!slug) throw new HttpsError("invalid-argument", "slug is required");
 
-    const page = await firestore.collection(PAGES).doc(slug).get();
-    if (!page.exists) throw new HttpsError("not-found", "No public monitor with that name");
-    const p = page.data() as { checkId: string; name: string; host: string; status?: string; uptime30d?: number | null };
+    // The command has to load the page anyway: it proves the slug is a public
+    // monitor and gives the checkId the follow is keyed on.
+    const page = await readPublicPage(slug);
+    if (!page) throw new HttpsError("not-found", "No public monitor with that name");
 
-    const ref = firestore.collection(FOLLOWS).doc(followId(uid, p.checkId));
-    const existing = await ref.get();
-    if (!existing.exists) {
-      const count = await firestore.collection(FOLLOWS).where("userId", "==", uid).count().get();
-      if (count.data().count >= MAX_FOLLOWS_PER_USER) {
-        throw new HttpsError("resource-exhausted", `You can follow up to ${MAX_FOLLOWS_PER_USER} services`);
-      }
-    }
+    const identity = await saveFollow(uid, slug, page);
 
-    const createdAt = existing.exists ? (existing.data() as FollowDoc).createdAt : Date.now();
-    const doc: FollowDoc = {
-      userId: uid,
-      checkId: p.checkId,
-      slug,
-      name: p.name,
-      host: p.host,
-      email: await primaryEmailFor(uid),
-      createdAt,
-    };
-    await ref.set(doc);
-    if (!existing.exists) logger.info("[follows] followed", { uid, slug });
-
-    const follow: PublicMonitorFollow = {
-      checkId: p.checkId,
-      slug,
-      name: p.name,
-      host: p.host,
-      status: p.status ?? "unknown",
-      uptime30d: p.uptime30d ?? null,
-      createdAt,
-    };
-    return { success: true, data: follow };
+    // By contract the response is a full PublicMonitorFollow row, status and
+    // uptime included: the Following page adds it to its list straight away.
+    // Both come from the page doc loaded above, so they cost no extra read.
+    return { success: true, data: toFollowView(identity, page) };
   },
 );
 
@@ -170,23 +213,14 @@ export const listPublicMonitorFollows = onCall({ cors: true, maxInstances: 10 },
   ]);
 
   // Live status comes from the hourly index; the follow doc only pins identity.
-  const bySlug = new Map<string, { status?: string; uptime30d?: number | null; name?: string }>();
-  for (const m of (index.data()?.monitors ?? []) as Array<{ slug: string; status?: string; uptime30d?: number | null; name?: string }>) {
+  const bySlug = new Map<string, PublicMonitorLive>();
+  for (const m of (index.data()?.monitors ?? []) as Array<PublicMonitorLive & { slug: string }>) {
     bySlug.set(m.slug, m);
   }
 
-  const follows: PublicMonitorFollow[] = snap.docs.map((d) => {
+  const follows = snap.docs.map((d) => {
     const f = d.data() as FollowDoc;
-    const live = bySlug.get(f.slug);
-    return {
-      checkId: f.checkId,
-      slug: f.slug,
-      name: live?.name ?? f.name,
-      host: f.host,
-      status: live?.status ?? "unknown",
-      uptime30d: live?.uptime30d ?? null,
-      createdAt: f.createdAt,
-    };
+    return toFollowView(f, bySlug.get(f.slug));
   });
   follows.sort((a, b) => a.name.localeCompare(b.name));
   return { success: true, data: follows };
