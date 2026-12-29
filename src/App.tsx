@@ -24,7 +24,7 @@ const WEBSITE_URL_STORAGE_KEY = 'exit1_website_url';
 
 // Debug logging setup
 const DEBUG_MODE = import.meta.env.DEV || import.meta.env.VITE_DEBUG === 'true';
-const log = (message: string, data?: any) => {
+const log = (message: string, data?: unknown) => {
   if (DEBUG_MODE) {
     console.log(`[App] ${message}`, data || '');
   }

@@ -224,8 +224,8 @@ const AdminDashboard: React.FC = () => {
       }
       addLog(`${mode} sync completed successfully!`, 'success');
       toast.success(`${mode} sync completed: ${data.stats.synced} synced, ${data.stats.skipped} skipped`);
-    } catch (err: any) {
-      const message = err?.message || 'Unknown error';
+    } catch (err) {
+      const message = (err as { message?: string } | null | undefined)?.message || 'Unknown error';
       addLog(`Sync failed: ${message}`, 'error');
       toast.error(`Sync failed: ${message}`);
     } finally {
@@ -275,8 +275,8 @@ const AdminDashboard: React.FC = () => {
 
       addSegmentLog(`${mode} segment sync completed!`, 'success');
       toast.success(`${mode} segment sync: ${data.stats.free} free, ${data.stats.indie} indie, ${data.stats.nano} nano, ${data.stats.pro} pro`);
-    } catch (err: any) {
-      const message = err?.message || 'Unknown error';
+    } catch (err) {
+      const message = (err as { message?: string } | null | undefined)?.message || 'Unknown error';
       addSegmentLog(`Segment sync failed: ${message}`, 'error');
       toast.error(`Segment sync failed: ${message}`);
     } finally {
@@ -338,7 +338,7 @@ const AdminDashboard: React.FC = () => {
       let offset = 0;
       let batchNum = 0;
 
-      while (true) {
+      for (;;) {
         batchNum++;
         addPropertyLog(
           `Batch ${batchNum} starting at offset ${offset} (instance: prod, dryRun: ${dryRun})...`,
@@ -411,8 +411,8 @@ const AdminDashboard: React.FC = () => {
       }
       addPropertyLog(`${mode} resync completed across ${batchNum} batch(es)!`, 'success');
       toast.success(`${mode} resync: ${agg.updated} updated, ${agg.errors} errors`);
-    } catch (err: any) {
-      const message = err?.message || 'Unknown error';
+    } catch (err) {
+      const message = (err as { message?: string } | null | undefined)?.message || 'Unknown error';
       addPropertyLog(`Resync failed: ${message}`, 'error');
       toast.error(`Resync failed: ${message}`);
     } finally {
@@ -450,7 +450,7 @@ const AdminDashboard: React.FC = () => {
       let offset = 0;
       let batchNum = 0;
 
-      while (true) {
+      for (;;) {
         batchNum++;
         addTierLog(`Batch ${batchNum} starting at offset ${offset} (instance: prod, dryRun: ${dryRun})...`);
         const result = await fn({ instance: 'prod', dryRun, startOffset: offset });
@@ -481,8 +481,8 @@ const AdminDashboard: React.FC = () => {
       }
       addTierLog(`${mode} recompute completed across ${batchNum} batch(es)!`, 'success');
       toast.success(`${mode} recompute: ${agg.recomputed} recomputed, ${agg.unchanged} unchanged, ${agg.checksBackfilled} check docs backfilled, ${agg.errors} errors`);
-    } catch (err: any) {
-      const message = err?.message || 'Unknown error';
+    } catch (err) {
+      const message = (err as { message?: string } | null | undefined)?.message || 'Unknown error';
       addTierLog(`Recompute failed: ${message}`, 'error');
       toast.error(`Recompute failed: ${message}`);
     } finally {
@@ -527,7 +527,7 @@ const AdminDashboard: React.FC = () => {
       let startAfterId: string | null = null;
       let batchNum = 0;
 
-      while (true) {
+      for (;;) {
         batchNum++;
         addOnboardingBackfillLog(
           `Batch ${batchNum}${startAfterId ? ` (after id ${startAfterId})` : ''}...`,
@@ -572,8 +572,8 @@ const AdminDashboard: React.FC = () => {
       toast.success(
         `${mode} backfill: ${agg.stamped} stamped, ${agg.alreadySynced} already synced, ${agg.errors} errors`,
       );
-    } catch (err: any) {
-      const message = err?.message || 'Unknown error';
+    } catch (err) {
+      const message = (err as { message?: string } | null | undefined)?.message || 'Unknown error';
       addOnboardingBackfillLog(`Backfill failed: ${message}`, 'error');
       toast.error(`Backfill failed: ${message}`);
     } finally {

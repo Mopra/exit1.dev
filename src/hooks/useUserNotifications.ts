@@ -78,7 +78,7 @@ export const useUserNotifications = () => {
         setNotifications(notifs);
         setLoading(false);
       },
-      (error: any) => {
+      (error) => {
         console.error("Error fetching user notifications:", error);
         setLoading(false);
       }

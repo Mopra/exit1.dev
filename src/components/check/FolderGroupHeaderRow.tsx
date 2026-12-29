@@ -3,6 +3,7 @@ import { TableCell, TableRow } from "../ui";
 import { cn } from "@/lib/utils";
 import React from "react";
 import type { SyntheticListenerMap } from "@dnd-kit/core/dist/hooks/utilities";
+import type { DraggableAttributes } from "@dnd-kit/core";
 import { FOLDER_COLORS, type FolderColorValue } from "../../lib/folder-utils";
 
 // Per-color row styles using the predefined --folder-* tokens. Tailwind can
@@ -81,7 +82,7 @@ type FolderGroupHeaderRowProps = {
   /** Listeners that initiate a drag when attached to an element */
   dragListeners?: SyntheticListenerMap;
   /** Accessibility / drag attributes from useSortable */
-  dragAttributes?: Record<string, any>;
+  dragAttributes?: DraggableAttributes;
 };
 
 export function FolderGroupHeaderRow({

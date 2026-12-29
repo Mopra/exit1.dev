@@ -55,7 +55,7 @@ export const useNotifications = () => {
         where('active', '==', true),
         orderBy('createdAt', 'desc')
       );
-    } catch (err) {
+    } catch {
       // Fallback: query all and filter client-side
       q = query(collection(db, 'system_notifications'));
     }
@@ -64,7 +64,7 @@ export const useNotifications = () => {
       q,
       (snapshot) => {
         const now = Date.now();
-        let notifs = snapshot.docs
+        const notifs = snapshot.docs
           .map(doc => {
             const data = doc.data();
             return { 
@@ -83,7 +83,7 @@ export const useNotifications = () => {
         setNotifications(notifs);
         setLoading(false);
       },
-      (error: any) => {
+      (error) => {
         console.error("Error fetching system notifications:", error);
         // Don't show toast for user-facing component - just fail silently
         // The index error will be shown in console with a link to create it

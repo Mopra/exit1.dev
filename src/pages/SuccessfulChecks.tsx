@@ -30,7 +30,7 @@ const SuccessfulChecks: React.FC = () => {
   const navigate = useNavigate();
   const accountId = useAccountId();
   
-  const log = React.useCallback((_msg: string) => {}, []);
+  const log = React.useCallback(() => {}, []);
   
   const { checks } = useChecks(accountId, log);
   
@@ -412,7 +412,7 @@ const SuccessfulChecks: React.FC = () => {
         </div>
       ) : (
         <GlowCard>
-          <ScrollArea className="overflow-x-auto" onMouseDown={handleHorizontalScroll as any}>
+          <ScrollArea className="overflow-x-auto" onMouseDown={handleHorizontalScroll}>
           <div className="min-w-[700px] w-full">
           <Table>
             <TableHeader>

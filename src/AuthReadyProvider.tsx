@@ -8,7 +8,7 @@ const AuthReadyContext = createContext(false);
 
 // Debug logging setup - only log important state changes
 const DEBUG_MODE = import.meta.env.DEV || import.meta.env.VITE_DEBUG_AUTH === 'true';
-const log = (message: string, data?: any) => {
+const log = (message: string, data?: unknown) => {
   if (DEBUG_MODE) {
     console.log(`[AuthReadyProvider] ${message}`, data || '');
   }

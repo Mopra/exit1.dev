@@ -129,7 +129,6 @@ const Checks: React.FC = () => {
     bulkMoveToFolder,
     restoreCheckFolders,
     manualCheck,
-    setCheckFolder: _setCheckFolder, // Available for non-debounced use cases
     debouncedSetCheckFolder,
     flushPendingFolderUpdates,
     renameFolder,
@@ -278,8 +277,8 @@ const Checks: React.FC = () => {
         toast.success(`Recurring maintenance set for ${count} check${count !== 1 ? 's' : ''}`);
       }
       setMaintenanceDialog({ open: false, checks: [] });
-    } catch (err: any) {
-      toast.error(err.message || 'Failed to configure maintenance');
+    } catch (err) {
+      toast.error((err as { message?: string }).message || 'Failed to configure maintenance');
     } finally {
       setMaintenanceLoading(false);
     }
@@ -289,8 +288,8 @@ const Checks: React.FC = () => {
     try {
       await cancelScheduledMaintenance(check.id);
       toast.success('Scheduled maintenance cancelled');
-    } catch (err: any) {
-      toast.error(err.message || 'Failed to cancel scheduled maintenance');
+    } catch (err) {
+      toast.error((err as { message?: string }).message || 'Failed to cancel scheduled maintenance');
     }
   }, [cancelScheduledMaintenance]);
 
@@ -298,8 +297,8 @@ const Checks: React.FC = () => {
     try {
       await deleteRecurringMaintenance(check.id);
       toast.success('Recurring maintenance deleted');
-    } catch (err: any) {
-      toast.error(err.message || 'Failed to delete recurring maintenance');
+    } catch (err) {
+      toast.error((err as { message?: string }).message || 'Failed to delete recurring maintenance');
     }
   }, [deleteRecurringMaintenance]);
 
@@ -574,7 +573,7 @@ const Checks: React.FC = () => {
 
       // Refresh (realtime subscription will also update UI)
       refresh();
-    } catch (error: any) {
+    } catch (error) {
       console.error('Error saving check:', error);
       const parsedError = parseFirebaseError(error);
       setErrorModal({

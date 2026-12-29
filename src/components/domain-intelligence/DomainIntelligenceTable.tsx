@@ -592,7 +592,7 @@ const DomainIntelligenceTable: React.FC<DomainIntelligenceTableProps> = ({
                     return [header, ...rows];
                   })
                 : sortedDomains.map((domain) => ({ domain }))
-              ).map((item: any) => {
+              ).map((item) => {
                 if (!('domain' in item)) return item as React.ReactNode;
                 const domain: DomainIntelligenceItem = item.domain;
                 const badge = getDomainStatusBadge(domain.status, domain.daysUntilExpiry, { lastCheckedAt: domain.lastCheckedAt, lastError: domain.lastError });

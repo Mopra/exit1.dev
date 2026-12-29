@@ -23,6 +23,9 @@ import { putBackFailed, undoChange } from '../lib/optimistic-rollback';
 import { changedSettingsFor, listNames } from '../lib/bulk-region';
 import { normalizeFolder, folderHasPrefix, replaceFolderPrefix, getFolderPathError } from '../lib/folder-utils';
 
+/** What a catch block here reads off a thrown value before re-throwing it. */
+type ThrownError = { code?: string; message?: string };
+
 // Development flag for debug logging
 const DEBUG_MODE = import.meta.env.DEV && import.meta.env.VITE_DEBUG_CHECKS === 'true';
 
@@ -190,7 +193,7 @@ export function useChecks(
 
           // Filter out checks that are being optimistically deleted so
           // onSnapshot doesn't re-add them before the server confirms.
-          let merged: Website[] = pendingDeletesRef.current.size > 0
+          const merged: Website[] = pendingDeletesRef.current.size > 0
             ? docs.filter(d => !pendingDeletesRef.current.has(d.id))
             : docs;
 
@@ -414,7 +417,8 @@ export function useChecks(
       // Remove from optimistic updates and invalidate cache
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Revert optimistic update on failure
       setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
@@ -461,7 +465,8 @@ export function useChecks(
 
       folderUpdatesRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Revert optimistic update on failure
       setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       folderUpdatesRef.current.delete(id);
@@ -502,7 +507,8 @@ export function useChecks(
       // Clear folder update tracking
       updates.forEach((_, id) => folderUpdatesRef.current.delete(id));
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Revert optimistic updates on failure
       setChecks(prevChecks => {
         const originalFolders = new Map<string, string | null>();
@@ -621,7 +627,8 @@ export function useChecks(
 
       for (const id of nextFolderById.keys()) folderUpdatesRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       setChecks((prev) => undoChange(prev, affected, new Set(nextFolderById.keys()), change));
       for (const id of nextFolderById.keys()) folderUpdatesRef.current.delete(id);
       if (error.code === 'permission-denied') {
@@ -688,7 +695,8 @@ export function useChecks(
 
       for (const id of nextFolderById.keys()) folderUpdatesRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       setChecks((prev) => undoChange(prev, affected, new Set(nextFolderById.keys()), change));
       for (const id of nextFolderById.keys()) folderUpdatesRef.current.delete(id);
       if (error.code === 'permission-denied') {
@@ -728,7 +736,8 @@ export function useChecks(
       optimisticUpdatesRef.current.delete(id);
       pendingDeletesRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Revert optimistic update on failure
       setChecks(prevChecks => putBackFailed(prevChecks, originalChecks, new Set([id])));
       optimisticUpdatesRef.current.delete(id);
@@ -832,7 +841,8 @@ export function useChecks(
 
       updatesToWrite.forEach(({ id }) => optimisticUpdatesRef.current.delete(id));
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Revert to pre-drag state on failure
       setChecks(snapshot);
       updatesToWrite.forEach(({ id }) => optimisticUpdatesRef.current.delete(id));
@@ -919,7 +929,8 @@ export function useChecks(
 
       updatesToWrite.forEach(({ id }) => optimisticUpdatesRef.current.delete(id));
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Revert to pre-reorder state
       setChecks(sorted.map((c, i) => ({ ...c, orderIndex: i * ORDER_INDEX_GAP })));
       updatesToWrite.forEach(({ id }) => optimisticUpdatesRef.current.delete(id));
@@ -966,7 +977,8 @@ export function useChecks(
       // Remove from optimistic updates and invalidate cache
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Revert optimistic update on failure
       setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
@@ -1022,7 +1034,8 @@ export function useChecks(
       ids.forEach(id => optimisticUpdatesRef.current.delete(id));
       ids.forEach(id => pendingDeletesRef.current.delete(id));
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Revert optimistic update on failure
       setChecks(prevChecks => putBackFailed(prevChecks, originalChecks, failedIds));
       ids.forEach(id => optimisticUpdatesRef.current.delete(id));
@@ -1098,7 +1111,8 @@ export function useChecks(
       // Remove from optimistic updates and invalidate cache
       ids.forEach(id => optimisticUpdatesRef.current.delete(id));
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Revert optimistic update on failure
       setChecks(prev => undoChange(prev, checksToUpdate, failedIds, change));
       ids.forEach(id => optimisticUpdatesRef.current.delete(id));
@@ -1283,7 +1297,8 @@ export function useChecks(
       invalidateCache();
       log(`Bulk moved ${ids.length} check(s) to folder: ${normalizedFolder ?? '(none)'}`);
       return previousFolders;
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Rollback
       setChecks(prev => undoChange(prev, checksToUpdate, new Set(ids), change));
       ids.forEach(id => folderUpdatesRef.current.delete(id));
@@ -1324,7 +1339,8 @@ export function useChecks(
       toRestore.forEach(e => folderUpdatesRef.current.delete(e.id));
       invalidateCache();
       log(`Restored folders for ${toRestore.length} check(s)`);
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       setChecks(prev => undoChange(prev, checks, new Set(folderById.keys()), change));
       toRestore.forEach(e => folderUpdatesRef.current.delete(e.id));
       log('Error restoring folders: ' + error.message);
@@ -1384,7 +1400,8 @@ export function useChecks(
       optimisticUpdatesRef.current.delete(id);
       manualChecksInProgressRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Revert optimistic update on failure
       setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
@@ -1449,7 +1466,8 @@ export function useChecks(
 
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       // Rollback
       setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
@@ -1483,7 +1501,8 @@ export function useChecks(
       if (!result.success) throw new Error(result.error || 'Failed to schedule maintenance');
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
       log('Error scheduling maintenance: ' + error.message);
@@ -1511,7 +1530,8 @@ export function useChecks(
       if (!result.success) throw new Error(result.error || 'Failed to cancel scheduled maintenance');
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
       log('Error cancelling scheduled maintenance: ' + error.message);
@@ -1545,7 +1565,8 @@ export function useChecks(
       if (!result.success) throw new Error(result.error || 'Failed to set recurring maintenance');
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
       log('Error setting recurring maintenance: ' + error.message);
@@ -1572,7 +1593,8 @@ export function useChecks(
       if (!result.success) throw new Error(result.error || 'Failed to delete recurring maintenance');
       optimisticUpdatesRef.current.delete(id);
       invalidateCache();
-    } catch (error: any) {
+    } catch (caught) {
+      const error = caught as ThrownError;
       setChecks(prev => undoChange(prev, [check], new Set([id]), change));
       optimisticUpdatesRef.current.delete(id);
       log('Error deleting recurring maintenance: ' + error.message);

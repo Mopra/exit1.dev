@@ -78,9 +78,10 @@ import { SilentCheckLabel, type SilentState } from './SilentCheckLabel';
 import { MethodNotAcceptedLabel } from './MethodNotAccepted';
 import { methodNotAccepted } from '../../lib/method-not-accepted';
 import type { SyntheticListenerMap } from '@dnd-kit/core/dist/hooks/utilities';
+import type { DraggableAttributes } from '@dnd-kit/core';
 
 // Context to thread sortable drag listeners from the row wrapper to the grip handle
-const DragHandleContext = createContext<{ listeners?: SyntheticListenerMap; attributes?: Record<string, any> }>({});
+const DragHandleContext = createContext<{ listeners?: SyntheticListenerMap; attributes?: DraggableAttributes }>({});
 
 // Wraps a table row to make it sortable via @dnd-kit
 function SortableCheckRow({ id, disabled, children, className, rowRef, style, ...rest }: {

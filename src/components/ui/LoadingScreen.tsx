@@ -11,9 +11,7 @@ interface LoadingScreenProps {
 }
 
 const LoadingScreen: React.FC<LoadingScreenProps> = ({
-  type: _type = 'module',
   message = 'Loading...',
-  loadingState: _loadingState = 'loading',
   className = ''
 }) => {
   return (

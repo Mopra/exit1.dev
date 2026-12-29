@@ -23,6 +23,6 @@ export const copyToClipboard = async (text: string): Promise<boolean> => {
   }
 };
 
-export const copyRowData = (entry: any): string => {
+export const copyRowData = (entry: unknown): string => {
   return JSON.stringify(entry, null, 2);
 };

@@ -56,7 +56,7 @@ function bootApp() {
 
   // Debug logging setup
   const DEBUG_MODE = import.meta.env.DEV || import.meta.env.VITE_DEBUG === 'true';
-  const log = (message: string, data?: any) => {
+  const log = (message: string, data?: unknown) => {
     if (DEBUG_MODE) {
       console.log(`[Main] ${message}`, data || '');
     }

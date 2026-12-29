@@ -521,7 +521,7 @@ export default function WebhookForm({
       });
 
       handleClose();
-    } catch (error) {
+    } catch {
       form.setError('customHeaders', {
         type: 'manual',
         message: 'Invalid JSON format'

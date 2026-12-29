@@ -117,7 +117,7 @@ const formatTimeSinceUpdate = (lastUpdate: number) => {
   return `${hours}h ago`;
 };
 
-const noop = (_msg: string) => {};
+const noop = () => {};
 
 // Categorical timing-stage labels — each stage gets a distinct hue, all
 // driven by --stage-* tokens in src/style.css.

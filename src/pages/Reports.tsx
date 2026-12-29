@@ -63,7 +63,7 @@ type ChartDataPoint = {
 const Reports: React.FC = () => {
   const accountId = useAccountId();
   const navigate = useNavigate();
-  const log = React.useCallback((_msg: string) => {}, []);
+  const log = React.useCallback(() => {}, []);
   // Use non-realtime mode to reduce Firestore reads - Reports page only needs the check list for the dropdown
   const { checks, loading: checksLoading } = useChecks(accountId, log, { realtime: false });
   const hasNoChecks = !checksLoading && (!checks || checks.length === 0);
@@ -999,7 +999,7 @@ const Reports: React.FC = () => {
                           />
                         )}
                         <ChartTooltip content={<ChartTooltipContent />} />
-                        <ChartLegend content={<ChartLegendContent /> as any} />
+                        <ChartLegend content={<ChartLegendContent />} />
                         <Recharts.Line 
                           dataKey="incidents" 
                           name="Incidents" 

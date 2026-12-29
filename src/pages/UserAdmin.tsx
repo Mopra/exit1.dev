@@ -48,7 +48,7 @@ const UserAdmin: React.FC = () => {
     try {
       await deleteUser(id);
       toast.success('User deleted successfully');
-    } catch (error) {
+    } catch {
       toast.error('Failed to delete user');
     }
   };
@@ -57,7 +57,7 @@ const UserAdmin: React.FC = () => {
     try {
       await bulkDeleteUsers(ids);
       toast.success(`${ids.length} users deleted successfully`);
-    } catch (error) {
+    } catch {
       toast.error('Failed to delete users');
     }
   };
@@ -66,7 +66,7 @@ const UserAdmin: React.FC = () => {
     try {
       await refresh();
       toast.success('Users refreshed');
-    } catch (error) {
+    } catch {
       toast.error('Failed to refresh users');
     }
   };

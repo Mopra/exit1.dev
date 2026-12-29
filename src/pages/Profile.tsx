@@ -110,8 +110,8 @@ const Profile: React.FC = () => {
       });
 
       setSuccess('Profile updated successfully!');
-    } catch (err: any) {
-      setError(err.errors?.[0]?.message || 'Failed to update profile');
+    } catch (err) {
+      setError((err as { errors?: { message?: string }[] }).errors?.[0]?.message || 'Failed to update profile');
     } finally {
       setIsSavingProfile(false);
     }
@@ -134,8 +134,8 @@ const Profile: React.FC = () => {
       } else {
         setError('Connection not found');
       }
-    } catch (err: any) {
-      setError(err.errors?.[0]?.message || 'Failed to disconnect account');
+    } catch (err) {
+      setError((err as { errors?: { message?: string }[] }).errors?.[0]?.message || 'Failed to disconnect account');
     } finally {
       setIsDisconnecting(false);
     }
@@ -158,8 +158,8 @@ const Profile: React.FC = () => {
       // Backend deletes both Firestore data and Clerk user via admin API,
       // so we just need to sign out locally
       await signOut();
-    } catch (err: any) {
-      const msg = err.message || 'Failed to delete account';
+    } catch (err) {
+      const msg = (err as { message?: string }).message || 'Failed to delete account';
       setDeleteError(msg);
     } finally {
       setIsDeleting(false);

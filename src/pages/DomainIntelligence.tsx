@@ -540,7 +540,7 @@ const EnableDomainModal: React.FC<EnableDomainModalProps> = ({
   enabledCheckIds,
   bulkEnableDomainExpiry,
 }) => {
-  const log = useCallback((_msg: string) => {}, []);
+  const log = useCallback(() => {}, []);
   const { checks } = useChecks(userId, log, { realtime: true });
   const [checksToEnable, setChecksToEnable] = useState<Set<string>>(new Set());
   const [enabling, setEnabling] = useState(false);

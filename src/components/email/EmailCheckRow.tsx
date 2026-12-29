@@ -53,7 +53,6 @@ export interface EmailCheckRowProps {
 const EmailCheckRow = memo(function EmailCheckRow({
   check,
   perCheck,
-  checkFilterMode: _checkFilterMode,
   defaultEvents,
   showFolder,
   isSelected,

@@ -77,7 +77,7 @@ const NotificationBell = () => {
     try {
       const markAsReadFn = httpsCallable(functions, 'markNotificationAsRead');
       await markAsReadFn({ notificationId, read });
-    } catch (error: any) {
+    } catch (error) {
       console.error(`Error marking notification as ${read ? 'read' : 'unread'}:`, error);
       toast.error(`Failed to mark notification as ${read ? 'read' : 'unread'}`);
     }
@@ -97,7 +97,7 @@ const NotificationBell = () => {
       }
 
       toast.success('All notifications marked as read');
-    } catch (error: any) {
+    } catch (error) {
       console.error('Error marking all notifications as read:', error);
       toast.error('Failed to mark all notifications as read');
     }
@@ -140,7 +140,7 @@ const NotificationBell = () => {
       try {
         const deleteNotificationFn = httpsCallable(functions, 'deleteUserNotification');
         await deleteNotificationFn({ notificationId: notification.id });
-      } catch (error: any) {
+      } catch (error) {
         console.error('Error removing notification:', error);
         toast.error('Failed to remove notification');
       }

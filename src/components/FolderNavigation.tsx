@@ -44,7 +44,7 @@ function buildFolderTree(checks: Website[]) {
 
         const parts = splitFolderPath(folder);
         let cursor = root;
-        let pathParts: string[] = [];
+        const pathParts: string[] = [];
         for (const part of parts) {
             pathParts.push(part);
             const fullPath = joinPath(pathParts);

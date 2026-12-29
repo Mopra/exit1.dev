@@ -174,7 +174,7 @@ const WebhookEventBadges: React.FC<{
       return (
         <Badge
           key={e.value}
-          variant={isOn && webhook.enabled ? e.badgeVariant as any : "outline"}
+          variant={isOn && webhook.enabled ? e.badgeVariant : "outline"}
           className={`text-xs px-2 py-0.5 cursor-pointer transition-all hover:opacity-80 ${!webhook.enabled || !isOn ? 'opacity-50' : ''} ${isOn && webhook.enabled ? '' : 'hover:opacity-100'}`}
           onClick={(ev) => {
             ev.stopPropagation();

@@ -124,7 +124,7 @@ const SystemNotifications: React.FC = () => {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="grid gap-2">
                     <Label htmlFor="type">Type</Label>
-                    <Select value={type} onValueChange={(v: any) => setType(v)}>
+                    <Select value={type} onValueChange={(v) => setType(v as typeof type)}>
                       <SelectTrigger>
                         <SelectValue placeholder="Select type" />
                       </SelectTrigger>

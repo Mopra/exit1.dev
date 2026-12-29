@@ -55,7 +55,8 @@ export function ForgotPasswordForm({
         identifier: email.trim(),
       });
       setStep('code');
-    } catch (err: any) {
+    } catch (caught) {
+      const err = caught as { errors?: { code?: string; message?: string }[] };
       // Same trap as the sign-in form. Accounts with no password normally keep
       // `reset_password_email_code`, so this path is their way back in, but an
       // account that lacks it (a purely social sign-up, say) throws
@@ -95,8 +96,8 @@ export function ForgotPasswordForm({
       } else {
         setError('Verification failed. Please try again.');
       }
-    } catch (err: any) {
-      setError(err.errors?.[0]?.message || 'Invalid verification code. Please try again.');
+    } catch (err) {
+      setError((err as { errors?: { message?: string }[] }).errors?.[0]?.message || 'Invalid verification code. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -144,8 +145,8 @@ export function ForgotPasswordForm({
       } else {
         setError('Password reset failed. Please try again.');
       }
-    } catch (err: any) {
-      setError(err.errors?.[0]?.message || 'Failed to reset password. Please try again.');
+    } catch (err) {
+      setError((err as { errors?: { message?: string }[] }).errors?.[0]?.message || 'Failed to reset password. Please try again.');
     } finally {
       setLoading(false);
     }

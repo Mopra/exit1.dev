@@ -939,7 +939,7 @@ export default function CheckForm({
 
     if (isPingCheck) {
       const pingHost = data.url.trim();
-      if (!pingHost || !/^[a-zA-Z0-9]([a-zA-Z0-9\-\.]*[a-zA-Z0-9])?$/.test(pingHost)) {
+      if (!pingHost || !/^[a-zA-Z0-9]([a-zA-Z0-9\-.]*[a-zA-Z0-9])?$/.test(pingHost)) {
         form.setError('url', {
           type: 'manual',
           message: 'Enter a valid hostname or IP address, e.g. example.com or 1.2.3.4'
@@ -969,7 +969,7 @@ export default function CheckForm({
 
     if (isDnsCheck) {
       const domain = data.url.trim();
-      if (!domain || !/^[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?)*\.[a-zA-Z]{2,}$/.test(domain)) {
+      if (!domain || !/^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*\.[a-zA-Z]{2,}$/.test(domain)) {
         form.setError('url', {
           type: 'manual',
           message: 'Enter a valid domain like example.com (no protocol)'
@@ -982,7 +982,7 @@ export default function CheckForm({
       const domain = data.url.trim();
       // Same shape as DNS — bare domain, no protocol. The backend re-validates
       // against the RDAP-supported TLD list.
-      if (!domain || !/^[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?)*\.[a-zA-Z]{2,}$/.test(domain)) {
+      if (!domain || !/^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*\.[a-zA-Z]{2,}$/.test(domain)) {
         form.setError('url', {
           type: 'manual',
           message: 'Enter a valid domain like example.com (no protocol)'

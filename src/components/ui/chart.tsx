@@ -316,18 +316,18 @@ function getPayloadConfigFromPayload(
 
   const payloadPayload =
     "payload" in payload &&
-    typeof (payload as any).payload === "object" &&
-    (payload as any).payload !== null
-      ? (payload as any).payload
+    typeof payload.payload === "object" &&
+    payload.payload !== null
+      ? payload.payload
       : undefined
 
   let configLabelKey: string = key
 
   if (
-    key in (payload as any) &&
-    typeof (payload as any)[key as keyof typeof payload] === "string"
+    key in payload &&
+    typeof payload[key as keyof typeof payload] === "string"
   ) {
-    configLabelKey = (payload as any)[key as keyof typeof payload] as string
+    configLabelKey = payload[key as keyof typeof payload] as string
   } else if (
     payloadPayload &&
     key in payloadPayload &&
@@ -339,8 +339,8 @@ function getPayloadConfigFromPayload(
   }
 
   return configLabelKey in config
-    ? (config as any)[configLabelKey]
-    : (config as any)[key as keyof typeof config]
+    ? config[configLabelKey]
+    : config[key as keyof typeof config]
 }
 
 export {
