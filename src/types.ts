@@ -33,6 +33,7 @@ export interface ResponseValidation {
   jsonAssertionsMode?: MatchMode;
 }
 
+// Mirrors Website in functions/src/types.ts by hand: the two must change together.
 export interface Website {
   id: string;
   userId: string;
@@ -40,6 +41,7 @@ export interface Website {
   url: string;
   type?: 'website' | 'api' | 'rest' | 'rest_endpoint' | 'llm' | 'tcp' | 'udp' | 'ping' | 'websocket' | 'redirect' | 'dns' | 'heartbeat' | 'domain';
   status?: 'online' | 'offline' | 'degraded' | 'unknown';
+  lastStatusChange?: number; // ms; set on the probe that flipped `status`. Absent on checks that have not changed since the field was added.
   // Single owning region for where this check executes
   checkRegion?: 'us-central1' | 'europe-west1' | 'asia-southeast1' | 'vps-eu-1' | 'vps-us-1';
   // User-set region override; when set, auto-region detection is skipped
@@ -50,12 +52,17 @@ export interface Website {
   responseTime?: number;
   responseTimeLimit?: number; // Maximum acceptable response time in milliseconds
   lastStatusCode?: number;
+  // Timing breakdown from the last check, in ms
+  dnsMs?: number;
+  connectMs?: number;
+  tlsMs?: number;
+  ttfbMs?: number;
   consecutiveFailures: number;
   consecutiveSuccesses: number;
-  detailedStatus?: 'UP' | 'REDIRECT' | 'REACHABLE_WITH_ERROR' | 'DOWN';
+  detailedStatus?: 'UP' | 'REDIRECT' | 'REACHABLE_WITH_ERROR' | 'DEGRADED' | 'DOWN';
   redirectLocation?: string | null;
   disabled?: boolean;
-  lastError?: string;
+  lastError?: string; // The backend can also send null; not typed here until StatusBadge callers handle it.
   orderIndex?: number;
 
   // Best-effort target geo metadata (cached on check doc by backend)
@@ -72,6 +79,10 @@ export interface Website {
   targetOrg?: string;
   targetIsp?: string;
   targetMetadataLastChecked?: number;
+  // Stamped when a geo refresh attempt fails, so the refresher can back off.
+  targetMetadataLastAttempt?: number;
+  // DNS freshness for targetIp, tracked separately from geo.
+  targetDnsLastChecked?: number;
   // Nano feature: user-defined grouping for large check lists
   folder?: string | null;
   // User-assigned importance, P1 (critical) … P5 (minimal). Alert integrations
@@ -86,6 +97,8 @@ export interface Website {
   lastFailureTime?: number | null;
   downtimeCount?: number;
   lastDowntime?: number | null;
+  uptimeCount?: number;
+  lastUptime?: number;
   // Current lineup. Older docs may carry retired values ('premium', 'scale',
   // 'agency') but those are normalized server-side.
   userTier?: 'free' | 'indie' | 'nano' | 'pro';
@@ -119,6 +132,8 @@ export interface Website {
     lastChecked?: number;
     error?: string;
   };
+  // Last SSL alert state the user was notified about. Undefined means 'ok'.
+  sslAlertedState?: 'ok' | 'warning' | 'warning_14' | 'warning_7' | 'warning_3' | 'warning_1' | 'error';
   
   // Per-check scheduling
   nextCheckAt?: number;
@@ -174,7 +189,7 @@ export interface Website {
   dnsMonitoring?: {
     recordTypes: ('A' | 'AAAA' | 'CNAME' | 'MX' | 'TXT' | 'NS' | 'SOA')[];
     baseline: Record<string, { values: string[]; capturedAt: number }>;
-    lastResult: Record<string, { values: string[]; queriedAt: number; responseTimeMs: number }>;
+    lastResult: Record<string, { values: string[]; queriedAt: number; responseTimeMs: number; timedOut?: boolean }>;
     changes: {
       recordType: string;
       changeType: 'changed' | 'missing' | 'added';
@@ -188,6 +203,32 @@ export interface Website {
 
   // Domain Intelligence (DI) - Domain Expiry Monitoring
   domainExpiry?: DomainExpiry;
+
+  // Set on checks an AI agent created before the account's owner claimed it.
+  // Probes run, but no alert is delivered until the claim clears it.
+  agentUnclaimed?: boolean;
+
+  // Per-check opt-out of multi-region peer confirmation (for geo-blocked or
+  // regional-WAF targets that answer differently per region).
+  peerConfirmDisabled?: boolean;
+
+  // Backend bookkeeping. These arrive in the check documents the app reads,
+  // but the app does not use them.
+  pendingDownEmail?: boolean;
+  pendingDownSince?: number | null;
+  pendingUpEmail?: boolean;
+  pendingUpSince?: number | null;
+  pendingDownSms?: boolean;
+  pendingUpSms?: boolean;
+  pendingDownWebhooks?: boolean;
+  pendingUpWebhooks?: boolean;
+  peerRegion?: string | null;
+  peerStatus?: 'online' | 'offline' | null;
+  peerResponseTime?: number | null;
+  peerCheckedAt?: number | null;
+  peerReachable?: boolean | null;
+  peerDisagreementStreakStartedAt?: number | null;
+  peerDisagreementNotifiedAt?: number | null;
 }
 
 // Domain Intelligence types
