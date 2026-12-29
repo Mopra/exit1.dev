@@ -15,11 +15,10 @@ import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/Label"
 import { Spinner } from '../ui';
 import { EmailCodeStep } from './EmailCodeStep';
-import { db } from '../../firebase';
-import { doc, getDoc } from 'firebase/firestore';
 import { isConsentPath, postAuthFrom, resolvePostAuthDestination } from '@/lib/post-auth';
 import { trackSignUpError, trackSignUpSubmit, trackSignUpVerifyShown } from '@/lib/analytics';
 import { usePageRestored } from '@/hooks/usePageRestored';
+import { getUserMigration } from '@/hooks/useUserMigration';
 import { awaitsEmailCode } from '@/lib/email-code';
 import { CAPTCHA_ERROR_MESSAGE, CLERK_CAPTCHA_PROPS, clerkErrorCode, isCaptchaError } from '@/lib/clerk-errors';
 
@@ -237,12 +236,10 @@ export function LoginForm({
     try {
       // Check migration table to see if user belongs to dev instance
       const normalizedEmail = email.toLowerCase().trim();
-      const migrationDocRef = doc(db, 'userMigrations', normalizedEmail);
-      const migrationDoc = await getDoc(migrationDocRef);
+      const migrationData = await getUserMigration(normalizedEmail);
       
       let isDevUser = false;
-      if (migrationDoc.exists()) {
-        const migrationData = migrationDoc.data();
+      if (migrationData) {
         isDevUser = migrationData.instance === 'dev' && !migrationData.migrated;
         log('Migration check', { email: normalizedEmail, isDevUser, migrationData });
       }

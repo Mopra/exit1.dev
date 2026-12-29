@@ -17,8 +17,6 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Spinner } from '../ui';
 import { EmailCodeStep } from './EmailCodeStep';
 import { TermsLinks, TermsPrompt } from './TermsPrompt';
-import { db } from '../../firebase';
-import { doc, getDoc } from 'firebase/firestore';
 import { isConsentPath, postAuthFrom, resolvePostAuthDestination } from '@/lib/post-auth';
 import {
   signUpMethodFromStrategy,
@@ -32,6 +30,7 @@ import {
 import { awaitsEmailCode } from '@/lib/email-code';
 import { LOOKUP_LIMIT_MS, createSignUpAttempts, withLimit } from '@/lib/sign-up-attempts';
 import { usePageRestored } from '@/hooks/usePageRestored';
+import { getUserMigration } from '@/hooks/useUserMigration';
 import { CAPTCHA_ERROR_MESSAGE, CLERK_CAPTCHA_PROPS, clerkErrorCode, isCaptchaError, isCaptchaShown } from '@/lib/clerk-errors';
 
 type Phase = 'initial' | 'verifying';
@@ -203,11 +202,9 @@ export function SignUpForm({
       const normalizedEmail = email.toLowerCase().trim();
       
       try {
-        const migrationDocRef = doc(db, 'userMigrations', normalizedEmail);
-        const migrationDoc = await withLimit(getDoc(migrationDocRef), LOOKUP_LIMIT_MS);
+        const migrationData = await withLimit(getUserMigration(normalizedEmail), LOOKUP_LIMIT_MS);
         
-        if (migrationDoc.exists()) {
-          const migrationData = migrationDoc.data();
+        if (migrationData) {
           if (migrationData.instance === 'dev' && !migrationData.migrated) {
             if (isDropped()) return false;
             // User exists in dev instance - block sign-up
