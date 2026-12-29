@@ -1,11 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { format } from 'date-fns';
 import { AlertTriangle, ArrowLeft, Link2, Pencil, Plus, Trash2, X, Zap } from 'lucide-react';
 import { toast } from 'sonner';
-import { db } from '../../firebase';
 import { apiClient } from '../../api/client';
-import type { IncidentStatus, IncidentUpdate, LinkedDowntime, StatusPageIncidentDoc } from '../../types';
+import { useStatusIncidents, type StatusIncidentRow } from '../../hooks/useStatusIncidents';
+import type { IncidentStatus, IncidentUpdate, LinkedDowntime } from '../../types';
 import {
   Button,
   Checkbox,
@@ -26,7 +25,7 @@ import {
 import { IncidentStatusChip } from './StatusPageIncidents';
 import { INCIDENT_STATUS_META, INCIDENT_STATUS_ORDER, formatIncidentDuration, formatIncidentTime } from './incident-meta';
 
-type IncidentRow = StatusPageIncidentDoc & { id: string };
+type IncidentRow = StatusIncidentRow;
 type CheckOption = { id: string; name: string };
 type DowntimeWindow = { startedAt: number; endedAt: number | null; durationMs: number };
 
@@ -602,8 +601,6 @@ export const IncidentManagerSheet: React.FC<IncidentManagerSheetProps> = ({
   checks,
   canWrite,
 }) => {
-  const [incidents, setIncidents] = useState<IncidentRow[]>([]);
-  const [loading, setLoading] = useState(true);
   const [view, setView] = useState<'list' | 'new' | string>('list');
 
   const statusPageId = statusPage?.id ?? null;
@@ -613,30 +610,7 @@ export const IncidentManagerSheet: React.FC<IncidentManagerSheetProps> = ({
     if (!open) setView('list');
   }, [open]);
 
-  useEffect(() => {
-    if (!open || !statusPageId || !ownerId) return;
-    setLoading(true);
-    const q = query(
-      collection(db, 'status_page_incidents'),
-      where('userId', '==', ownerId),
-      where('statusPageId', '==', statusPageId),
-      orderBy('startedAt', 'desc'),
-      limit(100),
-    );
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        setIncidents(snapshot.docs.map((d) => ({ id: d.id, ...(d.data() as StatusPageIncidentDoc) })));
-        setLoading(false);
-      },
-      (error) => {
-        console.error('[IncidentManager] Failed to load incidents:', error);
-        toast.error('Failed to load incidents');
-        setLoading(false);
-      },
-    );
-    return () => unsubscribe();
-  }, [open, statusPageId, ownerId]);
+  const { incidents, loading } = useStatusIncidents(open, statusPageId, ownerId);
 
   const selected = view !== 'list' && view !== 'new' ? incidents.find((i) => i.id === view) ?? null : null;
   const openIncidents = incidents.filter((i) => i.status !== 'resolved');
