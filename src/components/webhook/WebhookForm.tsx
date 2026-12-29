@@ -408,7 +408,10 @@ export default function WebhookForm({
     }
   }, [isOpen, editingWebhook]);
 
-  // Reset form when editing webhook changes
+  // Reset the form each time the panel opens, and when the edited webhook
+  // changes. Opening must be a trigger: closing an edit leaves that webhook's
+  // values behind as the form defaults, and the id is undefined both before
+  // and after, so "new" would otherwise open pre-filled with the last edit.
   React.useEffect(() => {
     setTelegramLink({ status: 'idle' });
     if (isOpen && editingWebhook) {
@@ -458,7 +461,10 @@ export default function WebhookForm({
         pushoverTtl: '',
       });
     }
-  }, [editingWebhook?.id]); // Only depend on the ID, not the entire object
+    // Keyed on the open transition and the id, not the whole object, so a
+    // fresh copy of the same webhook never resets the form while typing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, editingWebhook?.id]);
 
   React.useEffect(() => {
     if (!isOpen || !editingWebhook) return;
