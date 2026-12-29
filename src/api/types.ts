@@ -1,73 +1,9 @@
-import type { ResponseValidation } from '../types';
+import type { ResponseValidation, Website } from '../types';
 // Shared API types for all Exit1 clients
 // This file should be kept in sync across all projects (web, CLI, native apps)
 
-// Core website monitoring types
-export interface Website {
-  id: string;
-  url: string;
-  name: string;
-  userId: string;
-  status: 'online' | 'offline' | 'unknown' | 'UP' | 'REDIRECT' | 'REACHABLE_WITH_ERROR' | 'DOWN' | 'disabled';
-  lastChecked: number;
-  lastStatusCode?: number;
-  responseTime?: number;
-  responseTimeLimit?: number; // Maximum acceptable response time in milliseconds
-  lastError?: string;
-  downtimeCount: number;
-  lastDowntime?: number;
-  createdAt: number;
-  updatedAt: number;
-  detailedStatus?: 'UP' | 'REDIRECT' | 'REACHABLE_WITH_ERROR' | 'DOWN';
-  
-  // Cost optimization fields
-  checkFrequency: number; // minutes between checks
-  consecutiveFailures: number; // track consecutive failures
-  lastFailureTime?: number; // when to resume checking after failures
-  userTier: 'free' | 'indie' | 'nano' | 'pro'; // user subscription tier
-  
-  // Dead site management
-  disabled?: boolean; // permanently disabled due to extended downtime
-  disabledAt?: number; // when the site was disabled
-  disabledReason?: string; // reason for disabling (e.g., "Extended downtime")
-  
-  // Ordering
-  orderIndex?: number; // For custom ordering
-  
-  // Nano feature: user-defined grouping for large check lists
-  folder?: string | null;
-  // Admin-only: surface this check as a public uptime landing page (exit1.dev/status).
-  public?: boolean;
-  publicSlug?: string;
-
-  // NEW FIELDS for REST endpoint monitoring
-  type?: 'website' | 'rest_endpoint' | 'llm' | 'tcp' | 'udp' | 'ping' | 'websocket' | 'redirect'; // Type of monitoring target
-  httpMethod?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD'; // HTTP method for REST endpoints
-  expectedStatusCodes?: number[]; // Expected status codes (e.g., [200, 201] for success)
-  requestHeaders?: { [key: string]: string }; // Custom headers for REST requests
-  requestBody?: string; // JSON string for POST/PUT requests
-  cacheControlNoCache?: boolean;
-  ignoreSslErrors?: boolean;
-  responseValidation?: ResponseValidation;
-  
-  // NEW FIELDS for SSL certificate validation
-  sslCertificate?: {
-    valid: boolean;
-    issuer?: string;
-    subject?: string;
-    validFrom?: number; // timestamp
-    validTo?: number; // timestamp
-    daysUntilExpiry?: number;
-    lastChecked?: number;
-    error?: string;
-  };
-  
-  // Number of ICMP packets to send per ping check (1-5). Default: 3.
-  pingPackets?: number;
-
-  // Per-check scheduling
-  nextCheckAt?: number; // timestamp when this check should next run
-}
+// The check document type has one frontend definition, in src/types.ts.
+export type { Website };
 
 // Check history data structure for 24-hour tracking
 export interface CheckHistory {
