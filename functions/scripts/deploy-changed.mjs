@@ -1,17 +1,26 @@
 #!/usr/bin/env node
 /**
- * deploy-changed.mjs — selective, quota-safe Firebase Functions deploy.
+ * deploy-changed.mjs: selective, quota-safe Firebase Functions deploy.
  *
- * Why this exists: this codebase deploys ~120 Gen2 functions. A plain
+ * Why this exists: this codebase deploys about 160 Gen2 functions. A plain
  * `firebase deploy --only functions` issues one WRITE call per function and
  * blows past Gen2's hard quota of 60 deploy/delete calls per 60s per region
- * (not increasable) — that's the rate-limiting + slow-deploy pain. This script
- * deploys only the functions your changes actually affect, in batches of <=10.
+ * (not increasable). This script deploys only the functions your changes
+ * affect, in batches of 20.
  *
- * It reads src/index.ts to learn which functions exist and which source file
- * each comes from, builds the intra-src import graph, and walks it in reverse
- * so a change to a shared module (e.g. config.ts) correctly redeploys every
- * function that transitively imports it — nothing is silently skipped.
+ * How it picks functions: it reads src/index.ts to learn which functions exist
+ * and which source file each comes from, then walks the import graph in reverse
+ * so a change to a shared module redeploys every function that imports it,
+ * directly or through others. The graph is read from the built lib/, so an
+ * import that is only used for types does not count. `--graph source` reads the
+ * source text instead, which counts every import.
+ *
+ * What a real run does, in order:
+ *   1. lint, delete lib/, build. Once, not once per batch.
+ *   2. run the test suite. A failure stops the deploy.
+ *   3. hash lib/ and hand the hash to every batch. The predeploy hook
+ *      (predeploy.mjs) skips lint and build when the hash still matches.
+ *   4. deploy batch after batch, checking the hash after each one.
  *
  * Usage (run from functions/):
  *   npm run deploy:changed                 # deploy fns affected by uncommitted changes
@@ -21,196 +30,110 @@
  *                                          # tree. Use when another session has uncommitted edits
  *                                          # in the same checkout that must not ship.
  *   npm run deploy:changed -- --all        # batched full deploy (quota-safe replacement for `deploy`)
- *   npm run deploy:changed -- --dry-run    # print the plan, deploy nothing
+ *   npm run deploy:changed -- --dry-run    # print the plan. Deploys nothing, builds nothing,
+ *                                          # never touches lib/.
  *   npm run deploy:changed -- --yes        # allow an unexpected full deploy (otherwise it aborts)
- *   npm run deploy:changed -- --chunk 8 --delay 20   # tune batch size / inter-batch delay (s)
+ *   npm run deploy:changed -- --chunk 30   # batch size, 1 to 30. Default 20.
+ *   npm run deploy:changed -- --delay 15   # seconds to wait between batches. Default 0.
+ *   npm run deploy:changed -- --graph source   # count every import in the source text
+ *   npm run deploy:changed -- --skip-tests     # emergencies only: deploy without running the tests
+ *   npm run deploy:changed -- --per-batch-predeploy   # lint and build again in every batch
+ *   npm run deploy:changed -- --dry-run --pretend-changed functions/src/types.ts
+ *                                          # what would a change to this file deploy?
+ *
+ * Old behaviour, if the new one misbehaves:
+ *   --chunk 10 --delay 15 --graph source --per-batch-predeploy
  */
 
 import { execSync, execFileSync } from 'node:child_process';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
+import {
+  HASH_ENV,
+  SKIP_TESTS_ENV,
+  buildLibGraph,
+  buildSourceGraph,
+  exportSignature,
+  hashLib,
+  indexCode,
+  libFreshness,
+  loadTypescript,
+  parseArgs,
+  parseIndexExports,
+  resolveSourceImport,
+  selectTargets,
+  toBatches,
+} from './deploy-lib.mjs';
+
+const LONG_BATCH_SEC = 300;
+
+const fail = (msg, code = 1) => {
+  console.error(`✖ ${msg}`);
+  process.exit(code);
+};
 
 // ---- args ----------------------------------------------------------------
-const argv = process.argv.slice(2);
-const getFlagValue = (name) => {
-  const i = argv.indexOf(name);
-  return i !== -1 && i + 1 < argv.length ? argv[i + 1] : undefined;
-};
-const hasFlag = (name) => argv.includes(name);
+let OPT;
+try {
+  OPT = parseArgs(process.argv.slice(2));
+} catch (err) {
+  fail(`${err.message} Nothing was deployed.`);
+}
 
-const OPT = {
-  base: getFlagValue('--base'),
-  all: hasFlag('--all'),
-  yes: hasFlag('--yes'),
-  dryRun: hasFlag('--dry-run'),
-  committedOnly: hasFlag('--committed-only'),
-  chunk: Math.max(1, parseInt(getFlagValue('--chunk') ?? '10', 10) || 10),
-  delaySec: Math.max(0, parseInt(getFlagValue('--delay') ?? '15', 10) || 15),
-};
-
-// ---- helpers -------------------------------------------------------------
-const REPO_ROOT = execSync('git rev-parse --show-toplevel', { encoding: 'utf8' }).trim();
+// ---- paths ---------------------------------------------------------------
+const REPO_ROOT = path.resolve(execSync('git rev-parse --show-toplevel', { encoding: 'utf8' }).trim());
 const FUNCTIONS_DIR = path.join(REPO_ROOT, 'functions');
 const SRC_DIR = path.join(FUNCTIONS_DIR, 'src');
+const LIB_DIR = path.join(FUNCTIONS_DIR, 'lib');
 const INDEX_TS = path.join(SRC_DIR, 'index.ts');
 
 const norm = (p) => p.split(path.sep).join('/');
+const rel = (f) => norm(path.relative(REPO_ROOT, f));
 
 function git(args) {
   try {
-    return execFileSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8' }).trim();
+    return execFileSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   } catch {
     return '';
   }
 }
 
-/** Resolve a relative import spec (from `fromFile`) to an existing src .ts file, or null. */
-function resolveImport(fromFile, spec) {
-  let base = path.resolve(path.dirname(fromFile), spec);
-  base = base.replace(/\.(js|mjs|cjs|ts|tsx)$/, '');
-  for (const cand of [`${base}.ts`, `${base}.tsx`, path.join(base, 'index.ts')]) {
-    if (existsSync(cand)) return cand;
-  }
-  return null;
-}
-
-// ---- 1. parse index.ts: function name -> source file ---------------------
-function parseIndexExports(src) {
-  const map = new Map(); // exported function name -> absolute source file
-  const reExport = /export\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/gs;
-  for (const m of src.matchAll(reExport)) {
-    const namesBlob = m[1]
-      .replace(/\/\*[\s\S]*?\*\//g, '') // block comments
-      .replace(/\/\/[^\n]*/g, ''); // line comments
-    const file = resolveImport(INDEX_TS, m[2]);
-    if (!file) continue;
-    for (const raw of namesBlob.split(',')) {
-      const name = raw.trim();
-      if (!name) continue;
-      // handle `orig as alias` — the deployed name is the alias
-      const deployed = name.includes(' as ') ? name.split(/\s+as\s+/)[1].trim() : name;
-      if (!deployed) continue;
-      map.set(deployed, file);
-    }
-  }
-  // Lazy exports: lazy((): typeof import('./x') => require('./x'), ['a', 'b']).
-  // index.ts exports almost every function this way so a cold start only loads
-  // its own module. Missing this shape would map those functions to nothing and
-  // silently under-deploy, so a call that does not parse cleanly aborts.
-  const reLazyCall = /\blazy\s*\(/g;
-  const reLazy = /^lazy\s*\(\s*\(\)\s*:\s*typeof\s+import\s*\(\s*['"]([^'"]+)['"]\s*\)\s*=>\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)\s*,\s*\[([^\]]*)\]\s*\)/;
-  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
-  for (const call of code.matchAll(reLazyCall)) {
-    const rest = code.slice(call.index);
-    if (/^lazy\s*\(\s*load\b/.test(rest)) continue; // the helper's own definition
-    const m = rest.match(reLazy);
-    if (!m || m[1] !== m[2]) {
-      console.error(`✖ Unparseable lazy() export in src/index.ts near: ${rest.slice(0, 80)}`);
-      process.exit(1);
-    }
-    const file = resolveImport(INDEX_TS, m[2]);
-    if (!file) {
-      console.error(`✖ lazy() export points at a missing module: ${m[2]}`);
-      process.exit(1);
-    }
-    for (const raw of m[3].split(',')) {
-      const name = raw.trim().replace(/^['"]|['"]$/g, '');
-      if (name) map.set(name, file);
-    }
-  }
-  return map;
-}
-
-/** index.ts with comments and whitespace removed, to tell code edits from prose edits. */
-const indexCode = (src) =>
-  src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '').replace(/\s+/g, '');
-
-/** Stable "name -> file" signature, for comparing two revisions of index.ts. */
-const exportSignature = (map) =>
-  [...map.entries()].map(([n, f]) => `${n}=${norm(path.relative(REPO_ROOT, f))}`).sort().join('\n');
-
+// ---- 1. index.ts: function name -> source file ---------------------------
+const resolveFromIndex = (spec) => resolveSourceImport(INDEX_TS, spec);
 const indexSrc = readFileSync(INDEX_TS, 'utf8');
-const fnToFile = parseIndexExports(indexSrc);
-const deployedFiles = new Set(fnToFile.values()); // source files that export deployed functions
-
-if (fnToFile.size === 0) {
-  console.error('✖ Could not parse any functions from src/index.ts — aborting.');
-  process.exit(1);
+let fnToFile;
+try {
+  fnToFile = parseIndexExports(indexSrc, resolveFromIndex);
+} catch (err) {
+  fail(err.message);
 }
+if (fnToFile.size === 0) fail('Could not parse any functions from src/index.ts. Aborting.');
 const ALL_FNS = [...fnToFile.keys()].sort();
 
-// ---- 2. build intra-src import graph (reverse) ---------------------------
-// reverseDeps: file -> set of files that import it (one hop)
-const allSrcFiles = git(['ls-files', 'functions/src'])
-  .split('\n')
-  .filter((p) => /\.tsx?$/.test(p) && !p.includes('/__tests__/'))
-  .map((p) => path.join(REPO_ROOT, p));
-
-// A module can be pulled in three ways here, and missing any one of them makes the
-// graph under-report — which deploys stale code while reporting success. Dynamic
-// import() is the easy one to forget because it carries no `from` keyword: several
-// modules defer heavy deps (bigquery, deploy-mode) that way to keep cold starts lean,
-// and status-pages.ts reaches bigquery.ts *only* like that. That gap is why the
-// August 2026 status-page history fix landed in bigquery.ts but never reached
-// getStatusPage{Heartbeat,Snapshot,Uptime} — they kept serving the old 25-check cap.
-const IMPORT_PATTERNS = [
-  /\bfrom\s*['"](\.[^'"]+)['"]/g, // static import / re-export
-  /\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g, // dynamic import()
-  /\brequire\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g, // CJS require
-];
-
-const reverseDeps = new Map();
-for (const file of allSrcFiles) {
-  let txt;
-  try {
-    txt = readFileSync(file, 'utf8');
-  } catch {
-    continue;
-  }
-  for (const importRe of IMPORT_PATTERNS) {
-    for (const m of txt.matchAll(importRe)) {
-      const target = resolveImport(file, m[1]);
-      if (!target) continue;
-      if (!reverseDeps.has(target)) reverseDeps.set(target, new Set());
-      reverseDeps.get(target).add(file);
-    }
-  }
-}
-
-/** All files that transitively import `start` (including `start`). */
-function affectedBy(start) {
-  const seen = new Set([start]);
-  const queue = [start];
-  while (queue.length) {
-    const cur = queue.shift();
-    for (const importer of reverseDeps.get(cur) ?? []) {
-      if (!seen.has(importer)) {
-        seen.add(importer);
-        queue.push(importer);
-      }
-    }
-  }
-  return seen;
-}
-
-// ---- 3. detect changed files --------------------------------------------
+// ---- 2. changed files ----------------------------------------------------
 function changedFiles() {
+  if (OPT.pretendChanged.length) {
+    return OPT.pretendChanged.map((p) => {
+      const abs = path.resolve(REPO_ROOT, p);
+      if (!existsSync(abs)) fail(`--pretend-changed: no such file ${p} (give the path from the repo root).`);
+      return abs;
+    });
+  }
+  // A base that does not resolve would diff to nothing and report "nothing to deploy".
+  if (OPT.base && !git(['rev-parse', '--verify', '--quiet', `${OPT.base}^{commit}`])) {
+    fail(`--base ${OPT.base} is not a commit git knows.`);
+  }
   const set = new Set();
   const add = (out) => out.split('\n').map((s) => s.trim()).filter(Boolean).forEach((p) => set.add(p));
-  if (OPT.committedOnly) {
-    if (!OPT.base) {
-      console.error('--committed-only requires --base <sha>: there is nothing to diff against otherwise.');
-      process.exit(1);
-    }
-  } else {
+  if (!OPT.committedOnly) {
     add(git(['diff', '--name-only', 'HEAD'])); // staged + unstaged vs HEAD
     add(git(['ls-files', '--others', '--exclude-standard'])); // untracked
   }
   if (OPT.base) add(git(['diff', '--name-only', `${OPT.base}...HEAD`])); // branch commits since base
-  return [...set].map((p) => path.join(REPO_ROOT, norm(p)));
+  return [...set].map((p) => path.resolve(REPO_ROOT, p));
 }
 
-// Files whose change forces a full (still-batched) deploy.
+// Files whose change forces a full (still batched) deploy.
 const FULL_DEPLOY_TRIGGERS = [
   'functions/package.json',
   'functions/package-lock.json',
@@ -218,123 +141,236 @@ const FULL_DEPLOY_TRIGGERS = [
   'firebase.json',
 ].map((p) => path.join(REPO_ROOT, p));
 
-// ---- 4. compute the deploy plan -----------------------------------------
-let targets; // array of function names
-let reason;
+// ---- 3. the parts of the plan that do not depend on a graph --------------
+let inFunctions = [];
+let fixedFullReason; // set when every function must go, whatever the graph says
 
-if (OPT.all) {
-  targets = ALL_FNS;
-  reason = '--all flag';
-} else {
+if (!OPT.all) {
   const changed = changedFiles();
-  const inFunctions = changed.filter((f) => f.startsWith(FUNCTIONS_DIR) || FULL_DEPLOY_TRIGGERS.includes(f));
+  inFunctions = changed.filter((f) => f.startsWith(FUNCTIONS_DIR + path.sep) || FULL_DEPLOY_TRIGGERS.includes(f));
 
   if (inFunctions.length === 0) {
-    console.log('✓ No changes under functions/ — nothing to deploy.');
+    console.log('✓ No changes under functions/. Nothing to deploy.');
     process.exit(0);
   }
 
   const forcedFull = inFunctions.find((f) => FULL_DEPLOY_TRIGGERS.includes(f));
 
-  // An edit to index.ts only forces a full deploy when it actually moved the
-  // export surface. It used to force one unconditionally, which billed a
-  // 125-function deploy for fixing a comment, and a deploy nobody wants to run is
-  // a deploy that gets skipped. Comparing the parsed "name -> source file"
+  // An edit to index.ts only forces a full deploy when it moved the export
+  // surface or touched code. It used to force one unconditionally, which billed
+  // a full deploy for fixing a comment, and a deploy nobody wants to run is a
+  // deploy that gets skipped. Comparing the parsed "name -> source file"
   // signature keeps the safety net for anything that renames, adds, moves or
-  // drops an export, and charges nothing for prose. If the previous revision
-  // cannot be read, assume the worst and deploy everything.
-  // index.ts also carries runtime code (the lazy() export helper) that every
-  // function runs on cold start, so any edit outside comments and whitespace
-  // redeploys everything too.
+  // drops an export. index.ts also carries runtime code (the lazy() helper) that
+  // every function runs on cold start, so any edit outside comments and
+  // whitespace redeploys everything too. If the previous revision cannot be
+  // read, assume the worst and deploy everything.
   let surfaceMoved = false;
   let indexCodeChanged = false;
   if (inFunctions.includes(INDEX_TS)) {
     const baseRef = OPT.base && OPT.committedOnly ? OPT.base : 'HEAD';
     const before = git(['show', `${baseRef}:functions/src/index.ts`]);
-    surfaceMoved = !before || exportSignature(parseIndexExports(before)) !== exportSignature(fnToFile);
+    let beforeSignature = null;
+    try {
+      if (before) beforeSignature = exportSignature(parseIndexExports(before, resolveFromIndex), rel);
+    } catch {
+      beforeSignature = null;
+    }
+    surfaceMoved = beforeSignature === null || beforeSignature !== exportSignature(fnToFile, rel);
     indexCodeChanged = !before || indexCode(before) !== indexCode(indexSrc);
   }
 
-  if (forcedFull) {
-    targets = ALL_FNS;
-    reason = `${norm(path.relative(REPO_ROOT, forcedFull))} changed (affects all functions)`;
-  } else if (surfaceMoved) {
-    targets = ALL_FNS;
-    reason = 'src/index.ts changed the export surface';
-  } else if (indexCodeChanged) {
-    targets = ALL_FNS;
-    reason = 'src/index.ts code changed (every function runs it)';
-  } else {
-    // Map each changed src file to the deployed functions it transitively affects.
-    const affectedFiles = new Set();
-    for (const f of inFunctions) {
-      if (!f.startsWith(SRC_DIR)) continue;
-      for (const a of affectedBy(f)) affectedFiles.add(a);
-    }
-    const hit = new Set();
-    for (const [fn, file] of fnToFile) {
-      if (affectedFiles.has(file)) hit.add(fn);
-    }
-    targets = [...hit].sort();
-    reason = 'changed files + their importers';
-  }
+  if (forcedFull) fixedFullReason = `${rel(forcedFull)} changed (affects all functions)`;
+  else if (surfaceMoved) fixedFullReason = 'src/index.ts changed the export surface';
+  else if (indexCodeChanged) fixedFullReason = 'src/index.ts code changed (every function runs it)';
+}
 
-  if (targets.length === 0) {
-    console.log('✓ Changed files affect no deployed functions — nothing to deploy.');
-    console.log('  (changed under functions/: ' + inFunctions.map((f) => norm(path.relative(REPO_ROOT, f))).join(', ') + ')');
-    process.exit(0);
+// Safety: never fall into a full deploy without being asked. If the plan
+// resolves to every function without an explicit --all, stop and make the human
+// opt in.
+function refuseSurpriseFullDeploy(reason) {
+  if (OPT.all || OPT.yes || OPT.dryRun) return;
+  console.error(`✖ This resolved to a FULL deploy of all ${ALL_FNS.length} functions (${reason}).`);
+  console.error('  That is the slow path you are trying to avoid.');
+  console.error('  If you really mean it, re-run with --all (batched) or add --yes. Or commit that change and deploy only what you touched.');
+  process.exit(1);
+}
+
+// ---- 4. graphs -----------------------------------------------------------
+let ts;
+try {
+  ts = loadTypescript();
+} catch {
+  fail('Cannot load typescript from functions/node_modules. Run npm install in functions/ first.');
+}
+
+const changedSrc = inFunctions.filter((f) => f.startsWith(SRC_DIR + path.sep));
+
+/** Plan for one graph: { targets, reason }. */
+function planWith(graph) {
+  if (OPT.all) return { targets: ALL_FNS, reason: '--all flag' };
+  if (fixedFullReason) return { targets: ALL_FNS, reason: fixedFullReason };
+  const sel = selectTargets({ fnToFile, graph, indexFile: INDEX_TS, changed: changedSrc });
+  if (sel.coldStartHit) {
+    return { targets: sel.targets, reason: `${rel(sel.coldStartHit)} is loaded by every function on cold start` };
+  }
+  return { targets: sel.targets, reason: 'changed files + their importers' };
+}
+
+const sourceGraph = buildSourceGraph(SRC_DIR, ts);
+const sourcePlan = planWith(sourceGraph);
+
+const nothingToDeploy = () => {
+  console.log('✓ Changed files affect no deployed functions. Nothing to deploy.');
+  console.log('  (changed under functions/: ' + inFunctions.map(rel).join(', ') + ')');
+  process.exit(0);
+};
+// The source graph counts every import, so nothing here means nothing at all.
+if (sourcePlan.targets.length === 0) nothingToDeploy();
+if (fixedFullReason) refuseSurpriseFullDeploy(fixedFullReason);
+
+// ---- 5. build once (real runs only) --------------------------------------
+function timed(label, command) {
+  const t0 = Date.now();
+  console.log(`\n▶ ${label}: ${command}`);
+  try {
+    execSync(command, { cwd: FUNCTIONS_DIR, stdio: 'inherit' });
+  } catch (err) {
+    fail(`${label} failed (exit ${err.status ?? '?'}). Nothing was deployed.`, err.status || 1);
+  }
+  console.log(`  ${label} took ${Math.round((Date.now() - t0) / 1000)}s`);
+}
+
+if (!OPT.dryRun) {
+  // Lint first: a lint error should not cost us the existing lib.
+  timed('Lint', 'npm run lint');
+  // A clean build, so no stale .js from a deleted source file is uploaded.
+  rmSync(LIB_DIR, { recursive: true, force: true });
+  timed('Build', 'npm run build');
+  if (!existsSync(path.join(LIB_DIR, 'index.js'))) fail('Build left no lib/index.js. Nothing was deployed.');
+  if (OPT.skipTests) {
+    console.warn('\n!!! --skip-tests: DEPLOYING WITHOUT RUNNING THE TEST SUITE. Emergencies only. !!!\n');
+  } else {
+    timed('Tests', 'npm run test:built');
   }
 }
 
-// ---- 5. report + deploy in batches --------------------------------------
-const batches = [];
-for (let i = 0; i < targets.length; i += OPT.chunk) batches.push(targets.slice(i, i + OPT.chunk));
+// ---- 6. pick the graph and the final plan --------------------------------
+let plan = sourcePlan;
+let graphNote = 'source (--graph source)';
+let skippedTypeOnly = [];
+
+if (OPT.all) {
+  graphNote = 'not needed (--all)';
+} else if (OPT.graph === 'lib') {
+  let useLib = true;
+  if (OPT.dryRun) {
+    // A dry run never builds and never touches lib. Other sessions build in this tree.
+    const { fresh, stale } = libFreshness(FUNCTIONS_DIR);
+    if (!fresh) {
+      useLib = false;
+      const names = stale.slice(0, 5).map((f) => path.basename(f)).join(', ');
+      graphNote = `source. lib is older than ${stale.length} source file(s) (${names}${stale.length > 5 ? ', ...' : ''}) and a dry run does not build. A real run builds first and may deploy fewer functions.`;
+    }
+  }
+  if (useLib) {
+    const libGraph = buildLibGraph(FUNCTIONS_DIR, ts, sourceGraph);
+    if (libGraph.orphans.length) {
+      const names = libGraph.orphans.map((f) => rel(f)).join(', ');
+      if (!OPT.dryRun) fail(`lib has .js files with no source file after a clean build: ${names}. Nothing was deployed.`);
+      console.log(`Note: lib has .js files with no source file (${names}). A real run deletes lib before it builds.`);
+    }
+    if (libGraph.reasons.length) {
+      graphNote = `source. The lib graph cannot be trusted here: ${libGraph.reasons.join('; ')}`;
+    } else {
+      const libPlan = planWith(libGraph);
+      const inLib = new Set(libPlan.targets);
+      skippedTypeOnly = sourcePlan.targets.filter((fn) => !inLib.has(fn));
+      plan = libPlan;
+      graphNote = 'lib (built JavaScript: imports used only for types do not count)';
+    }
+  }
+}
+
+const { targets, reason } = plan;
+const batches = toBatches(targets, OPT.chunk);
 
 console.log('');
 console.log(`Deploy plan  (${targets.length}/${ALL_FNS.length} functions, ${batches.length} batch(es) of <=${OPT.chunk})`);
 console.log(`Reason:      ${reason}`);
-console.log(`Functions:   ${targets.join(', ')}`);
+console.log(`Graph:       ${graphNote}`);
+if (targets.length) console.log(`Functions:   ${targets.join(', ')}`);
+if (skippedTypeOnly.length) {
+  console.log(`Skipped as type-only: ${skippedTypeOnly.length} functions: ${skippedTypeOnly.join(', ')}`);
+}
 console.log('');
+
+if (targets.length === 0) nothingToDeploy();
 
 if (OPT.dryRun) {
   batches.forEach((b, i) => console.log(`  batch ${i + 1}: ${b.join(', ')}`));
-  console.log('\n(dry run — nothing deployed)');
+  console.log('\n(dry run: nothing deployed, nothing built)');
   process.exit(0);
 }
 
-// Safety: never *silently* fall into a full deploy. The point of this tool is to
-// avoid the slow, rate-limited all-functions deploy — so if the plan resolved to
-// every function without an explicit --all, stop and make the human opt in.
-if (targets.length === ALL_FNS.length && !OPT.all && !OPT.yes) {
-  console.error(`✖ This resolved to a FULL deploy of all ${ALL_FNS.length} functions (${reason}).`);
-  console.error('  That is the slow / rate-limited path you are trying to avoid.');
-  console.error('  If you really mean it, re-run with --all (batched) or add --yes. Or commit/stash that change and deploy only what you touched.');
-  process.exit(1);
-}
+if (targets.length === ALL_FNS.length) refuseSurpriseFullDeploy(reason);
 
+// ---- 7. deploy in batches ------------------------------------------------
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Before deploying anything the CLI loads every function in the codebase to work out the
 // backend spec, and it allows 10s for that. This codebase is well past what fits in the
 // budget, so the deploy dies with "User code failed to load. Cannot determine backend
-// specification. Timeout after 10000" — which reads like a code fault and isn't one.
+// specification. Timeout after 10000", which reads like a code fault and isn't one.
 // Respect an explicit override; otherwise give discovery room to finish.
 const deployEnv = {
   ...process.env,
   FUNCTIONS_DISCOVERY_TIMEOUT: process.env.FUNCTIONS_DISCOVERY_TIMEOUT ?? '180',
 };
+delete deployEnv[HASH_ENV];
+
+// The hash tells the predeploy hook that lint, build and tests already ran for
+// exactly these files. With --per-batch-predeploy the hook lints and builds in
+// every batch, as it did before. The tests still ran once, above.
+const builtHash = hashLib(FUNCTIONS_DIR);
+if (OPT.perBatchPredeploy) deployEnv[SKIP_TESTS_ENV] = '1';
+else deployEnv[HASH_ENV] = builtHash;
+
+const listBatches = (from, to) => batches.slice(from, to).map((b, i) => `    batch ${from + i + 1}: ${b.join(', ')}`).join('\n');
 
 for (let i = 0; i < batches.length; i++) {
   const only = batches[i].map((fn) => `functions:${fn}`).join(',');
   console.log(`\n▶ Batch ${i + 1}/${batches.length}: ${batches[i].join(', ')}`);
+  const t0 = Date.now();
   try {
     execSync(`firebase deploy --only ${only}`, { cwd: FUNCTIONS_DIR, stdio: 'inherit', shell: true, env: deployEnv });
   } catch (err) {
-    console.error(`\n✖ Batch ${i + 1} failed (exit ${err.status ?? '?'}). Re-run to retry remaining batches.`);
-    process.exit(err.status ?? 1);
+    console.error(`\n✖ Batch ${i + 1} failed (exit ${err.status ?? '?'}).`);
+    if (i > 0) console.error(`  Deployed before it:\n${listBatches(0, i)}`);
+    console.error(`  Not deployed, or only partly:\n${listBatches(i, batches.length)}`);
+    console.error('  Re-run to deploy the rest.');
+    process.exit(err.status || 1);
   }
+  const tookSec = Math.round((Date.now() - t0) / 1000);
+  console.log(`  batch ${i + 1} took ${tookSec}s`);
+  if (tookSec > LONG_BATCH_SEC) {
+    console.warn(`  Warning: that is long for ${batches[i].length} functions. The CLI hides quota waits as retries. If this keeps happening, use a smaller --chunk.`);
+  }
+
+  // Did anything rewrite lib while this batch was uploading? Then this batch,
+  // or the next one, ships different code than the batches before it.
+  if (!OPT.perBatchPredeploy && hashLib(FUNCTIONS_DIR) !== builtHash) {
+    console.error(`\n✖ lib/, package.json or .env changed during batch ${i + 1}. Stopping.`);
+    console.error('  THE FLEET IS SPLIT: the functions below run the build from the start of this run,');
+    console.error(`  except batch ${i + 1}, which may have shipped either version.`);
+    console.error(`  Returned:\n${listBatches(0, i + 1)}`);
+    if (i < batches.length - 1) console.error(`  Not deployed:\n${listBatches(i + 1, batches.length)}`);
+    console.error('  Something else is building in this tree. Stop it, then re-run the whole deploy.');
+    process.exit(1);
+  }
+
   if (i < batches.length - 1 && OPT.delaySec > 0) {
-    console.log(`  …waiting ${OPT.delaySec}s before next batch (Gen2 quota: 60 writes / 60s)…`);
+    console.log(`  waiting ${OPT.delaySec}s before the next batch (Gen2 quota: 60 writes / 60s)`);
     await sleep(OPT.delaySec * 1000);
   }
 }

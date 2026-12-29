@@ -209,11 +209,13 @@
         ".git",
         "firebase-debug.log",
         "firebase-debug.*.log",
-        "*.local"
+        "*.local",
+        ".mrr",
+        "scripts",
+        "__tests__"
       ],
       "predeploy": [
-        "npm --prefix functions run lint",
-        "npm --prefix functions run build"
+        "node functions/scripts/predeploy.mjs"
       ]
     }
   ]

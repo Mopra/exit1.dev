@@ -50,8 +50,17 @@ firebase-debug.log
 docs/
 scripts/
 tests/
-functions/scripts/
 functions/src/migrations/
+
+# functions/scripts: only the deploy tooling is tracked, so a fresh clone can
+# deploy. Everything else in that folder stays local.
+!functions/scripts/
+functions/scripts/*
+!functions/scripts/deploy-changed.mjs
+!functions/scripts/deploy-lib.mjs
+!functions/scripts/predeploy.mjs
+!functions/scripts/deploy-history-check.mjs
+!functions/scripts/__tests__/
 
 # Exception: vps/scripts/ ships with the VPS deploy package (build hooks).
 !vps/scripts/
