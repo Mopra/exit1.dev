@@ -213,11 +213,13 @@ const getNavData = (isAdmin: boolean, smsAlerts: boolean, hasShared: boolean) =>
  */
 function AccountSwitcher() {
   const account = useAccount()
+  // Hooks run before the early return, so the hook count stays the same when
+  // the first team arrives while the sidebar is mounted.
+  const [iconMotion, iconMotionHandlers] = useIconMotion()
   const activeTeams = account.teams.filter((t) => t.active)
   if (activeTeams.length === 0) return null
 
   const currentLabel = account.activeTeam ? teamAccountLabel(account.activeTeam) : "My account"
-  const [iconMotion, iconMotionHandlers] = useIconMotion()
 
   return (
     <SidebarMenuItem>
