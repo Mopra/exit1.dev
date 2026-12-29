@@ -9,7 +9,7 @@ import * as logger from 'firebase-functions/logger';
 // module and badge cold starts should not pay for it before serving the SVG.
 let bigqueryClient: Promise<BigQuery> | null = null;
 const getBigQuery = (): Promise<BigQuery> =>
-  (bigqueryClient ??= import('@google-cloud/bigquery').then(({ BigQuery }) => new BigQuery({ projectId: 'exit1-dev' })));
+  (bigqueryClient ??= import('./bigquery-client.js').then(({ createBigQuery }) => createBigQuery()));
 
 const DATASET_ID = 'checks';
 const TABLE_ID = 'badge_views';
