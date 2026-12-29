@@ -14,6 +14,7 @@ import {
   type PurgeOutcome,
   type PurgeRequest,
   type PurgeTable,
+  type StoredUser,
 } from "../history-retention";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -28,7 +29,7 @@ interface Account {
   /** Age in UTC days of the oldest daily summary. Leave out for none. */
   summaryDays?: number;
   /** User doc `tier`. Leave out for no doc. */
-  doc?: { tier: unknown };
+  doc?: { tier: unknown; planHoldUntil?: unknown };
   /** null: not in Clerk. */
   clerk?: ClerkAccount | null;
   /** Active plan slugs in Clerk. */
@@ -75,8 +76,8 @@ async function run(
         ...overTable.summaries,
       },
     ],
-    readStoredTiers: async () =>
-      new Map(accounts.flatMap((a) => (a.doc ? [[a.id, a.doc.tier] as [string, unknown]] : []))),
+    readStoredUsers: async () =>
+      new Map(accounts.flatMap((a) => (a.doc ? [[a.id, a.doc] as [string, StoredUser]] : []))),
     readClerkAccounts: async () =>
       new Map(accounts.flatMap((a) =>
         a.clerk === null ? [] : [[a.id, a.clerk ?? { hasProGrant: false }] as [string, ClerkAccount]])),
@@ -216,7 +217,7 @@ test("only a 404 counts as missing from Clerk", () => {
 
 test("a failed bulk lookup aborts the run before any delete", async () => {
   const fail = async () => { throw new Error("down"); };
-  for (const dep of ["listCandidates", "readStoredTiers", "readClerkAccounts"] as const) {
+  for (const dep of ["listCandidates", "readStoredUsers", "readClerkAccounts"] as const) {
     let deleted = false;
     const table: Partial<PurgeTable> = {
       deleteRows: async () => { deleted = true; return 0; },
@@ -250,6 +251,40 @@ test("a stale 'free' on the user doc does not shorten a paid plan", async () => 
 test("a running reverse trial (doc nano, Clerk free) keeps Nano retention", async () => {
   const { cutDays } = await run([known("t", "nano", 100, { plans: ["free_user"] })]);
   assert.equal(cutDays("t"), null);
+});
+
+const heldFree = (id: string, planHoldUntil: unknown, tier: unknown = "free") =>
+  known(id, "free", 800, { summaryDays: 800, doc: { tier, planHoldUntil } });
+
+test("an account on hold loses nothing in either table, and the others are purged as usual", async () => {
+  const { outcome, cutDays, summaryDaysLeft, judged } = await run([
+    anchor, heldFree("held", NOW + 1), heldFree("heldOddTier", NOW + DAY, "enterprise"), known("f", "free", 61, { summaryDays: 61 }),
+  ]);
+  for (const id of ["held", "heldOddTier"]) {
+    assert.equal(cutDays(id), null, id);
+    assert.equal(summaryDaysLeft(id), null, id);
+    assert.equal(keptReason(outcome, id), "on_hold", id);
+  }
+  assert.equal(cutDays("f"), TIER_LIMITS.free.retentionDays);
+  assert.equal(summaryDaysLeft("f"), TIER_LIMITS.free.retentionDays);
+  assert.deepEqual(judged, ["f"]);
+});
+
+test("a hold that ended, or none, is purged at the plan's retention", async () => {
+  for (const until of [NOW, NOW - 1, undefined, null]) {
+    const { outcome, cutDays, summaryDaysLeft } = await run([anchor, heldFree("x", until)]);
+    assert.equal(cutDays("x"), TIER_LIMITS.free.retentionDays, String(until));
+    assert.equal(summaryDaysLeft("x"), TIER_LIMITS.free.retentionDays, String(until));
+    assert.equal(keptReason(outcome, "x"), undefined);
+  }
+});
+
+test("a hold that can't be read keeps the rows", async () => {
+  for (const until of ["soon", Math.floor(NOW / 1000), NaN, true, {}]) {
+    const { outcome, deletes, summaryDeletes } = await run([anchor, heldFree("x", until)]);
+    assert.equal(deletes.length + summaryDeletes.length, 0, String(until));
+    assert.equal(keptReason(outcome, "x"), "on_hold");
+  }
 });
 
 test("a confirmed downgrade is cut at the new plan's retention", async () => {

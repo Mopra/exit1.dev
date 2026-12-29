@@ -9,6 +9,8 @@
  *   - Clerk answers for that account.
  * When the two differ, the longer retention wins. Anything else (no answer, an
  * unknown tier or plan, a missing doc) keeps the account's rows and is reported.
+ * So does a hold on plan enforcement (plan-hold-policy.ts): while it runs the
+ * account loses nothing, whatever its plan says. That includes a hold we can't read.
  *
  * Why the user doc is not enough: a failed Clerk lookup is cached there as
  * 'free' (fetchTierFromClerk in init.ts), and lifetime grants live in Clerk
@@ -18,6 +20,7 @@
  * run is tested in __tests__/history-retention.test.ts.
  */
 import { CONFIG, TIER_LIMITS, type Tier } from "./config";
+import { planHoldUntil } from "./plan-hold-policy";
 import { normalizeTierValue } from "./sms-tier";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -62,19 +65,23 @@ export interface PurgeRequest {
 }
 
 export type KeepReason =
+  | "on_hold"
   | "unknown_tier"
   | "no_user_doc"
   | "not_in_clerk"
   | "clerk_lookup_failed"
   | "unknown_plan";
 
+/** The raw user doc fields the purge judges by: `tier` and the hold (PLAN_HOLD_FIELD). */
+export type StoredUser = Readonly<Record<string, unknown>>;
+
 export interface PurgeDeps {
   now: number;
   /** Clerk plan slug to tier. A slug missing here keeps the account's rows. */
   planTiers: Readonly<Record<string, Tier>>;
   tables: PurgeTable[];
-  /** Raw `tier` per user doc. A user without a doc is absent from the map. */
-  readStoredTiers(userIds: string[]): Promise<Map<string, unknown>>;
+  /** A user without a doc is absent from the map. Must throw when the docs can't be read. */
+  readStoredUsers(userIds: string[]): Promise<Map<string, StoredUser>>;
   /** Must throw when Clerk does not answer; an absent account means "does not exist". */
   readClerkAccounts(userIds: string[]): Promise<Map<string, ClerkAccount>>;
   /** Must throw when Clerk does not answer. */
@@ -133,13 +140,14 @@ type Verdict = { tier: Tier } | { keep: KeepReason };
 
 async function judgeAccount(
   userId: string,
-  stored: Map<string, unknown>,
+  stored: Map<string, StoredUser>,
   clerk: Map<string, ClerkAccount>,
   deps: PurgeDeps,
 ): Promise<Verdict> {
   const account = clerk.get(userId);
+  const user = stored.get(userId);
 
-  if (!stored.has(userId)) {
+  if (!user) {
     // Account deletion removes the user doc, the checks and the Clerk user, and
     // leaves the history to this purge. Only when all three are gone, the last
     // one confirmed by a lookup of that user, is the account known to be
@@ -152,7 +160,9 @@ async function judgeAccount(
     }
   }
 
-  const storedTier = resolveRetentionTier(stored.get(userId));
+  if (deps.now < planHoldUntil(user)) return { keep: "on_hold" };
+
+  const storedTier = resolveRetentionTier(user.tier);
   if (!storedTier) return { keep: "unknown_tier" };
   if (!account) return { keep: "not_in_clerk" };
   if (account.hasProGrant) return { tier: longerRetention(storedTier, "pro") };
@@ -232,12 +242,12 @@ export async function runHistoryPurge(deps: PurgeDeps): Promise<PurgeOutcome> {
   const candidates = [...new Set(lists.flatMap((l) => [...l.oldest.keys()]))];
   if (candidates.length === 0) return { status: "done", tables: await finish(new Map()), kept: [] };
 
-  const stored = await deps.readStoredTiers(candidates);
+  const stored = await deps.readStoredUsers(candidates);
 
   // Paid accounts keep rows past the shortest retention, so some always show up
   // here. None at all means the tier data is wrong, not that everyone left.
   const isPaid = (userId: string) => {
-    const tier = resolveRetentionTier(stored.get(userId));
+    const tier = resolveRetentionTier(stored.get(userId)?.tier);
     return tier !== null && tier !== "free";
   };
   if (!candidates.some(isPaid)) return { status: "skipped", reason: "no_paid_accounts" };
@@ -246,7 +256,7 @@ export async function runHistoryPurge(deps: PurgeDeps): Promise<PurgeOutcome> {
   // stored tier's cutoff in any table needs none. Unknown tiers go through, to
   // be reported.
   const due = candidates.filter((userId) => {
-    const tier = resolveRetentionTier(stored.get(userId));
+    const tier = resolveRetentionTier(stored.get(userId)?.tier);
     return tier === null || lists.some((l) => (l.oldest.get(userId) ?? Infinity) < cutoffFor(tier, now, l.table));
   });
   if (due.length === 0) return { status: "done", tables: await finish(new Map()), kept: [] };

@@ -14,7 +14,8 @@ import {
   resolveHistoryStart,
 } from "./bigquery";
 import { CLERK_LIST_CHUNK } from "./clerk-users";
-import { activePlanKeys, isClerkNotFound, planHistoryFloorMs, runHistoryPurge, type ClerkAccount } from "./history-retention";
+import { activePlanKeys, isClerkNotFound, planHistoryFloorMs, runHistoryPurge, type ClerkAccount, type StoredUser } from "./history-retention";
+import { PLAN_HOLD_FIELD } from "./plan-hold-policy";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { FixedWindowRateLimiter } from "./rate-limit";
 import { createHash } from "crypto";
@@ -841,13 +842,13 @@ export const getCheckHistoryForStats = onCall({
   }
 });
 
-/** Raw `tier` per user doc. Users without a doc are absent. */
-async function readStoredTiers(userIds: string[]): Promise<Map<string, unknown>> {
-  const out = new Map<string, unknown>();
+/** Raw tier and plan hold per user doc. Users without a doc are absent. */
+async function readStoredUsers(userIds: string[]): Promise<Map<string, StoredUser>> {
+  const out = new Map<string, StoredUser>();
   for (let i = 0; i < userIds.length; i += 300) {
     const refs = userIds.slice(i, i + 300).map((id) => firestore.collection('users').doc(id));
-    const snaps = await firestore.getAll(...refs, { fieldMask: ['tier'] });
-    for (const snap of snaps) if (snap.exists) out.set(snap.id, snap.get('tier'));
+    const snaps = await firestore.getAll(...refs, { fieldMask: ['tier', PLAN_HOLD_FIELD] });
+    for (const snap of snaps) if (snap.exists) out.set(snap.id, snap.data() ?? {});
   }
   return out;
 }
@@ -891,7 +892,7 @@ export async function runBigQueryHistoryPurge(): Promise<void> {
         { name: 'history', wholeDays: false, listCandidates: listAccountsWithOldHistory, deleteRows: purgeOldCheckHistory },
         { name: 'summaries', wholeDays: true, listCandidates: listAccountsWithOldSummaries, deleteRows: purgeOldDailySummaries },
       ],
-      readStoredTiers,
+      readStoredUsers,
       readClerkAccounts: (userIds) => readClerkAccounts(clerk, userIds),
       fetchActivePlanKeys: async (userId) =>
         activePlanKeys(await clerk.billing.getUserBillingSubscription(userId)),
@@ -912,13 +913,21 @@ export async function runBigQueryHistoryPurge(): Promise<void> {
       logger.error(`BigQuery retention purge skipped, nothing deleted: ${outcome.reason}`);
       return;
     }
-    if (outcome.kept.length > 0) {
+    const onHold = outcome.kept.filter((k) => k.reason === 'on_hold');
+    if (onHold.length > 0) {
+      logger.info('BigQuery retention purge kept accounts on a plan hold', {
+        accounts: onHold.length,
+        sample: onHold.slice(0, 10).map((k) => k.userId),
+      });
+    }
+    const unconfirmed = outcome.kept.filter((k) => k.reason !== 'on_hold');
+    if (unconfirmed.length > 0) {
       const reasons: Record<string, number> = {};
-      for (const k of outcome.kept) reasons[k.reason] = (reasons[k.reason] ?? 0) + 1;
+      for (const k of unconfirmed) reasons[k.reason] = (reasons[k.reason] ?? 0) + 1;
       logger.error('BigQuery retention purge kept accounts whose plan could not be confirmed', {
-        accounts: outcome.kept.length,
+        accounts: unconfirmed.length,
         reasons,
-        sample: outcome.kept.slice(0, 10),
+        sample: unconfirmed.slice(0, 10),
       });
     }
     for (const { table, deletedRows, request, error } of outcome.tables) {
