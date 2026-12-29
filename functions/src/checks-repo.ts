@@ -16,7 +16,8 @@
 // with the account's counters (check-helpers.ts), and the probe and alert path.
 // ============================================================================
 
-import { FieldValue } from "firebase-admin/firestore";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
+import type { Firestore } from "firebase-admin/firestore";
 import { firestore } from "./init";
 import { checkFromDoc } from "./check-doc";
 import type { Website } from "./types";
@@ -24,11 +25,34 @@ import type { Website } from "./types";
 export const CHECKS_COLLECTION = "checks";
 const CHECK_STATS_COLLECTION = "user_check_stats";
 
-type CheckFields = FirebaseFirestore.UpdateData<FirebaseFirestore.DocumentData>;
+export type CheckFields = FirebaseFirestore.UpdateData<FirebaseFirestore.DocumentData>;
 
-// Looked up on every call, never held: the tests swap the client's methods.
-const checkRef = (id: string): FirebaseFirestore.DocumentReference =>
+/**
+ * A check as stored: the document id next to the untouched document. For the
+ * callers that need both apart, because a document may hold an `id` field of
+ * its own, and for reads with a field mask, which are not whole checks.
+ */
+export interface CheckRow {
+  id: string;
+  data: FirebaseFirestore.DocumentData;
+}
+
+const rowFromDoc = (doc: FirebaseFirestore.QueryDocumentSnapshot): CheckRow => ({ id: doc.id, data: doc.data() });
+
+/**
+ * The reference of a check, for code that hands references on (a guarded
+ * batcher, a transaction). No read, no write.
+ *
+ * Looked up on every call, never held: the tests swap the client's methods.
+ */
+export const checkRef = (id: string): FirebaseFirestore.DocumentReference =>
   firestore.collection(CHECKS_COLLECTION).doc(id);
+
+const accountChecks = (accountId: string, db: Firestore = firestore): FirebaseFirestore.Query =>
+  db.collection(CHECKS_COLLECTION).where("userId", "==", accountId);
+
+const countOf = async (query: FirebaseFirestore.Query): Promise<number> =>
+  (await query.count().get()).data().count;
 
 // ── Reads ───────────────────────────────────────────────────────────────────
 
@@ -85,6 +109,167 @@ export async function findCheckByMonitoredDomain(accountId: string, domain: stri
     .limit(1)
     .get();
   return snapshot.empty ? null : checkFromDoc(snapshot.docs[0]);
+}
+
+/** The account's checks that are switched on (`disabled` is false). One read per check. */
+export async function listEnabledChecksForAccount(accountId: string): Promise<Website[]> {
+  const snapshot = await accountChecks(accountId).where("disabled", "==", false).get();
+  return snapshot.docs.map(checkFromDoc);
+}
+
+/** The account's checks that watch a domain's expiry. One read per check. */
+export async function listChecksWithDomainExpiryForAccount(accountId: string): Promise<Website[]> {
+  const snapshot = await accountChecks(accountId).where("domainExpiry.enabled", "==", true).get();
+  return snapshot.docs.map(checkFromDoc);
+}
+
+/**
+ * Checks of every account whose domain expiry is due at `now`, the longest
+ * waiting first, at most `limit`. One read per check returned.
+ */
+export async function listChecksDueForDomainExpiry(now: number, limit: number): Promise<Website[]> {
+  const snapshot = await firestore
+    .collection(CHECKS_COLLECTION)
+    .where("domainExpiry.enabled", "==", true)
+    .where("domainExpiry.nextCheckAt", "<=", now)
+    .orderBy("domainExpiry.nextCheckAt")
+    .limit(limit)
+    .get();
+  return snapshot.docs.map(checkFromDoc);
+}
+
+/**
+ * Every check that is not disabled, of every account, in pages of `pageSize`.
+ * One read per check, one page in memory at a time. The cursor is the last
+ * document of the page before, so nothing is skipped or repeated. An empty
+ * page is not handed out, a page shorter than `pageSize` is the last one, and
+ * a failed page throws.
+ */
+export async function* pagesOfEnabledChecks(pageSize: number): AsyncGenerator<Website[], void, void> {
+  let after: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+  for (;;) {
+    const page: FirebaseFirestore.Query = firestore
+      .collection(CHECKS_COLLECTION)
+      .where("disabled", "!=", true)
+      .limit(pageSize);
+    const snapshot: FirebaseFirestore.QuerySnapshot = await (after ? page.startAfter(after) : page).get();
+    const docs = snapshot.docs;
+    if (docs.length > 0) yield docs.map(checkFromDoc);
+    if (docs.length < pageSize) return;
+    after = docs[docs.length - 1];
+  }
+}
+
+/**
+ * One page of the account's checks in these folders, by document id, at most
+ * `limit`. `afterId` is the id of the last check of the page before. One read
+ * per check returned (one for an empty page). `folders` goes into an `in`
+ * filter, so the caller keeps it within Firestore's limit for that.
+ */
+export async function listChecksInFoldersPage(
+  accountId: string,
+  folders: string[],
+  limit: number,
+  afterId?: string | null,
+): Promise<Website[]> {
+  let query = accountChecks(accountId)
+    .where("folder", "in", folders)
+    .orderBy(FieldPath.documentId())
+    .limit(limit);
+  if (afterId) query = query.startAfter(afterId);
+  const snapshot = await query.get();
+  return snapshot.docs.map(checkFromDoc);
+}
+
+// ── Reads that keep the stored document apart from its id ───────────────────
+
+/**
+ * Chosen fields of the account's checks. One read per check, and only these
+ * fields travel. With no fields, only the ids come back.
+ *
+ * `updatedAfter` narrows it to checks whose `updatedAt` is later than that.
+ * `db` is for callers that are handed a client of their own.
+ */
+export async function listCheckFieldsForAccount(
+  accountId: string,
+  fields: readonly string[],
+  options: { updatedAfter?: number; db?: Firestore } = {},
+): Promise<CheckRow[]> {
+  let query = accountChecks(accountId, options.db);
+  if (options.updatedAfter !== undefined) query = query.where("updatedAt", ">", options.updatedAfter);
+  const snapshot = await query.select(...fields).get();
+  return snapshot.docs.map(rowFromDoc);
+}
+
+/**
+ * The account's checks as stored, in no promised order. One read per check.
+ * `status` keeps one status only. `folderRange` keeps the folders from `start`
+ * up to, not including, `end`.
+ */
+export async function listCheckRowsForAccount(
+  accountId: string,
+  filter: { status?: string; folderRange?: { start: string; end: string } } = {},
+): Promise<CheckRow[]> {
+  let query = accountChecks(accountId);
+  if (filter.status !== undefined) query = query.where("status", "==", filter.status);
+  if (filter.folderRange) {
+    query = query.where("folder", ">=", filter.folderRange.start).where("folder", "<", filter.folderRange.end);
+  }
+  const snapshot = await query.get();
+  return snapshot.docs.map(rowFromDoc);
+}
+
+/**
+ * One page of the account's checks as stored, by `orderIndex` and then by
+ * document id, at most `limit`. Firestore leaves out a document that has no
+ * `orderIndex`.
+ *
+ * `after` starts behind that position (the `orderIndex` and id of the last
+ * check of the page before) and costs one read per check returned. Without it,
+ * `offset` skips that many checks, and Firestore bills the skipped ones as
+ * reads too. `after` wins when both are given.
+ */
+export async function listCheckRowsPageForAccount(
+  accountId: string,
+  page: { limit: number; status?: string; after?: { orderIndex: number; id: string } | null; offset?: number },
+): Promise<CheckRow[]> {
+  let query = accountChecks(accountId)
+    .orderBy("orderIndex", "asc")
+    .orderBy(FieldPath.documentId(), "asc");
+  if (page.status !== undefined) query = query.where("status", "==", page.status);
+  if (page.after) query = query.startAfter(page.after.orderIndex, page.after.id);
+  else if (page.offset !== undefined) query = query.offset(page.offset);
+  const snapshot = await query.limit(page.limit).get();
+  return snapshot.docs.map(rowFromDoc);
+}
+
+// ── Counts ──────────────────────────────────────────────────────────────────
+// An aggregation: one read per 1,000 documents counted, at least one.
+
+/** How many checks the account has, or how many with this status. */
+export function countChecksForAccount(accountId: string, status?: string): Promise<number> {
+  const query = accountChecks(accountId);
+  return countOf(status !== undefined ? query.where("status", "==", status) : query);
+}
+
+/** How many checks there are, over every account. */
+export function countAllChecks(): Promise<number> {
+  return countOf(firestore.collection(CHECKS_COLLECTION));
+}
+
+/** How many checks are disabled, over every account. */
+export function countDisabledChecks(): Promise<number> {
+  return countOf(firestore.collection(CHECKS_COLLECTION).where("disabled", "==", true));
+}
+
+/** How many checks that are not disabled have one of these statuses, over every account. */
+export function countEnabledChecksWithStatus(statuses: string[]): Promise<number> {
+  return countOf(firestore.collection(CHECKS_COLLECTION).where("disabled", "!=", true).where("status", "in", statuses));
+}
+
+/** How many checks were created at or after `since`, over every account. */
+export function countChecksCreatedSince(since: number): Promise<number> {
+  return countOf(firestore.collection(CHECKS_COLLECTION).where("createdAt", ">=", since));
 }
 
 // ── Writes ──────────────────────────────────────────────────────────────────

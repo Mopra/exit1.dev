@@ -3,6 +3,7 @@ import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { FieldPath } from "firebase-admin/firestore";
 import { FakeFirestore } from "./fake-firestore";
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -13,7 +14,10 @@ const repo = require("../checks-repo") as typeof import("../checks-repo");
 const db = new FakeFirestore();
 db.install(firestore);
 
-beforeEach(() => db.reset());
+beforeEach(() => {
+  db.install(firestore); // the query-shape tests swap the client
+  db.reset();
+});
 
 const checkReads = () => db.reads.filter((name) => name === "checks").length;
 
@@ -110,6 +114,164 @@ test("with a batch nothing is written until the caller commits", async () => {
   assert.equal(db.peek("checks", "a")?.checkRegion, "vps-us-1");
   assert.equal(db.peek("checks", "b")?.checkRegion, "vps-us-1");
   assert.equal(db.peek("checks", "a")?.userId, "u1");
+});
+
+// ── Query shapes ────────────────────────────────────────────────────────────
+// The in-memory Firestore has no count(), cursor or offset, and it would not
+// notice a dropped orderBy. So these record the query each function builds:
+// its filters, order, limit, field mask and cursor are what the bill and the
+// indexes depend on.
+
+type Step = [method: string, ...args: unknown[]];
+interface FakeDoc { id: string; data(): Record<string, unknown> }
+
+const fakeDoc = (id: string, data: Record<string, unknown> = {}): FakeDoc => ({ id, data: () => data });
+
+/** Swap in a client that records every query run and answers from `pages`, in turn. */
+const recordQueries = (pages: FakeDoc[][] = [], count = 0) => {
+  const ran: Step[][] = [];
+  const show = (arg: unknown): unknown => {
+    if (arg instanceof FieldPath) return "<document id>";
+    if (arg && typeof arg === "object" && "data" in arg) return `<document ${(arg as FakeDoc).id}>`;
+    return arg;
+  };
+  const chain = (steps: Step[]): Record<string, unknown> => {
+    const next = (method: string) => (...args: unknown[]) => chain([...steps, [method, ...args.map(show)]]);
+    return {
+      where: next("where"), orderBy: next("orderBy"), limit: next("limit"), select: next("select"),
+      startAfter: next("startAfter"), offset: next("offset"), count: next("count"),
+      get: async () => {
+        ran.push(steps);
+        const docs = pages.shift() ?? [];
+        return { docs, size: docs.length, empty: docs.length === 0, data: () => ({ count }) };
+      },
+    };
+  };
+  const client = { collection: (name: string) => chain([["collection", name]]) };
+  Object.assign(firestore, client);
+  return { ran, client };
+};
+
+const ofAccount: Step[] = [["collection", "checks"], ["where", "userId", "==", "u1"]];
+
+test("account counts are one aggregation, with the status filter only when asked", async () => {
+  const { ran } = recordQueries([], 7);
+  assert.equal(await repo.countChecksForAccount("u1"), 7);
+  assert.equal(await repo.countChecksForAccount("u1", "offline"), 7);
+  assert.deepEqual(ran, [
+    [...ofAccount, ["count"]],
+    [...ofAccount, ["where", "status", "==", "offline"], ["count"]],
+  ]);
+});
+
+test("the counts over every account keep their filters", async () => {
+  const { ran } = recordQueries([], 3);
+  assert.equal(await repo.countAllChecks(), 3);
+  await repo.countDisabledChecks();
+  await repo.countEnabledChecksWithStatus(["up", "online"]);
+  await repo.countChecksCreatedSince(1000);
+  assert.deepEqual(ran, [
+    [["collection", "checks"], ["count"]],
+    [["collection", "checks"], ["where", "disabled", "==", true], ["count"]],
+    [["collection", "checks"], ["where", "disabled", "!=", true], ["where", "status", "in", ["up", "online"]], ["count"]],
+    [["collection", "checks"], ["where", "createdAt", ">=", 1000], ["count"]],
+  ]);
+});
+
+test("a field read sends its mask, and the time filter only when asked", async () => {
+  const { ran } = recordQueries([[fakeDoc("a", { url: "https://a.example" })]]);
+  assert.deepEqual(await repo.listCheckFieldsForAccount("u1", ["url"]), [{ id: "a", data: { url: "https://a.example" } }]);
+  await repo.listCheckFieldsForAccount("u1", []);
+  await repo.listCheckFieldsForAccount("u1", ["status", "folder"], { updatedAfter: 50 });
+  assert.deepEqual(ran, [
+    [...ofAccount, ["select", "url"]],
+    [...ofAccount, ["select"]],
+    [...ofAccount, ["where", "updatedAt", ">", 50], ["select", "status", "folder"]],
+  ]);
+});
+
+test("a field read can run on a client the caller was handed", async () => {
+  const other = recordQueries([[fakeDoc("b")]]);
+  const { ran: onDefault } = recordQueries(); // installed last, so this one is the default client
+  const rows = await repo.listCheckFieldsForAccount("u1", ["url"], { db: other.client as never });
+  assert.deepEqual(rows.map((row) => row.id), ["b"]);
+  assert.equal(other.ran.length, 1);
+  assert.equal(onDefault.length, 0);
+});
+
+test("the enabled and the domain lists filter in the query", async () => {
+  const { ran } = recordQueries([[fakeDoc("a", { userId: "u1", id: "stale" })]]);
+  assert.deepEqual((await repo.listEnabledChecksForAccount("u1")).map((check) => check.id), ["a"]);
+  await repo.listChecksWithDomainExpiryForAccount("u1");
+  await repo.listChecksDueForDomainExpiry(900, 500);
+  assert.deepEqual(ran, [
+    [...ofAccount, ["where", "disabled", "==", false]],
+    [...ofAccount, ["where", "domainExpiry.enabled", "==", true]],
+    [
+      ["collection", "checks"],
+      ["where", "domainExpiry.enabled", "==", true],
+      ["where", "domainExpiry.nextCheckAt", "<=", 900],
+      ["orderBy", "domainExpiry.nextCheckAt"],
+      ["limit", 500],
+    ],
+  ]);
+});
+
+test("the sweep of enabled checks pages on the last document and stops at a short page", async () => {
+  const { ran } = recordQueries([[fakeDoc("a"), fakeDoc("b")], [fakeDoc("c")]]);
+  const pages: string[][] = [];
+  for await (const page of repo.pagesOfEnabledChecks(2)) pages.push(page.map((check) => check.id));
+  assert.deepEqual(pages, [["a", "b"], ["c"]]);
+  const enabled: Step[] = [["collection", "checks"], ["where", "disabled", "!=", true], ["limit", 2]];
+  assert.deepEqual(ran, [enabled, [...enabled, ["startAfter", "<document b>"]]]);
+});
+
+test("the sweep asks once more after a full page and hands out no empty page", async () => {
+  const { ran } = recordQueries([[fakeDoc("a"), fakeDoc("b")], []]);
+  const pages: unknown[] = [];
+  for await (const page of repo.pagesOfEnabledChecks(2)) pages.push(page);
+  assert.equal(pages.length, 1);
+  assert.equal(ran.length, 2);
+});
+
+test("a folder page is ordered by document id and starts behind the id given", async () => {
+  const { ran } = recordQueries();
+  await repo.listChecksInFoldersPage("u1", ["a", "a/b"], 50);
+  await repo.listChecksInFoldersPage("u1", ["a", "a/b"], 50, "c9");
+  const first: Step[] = [...ofAccount, ["where", "folder", "in", ["a", "a/b"]], ["orderBy", "<document id>"], ["limit", 50]];
+  assert.deepEqual(ran, [first, [...first, ["startAfter", "c9"]]]);
+});
+
+test("stored rows keep the document id apart from an id field in the document", async () => {
+  const { ran } = recordQueries([[fakeDoc("a", { id: "stored", folder: "x" })]]);
+  assert.deepEqual(await repo.listCheckRowsForAccount("u1"), [{ id: "a", data: { id: "stored", folder: "x" } }]);
+  await repo.listCheckRowsForAccount("u1", { status: "online", folderRange: { start: "x", end: "y" } });
+  await repo.listCheckRowsForAccount("u1", { folderRange: { start: "x", end: "y" } });
+  const range: Step[] = [["where", "folder", ">=", "x"], ["where", "folder", "<", "y"]];
+  assert.deepEqual(ran, [
+    ofAccount,
+    [...ofAccount, ["where", "status", "==", "online"], ...range],
+    [...ofAccount, ...range],
+  ]);
+});
+
+test("a page of stored rows uses the cursor, or else the offset, never both", async () => {
+  const { ran } = recordQueries();
+  await repo.listCheckRowsPageForAccount("u1", { limit: 25 });
+  await repo.listCheckRowsPageForAccount("u1", { limit: 25, status: "offline", offset: 50 });
+  await repo.listCheckRowsPageForAccount("u1", { limit: 25, after: { orderIndex: 3000, id: "c3" }, offset: 50 });
+  const ordered: Step[] = [...ofAccount, ["orderBy", "orderIndex", "asc"], ["orderBy", "<document id>", "asc"]];
+  assert.deepEqual(ran, [
+    [...ordered, ["limit", 25]],
+    [...ordered, ["where", "status", "==", "offline"], ["offset", 50], ["limit", 25]],
+    [...ordered, ["startAfter", 3000, "c3"], ["limit", 25]],
+  ]);
+});
+
+test("a check reference points at the check and reads nothing", () => {
+  db.install(firestore);
+  assert.equal(repo.checkRef("c1").id, "c1");
+  assert.equal(checkReads(), 0);
 });
 
 // ── Layering ────────────────────────────────────────────────────────────────
