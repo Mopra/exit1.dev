@@ -1,29 +1,12 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { firestore } from "./init";
-import { Website } from "./types";
 import { resolveAccount, resolveAccountId } from "./team-access";
+import { assertCheckOwnership } from "./check-ownership";
 
 const MANUAL_LOG_MESSAGE_MAX = 2000;
 const MANUAL_LOG_LIMIT = 500;
 const ALLOWED_STATUSES = new Set(["online", "offline", "unknown", "disabled"]);
-
-async function assertWebsiteOwnership(uid: string, websiteId: string): Promise<void> {
-  const websiteDoc = await firestore.collection("checks").doc(websiteId).get();
-  if (!websiteDoc.exists) {
-    throw new HttpsError("not-found", "Website not found");
-  }
-
-  const websiteData = websiteDoc.data() as Website | undefined;
-  if (!websiteData) {
-    logger.error(`Website document exists but data is null for ${websiteId}`);
-    throw new HttpsError("not-found", "Website data not found");
-  }
-
-  if (websiteData.userId !== uid) {
-    throw new HttpsError("permission-denied", "Access denied");
-  }
-}
 
 function normalizeMessage(value: unknown): string {
   if (typeof value !== "string") return "";
@@ -53,7 +36,7 @@ export const getManualLogs = onCall({ cors: true }, async (request) => {
     throw new HttpsError("invalid-argument", "Website ID is required");
   }
 
-  await assertWebsiteOwnership(uid, String(websiteId));
+  await assertCheckOwnership(uid, String(websiteId));
 
   const start = Number.isFinite(startDate) ? Number(startDate) : undefined;
   const end = Number.isFinite(endDate) ? Number(endDate) : undefined;
@@ -129,7 +112,7 @@ export const addManualLog = onCall({ cors: true }, async (request) => {
     );
   }
 
-  await assertWebsiteOwnership(uid, String(websiteId));
+  await assertCheckOwnership(uid, String(websiteId));
 
   try {
     const now = Date.now();

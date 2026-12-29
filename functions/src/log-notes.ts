@@ -1,8 +1,8 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { firestore, getUserTier } from "./init";
-import { Website } from "./types";
 import { resolveAccount, resolveAccountId } from "./team-access";
+import { assertCheckOwnership } from "./check-ownership";
 
 async function assertCommentsEntitled(uid: string): Promise<void> {
   const tier = await getUserTier(uid);
@@ -18,23 +18,6 @@ const NOTE_MESSAGE_MAX = 2000;
 
 const getLogKey = (websiteId: string, logId: string) => `${websiteId}:${logId}`;
 
-async function assertWebsiteOwnership(uid: string, websiteId: string): Promise<void> {
-  const websiteDoc = await firestore.collection("checks").doc(websiteId).get();
-  if (!websiteDoc.exists) {
-    throw new HttpsError("not-found", "Website not found");
-  }
-
-  const websiteData = websiteDoc.data() as Website | undefined;
-  if (!websiteData) {
-    logger.error(`Website document exists but data is null for ${websiteId}`);
-    throw new HttpsError("not-found", "Website data not found");
-  }
-
-  if (websiteData.userId !== uid) {
-    throw new HttpsError("permission-denied", "Access denied");
-  }
-}
-
 function normalizeMessage(value: unknown): string {
   if (typeof value !== "string") return "";
   return value.trim();
@@ -48,7 +31,7 @@ export const getLogNotes = onCall({ cors: true }, async (request) => {
     throw new HttpsError("invalid-argument", "Website ID and log ID are required");
   }
 
-  await assertWebsiteOwnership(uid, websiteId);
+  await assertCheckOwnership(uid, websiteId);
 
   try {
     const logKey = getLogKey(String(websiteId), String(logId));
@@ -97,7 +80,7 @@ export const addLogNote = onCall({ cors: true }, async (request) => {
   }
 
   await assertCommentsEntitled(uid);
-  await assertWebsiteOwnership(uid, websiteId);
+  await assertCheckOwnership(uid, websiteId);
 
   try {
     const now = Date.now();
@@ -152,7 +135,7 @@ export const updateLogNote = onCall({ cors: true }, async (request) => {
   }
 
   await assertCommentsEntitled(uid);
-  await assertWebsiteOwnership(uid, websiteId);
+  await assertCheckOwnership(uid, websiteId);
 
   try {
     const logKey = getLogKey(String(websiteId), String(logId));
@@ -204,7 +187,7 @@ export const deleteLogNote = onCall({ cors: true }, async (request) => {
     throw new HttpsError("invalid-argument", "Website ID, log ID, and note ID are required");
   }
 
-  await assertWebsiteOwnership(uid, websiteId);
+  await assertCheckOwnership(uid, websiteId);
 
   try {
     const logKey = getLogKey(String(websiteId), String(logId));
