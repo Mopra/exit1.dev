@@ -63,6 +63,9 @@ const SCHEMA = [
 
 let schemaReady: Promise<void> | null = null;
 
+// Lazy default, also reached from the read callables below: creates the
+// BigQuery table only if it is missing, once per instance. Deliberate side
+// effect, not a state change (CQRS review 2026-12-30).
 async function ensureTable(): Promise<void> {
   if (schemaReady) return schemaReady;
   schemaReady = (async () => {
@@ -626,8 +629,13 @@ export const getOnboardingStatus = onCall(
       const firstTs = Number((rows as Array<{ first_ts: number | null }>)[0]?.first_ts) || 0;
       if (firstTs > 0) {
         if (!firestoreReadFailed) {
-          // Backfill Firestore so the next call short-circuits without
-          // touching BigQuery. Best-effort — don't fail the response.
+          // Deliberate side effect in a query (CQRS review 2026-12-30): this
+          // write is a cache fill, not a state change. It copies a fact that
+          // BigQuery already holds (the first submit time) onto the user doc
+          // so the next call short-circuits without touching BigQuery. It is
+          // idempotent, the response never depends on it, and no command runs
+          // at this moment that could carry it instead (these users never
+          // submit again). Best-effort: don't fail the response.
           try {
             await firestore
               .collection("users")
