@@ -1,11 +1,10 @@
 import * as logger from "firebase-functions/logger";
-import { firestore } from "./init";
 import { Website } from "./types";
 import { checkSecurityAndExpiry } from "./security-utils.js";
 import { triggerSSLAlert } from "./alert";
 import { CONFIG } from "./config";
-import { checkFromDoc } from "./check-doc";
-import { forEachLimited, pagedDocs } from "./paged-docs";
+import { forEachLimited } from "./paged-docs";
+import { newCheckBatch, pagesOfEnabledChecks, updateCheckFields, type CheckFields } from "./checks-repo";
 
 // Reliability constants (reused from status-buffer.ts patterns)
 const FIRESTORE_BATCH_SIZE = 400;
@@ -97,11 +96,9 @@ const flushPendingUpdates = async (): Promise<void> => {
 const processBatchUpdates = async (batchUpdates: PendingUpdate[]): Promise<void> => {
   if (batchUpdates.length === 0) return;
 
-  const batch = firestore.batch();
+  const batch = newCheckBatch();
   for (const { docId, updateData } of batchUpdates) {
-    const docRef = firestore.collection("checks").doc(docId);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    batch.update(docRef, updateData as any);
+    updateCheckFields(docId, updateData as CheckFields, batch);
   }
 
   try {
@@ -135,10 +132,8 @@ const processSingleUpdate = async (
   updateData: Partial<Website>,
   website: Website
 ): Promise<void> => {
-  const docRef = firestore.collection("checks").doc(docId);
   try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await docRef.update(updateData as any);
+    await updateCheckFields(docId, updateData as CheckFields);
     successfulUpdateCount++;
   } catch (error) {
     writeFailureCount++;
@@ -159,16 +154,15 @@ const processSingleUpdate = async (
   }
 };
 
-const processWebsite = async (doc: FirebaseFirestore.QueryDocumentSnapshot): Promise<void> => {
+const processWebsite = async (website: Website): Promise<void> => {
   // Skip processing if shutting down
   if (isShuttingDown) {
     return;
   }
 
-  // With the id: triggerSSLAlert keys its enabled check, per-check filters and
-  // throttles on website.id (see check-doc.ts).
-  const website = checkFromDoc(doc);
-  const docId = doc.id;
+  // The id matters: triggerSSLAlert keys its enabled check, per-check filters
+  // and throttles on website.id (see check-doc.ts). The repo fills it in.
+  const docId = website.id;
 
   // Only HTTPS URLs have certificates worth refreshing.
   if (!website.url || !website.url.toLowerCase().startsWith('https://')) {
@@ -279,11 +273,10 @@ export async function runSecurityMetadataRefresh(): Promise<void> {
   
   let scanned = 0;
   try {
-    const enabledChecks = firestore.collection("checks").where("disabled", "!=", true);
-    for await (const docs of pagedDocs(enabledChecks, CHECK_PAGE_SIZE)) {
+    for await (const checks of pagesOfEnabledChecks(CHECK_PAGE_SIZE)) {
       if (isShuttingDown) break;
-      scanned += docs.length;
-      await forEachLimited(docs, MAX_PARALLEL_CHECKS, processWebsite);
+      scanned += checks.length;
+      await forEachLimited(checks, MAX_PARALLEL_CHECKS, processWebsite);
     }
 
     // Flush remaining updates
