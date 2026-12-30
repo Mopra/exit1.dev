@@ -5,7 +5,6 @@ import { Link } from 'react-router-dom';
 import { useFieldArray, useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { cn } from '@/lib/utils';
-import * as z from 'zod';
 import {
   Button,
   Input,
@@ -66,7 +65,7 @@ import {
   X,
 } from 'lucide-react';
 import { BadgeEmbed } from './BadgeEmbed';
-import type { JsonPathOperator, MatchMode, ResponseValidation, Website } from '../../types';
+import type { ResponseValidation, Website } from '../../types';
 import type { CheckChannels } from '../../../functions/src/check-coverage';
 import { NewCheckAlerts } from './NewCheckAlerts';
 import { copyToClipboard } from '../../utils/clipboard';
@@ -79,6 +78,25 @@ import { usePlan } from '../../hooks/usePlan';
 import { useAdmin } from '@/hooks/useAdmin';
 import { cheapestDnsTier, getMinCheckIntervalSecondsForTier } from '../../lib/subscription';
 import { billingPlansHref } from '../../lib/billing-links';
+import {
+  EMPTY_JSON_ASSERTION,
+  JSON_PATH_OPERATORS,
+  JSON_PATH_OPERATOR_LABELS,
+  NUMERIC_JSON_PATH_OPERATORS,
+  formSchema,
+  toFormJsonAssertions,
+  toResponseValidation,
+  type CheckFormData,
+} from '../../lib/check-form-schema';
+import {
+  DEFAULT_URL_PROTOCOL,
+  buildFullUrl,
+  normalizeProtocol,
+  parseSocketTarget,
+  parseStatusCodes,
+  splitUrlProtocol,
+  type UrlProtocol,
+} from '../../lib/check-form-url';
 import { CopyGlyph } from "@/components/ui/CopyGlyph"
 
 // Common IANA timezones grouped by region for the notification timezone selector
@@ -126,234 +144,6 @@ const TIMEZONE_OPTIONS = [
   { value: 'Africa/Cairo', label: 'Cairo (EET)' },
   { value: 'Africa/Lagos', label: 'Lagos (WAT)' },
 ];
-
-const JSON_PATH_OPERATORS = [
-  'equals',
-  'not_equals',
-  'contains',
-  'exists',
-  'greater_than',
-  'greater_or_equal',
-  'less_than',
-  'less_or_equal',
-] as const satisfies readonly JsonPathOperator[];
-
-const JSON_PATH_OPERATOR_LABELS: Record<JsonPathOperator, string> = {
-  equals: 'equals',
-  not_equals: 'not equals',
-  contains: 'contains',
-  exists: 'exists',
-  greater_than: '>',
-  greater_or_equal: '>=',
-  less_than: '<',
-  less_or_equal: '<=',
-};
-
-const NUMERIC_JSON_PATH_OPERATORS: ReadonlySet<JsonPathOperator> = new Set([
-  'greater_than', 'greater_or_equal', 'less_than', 'less_or_equal',
-]);
-
-const isNumericText = (v: string) => v.trim() !== '' && Number.isFinite(Number(v.trim()));
-
-const EMPTY_JSON_ASSERTION = { path: '', operator: 'equals' as JsonPathOperator, expectedValue: '' };
-
-const formSchema = z.object({
-  name: z.string().min(1, 'Display name is required'),
-  url: z.string(),
-  type: z.enum(['website', 'rest_endpoint', 'llm', 'tcp', 'udp', 'ping', 'websocket', 'redirect', 'dns', 'heartbeat', 'domain']),
-  // Seconds. The steps come from CHECK_INTERVALS; the API can set values in between.
-  checkFrequency: z.number().min(15),
-  httpMethod: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']).optional(),
-  expectedStatusCodes: z.string().optional(),
-  requestHeaders: z.string().optional(),
-  requestBody: z.string().optional(),
-  containsText: z.string().optional(),
-  containsTextMode: z.enum(['all', 'any']).optional(),
-  notContainsText: z.string().optional(),
-  jsonAssertions: z.array(z.object({
-    path: z.string(),
-    operator: z.enum(JSON_PATH_OPERATORS),
-    expectedValue: z.string(),
-  }).superRefine((a, ctx) => {
-    if (a.path.trim() && NUMERIC_JSON_PATH_OPERATORS.has(a.operator) && !isNumericText(a.expectedValue)) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['expectedValue'], message: 'Enter a number' });
-    }
-  })).max(20).optional(),
-  jsonAssertionsMode: z.enum(['all', 'any']).optional(),
-  immediateRecheckEnabled: z.boolean().optional(),
-  downConfirmationAttempts: z.union([z.number().min(1).max(99), z.literal('')]).optional(),
-  peerConfirmDisabled: z.boolean().optional(),
-  responseTimeLimit: z.union([z.number().min(1).max(30000), z.literal(''), z.undefined()]).optional(),
-  cacheControlNoCache: z.boolean().optional(),
-  ignoreSslErrors: z.boolean().optional(),
-  redirectExpectedTarget: z.string().optional(),
-  redirectMatchMode: z.enum(['contains', 'exact']).optional(),
-  maxRedirects: z.union([z.number().min(0).max(10), z.literal('')]).optional(),
-  pingPackets: z.union([z.number().min(1).max(5), z.literal('')]).optional(),
-  checkRegionOverride: z.enum(['vps-eu-1', 'vps-us-1']).optional(),
-  timezone: z.string().optional(),
-  // P1 (critical) … P5 (minimal) — drives integration alert priority and hard-caps
-  // every alert the check sends. Only submitted when useDefaultPriority is off.
-  severity: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5)]).optional(),
-  // On (default) = no explicit severity stored; integrations use their own priority.
-  useDefaultPriority: z.boolean().optional(),
-  dnsRecordTypes: z.array(z.enum(['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SOA'])).optional(),
-  // Admin-only: surface this check as a public uptime landing page (exit1.dev/status).
-  public: z.boolean().optional(),
-  publicSlug: z.string().optional(),
-});
-
-type CheckFormData = z.infer<typeof formSchema>;
-type FormJsonAssertion = NonNullable<CheckFormData['jsonAssertions']>[number];
-
-const expectedValueToText = (v: unknown): string =>
-  v === undefined || v === null ? '' : typeof v === 'string' ? v : JSON.stringify(v);
-
-// Stored validation -> form rows. The list wins over the legacy single assertion,
-// matching the runner. Always at least one (empty) row so the editor is visible.
-function toFormJsonAssertions(rv: ResponseValidation | undefined): FormJsonAssertion[] {
-  const stored = rv?.jsonAssertions?.length
-    ? rv.jsonAssertions
-    : rv?.jsonPath
-      ? [{ path: rv.jsonPath, operator: rv.jsonPathOperator, expectedValue: rv.expectedValue }]
-      : [];
-  const rows = stored.map((a) => ({
-    path: a.path,
-    operator: a.operator ?? 'equals',
-    expectedValue: expectedValueToText(a.expectedValue),
-  }));
-  return rows.length ? rows : [EMPTY_JSON_ASSERTION];
-}
-
-const splitCommaList = (v: string | undefined): string[] =>
-  (v ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-
-// Form -> stored validation. One assertion is written to the legacy single fields,
-// so checks that never use AND/OR keep the shape every runner already understands;
-// two or more go to jsonAssertions.
-function toResponseValidation(data: CheckFormData): ResponseValidation {
-  const validation: ResponseValidation = {};
-  const containsText = splitCommaList(data.containsText);
-  if (containsText.length) {
-    validation.containsText = containsText;
-    if (data.containsTextMode === 'any' && containsText.length > 1) validation.containsTextMode = 'any';
-  }
-  const notContainsText = splitCommaList(data.notContainsText);
-  if (notContainsText.length) validation.notContainsText = notContainsText;
-
-  const assertions = (data.jsonAssertions ?? [])
-    .filter((a) => a.path.trim())
-    .map((a) => {
-      const out: { path: string; operator: JsonPathOperator; expectedValue?: unknown } = {
-        path: a.path.trim(),
-        operator: a.operator,
-      };
-      // 'exists' ignores expectedValue; numeric operators store a real number.
-      if (a.operator !== 'exists') {
-        out.expectedValue = NUMERIC_JSON_PATH_OPERATORS.has(a.operator) ? Number(a.expectedValue.trim()) : a.expectedValue;
-      }
-      return out;
-    });
-  if (assertions.length === 1) {
-    const [only] = assertions;
-    validation.jsonPath = only.path;
-    validation.jsonPathOperator = only.operator;
-    if ('expectedValue' in only) validation.expectedValue = only.expectedValue;
-  } else if (assertions.length > 1) {
-    validation.jsonAssertions = assertions;
-    validation.jsonAssertionsMode = (data.jsonAssertionsMode ?? 'all') as MatchMode;
-  }
-  return validation;
-}
-
-type UrlProtocol = 'https://' | 'http://' | 'tcp://' | 'udp://' | 'ping://' | 'ws://' | 'wss://';
-
-const DEFAULT_URL_PROTOCOL: UrlProtocol = 'https://';
-
-const normalizeProtocol = (raw?: string | null): UrlProtocol | null => {
-  if (!raw) return null;
-  const lower = raw.toLowerCase();
-  if (lower === 'http://') return 'http://';
-  if (lower === 'https://') return 'https://';
-  if (lower === 'tcp://') return 'tcp://';
-  if (lower === 'udp://') return 'udp://';
-  if (lower === 'ping://') return 'ping://';
-  if (lower === 'ws://') return 'ws://';
-  if (lower === 'wss://') return 'wss://';
-  return null;
-};
-
-const splitUrlProtocol = (
-  value?: string | null,
-  fallbackProtocol: UrlProtocol = DEFAULT_URL_PROTOCOL
-): { protocol: UrlProtocol; rest: string } => {
-  const raw = (value ?? '').trim();
-  if (!raw) {
-    return { protocol: fallbackProtocol, rest: '' };
-  }
-  const match = raw.match(/^(https?:\/\/|tcp:\/\/|udp:\/\/|ping:\/\/|wss?:\/\/)(.*)$/i);
-  if (!match) {
-    return { protocol: fallbackProtocol, rest: raw };
-  }
-  const protocol = normalizeProtocol(match[1]) ?? fallbackProtocol;
-  return { protocol, rest: match[2] };
-};
-
-const buildFullUrl = (value: string, protocol: UrlProtocol): string => {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return '';
-  }
-  if (/^(https?:\/\/|tcp:\/\/|udp:\/\/|ping:\/\/|wss?:\/\/)/i.test(trimmed)) {
-    return trimmed;
-  }
-  return `${protocol}${trimmed}`;
-};
-
-const parseSocketTarget = (value: string): { hostname: string; port: number } | null => {
-  try {
-    const urlObj = new URL(value);
-    if (!urlObj.hostname || !urlObj.port) return null;
-    const port = Number(urlObj.port);
-    if (!Number.isFinite(port) || port <= 0 || port > 65535) return null;
-    return { hostname: urlObj.hostname, port };
-  } catch {
-    return null;
-  }
-};
-
-/**
- * Parses a status codes string that can contain individual codes and ranges.
- * Examples: "200", "200, 201, 204", "200-299", "200-299, 301-308, 400"
- */
-const parseStatusCodes = (input: string): number[] => {
-  const codes: number[] = [];
-  const parts = input.split(',').map(s => s.trim()).filter(s => s);
-
-  for (const part of parts) {
-    // Check if it's a range (e.g., "200-299")
-    const rangeMatch = part.match(/^(\d+)\s*-\s*(\d+)$/);
-    if (rangeMatch) {
-      const start = parseInt(rangeMatch[1], 10);
-      const end = parseInt(rangeMatch[2], 10);
-      if (!isNaN(start) && !isNaN(end) && start <= end && start >= 100 && end <= 599) {
-        for (let i = start; i <= end; i++) {
-          if (!codes.includes(i)) {
-            codes.push(i);
-          }
-        }
-      }
-    } else {
-      // Single code
-      const code = parseInt(part, 10);
-      if (!isNaN(code) && code >= 100 && code <= 599 && !codes.includes(code)) {
-        codes.push(code);
-      }
-    }
-  }
-
-  return codes.sort((a, b) => a - b);
-};
 
 const CHECK_TYPES = [
   { value: 'website', label: 'Web', icon: Globe },
@@ -719,6 +509,9 @@ export default function CheckForm({
         form.setValue('name', cleanUrl);
       }
     }
+    // `mode` and `duplicateFrom` are left out on purpose: the URL prefill runs when the
+    // form opens or the prefill URL changes, not when an open form changes mode or source.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, prefillWebsiteUrl, form]);
 
   // Auto-generate name from URL when URL changes
