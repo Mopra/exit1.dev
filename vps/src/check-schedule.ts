@@ -117,6 +117,9 @@ export function docWasChangedElsewhere(prev: Website, doc: Website): boolean {
   return false;
 }
 
+/** `updatedAt` as last read from the doc: the runner does not copy its own writes of it to memory. */
+const editedAt = (check: Website): number => num((check as { updatedAt?: unknown }).updatedAt);
+
 /** Newest timestamp under `field` in a map keyed by DNS record type. */
 function newestStamp(byType: unknown, field: 'capturedAt' | 'queriedAt'): number {
   if (!byType || typeof byType !== 'object') return 0;
@@ -215,6 +218,9 @@ export class CheckSchedule {
    * delivers today.
    */
   private userIndex = new Map<string, Set<string>>();
+
+  /** When a check left this region (deleted or moved), so a resync that was reading then does not bring it back. */
+  private removedAt = new Map<string, number>();
 
   private region: CheckRegion = 'vps-eu-1';
   private firestoreRef: Firestore | null = null;
@@ -436,6 +442,7 @@ export class CheckSchedule {
   private handleCheckEdit(checkId: string, action: 'added' | 'modified' | 'removed'): void {
     this.onCheckEdited?.(checkId, action === 'removed');
     if (action === 'removed') {
+      this.removedAt.set(checkId, Date.now());
       const removedCheck = this.checks.get(checkId);
       if (removedCheck?.type === 'heartbeat' && this.onHeartbeatChange) {
         this.onHeartbeatChange('removed', checkId);
@@ -455,6 +462,7 @@ export class CheckSchedule {
       .then((doc) => {
         if (!doc.exists) {
           // Check was deleted between the edit notification and our read
+          this.removedAt.set(checkId, Date.now());
           this.onCheckEdited?.(checkId, true);
           this.checks.delete(checkId);
           this.removeFromSchedule(checkId);
@@ -478,6 +486,7 @@ export class CheckSchedule {
         // 30-minute fullResync().
         if (data.checkRegion && data.checkRegion !== this.region) {
           this.onCheckEdited?.(checkId, true);
+          this.removedAt.set(checkId, Date.now());
           if (this.checks.has(checkId)) {
             const stale = this.checks.get(checkId);
             if (stale?.type === 'heartbeat' && this.onHeartbeatChange) {
@@ -491,6 +500,7 @@ export class CheckSchedule {
           return;
         }
 
+        this.removedAt.delete(checkId); // moved back here
         const prev = this.checks.get(checkId);
         // Ownership shouldn't change on a normal edit, but if it does (admin
         // reassignment, data fixup), reflect it in the index so the WS layer
@@ -695,12 +705,23 @@ export class CheckSchedule {
     const overdueFromDoc: TimedCheck[] = [];
     let kept = 0;
 
+    for (const [id, at] of this.removedAt) if (at < start) this.removedAt.delete(id);
     for (const doc of snapshot.docs) {
+      if (this.removedAt.has(doc.id)) continue;
       const raw = { ...doc.data(), id: doc.id } as Website;
       this.onCheckResynced?.(doc.id, raw as unknown as Record<string, unknown>);
-      const merged = mergeResyncedCheck(this.checks.get(doc.id), raw);
+      const prev = this.checks.get(doc.id);
+      const merged = mergeResyncedCheck(prev, raw);
       const data = merged.check;
       if (merged.kept) kept++;
+      // An edit whose notice was missed. A new heartbeat needs its ping token
+      // known, or its address answers 404. After a resume, the runner has to drop
+      // a ping it still holds from before the pause. Not when memory has a newer
+      // copy: an edit that came in during the read above has been handled, and
+      // this doc would undo it (an old ping token).
+      else if (data.type === 'heartbeat' && (!prev || editedAt(data) >= editedAt(prev))) {
+        this.onHeartbeatChange?.(prev ? 'modified' : 'added', doc.id, data);
+      }
       newChecks.set(doc.id, data);
       if (data.userId) {
         let set = newUserIndex.get(data.userId);
