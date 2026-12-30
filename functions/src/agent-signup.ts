@@ -24,6 +24,15 @@ import { createHash } from "crypto";
 import { FieldValue } from "firebase-admin/firestore";
 import { firestore, getClerkClient } from "./init";
 import { countChecksForAccount, listCheckFieldsForAccount, listChecksForAccount, updateCheckFields } from "./checks-repo";
+import {
+  deleteUserDoc,
+  getUserById,
+  listUsersWithAgentSignupStatus,
+  mergeUserFields,
+  updateUserFields,
+} from "./users-repo";
+import { deleteWebhookDoc, listWebhooksForAccount } from "./webhooks-repo";
+import { deleteEmailSettings, emailSettingsRef, getEmailSettings } from "./email-settings-repo";
 import { FixedWindowRateLimiter, getClientIp } from "./rate-limit";
 import { DEFAULT_MCP_SCOPES } from "./mcp-oauth-policy";
 import { PUBLIC_API_BASE } from "./mcp-tools";
@@ -110,8 +119,8 @@ function defaultInstance(): ClerkInstance | null {
 }
 
 async function readState(uid: string): Promise<StoredAgentSignup | null> {
-  const snap = await firestore.collection("users").doc(uid).get();
-  const state = snap.exists ? (snap.data()?.agentSignup as StoredAgentSignup | undefined) : undefined;
+  const user = await getUserById(uid);
+  const state = user?.agentSignup as StoredAgentSignup | undefined;
   return state ?? null;
 }
 
@@ -358,10 +367,7 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
   let tokens: { accessToken: string; refreshToken: string; expiresIn: number };
   try {
     const state: StoredAgentSignup = { status: "unclaimed", agentName, email, createdAt: now, clerkInstance: instance };
-    await firestore
-      .collection("users")
-      .doc(uid)
-      .set({ agentSignup: state, acquisitionOrigin: "agent_signup" }, { merge: true });
+    await mergeUserFields(uid, { agentSignup: state, acquisitionOrigin: "agent_signup" });
 
     tokens = await issueTokens({
       userId: uid,
@@ -376,7 +382,7 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
     // with a 409. Undo it.
     logger.error("Agent signup failed after creating the Clerk user, rolling back", { uid, error });
     await clerk.users.deleteUser(uid).catch((e: unknown) => logger.error("Agent signup rollback failed", { uid, e }));
-    await firestore.collection("users").doc(uid).delete().catch(() => {});
+    await deleteUserDoc(uid).catch(() => {});
     throw error;
   }
 
@@ -427,15 +433,15 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
 
 /** Where alerts would go today: shown on /claim so nothing the agent set up is hidden. */
 async function describeAlertChannels(uid: string): Promise<{ emailRecipients: string[]; webhookHosts: string[] }> {
-  const [emailSnap, webhooksSnap] = await Promise.all([
-    firestore.collection("emailSettings").doc(uid).get(),
-    firestore.collection("webhooks").where("userId", "==", uid).get(),
+  const [emailSettings, webhooks] = await Promise.all([
+    getEmailSettings(uid),
+    listWebhooksForAccount(uid),
   ]);
-  const raw = emailSnap.exists ? emailSnap.data()?.recipients : undefined;
+  const raw: unknown = emailSettings?.recipients;
   const emailRecipients = Array.isArray(raw) ? raw.filter((r): r is string => typeof r === "string") : [];
-  const webhookHosts = webhooksSnap.docs.map((d) => {
+  const webhookHosts = webhooks.map((w) => {
     try {
-      return new URL(String(d.data().url)).host;
+      return new URL(String(w.data.url)).host;
     } catch {
       return "webhook";
     }
@@ -537,15 +543,15 @@ async function revokeAgentTokens(uid: string): Promise<void> {
  * alert for checks the owner adds later.
  */
 async function removeAgentAlertChannels(uid: string): Promise<void> {
-  const webhooks = await firestore.collection("webhooks").where("userId", "==", uid).get();
+  const webhooks = await listWebhooksForAccount(uid);
   const batch = firestore.batch();
-  webhooks.docs.forEach((d) => batch.delete(d.ref));
-  batch.delete(firestore.collection("emailSettings").doc(uid));
+  webhooks.forEach((w) => deleteWebhookDoc(w.id, batch));
+  deleteEmailSettings(uid, batch);
   await batch.commit();
 }
 
 async function enableEmailAlertsTo(uid: string, email: string): Promise<void> {
-  const ref = firestore.collection("emailSettings").doc(uid);
+  const ref = emailSettingsRef(uid);
   const now = Date.now();
   await firestore.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
@@ -589,17 +595,11 @@ export const claimAgentAccount = onCall(
     // The decision is stored BEFORE tokens are revoked. checkAgentToken reads
     // it, so a token minted by a refresh racing the revocation is dead anyway.
     const now = Date.now();
-    await firestore
-      .collection("users")
-      .doc(uid)
-      .set(
-        {
-          // The claim page states that claiming accepts the Terms; the agent never could.
-          agentSignup: { status: "claimed", claimedAt: now, termsAcceptedAt: now, keptAgentAccess: keepAgentAccess },
-          onboardingCompletedAt: now,
-        },
-        { merge: true }
-      );
+    await mergeUserFields(uid, {
+      // The claim page states that claiming accepts the Terms; the agent never could.
+      agentSignup: { status: "claimed", claimedAt: now, termsAcceptedAt: now, keptAgentAccess: keepAgentAccess },
+      onboardingCompletedAt: now,
+    });
 
     if (!keepAgentAccess) {
       await revokeAgentTokens(uid);
@@ -640,16 +640,16 @@ export const claimAgentAccount = onCall(
 
 export async function runAgentSignupExpiry(): Promise<void> {
   const now = Date.now();
-  const snap = await firestore.collection("users").where("agentSignup.status", "==", "unclaimed").get();
+  const rows = await listUsersWithAgentSignupStatus("unclaimed");
   let paused = 0;
   let deleted = 0;
 
-  for (const doc of snap.docs) {
-    const state = doc.data().agentSignup as StoredAgentSignup;
+  for (const row of rows) {
+    const state = row.data.agentSignup as StoredAgentSignup;
     const action = agentSignupExpiryAction(state, now);
     try {
       if (action === "pause") {
-        const checks = await listChecksForAccount(doc.id);
+        const checks = await listChecksForAccount(row.id);
         const batch = firestore.batch();
         const ids: string[] = [];
         for (const c of checks) {
@@ -659,7 +659,7 @@ export async function runAgentSignupExpiry(): Promise<void> {
         }
         // pausedAt also stops the agent's token (agentTokenAllowed), so it
         // can't re-enable these or create new checks.
-        batch.update(doc.ref, { "agentSignup.pausedAt": now });
+        updateUserFields(row.id, { "agentSignup.pausedAt": now }, batch);
         await batch.commit();
         await Promise.all(ids.map((id) => checksModule().notifyCheckEdit(id, "modified")));
         paused++;
@@ -669,19 +669,19 @@ export async function runAgentSignupExpiry(): Promise<void> {
         const clerk = clerkFor(state.clerkInstance);
         if (!clerk) throw new Error(`No Clerk client for instance ${state.clerkInstance}`);
         try {
-          await clerk.users.deleteUser(doc.id);
+          await clerk.users.deleteUser(row.id);
         } catch (error) {
           if ((error as { status?: number }).status !== 404) throw error;
         }
-        const checkIds = (await listCheckFieldsForAccount(doc.id, [])).map((row) => row.id);
-        await usersModule().deleteAllUserData(doc.id);
+        const checkIds = (await listCheckFieldsForAccount(row.id, [])).map((row) => row.id);
+        await usersModule().deleteAllUserData(row.id);
         await Promise.all(checkIds.map((id) => checksModule().notifyCheckEdit(id, "removed")));
         deleted++;
       }
     } catch (error) {
-      logger.error("Agent signup expiry failed for user", { uid: doc.id, action, error });
+      logger.error("Agent signup expiry failed for user", { uid: row.id, action, error });
     }
   }
 
-  logger.info("Agent signup expiry sweep", { unclaimed: snap.size, paused, deleted });
+  logger.info("Agent signup expiry sweep", { unclaimed: rows.length, paused, deleted });
 }
