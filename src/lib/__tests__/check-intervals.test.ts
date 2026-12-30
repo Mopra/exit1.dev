@@ -19,23 +19,23 @@ test("an interval set through the API keeps its real length in the label", () =>
   assert.equal(formatIntervalLabel(604800), "7 days")
 })
 
-test("the alert text covers the worst case: 2.2 intervals and the rechecks", () => {
-  const says = (seconds: number, window: string) =>
-    assert.equal(heartbeatAlertText(seconds), `If the calls stop, the alert comes between ${window} after the last one.`)
-  says(15, "15 seconds and 3 minutes")
-  says(300, "5 and 13 minutes")
-  says(3600, "60 and 134 minutes")
-  says(4200, "70 and 156 minutes")
-  says(7200, "2 and 5 hours")
-  says(43200, "12 and 27 hours")
-  says(86400, "24 and 53 hours")
-  says(604800, "7 and 16 days")
+test("the alert text counts one interval, the grace period and the rechecks", () => {
+  const says = (seconds: number, time: string) =>
+    assert.equal(heartbeatAlertText(seconds), `If the calls stop, the alert comes about ${time} after the last one.`)
+  says(15, "3 minutes")
+  says(300, "8 minutes")
+  says(3600, "74 minutes")
+  says(7200, "2.5 hours")
+  says(43200, "14.5 hours")
+  says(86400, "29 hours")
+  says(604800, "8.5 days")
 })
 
 test("the alert text follows the check's own confirmation settings", () => {
-  assert.match(heartbeatAlertText(300, 1), /between 5 and 12 minutes/)
-  assert.match(heartbeatAlertText(300, 99), /between 5 and 17 minutes/)
-  assert.match(heartbeatAlertText(300, 4, false), /between 5 and 22 minutes/)
-  assert.match(heartbeatAlertText(43200, 4, false), /between 12 and 41 hours/)
-  assert.match(heartbeatAlertText(43200, 1, false), /between 12 and 27 hours/)
+  assert.match(heartbeatAlertText(300, 1), /about 7 minutes/)
+  assert.match(heartbeatAlertText(300, 99), /about 12 minutes/)
+  // Quick rechecks off: the next look is an interval away, and it decides.
+  assert.match(heartbeatAlertText(600, 3, false), /about 22 minutes/)
+  assert.match(heartbeatAlertText(43200, 4, false), /about 26.5 hours/)
+  assert.match(heartbeatAlertText(43200, 1, false), /about 14.5 hours/)
 })

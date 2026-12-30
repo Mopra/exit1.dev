@@ -1084,7 +1084,7 @@ The core monitoring engine runs on each VPS with a continuous polling loop:
 
 **check-utils.ts** — Check execution engine
 - HTTP/HTTPS request execution with adaptive timeout handling
-- Heartbeat evaluation (compares `lastPingAt` to expected interval)
+- Heartbeat evaluation (late when no ping came for one interval plus 20%, looked at right then; a ping on a check that is not up is looked at at once)
 - DNS record queries with normalization and baseline comparison
 - ICMP ping checks with multi-packet support, RTT, and TTL extraction
 - TCP and UDP socket checks
