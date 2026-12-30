@@ -21,6 +21,15 @@ import {
 import { sendTransactionalEmail, isTransactionalEmailConfigured } from "./email-send";
 import { resolveAccountId } from "./team-access";
 import { normalizeDownReminderInterval } from "./down-reminder";
+import {
+  createEmailSettings,
+  emailSettingsRef,
+  getEmailSettings as readEmailSettings,
+  mergeEmailSettings,
+  updateEmailSettingsFields,
+  updateEmailSettingsPaths,
+  type EmailSettingsPathUpdates,
+} from "./email-settings-repo";
 
 const isValidDownReminderInput = (value: unknown): boolean =>
   value === 0 || value === null || normalizeDownReminderInterval(value) !== 0;
@@ -39,12 +48,10 @@ export const saveEmailSettings = onCall(async (request) => {
     if (!isValidDownReminderInput(downReminderIntervalMinutes)) {
       throw new HttpsError('invalid-argument', 'downReminderIntervalMinutes must be 0, 10, 30 or 60');
     }
-    const ref = firestore.collection('emailSettings').doc(uid);
-    const snap = await ref.get();
-    if (!snap.exists) {
+    if ((await readEmailSettings(uid)) === null) {
       throw new HttpsError('failed-precondition', 'Add an email address before turning on reminders');
     }
-    await ref.update({
+    await updateEmailSettingsFields(uid, {
       downReminderIntervalMinutes: normalizeDownReminderInterval(downReminderIntervalMinutes),
       updatedAt: Date.now(),
     });
@@ -53,9 +60,8 @@ export const saveEmailSettings = onCall(async (request) => {
   }
 
   const now = Date.now();
-  const docRef = firestore.collection('emailSettings').doc(uid);
-  const docSnap = await docRef.get();
-  const stored = docSnap.data() as Partial<EmailSettings> | undefined;
+  const storedSettings = await readEmailSettings(uid);
+  const stored: Partial<EmailSettings> | undefined = storedSettings ?? undefined;
   // Addresses already saved are accepted as they are; only new ones are validated.
   const storedRecipients: string[] = stored?.recipients?.length
     ? stored.recipients
@@ -113,10 +119,10 @@ export const saveEmailSettings = onCall(async (request) => {
     setData.downReminderIntervalMinutes = normalizeDownReminderInterval(downReminderIntervalMinutes);
   }
   // merge: true preserves existing fields like createdAt — only set createdAt on first create
-  if (!docSnap.exists) {
+  if (storedSettings === null) {
     setData.createdAt = now;
   }
-  await docRef.set(setData, { merge: true });
+  await mergeEmailSettings(uid, setData);
   await notifySettingsEdit(uid);
 
   return { success: true };
@@ -147,7 +153,7 @@ export const enableEmailAlertsForAllChecks = onCall(async (request) => {
     throw new HttpsError('invalid-argument', 'At least one event is required');
   }
 
-  const docRef = firestore.collection('emailSettings').doc(uid);
+  const docRef = emailSettingsRef(uid);
   const now = Date.now();
 
   await firestore.runTransaction(async (tx) => {
@@ -196,8 +202,7 @@ async function loadStoredOverrideRecipients(
   pick: (data: FirebaseFirestore.DocumentData | undefined) => unknown,
 ): Promise<string[]> {
   if (!Array.isArray(rawRecipients) || rawRecipients.length === 0) return [];
-  const snap = await firestore.collection('emailSettings').doc(uid).get();
-  const stored = pick(snap.data());
+  const stored = pick((await readEmailSettings(uid)) ?? undefined);
   return Array.isArray(stored) ? stored.filter((r): r is string => typeof r === 'string') : [];
 }
 
@@ -230,7 +235,6 @@ export const updateEmailPerCheck = onCall({
   }
 
   const now = Date.now();
-  const docRef = firestore.collection('emailSettings').doc(uid);
 
   const clearOverride = enabled === null && events === null && recipients === null;
   const updateData: Record<string, unknown> = { updatedAt: now };
@@ -256,7 +260,7 @@ export const updateEmailPerCheck = onCall({
   }
 
   try {
-    await docRef.update(updateData);
+    await updateEmailSettingsFields(uid, updateData);
   } catch (error: unknown) {
     const err = error as { code?: unknown; message?: unknown } | null;
     const code = typeof err?.code === 'number' ? err.code : null;
@@ -285,7 +289,7 @@ export const updateEmailPerCheck = onCall({
       perCheckEntry.recipients = (recipients as string[]).map((r: string) => r.trim()).filter((r: string) => r.length > 0);
     }
 
-    await docRef.set({
+    await createEmailSettings(uid, {
       userId: uid,
       recipient: '',
       enabled: false,
@@ -318,7 +322,7 @@ export const bulkUpdateEmailPerCheck = onCall({
     (u: unknown) => !!u && typeof u === 'object' && Array.isArray((u as Record<string, unknown>).recipients),
   );
   const storedPerCheck: Record<string, { recipients?: string[] }> = carriesRecipients
-    ? (await firestore.collection('emailSettings').doc(uid).get()).data()?.perCheck ?? {}
+    ? (await readEmailSettings(uid))?.perCheck ?? {}
     : {};
   const limitedUpdates = updates
     .slice(0, MAX_BATCH_SIZE)
@@ -355,7 +359,6 @@ export const bulkUpdateEmailPerCheck = onCall({
   }
 
   const now = Date.now();
-  const docRef = firestore.collection('emailSettings').doc(uid);
 
   // Build update object for all checks at once
   const updateData: Record<string, unknown> = { updatedAt: now };
@@ -388,7 +391,7 @@ export const bulkUpdateEmailPerCheck = onCall({
   }
   
   try {
-    await docRef.update(updateData);
+    await updateEmailSettingsFields(uid, updateData);
   } catch (error: unknown) {
     const err = error as { code?: unknown; message?: unknown } | null;
     const code = typeof err?.code === 'number' ? err.code : null;
@@ -421,7 +424,7 @@ export const bulkUpdateEmailPerCheck = onCall({
       }
     }
     
-    await docRef.set({
+    await createEmailSettings(uid, {
       userId: uid,
       recipient: '',
       enabled: false,
@@ -465,13 +468,12 @@ export const updateEmailPerFolder = onCall(async (request) => {
   }
 
   const now = Date.now();
-  const docRef = firestore.collection('emailSettings').doc(uid);
 
   const clearOverride = enabled === null && events === null && recipients === null;
 
   // Use FieldPath for safe nested field access (folder names may contain / or other chars
   // that conflict with Firestore dot-notation parsing)
-  const updates: { path: FieldPath; value: unknown }[] = [
+  const updates: EmailSettingsPathUpdates = [
     { path: new FieldPath('updatedAt'), value: now },
   ];
 
@@ -502,13 +504,8 @@ export const updateEmailPerFolder = onCall(async (request) => {
   }
 
   try {
-    // Build alternating FieldPath/value args for update(field1, val1, field2, val2, ...)
-    const [first, ...rest] = updates;
-    const moreArgs: unknown[] = [];
-    for (const u of rest) {
-      moreArgs.push(u.path, u.value);
-    }
-    await docRef.update(first.path, first.value, ...moreArgs);
+    // Sent as alternating FieldPath/value args: update(field1, val1, field2, val2, ...)
+    await updateEmailSettingsPaths(uid, updates);
   } catch (error: unknown) {
     const err = error as { code?: unknown; message?: unknown } | null;
     const code = typeof err?.code === 'number' ? err.code : null;
@@ -539,7 +536,7 @@ export const updateEmailPerFolder = onCall(async (request) => {
       perFolderEntry.recipients = (recipients as string[]).map((r: string) => r.trim()).filter((r: string) => r.length > 0);
     }
 
-    await docRef.set({
+    await createEmailSettings(uid, {
       userId: uid,
       recipient: '',
       enabled: false,
@@ -556,11 +553,11 @@ export const updateEmailPerFolder = onCall(async (request) => {
 // Get email settings
 export const getEmailSettings = onCall(async (request) => {
   const uid = await resolveAccountId(request, 'read');
-  const doc = await firestore.collection('emailSettings').doc(uid).get();
-  if (!doc.exists) {
+  const settings = await readEmailSettings(uid);
+  if (settings === null) {
     return { success: true, data: null };
   }
-  return { success: true, data: doc.data() as EmailSettings };
+  return { success: true, data: settings };
 });
 
 const getWindowStart = (nowMs: number, windowMs: number): number => {
@@ -636,12 +633,12 @@ function getAllConfiguredRecipients(settings: EmailSettings): string[] {
 export const getEmailSuppressions = onCall(async (request) => {
   const uid = await resolveAccountId(request, 'read');
 
-  const snap = await firestore.collection('emailSettings').doc(uid).get();
-  if (!snap.exists) {
+  const settings = await readEmailSettings(uid);
+  if (settings === null) {
     return { success: true, data: [] };
   }
 
-  const recipients = getAllConfiguredRecipients(snap.data() as EmailSettings);
+  const recipients = getAllConfiguredRecipients(settings);
   const suppressions = await getActiveSuppressions(recipients);
 
   return {
@@ -668,8 +665,7 @@ export const resumeSuppressedEmail = onCall(async (request) => {
     throw new HttpsError('invalid-argument', 'email is required');
   }
 
-  const snap = await firestore.collection('emailSettings').doc(uid).get();
-  const settings = snap.exists ? (snap.data() as EmailSettings) : null;
+  const settings = await readEmailSettings(uid);
   const normalized = email.trim().toLowerCase();
   const owned = settings
     ? getAllConfiguredRecipients(settings).some((r) => r.trim().toLowerCase() === normalized)
@@ -717,11 +713,10 @@ export const sendTestEmail = onCall({
   const uid = await resolveAccountId(request, 'write');
 
   try {
-    const snap = await firestore.collection('emailSettings').doc(uid).get();
-    if (!snap.exists) {
+    const settings = await readEmailSettings(uid);
+    if (settings === null) {
       throw new HttpsError('failed-precondition', 'Email settings not found');
     }
-    const settings = snap.data() as EmailSettings;
     const recipients = getEmailRecipients(settings).slice(0, MAX_EMAIL_RECIPIENTS);
 
     if (recipients.length === 0) {
