@@ -13,7 +13,6 @@
  * at send time.
  */
 import * as logger from "firebase-functions/logger";
-import { firestore } from "./init";
 import { readReverseTrial, type ReverseTrialState } from "./reverse-trial-policy";
 import { TIER_LIMITS, type Tier } from "./config";
 import { channelsForCheck, tellsSomeone, type TextGateSettings } from "./check-coverage";
@@ -23,7 +22,12 @@ import {
   type GateSettings,
 } from "./email-gate";
 import { getActiveSuppressions } from "./email-suppression";
-import type { EmailSettings, SmsSettings, WebhookEvent, WebhookSettings } from "./types";
+import type { EmailSettings, WebhookEvent, WebhookSettings } from "./types";
+import { listCheckFieldsForAllAccounts } from "./checks-repo";
+import { listAllEnabledWebhooks } from "./webhooks-repo";
+import { listAllEmailSettings } from "./email-settings-repo";
+import { listAllSmsSettings } from "./sms-settings-repo";
+import { listUserFields } from "./users-repo";
 
 /** The event coverage is judged against. Down is the one that matters. */
 export const COVERAGE_EVENT: WebhookEvent = "website_down";
@@ -78,23 +82,20 @@ export function coerceTier(raw: unknown): Tier {
  * `userId`-keyed shard if the collection grows an order of magnitude.
  */
 export async function loadChecksByUser(): Promise<Map<string, CoverageCheck[]>> {
-  const snap = await firestore
-    .collection("checks")
-    .select("userId", "folder", "disabled", "lastDowntime")
-    .get();
+  const checkRows = await listCheckFieldsForAllAccounts(["userId", "folder", "disabled", "lastDowntime"]);
 
   const byUser = new Map<string, CoverageCheck[]>();
-  for (const doc of snap.docs) {
-    const userId = doc.get("userId") as string | undefined;
+  for (const row of checkRows) {
+    const userId = row.data.userId as string | undefined;
     if (!userId) continue;
     const list = byUser.get(userId) ?? [];
-    const rawFolder = doc.get("folder") as string | null | undefined;
+    const rawFolder = row.data.folder as string | null | undefined;
     list.push({
-      id: doc.id,
+      id: row.id,
       userId,
       folder: typeof rawFolder === "string" && rawFolder.trim() ? rawFolder.trim() : null,
-      disabled: doc.get("disabled") === true,
-      lastDowntime: (doc.get("lastDowntime") as number | undefined) ?? null,
+      disabled: row.data.disabled === true,
+      lastDowntime: (row.data.lastDowntime as number | undefined) ?? null,
     });
     byUser.set(userId, list);
   }
@@ -103,13 +104,13 @@ export async function loadChecksByUser(): Promise<Map<string, CoverageCheck[]>> 
 
 /** Enabled webhooks grouped by owner. Full documents: the event filter needs `events` and `checkFilter`. */
 export async function loadWebhooksByUser(): Promise<Map<string, WebhookSettings[]>> {
-  const snap = await firestore.collection("webhooks").where("enabled", "==", true).get();
+  const webhookRows = await listAllEnabledWebhooks();
   const byUser = new Map<string, WebhookSettings[]>();
-  for (const doc of snap.docs) {
-    const data = doc.data() as WebhookSettings;
+  for (const row of webhookRows) {
+    const data = row.data;
     if (!data.userId) continue;
     const list = byUser.get(data.userId) ?? [];
-    list.push({ ...data, id: doc.id });
+    list.push({ ...data, id: row.id });
     byUser.set(data.userId, list);
   }
   return byUser;
@@ -130,15 +131,15 @@ export interface CoverageInputs {
  * batched suppression lookup across every address any settings document names.
  */
 export async function loadCoverageInputs(): Promise<CoverageInputs> {
-  const [checksByUser, emailSnap, smsSnap, webhooksByUser] = await Promise.all([
+  const [checksByUser, emailRows, smsRows, webhooksByUser] = await Promise.all([
     loadChecksByUser(),
-    firestore.collection("emailSettings").get(),
-    firestore.collection("smsSettings").get(),
+    listAllEmailSettings(),
+    listAllSmsSettings(),
     loadWebhooksByUser(),
   ]);
 
   const rawEmail = new Map<string, EmailSettings>();
-  for (const doc of emailSnap.docs) rawEmail.set(doc.id, doc.data() as EmailSettings);
+  for (const row of emailRows) rawEmail.set(row.id, row.data);
 
   // One getAll over every address instead of a read per user in the loop.
   const addresses = new Set<string>();
@@ -170,7 +171,7 @@ export async function loadCoverageInputs(): Promise<CoverageInputs> {
   }
 
   const smsSettings = new Map<string, TextGateSettings>();
-  for (const doc of smsSnap.docs) smsSettings.set(doc.id, doc.data() as SmsSettings);
+  for (const row of smsRows) smsSettings.set(row.id, row.data);
 
   return { checksByUser, emailSettings, smsSettings, webhooksByUser, suppressionsApplied };
 }
@@ -262,21 +263,21 @@ export interface CoverageRows {
  * docs (so it was dropped). Everyone reads this now.
  */
 export async function loadCoverageRows(): Promise<CoverageRows> {
-  const [inputs, usersSnap] = await Promise.all([
+  const [inputs, userRows] = await Promise.all([
     loadCoverageInputs(),
-    firestore.collection("users").select(
+    listUserFields([
       "tier", "subscribedPlanKey", "onboarding", "lifecycle", "agentSignup",
       "reverseTrialStartedAt", "reverseTrialEndsAt", "reverseTrialConvertedAt",
       "reverseTrialExpiredAt", "reverseTrialOutcome", "tierSource",
-    ).get(),
+    ]),
   ]);
 
   const users = new Map<string, CoverageUser>();
-  for (const doc of usersSnap.docs) {
+  for (const row of userRows) {
     // An agent-created account nobody has claimed yet: its address isn't
     // proven to be the owner's, so the lifecycle mailer leaves it alone.
-    if ((doc.get("agentSignup") as { status?: string } | undefined)?.status === "unclaimed") continue;
-    const rawOnboarding = doc.get("onboarding") as
+    if ((row.data.agentSignup as { status?: string } | undefined)?.status === "unclaimed") continue;
+    const rawOnboarding = row.data.onboarding as
       | { sources?: unknown; useCases?: unknown; teamSize?: unknown }
       | undefined;
     const onboarding = rawOnboarding && Array.isArray(rawOnboarding.sources)
@@ -288,11 +289,11 @@ export async function loadCoverageRows(): Promise<CoverageRows> {
         teamSize: typeof rawOnboarding.teamSize === "string" ? rawOnboarding.teamSize : null,
       }
       : null;
-    const lc = (doc.get("lifecycle") as Record<string, unknown> | undefined) ?? {};
-    users.set(doc.id, {
-      userId: doc.id,
-      tier: coerceTier(doc.get("tier")),
-      subscribedPlanKey: typeof doc.get("subscribedPlanKey") === "string" ? (doc.get("subscribedPlanKey") as string) || null : null,
+    const lc = (row.data.lifecycle as Record<string, unknown> | undefined) ?? {};
+    users.set(row.id, {
+      userId: row.id,
+      tier: coerceTier(row.data.tier),
+      subscribedPlanKey: typeof row.data.subscribedPlanKey === "string" ? (row.data.subscribedPlanKey as string) || null : null,
       onboarding,
       lifecycle: {
         firstIncidentEventAt: Number(lc.firstIncidentEventAt) || 0,
@@ -306,7 +307,7 @@ export async function loadCoverageRows(): Promise<CoverageRows> {
         trialInvite2At: Number(lc.trialInvite2At) || 0,
         reverseTrialReminderAt: Number(lc.reverseTrialReminderAt) || 0,
       },
-      reverseTrial: readReverseTrial(doc.data()),
+      reverseTrial: readReverseTrial(row.data),
     });
   }
 

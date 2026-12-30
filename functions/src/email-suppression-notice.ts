@@ -14,6 +14,7 @@ import { CLERK_SECRET_KEY_PROD } from "./env";
 import { sendTransactionalEmail, isTransactionalEmailConfigured } from "./email-send";
 import { isEmailSuppressedCached } from "./email-suppression";
 import { normalizeEmail, type EmailSuppressionState } from "./email-suppression-policy";
+import { listOwnersByEmailRecipient } from "./email-settings-repo";
 
 /**
  * Find users whose global email-alert recipient list contains this address.
@@ -28,12 +29,8 @@ const findOwnersOfRecipient = async (email: string): Promise<string[]> => {
   const owners = new Set<string>();
 
   for (const candidate of candidates) {
-    const snap = await firestore
-      .collection("emailSettings")
-      .where("recipients", "array-contains", candidate)
-      .limit(20)
-      .get();
-    snap.docs.forEach((d) => owners.add(d.id));
+    const ownerIds = await listOwnersByEmailRecipient(candidate, 20);
+    ownerIds.forEach((id) => owners.add(id));
   }
 
   return [...owners];
