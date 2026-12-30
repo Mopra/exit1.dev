@@ -23,7 +23,14 @@ import { triggerDomainAlert, triggerDomainRenewalAlert } from "./alert";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { TIER_LIMITS } from "./config";
 import { resolveAccountId } from "./team-access";
-import { checkFromDoc } from "./check-doc";
+import {
+  findCheckByMonitoredDomain,
+  getCheckById,
+  listChecksDueForDomainExpiry,
+  listChecksWithDomainExpiryForAccount,
+  newCheckBatch,
+  updateCheckFields,
+} from "./checks-repo";
 import { recordCut } from "./plan-cut-policy";
 
 // Configuration
@@ -47,20 +54,16 @@ export async function runDomainExpiryCheck(): Promise<void> {
   logger.debug('Domain Intelligence scheduler starting', { now });
   
   // Query checks with domain expiry enabled and due for checking
-  const checksQuery = firestore.collection('checks')
-    .where('domainExpiry.enabled', '==', true)
-    .where('domainExpiry.nextCheckAt', '<=', now)
-    .orderBy('domainExpiry.nextCheckAt')
-    .limit(500);
+  // With the id: the domain alerts key their per-check filters on check.id
+  // (see check-doc.ts).
+  const dueChecks = await listChecksDueForDomainExpiry(now, 500);
   
-  const snapshot = await checksQuery.get();
-  
-  if (snapshot.empty) {
+  if (dueChecks.length === 0) {
     logger.debug('No domains due for checking');
     return;
   }
   
-  logger.info(`Processing ${snapshot.docs.length} domains due for checking`);
+  logger.info(`Processing ${dueChecks.length} domains due for checking`);
   
   // Cache user tiers to minimize Clerk API calls
   const userTierCache = new Map<string, Awaited<ReturnType<typeof getUserTierDetailed>>>();
@@ -79,22 +82,18 @@ export async function runDomainExpiryCheck(): Promise<void> {
   }
   
   // Batch writes for efficiency
-  let batch = firestore.batch();
+  let batch = newCheckBatch();
   let batchCount = 0;
   let processedCount = 0;
   let errorCount = 0;
   
-  for (const doc of snapshot.docs) {
+  for (const check of dueChecks) {
     // Check time budget
     if (Date.now() - startTime > DI_TIME_BUDGET_MS) {
       logger.warn('Time budget exceeded, stopping', { processed: processedCount });
       break;
     }
     
-    // With the id: the domain alerts key their per-check filters on check.id
-    // (see check-doc.ts).
-    const check = checkFromDoc(doc);
-
     // Skip disabled checks (including domain-only checks the user paused).
     // We still keep the row, but pause RDAP refreshes until it's re-enabled.
     if (check.disabled) {
@@ -108,16 +107,17 @@ export async function runDomainExpiryCheck(): Promise<void> {
     // takes the 500 oldest, and enough of these would keep everybody else out.
     // update(), not set(): only update() reads a dotted key as a path.
     if (hasDomainIntel === null) {
-      logger.warn(`Tier of ${check.userId} not confirmed, leaving domain check ${doc.id} for a later run`);
-      batch.update(doc.ref, { 'domainExpiry.nextCheckAt': now + DI_UNCONFIRMED_RETRY_MS });
+      logger.warn(`Tier of ${check.userId} not confirmed, leaving domain check ${check.id} for a later run`);
+      updateCheckFields(check.id, { 'domainExpiry.nextCheckAt': now + DI_UNCONFIRMED_RETRY_MS }, batch);
       batchCount++;
       continue;
     }
     if (!hasDomainIntel) {
       // User downgraded - disable domain expiry
-      logger.debug(`User ${check.userId} no longer has Domain Intelligence access, disabling DI for check ${doc.id}`);
+      logger.debug(`User ${check.userId} no longer has Domain Intelligence access, disabling DI for check ${check.id}`);
       // With a record, as a cut-back leaves one, so the plan can bring it back.
-      batch.update(doc.ref, { 'domainExpiry.enabled': false, planCut: recordCut(doc.data(), { domainIntel: true }) });
+      // recordCut reads only the stored `planCut`; the id the repo adds is not written.
+      updateCheckFields(check.id, { 'domainExpiry.enabled': false, planCut: recordCut({ ...check }, { domainIntel: true }) }, batch);
       batchCount++;
       continue;
     }
@@ -135,7 +135,7 @@ export async function runDomainExpiryCheck(): Promise<void> {
       await checkAndSendAlerts(check, domainExpiry, updateData);
 
       // Update nested domainExpiry field
-      batch.update(doc.ref, prefixKeys('domainExpiry', updateData));
+      updateCheckFields(check.id, prefixKeys('domainExpiry', updateData), batch);
       batchCount++;
 
       processedCount++;
@@ -143,20 +143,20 @@ export async function runDomainExpiryCheck(): Promise<void> {
     } catch (error) {
       // Handle errors with exponential backoff
       const errorUpdate = handleCheckError(domainExpiry, error as Error, now);
-      batch.update(doc.ref, prefixKeys('domainExpiry', errorUpdate));
+      updateCheckFields(check.id, prefixKeys('domainExpiry', errorUpdate), batch);
       batchCount++;
       errorCount++;
       
       logger.warn(`RDAP query failed for ${domainExpiry.domain}`, { 
         error: (error as Error).message,
-        checkId: doc.id 
+        checkId: check.id 
       });
     }
     
     // Commit batch if approaching limit
     if (batchCount >= DI_MAX_BATCH_SIZE) {
       await batch.commit();
-      batch = firestore.batch();
+      batch = newCheckBatch();
       batchCount = 0;
     }
   }
@@ -314,14 +314,11 @@ export const enableDomainExpiry = onCall(
   }
   
   // Get the existing check
-  const checkRef = firestore.collection('checks').doc(checkId);
-  const checkDoc = await checkRef.get();
+  const check = await getCheckById(checkId);
   
-  if (!checkDoc.exists || checkDoc.data()!.userId !== uid) {
+  if (!check || check.userId !== uid) {
     throw new HttpsError('not-found', 'Check not found');
   }
-  
-  const check = checkDoc.data() as Website;
   
   // Check if already enabled
   if (check.domainExpiry?.enabled) {
@@ -341,15 +338,9 @@ export const enableDomainExpiry = onCall(
   }
 
   // Check for duplicate domain monitoring (deduplication per user)
-  const existingMonitor = await firestore.collection('checks')
-    .where('userId', '==', uid)
-    .where('domainExpiry.enabled', '==', true)
-    .where('domainExpiry.domain', '==', domain)
-    .limit(1)
-    .get();
+  const existingCheck = await findCheckByMonitoredDomain(uid, domain);
 
-  if (!existingMonitor.empty) {
-    const existingCheck = existingMonitor.docs[0].data() as Website;
+  if (existingCheck) {
     throw new HttpsError(
       'already-exists',
       `Domain "${domain}" is already monitored on check "${existingCheck.name}"`
@@ -370,7 +361,7 @@ export const enableDomainExpiry = onCall(
     alertsSent: [],
   };
   
-  await checkRef.update({ domainExpiry });
+  await updateCheckFields(checkId, { domainExpiry });
 
   logger.info(`Domain Intelligence enabled for check ${checkId}`, { domain });
   
@@ -391,23 +382,22 @@ export const disableDomainExpiry = onCall(
     throw new HttpsError('invalid-argument', 'checkId is required');
   }
   
-  const checkRef = firestore.collection('checks').doc(checkId);
-  const checkDoc = await checkRef.get();
+  const check = await getCheckById(checkId);
 
-  if (!checkDoc.exists || checkDoc.data()!.userId !== uid) {
+  if (!check || check.userId !== uid) {
     throw new HttpsError('not-found', 'Check not found');
   }
 
   // Domain-only checks have nothing left to do without DI — disabling it
   // would leave a dead row. Force users to delete the check instead.
-  if ((checkDoc.data() as Website).type === 'domain') {
+  if (check.type === 'domain') {
     throw new HttpsError(
       'failed-precondition',
       'This is a domain-only check. Delete the check to stop monitoring its expiry.'
     );
   }
 
-  await checkRef.update({ 'domainExpiry.enabled': false });
+  await updateCheckFields(checkId, { 'domainExpiry.enabled': false });
 
   logger.info(`Domain Intelligence disabled for check ${checkId}`);
 
@@ -431,14 +421,12 @@ export const updateDomainExpiry = onCall(
     throw new HttpsError('invalid-argument', 'checkId is required');
   }
   
-  const checkRef = firestore.collection('checks').doc(checkId);
-  const checkDoc = await checkRef.get();
+  const check = await getCheckById(checkId);
   
-  if (!checkDoc.exists || checkDoc.data()!.userId !== uid) {
+  if (!check || check.userId !== uid) {
     throw new HttpsError('not-found', 'Check not found');
   }
   
-  const check = checkDoc.data() as Website;
   if (!check.domainExpiry?.enabled) {
     throw new HttpsError('failed-precondition', 'Domain expiry monitoring not enabled');
   }
@@ -455,7 +443,7 @@ export const updateDomainExpiry = onCall(
   }
   
   if (Object.keys(updates).length > 0) {
-    await checkRef.update(updates);
+    await updateCheckFields(checkId, updates);
     logger.info(`Domain expiry settings updated for check ${checkId}`, updates);
   }
   
@@ -476,14 +464,12 @@ export const refreshDomainExpiry = onCall(
     throw new HttpsError('invalid-argument', 'checkId is required');
   }
   
-  const checkRef = firestore.collection('checks').doc(checkId);
-  const checkDoc = await checkRef.get();
+  const check = await getCheckById(checkId);
   
-  if (!checkDoc.exists || checkDoc.data()!.userId !== uid) {
+  if (!check || check.userId !== uid) {
     throw new HttpsError('not-found', 'Check not found');
   }
   
-  const check = checkDoc.data() as Website;
   if (!check.domainExpiry?.enabled) {
     throw new HttpsError('failed-precondition', 'Domain expiry monitoring not enabled');
   }
@@ -518,7 +504,7 @@ export const refreshDomainExpiry = onCall(
     'domainExpiry.lastError': FieldValue.delete(),
   };
   
-  await checkRef.update(updates);
+  await updateCheckFields(checkId, updates);
   
   logger.info(`Domain expiry manually refreshed for check ${checkId}`, { 
     domain: check.domainExpiry.domain,
@@ -572,15 +558,12 @@ export const bulkEnableDomainExpiry = onCall(
     const checkId = checkIds[i];
 
     try {
-      const checkRef = firestore.collection('checks').doc(checkId);
-      const checkDoc = await checkRef.get();
+      const check = await getCheckById(checkId);
 
-      if (!checkDoc.exists || checkDoc.data()!.userId !== uid) {
+      if (!check || check.userId !== uid) {
         results.push({ checkId, success: false, error: 'Check not found' });
         continue;
       }
-
-      const check = checkDoc.data() as Website;
 
       // Skip if already enabled
       if (check.domainExpiry?.enabled) {
@@ -607,15 +590,9 @@ export const bulkEnableDomainExpiry = onCall(
       }
 
       // Check for duplicate domain monitoring (deduplication per user)
-      const existingMonitor = await firestore.collection('checks')
-        .where('userId', '==', uid)
-        .where('domainExpiry.enabled', '==', true)
-        .where('domainExpiry.domain', '==', domain)
-        .limit(1)
-        .get();
+      const existingCheck = await findCheckByMonitoredDomain(uid, domain);
 
-      if (!existingMonitor.empty) {
-        const existingCheck = existingMonitor.docs[0].data() as Website;
+      if (existingCheck) {
         results.push({
           checkId,
           success: false,
@@ -638,7 +615,7 @@ export const bulkEnableDomainExpiry = onCall(
         alertsSent: [],
       };
 
-      await checkRef.update({ domainExpiry });
+      await updateCheckFields(checkId, { domainExpiry });
       results.push({ checkId, success: true, domain });
 
       logger.info(`Bulk enable: Successfully enabled DI for ${domain} (${i + 1}/${checkIds.length})`);
@@ -673,16 +650,11 @@ export const getDomainIntelligence = onCall(
   const uid = await resolveAccountId(request, 'read');
   
   // Query all checks with domain expiry enabled for this user
-  const checksQuery = firestore.collection('checks')
-    .where('userId', '==', uid)
-    .where('domainExpiry.enabled', '==', true);
+  const checks = await listChecksWithDomainExpiryForAccount(uid);
   
-  const snapshot = await checksQuery.get();
-  
-  const domains = snapshot.docs.map(doc => {
-    const check = doc.data() as Website;
+  const domains = checks.map(check => {
     return {
-      checkId: doc.id,
+      checkId: check.id,
       checkName: check.name,
       checkUrl: check.url,
       folder: check.folder,
