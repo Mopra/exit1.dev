@@ -27,6 +27,13 @@ import {
   getWhatsAppRecipients,
   WHATSAPP_BLOCKED_REGIONS_LABEL,
 } from "./whatsapp-countries";
+import {
+  getSmsSettings as getSmsSettingsDoc,
+  updateSmsSettingsFields,
+  mergeSmsSettings,
+  createSmsSettings,
+} from "./sms-settings-repo";
+import { getUserById, mergeUserFields } from "./users-repo";
 
 const normalizePhone = (raw: string): string => {
   const trimmed = raw.trim();
@@ -61,11 +68,10 @@ const getWindowStart = (nowMs: number, windowMs: number): number => {
 async function isAdminUser(uid: string): Promise<boolean> {
   try {
     // First check Firestore cache
-    const userRef = firestore.collection('users').doc(uid);
-    const userDoc = await userRef.get();
+    const cachedUser = await getUserById(uid);
     
-    if (userDoc.exists) {
-      const userData = userDoc.data();
+    if (cachedUser !== null) {
+      const userData = cachedUser;
       const updatedAt = userData?.updatedAt || 0;
       const oneHourAgo = Date.now() - (60 * 60 * 1000);
       
@@ -104,8 +110,8 @@ async function isAdminUser(uid: string): Promise<boolean> {
     
     if (!clerkUser) {
       // If we have cached data, use it even if stale
-      if (userDoc.exists) {
-        const userData = userDoc.data();
+      if (cachedUser !== null) {
+        const userData = cachedUser;
         if (typeof userData?.admin === 'boolean') {
           return userData.admin;
         }
@@ -116,20 +122,18 @@ async function isAdminUser(uid: string): Promise<boolean> {
     const adminStatus = clerkUser.publicMetadata?.admin === true;
     
     // Update cache
-    await userRef.set({
+    await mergeUserFields(uid, {
       admin: adminStatus,
       updatedAt: Date.now()
-    }, { merge: true });
+    });
     
     return adminStatus;
   } catch (error) {
     logger.error(`Error checking admin status for ${uid}:`, error);
     // Fallback to cache if available
     try {
-      const userRef = firestore.collection('users').doc(uid);
-      const userDoc = await userRef.get();
-      if (userDoc.exists) {
-        const userData = userDoc.data();
+      const userData = await getUserById(uid);
+      if (userData !== null) {
         if (typeof userData?.admin === 'boolean') {
           return userData.admin;
         }
@@ -262,12 +266,11 @@ export const saveSmsSettings = onCall({
   const normalizedCheckFilter = normalizeCheckFilter(checkFilter);
 
   const now = Date.now();
-  const docRef = firestore.collection('smsSettings').doc(uid);
-  const docSnap = await docRef.get();
+  const stored = await getSmsSettingsDoc(uid);
 
   // Numbers are not verified, so the list is kept short. An account that
   // already holds more keeps them, but cannot add to them.
-  const existing = docSnap.data() as SmsSettings | undefined;
+  const existing = stored ?? undefined;
   assertRecipientCount(phoneRecipients.length, MAX_SMS_NUMBERS, existing?.recipients?.length ?? 0, 'phone numbers');
   if (whatsappNumbers) {
     assertRecipientCount(whatsappNumbers.length, MAX_SMS_NUMBERS, existing?.whatsappRecipients?.length ?? 0, 'WhatsApp numbers');
@@ -293,7 +296,7 @@ export const saveSmsSettings = onCall({
     if (whatsappNumbers.length > 0) {
       // Keep the first consent time; Meta asks us to be able to show when the
       // user opted in.
-      setData.whatsappOptInAt = docSnap.data()?.whatsappOptInAt ?? now;
+      setData.whatsappOptInAt = stored?.whatsappOptInAt ?? now;
     } else {
       setData.whatsappOptInAt = FieldValue.delete();
     }
@@ -304,10 +307,10 @@ export const saveSmsSettings = onCall({
     setData.checkFilter = FieldValue.delete();
   }
   // merge: true preserves existing fields like createdAt, only set createdAt on first create
-  if (!docSnap.exists) {
+  if (stored === null) {
     setData.createdAt = now;
   }
-  await docRef.set(setData, { merge: true });
+  await mergeSmsSettings(uid, setData);
   await notifySettingsEdit(uid);
 
   return { success: true };
@@ -332,7 +335,6 @@ export const updateSmsPerCheck = onCall({
   const cleanEvents = events === undefined || events === null ? events : sanitizeAlertEvents(events);
 
   const now = Date.now();
-  const docRef = firestore.collection('smsSettings').doc(uid);
   const clearOverride = enabled === null && events === null;
   const updateData: Record<string, unknown> = { updatedAt: now };
 
@@ -351,7 +353,7 @@ export const updateSmsPerCheck = onCall({
   }
 
   try {
-    await docRef.update(updateData);
+    await updateSmsSettingsFields(uid, updateData);
   } catch (error: unknown) {
     const err = error as { code?: unknown; message?: unknown } | null;
     const code = typeof err?.code === 'number' ? err.code : null;
@@ -376,7 +378,7 @@ export const updateSmsPerCheck = onCall({
       perCheckEntry.events = cleanEvents;
     }
 
-    await docRef.set({
+    await createSmsSettings(uid, {
       userId: uid,
       recipient: '',
       enabled: false,
@@ -416,7 +418,6 @@ export const bulkUpdateSmsPerCheck = onCall({
     }));
 
   const now = Date.now();
-  const docRef = firestore.collection('smsSettings').doc(uid);
 
   // Build update object for all checks at once
   const updateData: Record<string, unknown> = { updatedAt: now };
@@ -442,7 +443,7 @@ export const bulkUpdateSmsPerCheck = onCall({
   }
 
   try {
-    await docRef.update(updateData);
+    await updateSmsSettingsFields(uid, updateData);
   } catch (error: unknown) {
     const err = error as { code?: unknown; message?: unknown } | null;
     const code = typeof err?.code === 'number' ? err.code : null;
@@ -472,7 +473,7 @@ export const bulkUpdateSmsPerCheck = onCall({
       }
     }
 
-    await docRef.set({
+    await createSmsSettings(uid, {
       userId: uid,
       recipient: '',
       enabled: false,
@@ -496,11 +497,11 @@ export const getSmsSettings = onCall({
   await ensureSmsTierOrAdmin(uid);
 
   const whatsappAvailable = isWhatsAppConfigured();
-  const doc = await firestore.collection('smsSettings').doc(uid).get();
-  if (!doc.exists) {
+  const data = await getSmsSettingsDoc(uid);
+  if (data === null) {
     return { success: true, data: null, whatsappAvailable };
   }
-  return { success: true, data: doc.data() as SmsSettings, whatsappAvailable };
+  return { success: true, data, whatsappAvailable };
 });
 
 export const getSmsUsage = onCall({
@@ -595,11 +596,10 @@ export const sendTestSms = onCall({
   let totalCount = 0;
 
   try {
-    const snap = await firestore.collection('smsSettings').doc(uid).get();
-    if (!snap.exists) {
+    const settings = await getSmsSettingsDoc(uid);
+    if (settings === null) {
       throw new HttpsError('failed-precondition', 'SMS settings not found');
     }
-    const settings = snap.data() as SmsSettings;
 
     // Test sends cost real money and the numbers are not verified, so they
     // are limited per account, per hour and per day (Firestore-backed, shared
