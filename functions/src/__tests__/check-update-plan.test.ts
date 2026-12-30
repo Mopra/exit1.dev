@@ -284,6 +284,46 @@ test("url: validated when it or the type changes, and only then", () => {
   assert.equal(target(website, { type: "tcp", url: "tcp://acme-shop.dev:5432" }).ok, true);
 });
 
+test("url: one that is not a string is refused in addCheck's words, where a url is read at all", () => {
+  const required = { ok: false, code: "invalid-argument", reason: "URL is required" };
+  const dns = { type: "dns", url: "acme-shop.dev", name: "Dns" };
+  const notStrings: unknown[] = [5, 0, true, false, {}, { href: SITE }, [], [SITE], Array(12).fill("x")];
+  for (const url of notStrings) {
+    const label = JSON.stringify(url);
+    assert.deepEqual(target(website, { url }), required, label);
+    assert.deepEqual(target(website, { url, type: "tcp" }), required, label);
+    assert.deepEqual(target(dns, { url }), required, label);
+    // Stage 1 does not look at the url: the check is read and the name and plan are judged first.
+    assert.equal(refuseUpdateInput({ url }), null, label);
+    assert.equal(start(website, { url }).ok, true, label);
+    assert.match(reasonOf(start(website, { url, name: "x".repeat(500) })), /name/i, label);
+  }
+
+  // Null keeps the stored url, and an empty string is still a url that is too short.
+  assert.equal(okTarget(website, { url: null }).url, SITE);
+  assert.equal(okTarget(website, { url: null }).urlDiffers, false);
+  assert.deepEqual(target(website, { url: "" }), {
+    ok: false, code: "invalid-argument", reason: "URL validation failed: URL too short (minimum 10 characters)",
+  });
+});
+
+test("url: a check that ignores the url ignores one that is not a string too", () => {
+  const heartbeat = { type: "heartbeat", url: "heartbeat://tok", name: "Beat" };
+  const domain = { type: "domain", url: "domain://acme-shop.dev", name: "Domain" };
+  for (const url of [5, true, {}, [], ""] as unknown[]) {
+    const label = JSON.stringify(url);
+    assert.equal(okTarget(heartbeat, { url }, "pro", "heartbeat://tok").url, "heartbeat://tok", label);
+    assert.equal(okTarget(domain, { url }).url, "domain://acme-shop.dev", label);
+    assert.equal(okTarget(domain, { url }).urlDiffers, false, label);
+  }
+});
+
+test("url: a stored url that is not a string is refused only when the type changes", () => {
+  const broken = { ...website, url: 5 };
+  assert.equal(target(broken, { name: "Renamed" }).ok, true);
+  assert.deepEqual(target(broken, { type: "tcp" }), { ok: false, code: "invalid-argument", reason: "URL is required" });
+});
+
 test("request settings: API and LLM checks need a known method, a JSON body and status codes", () => {
   const api = { type: "rest_endpoint", url: `${SITE}/api`, name: "Api", httpMethod: "POST" };
   const cases: Array<[StoredCheck, CheckUpdateInput, string]> = [

@@ -224,7 +224,9 @@ export const resolveUpdateTarget = (
   // The stored url was validated when it was saved. It is validated again
   // only when it, or the type that decides its rules, actually changes.
   if (urlDiffers || typeChanged) {
-    const urlValidation = CONFIG.validateUrl(effectiveUrl as string, targetType);
+    // Same words as addCheck. validateUrl is written for strings and throws on most other values.
+    if (typeof effectiveUrl !== "string") return refusal("invalid-argument", "URL is required");
+    const urlValidation = CONFIG.validateUrl(effectiveUrl, targetType);
     if (!urlValidation.valid) {
       return refusal("invalid-argument", `URL validation failed: ${urlValidation.reason}`);
     }
