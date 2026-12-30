@@ -44,9 +44,10 @@ const rowFromDoc = (doc: FirebaseFirestore.QueryDocumentSnapshot): CheckRow => (
  * batcher, a transaction). No read, no write.
  *
  * Looked up on every call, never held: the tests swap the client's methods.
+ * `db` is for a transaction that runs on a client of its own.
  */
-export const checkRef = (id: string): FirebaseFirestore.DocumentReference =>
-  firestore.collection(CHECKS_COLLECTION).doc(id);
+export const checkRef = (id: string, db: Firestore = firestore): FirebaseFirestore.DocumentReference =>
+  db.collection(CHECKS_COLLECTION).doc(id);
 
 const accountChecks = (accountId: string, db: Firestore = firestore): FirebaseFirestore.Query =>
   db.collection(CHECKS_COLLECTION).where("userId", "==", accountId);
@@ -67,7 +68,7 @@ export async function getCheckById(id: string): Promise<Website | null> {
  * none. One read per id. `ids` must not be empty: Firestore refuses that.
  */
 export async function getChecksByIds(ids: string[]): Promise<Array<Website | null>> {
-  const snaps = await firestore.getAll(...ids.map(checkRef));
+  const snaps = await firestore.getAll(...ids.map((id) => checkRef(id)));
   return snaps.map((snap) => (snap.exists ? checkFromDoc(snap) : null));
 }
 
@@ -188,16 +189,62 @@ export async function listChecksInFoldersPage(
  * fields travel. With no fields, only the ids come back.
  *
  * `updatedAfter` narrows it to checks whose `updatedAt` is later than that.
+ * `folder` keeps one folder only. `folderRange` keeps the folders from `start`
+ * up to, not including, `end`. `limit` caps the checks read.
  * `db` is for callers that are handed a client of their own.
  */
 export async function listCheckFieldsForAccount(
   accountId: string,
   fields: readonly string[],
-  options: { updatedAfter?: number; db?: Firestore } = {},
+  options: {
+    updatedAfter?: number;
+    folder?: string;
+    folderRange?: { start: string; end: string };
+    limit?: number;
+    db?: Firestore;
+  } = {},
 ): Promise<CheckRow[]> {
   let query = accountChecks(accountId, options.db);
   if (options.updatedAfter !== undefined) query = query.where("updatedAt", ">", options.updatedAfter);
-  const snapshot = await query.select(...fields).get();
+  if (options.folder !== undefined) query = query.where("folder", "==", options.folder);
+  if (options.folderRange) {
+    query = query.where("folder", ">=", options.folderRange.start).where("folder", "<", options.folderRange.end);
+  }
+  query = query.select(...fields);
+  if (options.limit !== undefined) query = query.limit(options.limit);
+  const snapshot = await query.get();
+  return snapshot.docs.map(rowFromDoc);
+}
+
+/**
+ * Chosen fields of several checks in one round trip, in the order asked, null
+ * where there is none. One read per id, and only these fields travel.
+ */
+// No guard here, like getChecksByIds: `ids` must not be empty, Firestore refuses that.
+export async function getCheckFieldsByIds(ids: string[], fields: readonly string[]): Promise<Array<CheckRow | null>> {
+  const snaps = await firestore.getAll(...ids.map((id) => checkRef(id)), { fieldMask: [...fields] });
+  return snaps.map((snap) => (snap.exists ? { id: snap.id, data: snap.data() ?? {} } : null));
+}
+
+/**
+ * Chosen fields of every check of every account. One read per check in the
+ * collection, so this is for the nightly jobs only.
+ */
+export async function listCheckFieldsForAllAccounts(fields: readonly string[]): Promise<CheckRow[]> {
+  const snapshot = await firestore.collection(CHECKS_COLLECTION).select(...fields).get();
+  return snapshot.docs.map(rowFromDoc);
+}
+
+/**
+ * Chosen fields of the checks that run less often than every `minutes`
+ * minutes, over every account. One read per check returned (one when none).
+ */
+export async function listCheckFieldsSlowerThan(minutes: number, fields: readonly string[]): Promise<CheckRow[]> {
+  const snapshot = await firestore
+    .collection(CHECKS_COLLECTION)
+    .where("checkFrequency", ">", minutes)
+    .select(...fields)
+    .get();
   return snapshot.docs.map(rowFromDoc);
 }
 
@@ -243,6 +290,57 @@ export async function listCheckRowsPageForAccount(
   return snapshot.docs.map(rowFromDoc);
 }
 
+/**
+ * The checks of several accounts as stored, in no promised order. One read per
+ * check. `accountIds` goes into an `in` filter and is not chunked here: the
+ * caller keeps it within Firestore's limit of 30.
+ */
+export async function listCheckRowsForAccounts(accountIds: string[]): Promise<CheckRow[]> {
+  const snapshot = await firestore
+    .collection(CHECKS_COLLECTION)
+    .where("userId", "in", accountIds)
+    .get();
+  return snapshot.docs.map(rowFromDoc);
+}
+
+/** The checks shown on the public pages (`public` is true), as stored. One read per check. */
+export async function listPublicChecks(): Promise<CheckRow[]> {
+  const snapshot = await firestore.collection(CHECKS_COLLECTION).where("public", "==", true).get();
+  return snapshot.docs.map(rowFromDoc);
+}
+
+/**
+ * Checks of every account that hold an error and were probed after `since`,
+ * the latest probe first, at most `limit`. One read per check returned.
+ */
+export async function listRecentlyFailingChecks(since: number, limit: number): Promise<CheckRow[]> {
+  const snapshot = await firestore
+    .collection(CHECKS_COLLECTION)
+    .where("lastError", "!=", null)
+    .where("lastChecked", ">", since)
+    .orderBy("lastChecked", "desc")
+    .limit(limit)
+    .get();
+  return snapshot.docs.map(rowFromDoc);
+}
+
+/**
+ * Which of these check ids belong to the account. One read per check found,
+ * and the whole document travels, as it always has. `ids` goes into an `in`
+ * filter and is not chunked here: the caller keeps it within Firestore's
+ * limit of 30.
+ */
+export async function listOwnedCheckIds(accountId: string, ids: string[]): Promise<string[]> {
+  const snapshot = await accountChecks(accountId).where("__name__", "in", ids).get();
+  return snapshot.docs.map((doc) => doc.id);
+}
+
+/** Whether the account has any check at all. One read. */
+export async function accountHasChecks(accountId: string): Promise<boolean> {
+  const snapshot = await accountChecks(accountId).limit(1).get();
+  return !snapshot.empty;
+}
+
 // ── Counts ──────────────────────────────────────────────────────────────────
 // An aggregation: one read per 1,000 documents counted, at least one.
 
@@ -250,6 +348,15 @@ export async function listCheckRowsPageForAccount(
 export function countChecksForAccount(accountId: string, status?: string): Promise<number> {
   const query = accountChecks(accountId);
   return countOf(status !== undefined ? query.where("status", "==", status) : query);
+}
+
+/**
+ * How many of the account's checks are switched on (`disabled` is false).
+ * `db` is for callers that are handed a client of their own. Not part of a
+ * transaction even when called inside one: Firestore runs it on its own.
+ */
+export function countEnabledChecksForAccount(accountId: string, db?: Firestore): Promise<number> {
+  return countOf(accountChecks(accountId, db).where("disabled", "==", false));
 }
 
 /** How many checks there are, over every account. */

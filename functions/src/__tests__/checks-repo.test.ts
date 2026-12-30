@@ -274,6 +274,111 @@ test("a check reference points at the check and reads nothing", () => {
   assert.equal(checkReads(), 0);
 });
 
+test("a check reference can come from a client the caller was handed", () => {
+  const asked: string[] = [];
+  const other = { collection: (name: string) => ({ doc: (id: string) => { asked.push(`${name}/${id}`); return { id }; } }) };
+  assert.equal(repo.checkRef("c1", other as never).id, "c1");
+  assert.deepEqual(asked, ["checks/c1"]);
+  assert.equal(checkReads(), 0);
+});
+
+test("a field read narrows to a folder, a folder range and a limit only when asked", async () => {
+  const { ran } = recordQueries();
+  await repo.listCheckFieldsForAccount("u1", ["url", "name"], { limit: 500 });
+  await repo.listCheckFieldsForAccount("u1", ["folder"], { folder: "a" });
+  await repo.listCheckFieldsForAccount("u1", ["folder"], { folderRange: { start: "a/", end: "a0" } });
+  await repo.listCheckFieldsForAccount("u1", [], { limit: 1 });
+  assert.deepEqual(ran, [
+    [...ofAccount, ["select", "url", "name"], ["limit", 500]],
+    [...ofAccount, ["where", "folder", "==", "a"], ["select", "folder"]],
+    [...ofAccount, ["where", "folder", ">=", "a/"], ["where", "folder", "<", "a0"], ["select", "folder"]],
+    [...ofAccount, ["select"], ["limit", 1]],
+  ]);
+});
+
+test("fields by id are one getAll with the mask, in the order asked, null for the missing", async () => {
+  db.put("checks", "a", { userId: "u1", folder: "x", name: "A", id: "stored" });
+  db.put("checks", "b", { userId: "u2", name: "B" });
+  const calls: unknown[][] = [];
+  const getAll = (firestore as unknown as { getAll: (...args: unknown[]) => unknown }).getAll;
+  Object.assign(firestore, { getAll: (...args: unknown[]) => { calls.push(args); return getAll(...args); } });
+
+  const rows = await repo.getCheckFieldsByIds(["b", "gone", "a"], ["userId", "folder"]);
+  assert.deepEqual(rows, [{ id: "b", data: { userId: "u2" } }, null, { id: "a", data: { userId: "u1", folder: "x" } }]);
+  assert.equal(calls.length, 1);
+  const refs = calls[0].slice(0, -1) as Array<{ collectionName: string; id: string }>;
+  assert.deepEqual(refs.map((ref) => `${ref.collectionName}/${ref.id}`), ["checks/b", "checks/gone", "checks/a"]);
+  assert.deepEqual(calls[0].at(-1), { fieldMask: ["userId", "folder"] });
+  assert.equal(checkReads(), 3);
+});
+
+test("several whole checks are still asked for by reference only", async () => {
+  db.put("checks", "a", { userId: "u1" });
+  const calls: unknown[][] = [];
+  const getAll = (firestore as unknown as { getAll: (...args: unknown[]) => unknown }).getAll;
+  Object.assign(firestore, { getAll: (...args: unknown[]) => { calls.push(args); return getAll(...args); } });
+  await repo.getChecksByIds(["a", "b"]);
+  assert.deepEqual(calls[0].map((ref) => (ref as { id: string }).id), ["a", "b"]);
+});
+
+test("the reads over every account send their mask and filter", async () => {
+  const { ran } = recordQueries([[fakeDoc("a", { userId: "u1", id: "stored" })], [fakeDoc("b", { checkFrequency: 1440 })]]);
+  assert.deepEqual(await repo.listCheckFieldsForAllAccounts(["userId", "folder", "disabled", "lastDowntime"]), [
+    { id: "a", data: { userId: "u1", id: "stored" } },
+  ]);
+  assert.deepEqual(await repo.listCheckFieldsSlowerThan(60, ["checkFrequency"]), [{ id: "b", data: { checkFrequency: 1440 } }]);
+  assert.deepEqual(ran, [
+    [["collection", "checks"], ["select", "userId", "folder", "disabled", "lastDowntime"]],
+    [["collection", "checks"], ["where", "checkFrequency", ">", 60], ["select", "checkFrequency"]],
+  ]);
+});
+
+test("the checks of several accounts are one in query, not chunked here", async () => {
+  const accounts = Array.from({ length: 30 }, (_, i) => `u${i}`);
+  const { ran } = recordQueries([[fakeDoc("a", { userId: "u3", id: "stored" })]]);
+  assert.deepEqual(await repo.listCheckRowsForAccounts(accounts), [{ id: "a", data: { userId: "u3", id: "stored" } }]);
+  assert.deepEqual(ran, [[["collection", "checks"], ["where", "userId", "in", accounts]]]);
+});
+
+test("the public checks and the recently failing ones keep their filters, order and limit", async () => {
+  const { ran } = recordQueries([[fakeDoc("a", { public: true })], [fakeDoc("b", { lastError: "timeout" })]]);
+  assert.deepEqual(await repo.listPublicChecks(), [{ id: "a", data: { public: true } }]);
+  assert.deepEqual(await repo.listRecentlyFailingChecks(1000, 10), [{ id: "b", data: { lastError: "timeout" } }]);
+  assert.deepEqual(ran, [
+    [["collection", "checks"], ["where", "public", "==", true]],
+    [
+      ["collection", "checks"],
+      ["where", "lastError", "!=", null],
+      ["where", "lastChecked", ">", 1000],
+      ["orderBy", "lastChecked", "desc"],
+      ["limit", 10],
+    ],
+  ]);
+});
+
+test("owned ids are asked by document name within the account, and only ids come back", async () => {
+  const { ran } = recordQueries([[fakeDoc("c2", { userId: "u1", id: "stored" })]]);
+  assert.deepEqual(await repo.listOwnedCheckIds("u1", ["c1", "c2"]), ["c2"]);
+  assert.deepEqual(ran, [[...ofAccount, ["where", "__name__", "in", ["c1", "c2"]]]]);
+});
+
+test("whether an account has checks is one read of at most one check", async () => {
+  const { ran } = recordQueries([[fakeDoc("a")]]);
+  assert.equal(await repo.accountHasChecks("u1"), true);
+  assert.equal(await repo.accountHasChecks("u1"), false);
+  assert.deepEqual(ran, [[...ofAccount, ["limit", 1]], [...ofAccount, ["limit", 1]]]);
+});
+
+test("the enabled count is one aggregation, on the caller's client when one is given", async () => {
+  const other = recordQueries([], 4);
+  const { ran } = recordQueries([], 9); // installed last, so this one is the default client
+  assert.equal(await repo.countEnabledChecksForAccount("u1"), 9);
+  assert.equal(await repo.countEnabledChecksForAccount("u1", other.client as never), 4);
+  const enabled: Step[] = [...ofAccount, ["where", "disabled", "==", false], ["count"]];
+  assert.deepEqual(ran, [enabled]);
+  assert.deepEqual(other.ran, [enabled]);
+});
+
 // ── Layering ────────────────────────────────────────────────────────────────
 
 test("the repository knows nothing of callables, errors or the handlers", () => {
