@@ -23,6 +23,7 @@ import * as logger from "firebase-functions/logger";
 import { createHash } from "crypto";
 import { FieldValue } from "firebase-admin/firestore";
 import { firestore, getClerkClient } from "./init";
+import { countChecksForAccount, listCheckFieldsForAccount, listChecksForAccount, updateCheckFields } from "./checks-repo";
 import { FixedWindowRateLimiter, getClientIp } from "./rate-limit";
 import { DEFAULT_MCP_SCOPES } from "./mcp-oauth-policy";
 import { PUBLIC_API_BASE } from "./mcp-tools";
@@ -477,7 +478,7 @@ export const getAgentClaim = onCall(
     }
 
     const [count, channels] = await Promise.all([
-      firestore.collection("checks").where("userId", "==", uid).count().get(),
+      countChecksForAccount(uid),
       describeAlertChannels(uid),
     ]);
     return {
@@ -486,7 +487,7 @@ export const getAgentClaim = onCall(
         status: state.status,
         agentName: state.agentName,
         email: state.email,
-        checkCount: count.data().count,
+        checkCount: count,
         createdAt: state.createdAt,
         ...channels,
       },
@@ -495,24 +496,23 @@ export const getAgentClaim = onCall(
 );
 
 async function setChecksClaimed(uid: string): Promise<number> {
-  const snap = await firestore.collection("checks").where("userId", "==", uid).get();
+  const checks = await listChecksForAccount(uid);
   const touched: string[] = [];
   const batchSize = 400;
-  for (let i = 0; i < snap.docs.length; i += batchSize) {
+  for (let i = 0; i < checks.length; i += batchSize) {
     const batch = firestore.batch();
-    for (const doc of snap.docs.slice(i, i + batchSize)) {
-      const data = doc.data();
+    for (const check of checks.slice(i, i + batchSize)) {
       const update: { [field: string]: FirebaseFirestore.FieldValue | boolean } = {
         agentUnclaimed: FieldValue.delete(),
       };
       // Undo the expiry sweep's pause, and only that pause.
-      if (data.disabled === true && data.disabledReason === PAUSED_REASON) {
+      if (check.disabled === true && check.disabledReason === PAUSED_REASON) {
         update.disabled = false;
         update.disabledReason = FieldValue.delete();
         update.disabledAt = FieldValue.delete();
       }
-      batch.update(doc.ref, update);
-      touched.push(doc.id);
+      updateCheckFields(check.id, update, batch);
+      touched.push(check.id);
     }
     await batch.commit();
   }
@@ -649,12 +649,12 @@ export async function runAgentSignupExpiry(): Promise<void> {
     const action = agentSignupExpiryAction(state, now);
     try {
       if (action === "pause") {
-        const checks = await firestore.collection("checks").where("userId", "==", doc.id).get();
+        const checks = await listChecksForAccount(doc.id);
         const batch = firestore.batch();
         const ids: string[] = [];
-        for (const c of checks.docs) {
-          if (c.data().disabled === true) continue;
-          batch.update(c.ref, { disabled: true, disabledReason: PAUSED_REASON, disabledAt: now });
+        for (const c of checks) {
+          if (c.disabled === true) continue;
+          updateCheckFields(c.id, { disabled: true, disabledReason: PAUSED_REASON, disabledAt: now }, batch);
           ids.push(c.id);
         }
         // pausedAt also stops the agent's token (agentTokenAllowed), so it
@@ -673,9 +673,7 @@ export async function runAgentSignupExpiry(): Promise<void> {
         } catch (error) {
           if ((error as { status?: number }).status !== 404) throw error;
         }
-        const checkIds = (await firestore.collection("checks").where("userId", "==", doc.id).select().get()).docs.map(
-          (d) => d.id
-        );
+        const checkIds = (await listCheckFieldsForAccount(doc.id, [])).map((row) => row.id);
         await usersModule().deleteAllUserData(doc.id);
         await Promise.all(checkIds.map((id) => checksModule().notifyCheckEdit(id, "removed")));
         deleted++;
