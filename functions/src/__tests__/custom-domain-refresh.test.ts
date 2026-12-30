@@ -3,9 +3,10 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
-import { planDomainRefresh } from "../custom-domains";
-import { CUSTOM_DOMAIN, newDomainDoc, type CustomDomainDoc } from "../custom-domain-policy";
+import { CUSTOM_DOMAIN, newDomainDoc, planDomainRefresh, type CustomDomainDoc } from "../custom-domain-policy";
 
 const NOW = 1_800_000_000_000;
 const DAY = 24 * 60 * 60 * 1000;
@@ -73,4 +74,11 @@ test("reconnect asks for the TXT again when ownership is old or was never verifi
     assert.equal(plan.kind, "reconnect");
     if (plan.kind === "reconnect") assert.equal(plan.start.status, "pending");
   }
+});
+
+test("the policy module imports no Firestore, firebase-functions or init", () => {
+  const compiled = readFileSync(join(__dirname, "..", "custom-domain-policy.js"), "utf8");
+  const required = [...compiled.matchAll(/require\("([^"]+)"\)/g)].map((match) => match[1]);
+  const impure = required.filter((name) => /^firebase-admin|^firebase-functions|^\.\/init$/.test(name));
+  assert.deepEqual(impure, []);
 });

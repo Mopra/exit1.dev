@@ -53,3 +53,54 @@ export function decideFollowerNotification(
   }
   return { send: true, next: { lastEvent: 'website_down', lastDownAt: now } };
 }
+
+// ── Follows (the Following page and the follow command) ──
+
+/** Abuse guard, far above anything a person would follow by hand. */
+export const MAX_FOLLOWS_PER_USER = 200;
+
+/** What a follow pins: who the service is. Never its live state. */
+export type FollowIdentity = {
+  checkId: string;
+  slug: string;
+  name: string;
+  host: string;
+  createdAt: number;
+};
+
+/** Live fields from the precomputed public monitor docs. */
+export type PublicMonitorLive = { name?: string; status?: string; uptime30d?: number | null };
+
+export type PublicMonitorFollow = {
+  checkId: string;
+  slug: string;
+  name: string;
+  host: string;
+  status: string;
+  uptime30d: number | null;
+  createdAt: number;
+};
+
+/**
+ * True when a new follow would go over the cap. Ask only for a new follow:
+ * following a service again is always allowed and never gets here.
+ */
+export function followLimitReached(currentCount: number): boolean {
+  return currentCount >= MAX_FOLLOWS_PER_USER;
+}
+
+/**
+ * One row of the Following page: the pinned identity plus the live state, with
+ * "unknown" and null when the monitor has no live data.
+ */
+export function toFollowView(identity: FollowIdentity, live: PublicMonitorLive | undefined): PublicMonitorFollow {
+  return {
+    checkId: identity.checkId,
+    slug: identity.slug,
+    name: live?.name ?? identity.name,
+    host: identity.host,
+    status: live?.status ?? "unknown",
+    uptime30d: live?.uptime30d ?? null,
+    createdAt: identity.createdAt,
+  };
+}

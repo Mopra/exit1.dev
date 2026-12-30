@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
-import { followLimitReached, toFollowView, type FollowIdentity } from "../public-monitor-follows";
+import { followLimitReached, toFollowView, type FollowIdentity } from "../public-follow-policy";
 
 const identity: FollowIdentity = {
   checkId: "check_1",
@@ -40,8 +42,15 @@ test("a follow row never leaks fields that are not part of the contract", () => 
   assert.deepEqual(Object.keys(row).sort(), ["checkId", "createdAt", "host", "name", "slug", "status", "uptime30d"]);
 });
 
-test("the cap blocks a new follow at 200 and never a repeat follow", () => {
-  assert.equal(followLimitReached(false, 199), false);
-  assert.equal(followLimitReached(false, 200), true);
-  assert.equal(followLimitReached(true, 200), false);
+test("the cap blocks a new follow at 200", () => {
+  assert.equal(followLimitReached(199), false);
+  assert.equal(followLimitReached(200), true);
+  assert.equal(followLimitReached(201), true);
+});
+
+test("the policy module imports no Firestore, firebase-functions or init", () => {
+  const compiled = readFileSync(join(__dirname, "..", "public-follow-policy.js"), "utf8");
+  const required = [...compiled.matchAll(/require\("([^"]+)"\)/g)].map((match) => match[1]);
+  const impure = required.filter((name) => /^firebase-admin|^firebase-functions|^\.\/init$/.test(name));
+  assert.deepEqual(impure, []);
 });

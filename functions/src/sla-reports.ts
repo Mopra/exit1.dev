@@ -34,6 +34,7 @@ import {
   SlaValidationError,
   nextSendAfterFor,
   normalizeBranding,
+  reportScopeChanged,
   validateSlaReportInput,
   SLA_MAX_CHECKS_PER_REPORT,
 } from "./sla-reports-policy";
@@ -239,12 +240,7 @@ export const upsertSlaReport = onCall({ cors: true, maxInstances: 10, secrets: C
     // Recompute the current month so the page has numbers right away.
     let period: SlaPeriodDoc | null = null;
     const settings = await readRollupSettings();
-    const scopeChanged = !existing ||
-      zoneChanged ||
-      existing.targetPercent !== doc.targetPercent ||
-      existing.countBlockedAsDown !== doc.countBlockedAsDown ||
-      JSON.stringify(existing.checkIds) !== JSON.stringify(doc.checkIds) ||
-      JSON.stringify(existing.folderPaths) !== JSON.stringify(doc.folderPaths);
+    const scopeChanged = reportScopeChanged(existing, doc);
     if (settings && scopeChanged && (zoneChanged || consumeRefresh(accountId))) {
       period = await recomputePeriod(ref.id, doc, currentPeriod(now, doc.timezone), settings.dataThrough, null);
     }

@@ -9,9 +9,14 @@ import { sendTransactionalEmail } from "./email-send";
 import { isEmailSuppressedCached } from "./email-suppression";
 import { formatStatusCode } from "./alert-helpers";
 import {
+  MAX_FOLLOWS_PER_USER,
   decideFollowerNotification,
+  followLimitReached,
   normalizeFollowerAlertState,
+  toFollowView,
+  type FollowIdentity,
   type FollowerEvent,
+  type PublicMonitorLive,
 } from "./public-follow-policy";
 import { isProbeRefusal } from "./public-monitor-blocked";
 import { confirmedEmailFollowers, emailFollowUnsubscribeUrl } from "./public-email-follows";
@@ -36,9 +41,6 @@ const ALERT_STATE = "public_monitor_alert_state";
 const PAGES = "public_monitor_pages";
 const INDEX_DOC = "public_monitors/index";
 
-/** Abuse guard, far above anything a person would follow by hand. */
-const MAX_FOLLOWS_PER_USER = 200;
-
 /**
  * Pace follower emails at one per second. Resend's rate limit is shared with
  * paying customers' own alerts, and a big fan-out must not starve them.
@@ -56,16 +58,6 @@ type FollowDoc = {
   host: string;
   /** Primary email at follow time. Fallback when Clerk is unreachable at send time. */
   email: string | null;
-  createdAt: number;
-};
-
-export type PublicMonitorFollow = {
-  checkId: string;
-  slug: string;
-  name: string;
-  host: string;
-  status: string;
-  uptime30d: number | null;
   createdAt: number;
 };
 
@@ -106,35 +98,6 @@ async function primaryEmailFor(uid: string): Promise<string | null> {
   }
 }
 
-// ── Pure rules (no Firestore, no HTTP) ───────────────────────────────────────
-
-/** What a follow pins: who the service is. Never its live state. */
-export type FollowIdentity = Pick<FollowDoc, "checkId" | "slug" | "name" | "host" | "createdAt">;
-
-/** Live fields from the precomputed public monitor docs. */
-export type PublicMonitorLive = { name?: string; status?: string; uptime30d?: number | null };
-
-/** Only a new follow counts against the cap. Following again is always allowed. */
-export function followLimitReached(alreadyFollowing: boolean, currentCount: number): boolean {
-  return !alreadyFollowing && currentCount >= MAX_FOLLOWS_PER_USER;
-}
-
-/**
- * One row of the Following page: the pinned identity plus the live state, with
- * "unknown" and null when the monitor has no live data.
- */
-export function toFollowView(identity: FollowIdentity, live: PublicMonitorLive | undefined): PublicMonitorFollow {
-  return {
-    checkId: identity.checkId,
-    slug: identity.slug,
-    name: live?.name ?? identity.name,
-    host: identity.host,
-    status: live?.status ?? "unknown",
-    uptime30d: live?.uptime30d ?? null,
-    createdAt: identity.createdAt,
-  };
-}
-
 // ── Query and command behind followPublicMonitor ────────────────────────────
 
 type PublicPage = { checkId: string; name: string; host: string; status?: string; uptime30d?: number | null };
@@ -154,7 +117,7 @@ async function saveFollow(uid: string, slug: string, page: PublicPage): Promise<
   const existing = await ref.get();
   if (!existing.exists) {
     const count = await firestore.collection(FOLLOWS).where("userId", "==", uid).count().get();
-    if (followLimitReached(false, count.data().count)) {
+    if (followLimitReached(count.data().count)) {
       throw new HttpsError("resource-exhausted", `You can follow up to ${MAX_FOLLOWS_PER_USER} services`);
     }
   }

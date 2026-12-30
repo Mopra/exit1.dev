@@ -210,3 +210,27 @@ export function nextSendAfterFor(enabled: boolean, timezone: string, nowMs: numb
   if (!enabled) return null;
   return finalizeAt(currentPeriod(nowMs, timezone), timezone);
 }
+
+/** The fields that decide which numbers a report's month holds. */
+export interface SlaReportScope {
+  timezone: string;
+  targetPercent: number;
+  countBlockedAsDown: boolean;
+  checkIds: string[];
+  folderPaths: string[];
+}
+
+/**
+ * True when a saved report's current month has to be recomputed: the report is
+ * new, or the edit changed the zone, the target, how blocked time counts, or
+ * which checks and folders are covered (order included). A new name, schedule
+ * or branding leaves the numbers as they are.
+ */
+export function reportScopeChanged(existing: SlaReportScope | null, next: SlaReportScope): boolean {
+  return !existing ||
+    existing.timezone !== next.timezone ||
+    existing.targetPercent !== next.targetPercent ||
+    existing.countBlockedAsDown !== next.countBlockedAsDown ||
+    JSON.stringify(existing.checkIds) !== JSON.stringify(next.checkIds) ||
+    JSON.stringify(existing.folderPaths) !== JSON.stringify(next.folderPaths);
+}

@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
-import { decideCheckOwnership } from "../check-ownership";
+import { decideCheckOwnership } from "../check-ownership-policy";
 
 const OWNER = "user_owner";
 const OTHER = "user_other";
@@ -69,4 +71,11 @@ test("a team member passes when given the owner's account id, not their own", ()
   assert.equal(asOwnerAccount.ok, true);
   const asMemberUid = decideCheckOwnership({ accountId: "user_member", exists: true, data: { userId: OWNER } });
   assert.equal(asMemberUid.ok, false);
+});
+
+test("the policy module imports no Firestore, firebase-functions or init", () => {
+  const compiled = readFileSync(join(__dirname, "..", "check-ownership-policy.js"), "utf8");
+  const required = [...compiled.matchAll(/require\("([^"]+)"\)/g)].map((match) => match[1]);
+  const impure = required.filter((name) => /^firebase-admin|^firebase-functions|^\.\/init$/.test(name));
+  assert.deepEqual(impure, []);
 });

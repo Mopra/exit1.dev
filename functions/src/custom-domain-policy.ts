@@ -298,6 +298,51 @@ export function graceExpired(doc: CustomDomainDoc, now: number): boolean {
     now - doc.statusChangedAt > CUSTOM_DOMAIN.disabledGraceMs;
 }
 
+// ── Refresh ──
+
+/** What one refresh request does. `start` is the doc the step begins from. */
+export type DomainRefreshPlan =
+  | { kind: "throttled" }
+  | { kind: "check"; start: CustomDomainDoc; needsEntitlement: false }
+  | { kind: "retry" | "reconnect"; start: CustomDomainDoc; needsEntitlement: true };
+
+/**
+ * Decide what a refresh request does. A plain function: no Firestore, DNS or
+ * HTTP, so it is tested directly (__tests__/custom-domain-refresh.test.ts).
+ *
+ *   pending/verifying/active  check DNS and Cloudflare now, unless this
+ *                             instance checked the hostname under
+ *                             checkThrottleMs ago (then nothing happens)
+ *   failed                    Retry: back to pending, same TXT
+ *   disabled                  Reconnect: verifying, or pending when the TXT
+ *                             was last seen over 30 days ago
+ *
+ * Retry and Reconnect are never throttled and need the Pro entitlement.
+ */
+export function planDomainRefresh(
+  before: CustomDomainDoc,
+  now: number,
+  lastCheckAt: number,
+  throttleMs: number = CUSTOM_DOMAIN.checkThrottleMs,
+): DomainRefreshPlan {
+  if (before.status === "failed") {
+    return {
+      kind: "retry", needsEntitlement: true,
+      start: transition(before, { status: "pending", lastError: null, movedSince: null }, now),
+    };
+  }
+  if (before.status === "disabled") {
+    return {
+      kind: "reconnect", needsEntitlement: true,
+      start: transition(before, {
+        status: needsReverify(before, now) ? "pending" : "verifying", lastError: null, movedSince: null,
+      }, now),
+    };
+  }
+  if (now - lastCheckAt < throttleMs) return { kind: "throttled" };
+  return { kind: "check", start: before, needsEntitlement: false };
+}
+
 /** The provider's view, already mapped (cloudflare-saas.ts mapProviderState). */
 export interface ProviderState {
   kind: "active" | "pending" | "moved" | "blocked";

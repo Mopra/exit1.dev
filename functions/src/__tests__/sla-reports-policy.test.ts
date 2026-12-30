@@ -1,12 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import {
   nextSendAfterFor,
+  reportScopeChanged,
   selectReportChecks,
   validateSlaReportInput,
   SLA_MAX_CHECKS_PER_REPORT,
   type OwnerCheck,
+  type SlaReportScope,
 } from "../sla-reports-policy";
 
 const base = {
@@ -91,4 +95,36 @@ test("nextSendAfter is the local month end plus 2 h, or null", () => {
   assert.equal(nextSendAfterFor(false, "UTC", 0), null);
   assert.equal(nextSendAfterFor(true, "Europe/Copenhagen", Date.parse("2026-11-20T00:00:00Z")), Date.parse("2026-12-01T01:00:00Z"));
   assert.equal(nextSendAfterFor(true, "Pacific/Kiritimati", Date.parse("2026-11-20T00:00:00Z")), Date.parse("2026-11-30T12:00:00Z"));
+});
+
+const scope: SlaReportScope = {
+  timezone: "Europe/Copenhagen",
+  targetPercent: 99.9,
+  countBlockedAsDown: false,
+  checkIds: ["a", "b"],
+  folderPaths: ["Clients/Acme"],
+};
+
+test("scope: a new report and every edit that moves the numbers count as changed", () => {
+  assert.equal(reportScopeChanged(null, scope), true);
+  assert.equal(reportScopeChanged(scope, { ...scope, timezone: "UTC" }), true);
+  assert.equal(reportScopeChanged(scope, { ...scope, targetPercent: 99.95 }), true);
+  assert.equal(reportScopeChanged(scope, { ...scope, countBlockedAsDown: true }), true);
+  assert.equal(reportScopeChanged(scope, { ...scope, checkIds: ["a"] }), true);
+  assert.equal(reportScopeChanged(scope, { ...scope, checkIds: ["b", "a"] }), true);
+  assert.equal(reportScopeChanged(scope, { ...scope, folderPaths: [] }), true);
+});
+
+test("scope: the same scope, or only a new name, schedule or branding, is unchanged", () => {
+  assert.equal(reportScopeChanged(scope, { ...scope, checkIds: [...scope.checkIds], folderPaths: [...scope.folderPaths] }), false);
+  const saved = { ...scope, name: "Old", schedule: { enabled: false, recipients: [] }, branding: null };
+  const edited = { ...scope, name: "New", schedule: { enabled: true, recipients: ["a@x.io"] }, branding: { companyName: "Acme" } };
+  assert.equal(reportScopeChanged(saved, edited), false);
+});
+
+test("the policy module imports no Firestore, firebase-functions or init", () => {
+  const compiled = readFileSync(join(__dirname, "..", "sla-reports-policy.js"), "utf8");
+  const required = [...compiled.matchAll(/require\("([^"]+)"\)/g)].map((match) => match[1]);
+  const impure = required.filter((name) => /^firebase-admin|^firebase-functions|^\.\/init$/.test(name));
+  assert.deepEqual(impure, []);
 });
