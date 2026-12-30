@@ -347,3 +347,84 @@ test("backfillOnboardingMetadata stamps Clerk for each onboarded user of the pag
   assert.equal(res.stats.stamped, 1);
   assert.deepEqual(net.calls, ["GET api.clerk.com/v1/users/user_a", "PATCH api.clerk.com/v1/users/user_a/metadata"]);
 });
+
+// ── The lower time bound of the BigQuery fallback (part 2) ──────────────────
+
+const { onboardingFirstRowLowerBoundMs: bound, ONBOARDING_TABLE_FLOOR_MS: FLOOR } = onboarding;
+const DAY = 24 * 60 * 60 * 1000;
+const NOW = Date.UTC(2026, 11, 30, 12);
+
+test("the floor is the first of April 2026, before the table existed", () => {
+  assert.equal(FLOOR, Date.parse("2026-04-01T00:00:00Z"));
+  assert.ok(FLOOR < Date.parse("2026-04-17T00:00:00Z"));
+});
+
+test("bound: a sign-up time gives one day before it", () => {
+  const signedUpAt = Date.UTC(2026, 11, 20, 8, 30);
+  assert.equal(bound(signedUpAt, NOW), signedUpAt - DAY);
+});
+
+test("bound: a missing sign-up time gives the floor", () => {
+  assert.equal(bound(undefined, NOW), FLOOR);
+  assert.equal(bound(null, NOW), FLOOR);
+});
+
+test("bound: garbage gives the floor", () => {
+  for (const junk of ["2026-12-20", "1766000000000", NaN, Infinity, -Infinity, 0, -5, {}, [], true]) {
+    assert.equal(bound(junk, NOW), FLOOR, String(junk));
+  }
+});
+
+test("bound: a sign-up time in the future gives the floor", () => {
+  assert.equal(bound(NOW + 1, NOW), FLOOR);
+  assert.equal(bound(NOW + 400 * DAY, NOW), FLOOR);
+  // Right now is not the future.
+  assert.equal(bound(NOW, NOW), NOW - DAY);
+});
+
+test("bound: a sign-up time before the floor, or less than a day after it, gives the floor", () => {
+  assert.equal(bound(Date.UTC(2025, 0, 15), NOW), FLOOR);
+  assert.equal(bound(FLOOR, NOW), FLOOR);
+  assert.equal(bound(FLOOR + DAY - 1, NOW), FLOOR);
+  assert.equal(bound(FLOOR + DAY + 1, NOW), FLOOR + 1);
+});
+
+test("bound: never later than the sign-up time, and never before the floor", () => {
+  for (const signedUpAt of [1, FLOOR - 1, FLOOR + 5, Date.UTC(2026, 7, 1), NOW - 1, NOW]) {
+    const b = bound(signedUpAt, NOW);
+    assert.ok(b >= FLOOR);
+    assert.ok(b <= Math.max(FLOOR, signedUpAt));
+  }
+});
+
+test("getOnboardingStatus bounds the BigQuery lookup with a parameter: the floor without a sign-up time", async () => {
+  store.set("users/user_a", { tier: "free" });
+  await call(onboarding.getOnboardingStatus, "user_a");
+  assert.equal(bq.queries.length, 1);
+  assert.deepEqual(bq.queries[0].params, { uid: "user_a", sinceMs: FLOOR });
+  assert.match(bq.queries[0].query, /WHERE user_id = @uid\s+AND timestamp >= TIMESTAMP_MILLIS\(@sinceMs\)/);
+  assert.deepEqual(ops, [{ op: "get", path: "users/user_a" }]);
+});
+
+test("getOnboardingStatus uses the sign-up time of the user doc it already read, minus a day", async () => {
+  const signedUpAt = Date.now() - 3 * DAY;
+  store.set("users/user_a", { acquisition: { signedUpAt } });
+  bq.rows = [{ first_ts: signedUpAt + 60_000 }];
+  const res = await call(onboarding.getOnboardingStatus, "user_a");
+  assert.deepEqual(res, { completed: true, completedAt: signedUpAt + 60_000 });
+  assert.deepEqual(bq.queries[0].params, { uid: "user_a", sinceMs: signedUpAt - DAY });
+  // Still one read and one cache-fill write: the bound adds no call.
+  assert.deepEqual(ops.map((o) => o.op), ["get", "set"]);
+  assert.deepEqual(net.calls, []);
+});
+
+test("getOnboardingStatus falls back to the floor when the user doc could not be read or holds junk", async () => {
+  fail.get = true;
+  await call(onboarding.getOnboardingStatus, "user_a");
+  assert.equal(bq.queries[0].params?.sinceMs, FLOOR);
+
+  fail.get = false;
+  store.set("users/user_b", { acquisition: { signedUpAt: "yesterday" } });
+  await call(onboarding.getOnboardingStatus, "user_b");
+  assert.equal(bq.queries[1].params?.sinceMs, FLOOR);
+});

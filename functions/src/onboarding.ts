@@ -91,6 +91,35 @@ async function ensureTable(): Promise<void> {
   return schemaReady;
 }
 
+/**
+ * No row in the onboarding table can be older than this: the table was created
+ * on 2026-04-17 (its BigQuery metadata and the first commit that names it).
+ */
+export const ONBOARDING_TABLE_FLOOR_MS = Date.UTC(2026, 3, 1);
+
+/** Taken off the sign-up time, so a clock that is a little off can never hide a row. */
+const FIRST_ROW_MARGIN_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The lower time bound for the "first onboarding row of this user" lookup, in
+ * milliseconds. It must never be later than the user's first row: a bound that
+ * is too late would report an onboarded user as new.
+ *
+ * `signedUpAt` is `acquisition.signedUpAt` from the user doc: the creation
+ * time of the Firebase user, written by the server (acquisition.ts). A user
+ * cannot submit onboarding before that account exists, so one day before it is
+ * safe. Anything else (missing, not a number, zero or less, in the future)
+ * falls back to the table floor, which can never drop a row. A sign-up time
+ * before the floor gives the floor too.
+ *
+ * Pure: no clock and no I/O. The caller passes the time.
+ */
+export function onboardingFirstRowLowerBoundMs(signedUpAt: unknown, nowMs: number): number {
+  if (typeof signedUpAt !== "number" || !Number.isFinite(signedUpAt)) return ONBOARDING_TABLE_FLOOR_MS;
+  if (signedUpAt <= 0 || signedUpAt > nowMs) return ONBOARDING_TABLE_FLOOR_MS;
+  return Math.max(ONBOARDING_TABLE_FLOOR_MS, signedUpAt - FIRST_ROW_MARGIN_MS);
+}
+
 const sanitizeStringArray = (value: unknown, allowed: Set<string>): string[] => {
   if (!Array.isArray(value)) return [];
   const seen = new Set<string>();
@@ -592,8 +621,10 @@ export const getOnboardingStatus = onCall(
     }
 
     let firestoreReadFailed = false;
+    let signedUpAt: unknown = null;
     try {
       const userDoc = await getUserById(uid);
+      signedUpAt = (userDoc as { acquisition?: { signedUpAt?: unknown } } | null)?.acquisition?.signedUpAt;
       const completedAt = Number((userDoc as { onboardingCompletedAt?: unknown } | null)?.onboardingCompletedAt) || 0;
       if (completedAt > 0) {
         return { completed: true, completedAt };
@@ -611,15 +642,21 @@ export const getOnboardingStatus = onCall(
     // server used to write Firestore *after* BQ in a swallowed try/catch). If
     // BQ has any row for this user, treat them as onboarded and backfill the
     // Firestore marker so future calls are fast.
+    //
+    // The lower time bound prunes day partitions and never changes the answer
+    // (see onboardingFirstRowLowerBoundMs). It uses the user doc read above, so
+    // it costs no extra call; without a sign-up time it is the table floor.
     try {
       await ensureTable();
+      const sinceMs = onboardingFirstRowLowerBoundMs(signedUpAt, Date.now());
       const [rows] = await bigquery.query({
         query: `
           SELECT UNIX_MILLIS(MIN(timestamp)) AS first_ts
           FROM \`exit1-dev.${DATASET_ID}.${TABLE_ID}\`
           WHERE user_id = @uid
+            AND timestamp >= TIMESTAMP_MILLIS(@sinceMs)
         `,
-        params: { uid },
+        params: { uid, sinceMs },
       });
       const firstTs = Number((rows as Array<{ first_ts: number | null }>)[0]?.first_ts) || 0;
       if (firstTs > 0) {
