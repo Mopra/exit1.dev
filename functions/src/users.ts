@@ -23,6 +23,14 @@ import {
   endPaidItems,
   runAccountDeletion,
 } from "./account-deletion-policy";
+import { checkRef, listCheckRowsForAccount, listCheckRowsForAccounts } from "./checks-repo";
+import { listWebhooksForAccount, listWebhooksForAccounts, webhookRef } from "./webhooks-repo";
+import { apiKeyRef, listApiKeysForAccount } from "./api-keys-repo";
+import { emailSettingsRef } from "./email-settings-repo";
+import { smsSettingsRef } from "./sms-settings-repo";
+import { checkStatsRef } from "./check-stats-repo";
+import { userRef } from "./users-repo";
+import { listUserLogRefs } from "./user-logs-repo";
 
 // Simple in-memory cache for user data
 const userCache = new Map<string, { data: Record<string, unknown>; timestamp: number }>();
@@ -50,13 +58,12 @@ export async function deleteAllUserData(userId: string): Promise<{
 }> {
   // 1. Query all user-owned collections in parallel
   const [
-    checksSnap,
-    webhooksSnap,
-    apiKeysSnap,
+    checkRows,
+    webhookRows,
+    apiKeyRows,
     statusPagesSnap,
     notificationsSnap,
-    manualLogsSnap,
-    logNotesSnap,
+    userLogRefs,
     teamOwnedSnap,
     teamJoinedSnap,
     teamInvitesSnap,
@@ -66,13 +73,13 @@ export async function deleteAllUserData(userId: string): Promise<{
     oauthTokensSnap,
     oauthCodesSnap,
   ] = await Promise.all([
-    firestore.collection("checks").where("userId", "==", userId).get(),
-    firestore.collection("webhooks").where("userId", "==", userId).get(),
-    firestore.collection("apiKeys").where("userId", "==", userId).get(),
+    listCheckRowsForAccount(userId),
+    listWebhooksForAccount(userId),
+    listApiKeysForAccount(userId),
     firestore.collection("status_pages").where("userId", "==", userId).get(),
     firestore.collection("user_notifications").where("userId", "==", userId).get(),
-    firestore.collection("users").doc(userId).collection("manualLogs").get(),
-    firestore.collection("users").doc(userId).collection("logNotes").get(),
+    // Two reads: the manual logs, then the log notes.
+    listUserLogRefs(userId),
     // Team: the user's own team, the teams they joined, and invites they sent.
     // Keys a member minted elsewhere stop working once the membership is gone.
     firestore.collection("teamMembers").where("ownerUid", "==", userId).get(),
@@ -92,25 +99,24 @@ export async function deleteAllUserData(userId: string): Promise<{
   const allRefs: FirebaseFirestore.DocumentReference[] = [];
 
   // User-owned query results
-  checksSnap.docs.forEach(doc => allRefs.push(doc.ref));
-  webhooksSnap.docs.forEach(doc => allRefs.push(doc.ref));
-  apiKeysSnap.docs.forEach(doc => allRefs.push(doc.ref));
+  checkRows.forEach(row => allRefs.push(checkRef(row.id)));
+  webhookRows.forEach(row => allRefs.push(webhookRef(row.id)));
+  apiKeyRows.forEach(row => allRefs.push(apiKeyRef(row.id)));
   oauthTokensSnap.docs.forEach(doc => allRefs.push(doc.ref));
   oauthCodesSnap.docs.forEach(doc => allRefs.push(doc.ref));
   statusPagesSnap.docs.forEach(doc => allRefs.push(doc.ref));
   notificationsSnap.docs.forEach(doc => allRefs.push(doc.ref));
-  manualLogsSnap.docs.forEach(doc => allRefs.push(doc.ref));
-  logNotesSnap.docs.forEach(doc => allRefs.push(doc.ref));
+  allRefs.push(...userLogRefs);
   teamOwnedSnap.docs.forEach(doc => allRefs.push(doc.ref));
   teamJoinedSnap.docs.forEach(doc => allRefs.push(doc.ref));
   teamInvitesSnap.docs.forEach(doc => allRefs.push(doc.ref));
   [guestsSnap, guestOfSnap, guestInvitesSnap].forEach(snap => snap.docs.forEach(doc => allRefs.push(doc.ref)));
 
   // Single-doc collections keyed by userId
-  allRefs.push(firestore.collection("emailSettings").doc(userId));
-  allRefs.push(firestore.collection("smsSettings").doc(userId));
-  allRefs.push(firestore.collection("user_check_stats").doc(userId));
-  allRefs.push(firestore.collection("users").doc(userId));
+  allRefs.push(emailSettingsRef(userId));
+  allRefs.push(smsSettingsRef(userId));
+  allRefs.push(checkStatsRef(userId));
+  allRefs.push(userRef(userId));
 
   // 3. Rate-limit, budget and stats cache docs of this user.
   // All keyed by a uid prefix: `uid__checkId__event__window` for the throttles,
@@ -144,9 +150,9 @@ export async function deleteAllUserData(userId: string): Promise<{
   }
 
   return {
-    checks: checksSnap.size,
-    webhooks: webhooksSnap.size,
-    apiKeys: apiKeysSnap.size,
+    checks: checkRows.length,
+    webhooks: webhookRows.length,
+    apiKeys: apiKeyRows.length,
     statusPages: statusPagesSnap.size,
     notifications: notificationsSnap.size,
   };
@@ -478,33 +484,23 @@ export const getAllUsers = onCall({
     const userIdChunks = chunkArray(userIds, 30);
     
     // Create batch queries for all users at once, handling the 30-item limit
-    const [checksSnapshots, webhooksSnapshots] = await Promise.all([
+    const [checkRowChunks, webhookRowChunks] = await Promise.all([
       // Get all checks for all users in multiple queries (chunked)
-      Promise.all(userIdChunks.map(chunk => 
-        firestore
-          .collection('checks')
-          .where('userId', 'in', chunk)
-          .get()
-      )),
+      Promise.all(userIdChunks.map(chunk => listCheckRowsForAccounts(chunk))),
       // Get all webhooks for all users in multiple queries (chunked)
-      Promise.all(userIdChunks.map(chunk => 
-        firestore
-          .collection('webhooks')
-          .where('userId', 'in', chunk)
-          .get()
-      ))
+      Promise.all(userIdChunks.map(chunk => listWebhooksForAccounts(chunk)))
     ]);
 
-    // Combine all snapshots into single snapshots
-    const checksSnapshot = { docs: checksSnapshots.flatMap(snapshot => snapshot.docs) };
-    const webhooksSnapshot = { docs: webhooksSnapshots.flatMap(snapshot => snapshot.docs) };
+    // Combine all chunks into single lists
+    const checkRows = checkRowChunks.flat();
+    const webhookRows = webhookRowChunks.flat();
     // OPTIMIZATION 2: Pre-process data into maps for O(1) lookup
     const checksByUser = new Map<string, Array<Record<string, unknown> & { createdAt?: number; updatedAt?: number }>>();
     const webhooksByUser = new Map<string, Array<Record<string, unknown> & { createdAt?: number; updatedAt?: number }>>();
     
     // Group checks by userId
-    checksSnapshot.docs.forEach(doc => {
-      const data = doc.data();
+    checkRows.forEach(row => {
+      const data = row.data;
       const userId = data.userId;
       if (!checksByUser.has(userId)) {
         checksByUser.set(userId, []);
@@ -513,8 +509,8 @@ export const getAllUsers = onCall({
     });
     
     // Group webhooks by userId
-    webhooksSnapshot.docs.forEach(doc => {
-      const data = doc.data();
+    webhookRows.forEach(row => {
+      const data = row.data as FirebaseFirestore.DocumentData;
       const userId = data.userId;
       if (!webhooksByUser.has(userId)) {
         webhooksByUser.set(userId, []);
