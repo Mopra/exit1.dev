@@ -1,13 +1,14 @@
 import * as logger from "firebase-functions/logger";
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { createClerkClient } from "@clerk/backend";
-import { firestore, PLAN_RULES } from "./init";
+import { PLAN_RULES } from "./init";
 import type { UserTier } from "./init";
 import { backfillCheckUserTier } from "./plan-enforcement";
 import { applyReverseTrial, readReverseTrial } from "./reverse-trial-policy";
 import { fetchEntitlement, isClerkOutage } from "./clerk-entitlement";
 import { OUTAGE_STREAK } from "./lookup-cooldown";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
+import { getUserById, mergeUserFields } from "./users-repo";
 
 // Per-invocation user cap. Clerk page fetches dominate wall time; 200 users
 // per batch × ~200ms each ≈ 40s, leaves plenty of headroom under the 540s
@@ -47,8 +48,8 @@ export const recomputeAllTiers = onCall({
   }
 
   // Admin gate: users/{uid}.admin === true
-  const callerSnap = await firestore.collection("users").doc(uid).get();
-  if (!callerSnap.exists || callerSnap.data()?.admin !== true) {
+  const caller = await getUserById(uid);
+  if (!caller || caller.admin !== true) {
     throw new HttpsError("permission-denied", "Admin access required");
   }
 
@@ -141,9 +142,7 @@ export const recomputeAllTiers = onCall({
           const planKey = paid.planKey;
 
           // Read the current cached doc to detect changes without writing.
-          const userRef = firestore.collection("users").doc(userId);
-          const snap = await userRef.get();
-          const data = snap.exists ? (snap.data() || {}) : {};
+          const data = (await getUserById(userId)) || {};
           // A running reverse trial lifts Free to Nano here exactly as it does
           // in getUserTier, so a recompute never strips a trial.
           const eff = applyReverseTrial(paid.tier, readReverseTrial(data), Date.now());
@@ -166,15 +165,12 @@ export const recomputeAllTiers = onCall({
 
           if (userDocChanged) {
             // Invalidate cache so any getUserTier() call within the TTL refetches.
-            await userRef.set(
-              {
-                tier,
-                subscribedPlanKey: planKey,
-                tierSource: eff.source,
-                tierUpdatedAt: 0, // forces next getUserTier() to refetch from Clerk
-              },
-              { merge: true },
-            );
+            await mergeUserFields(userId, {
+              tier,
+              subscribedPlanKey: planKey,
+              tierSource: eff.source,
+              tierUpdatedAt: 0, // forces next getUserTier() to refetch from Clerk
+            });
             stats.recomputed++;
           } else {
             stats.unchanged++;

@@ -1,6 +1,6 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
-import { firestore } from "./init";
+import { listRecentlyFailingChecks } from "./checks-repo";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { requireAdmin } from "./require-admin";
 
@@ -19,18 +19,11 @@ export const getSystemStatus = onCall({
 
     // Single query to get recent errors
     const oneDayAgo = Date.now() - (24 * 60 * 60 * 1000);
-    const errorsSnapshot = await firestore
-      .collection("checks")
-      .where("lastError", "!=", null)
-      .where("lastChecked", ">", oneDayAgo)
-      .orderBy("lastChecked", "desc")
-      .limit(10)
-      .get();
+    const failing = await listRecentlyFailingChecks(oneDayAgo, 10);
 
-    const recentErrors = errorsSnapshot.docs.map(doc => {
-      const data = doc.data();
+    const recentErrors = failing.map(({ id, data }) => {
       return {
-        id: doc.id,
+        id,
         website: data.url || 'Unknown',
         error: data.lastError,
         timestamp: data.lastChecked,

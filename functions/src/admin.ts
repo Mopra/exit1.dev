@@ -6,7 +6,6 @@ import { requireAdmin } from "./require-admin";
 import { createClerkClient } from '@clerk/backend';
 import { createBigQuery } from './bigquery-client';
 import type { BigQueryCheckHistoryRow } from "./bigquery";
-import { Query } from "firebase-admin/firestore";
 import {
   countAllChecks,
   countChecksCreatedSince,
@@ -15,6 +14,8 @@ import {
   getCheckById,
   getChecksByIds,
 } from "./checks-repo";
+import { countAccountsWithChecks } from "./check-stats-repo";
+import { countAllWebhooks, countEnabledWebhooks } from "./webhooks-repo";
 
 const bigquery = createBigQuery();
 
@@ -226,17 +227,7 @@ const collectNanoSubscriptionStats = async (client: ReturnType<typeof createCler
   };
 };
 
-const getSafeCount = async (query: Query): Promise<number> => {
-  try {
-    const snapshot = await query.count().get();
-    return snapshot.data().count ?? 0;
-  } catch (error) {
-    logger.error('Aggregate count failed', error);
-    return 0;
-  }
-};
-
-// The same safety net for a count that comes from a repository function:
+// The safety net for a count that comes from a repository function:
 // a failing count logs and reads as 0, it never fails the dashboard.
 const getSafeCountOf = async (count: () => Promise<number>): Promise<number> => {
   try {
@@ -271,7 +262,7 @@ const collectCheckStats = async (sevenDaysAgo: number): Promise<CheckStatsResult
     // Active users - count unique userIds using a separate aggregation approach
     // Note: Firestore doesn't support COUNT(DISTINCT), so we query user_check_stats collection
     // which has one doc per user with checks
-    getSafeCount(firestore.collection('user_check_stats')),
+    getSafeCountOf(() => countAccountsWithChecks()),
   ]);
 
   // Calculate unknown count (total - disabled - online - offline)
@@ -397,13 +388,13 @@ export const getAdminStats = onCall({
     const averageChecksPerUser = totalUsers > 0 ? (totalChecks / totalUsers) : 0;
 
     // Get total webhooks count + enabled webhooks + recent checks (24h)
-    const [webhooksSnapshot, enabledWebhooksSnapshot, recentChecks24h] = await Promise.all([
-      firestore.collection('webhooks').count().get(),
-      firestore.collection('webhooks').where('enabled', '==', true).count().get(),
+    const [webhooksCount, enabledWebhooksCount, recentChecks24h] = await Promise.all([
+      countAllWebhooks(),
+      countEnabledWebhooks(),
       getSafeCountOf(() => countChecksCreatedSince(oneDayAgo)),
     ]);
-    const totalWebhooks = webhooksSnapshot.data().count || 0;
-    const enabledWebhooks = enabledWebhooksSnapshot.data().count || 0;
+    const totalWebhooks = webhooksCount || 0;
+    const enabledWebhooks = enabledWebhooksCount || 0;
 
     // Get recent users (created in last 24 hours) from Clerk
     let recentUsers = 0;
