@@ -26,6 +26,7 @@
 
 import { HttpsError, type CallableRequest } from "firebase-functions/v2/https";
 import { firestore } from "./init";
+import { getUserById } from "./users-repo";
 
 export const TEAM_MEMBERS_COLLECTION = "teamMembers";
 export const TEAM_INVITES_COLLECTION = "teamInvites";
@@ -133,8 +134,8 @@ async function loadMembership(ownerUid: string, memberUid: string): Promise<Team
 }
 
 async function loadOwnerTier(ownerUid: string): Promise<string | null> {
-  const snap = await firestore.collection("users").doc(ownerUid).get();
-  const tier = snap.exists ? (snap.data() || {}).tier : null;
+  const owner = await getUserById(ownerUid);
+  const tier = owner ? owner.tier : null;
   return typeof tier === "string" ? tier : null;
 }
 

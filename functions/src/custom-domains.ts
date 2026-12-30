@@ -24,6 +24,7 @@ import { firestore, getUserEmailFromClerk, getUserTierDetailed, getUserTierLive 
 import { CUSTOM_DOMAINS_ENABLED, TIER_LIMITS } from "./config";
 import { CLERK_SECRET_KEY_DEV, CLERK_SECRET_KEY_PROD, CLOUDFLARE_SAAS_API_TOKEN } from "./env";
 import { resolveAccount, type AccountContext } from "./team-access";
+import { getUserById } from "./users-repo";
 import { FixedWindowRateLimiter, getClientIp } from "./rate-limit";
 import { getCloudflareSaasClient, mapProviderState, type CloudflareSaasClient } from "./cloudflare-saas";
 import {
@@ -79,8 +80,8 @@ function log(event: string, fields: Record<string, unknown>): void {
 async function assertFeatureOpen(ctx: AccountContext): Promise<void> {
   if (CUSTOM_DOMAINS_ENABLED) return;
   if (CUSTOM_DOMAIN.allowUids.includes(ctx.accountId) || CUSTOM_DOMAIN.allowUids.includes(ctx.actorUid)) return;
-  const snap = await firestore.collection("users").doc(ctx.actorUid).get();
-  if (snap.exists && (snap.data() || {}).admin === true) return;
+  const actor = await getUserById(ctx.actorUid);
+  if (actor && actor.admin === true) return;
   throw new HttpsError("failed-precondition", "Custom domains are not available yet.");
 }
 

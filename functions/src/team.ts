@@ -36,6 +36,7 @@ import {
 } from "./env";
 import { sendTransactionalEmail } from "./email-send";
 import { getUserById, getUsersByIds } from "./users-repo";
+import { listApiKeysMadeByMember, updateApiKeyFields } from "./api-keys-repo";
 import { normalizeEmail } from "./email-suppression-policy";
 import {
   TEAM_INVITES_COLLECTION,
@@ -254,10 +255,7 @@ async function offboardMember(ownerUid: string, memberUid: string): Promise<void
   invalidateMemberAccess(ownerUid, memberUid);
 
   const [keys, tokens] = await Promise.all([
-    firestore.collection("apiKeys")
-      .where("userId", "==", ownerUid)
-      .where("createdByUid", "==", memberUid)
-      .get(),
+    listApiKeysMadeByMember(ownerUid, memberUid),
     firestore.collection("mcp_oauth_tokens")
       .where("userId", "==", ownerUid)
       .where("memberUid", "==", memberUid)
@@ -266,14 +264,14 @@ async function offboardMember(ownerUid: string, memberUid: string): Promise<void
   ]);
 
   const batch = firestore.batch();
-  keys.docs.forEach((d) => batch.update(d.ref, { enabled: false, disabledReason: "team_member_removed" }));
+  keys.forEach((row) => updateApiKeyFields(row.id, { enabled: false, disabledReason: "team_member_removed" }, batch));
   tokens.docs.forEach((d) => batch.update(d.ref, { revoked: true }));
-  if (!keys.empty || !tokens.empty) await batch.commit();
+  if (keys.length > 0 || !tokens.empty) await batch.commit();
 
   logger.info("Team member offboarded", {
     ownerUid,
     memberUid,
-    keysDisabled: keys.size,
+    keysDisabled: keys.length,
     tokensRevoked: tokens.size,
   });
 }

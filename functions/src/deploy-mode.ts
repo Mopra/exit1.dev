@@ -4,6 +4,7 @@ import { firestore } from "./init";
 import { createClerkClient } from '@clerk/backend';
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { EMAIL_CATEGORIES } from "./email-provider-settings";
+import { getUserById, mergeUserFields } from "./users-repo";
 
 const DEPLOY_MODE_DOC = "system_settings/deploy_mode";
 const DEFAULT_DURATION_MINUTES = 5;
@@ -27,11 +28,9 @@ interface DeployModeData {
 // firestore.rules isAdmin() path used by client-side bulk writes.
 export async function syncAdminStatus(uid: string): Promise<boolean> {
   try {
-    const userRef = firestore.collection('users').doc(uid);
-    const userDoc = await userRef.get();
+    const userData = await getUserById(uid);
 
-    if (userDoc.exists) {
-      const userData = userDoc.data();
+    if (userData) {
       const updatedAt = userData?.updatedAt || 0;
       const oneHourAgo = Date.now() - (60 * 60 * 1000);
 
@@ -44,16 +43,14 @@ export async function syncAdminStatus(uid: string): Promise<boolean> {
     try {
       prodSecretKey = CLERK_SECRET_KEY_PROD.value();
     } catch {
-      if (userDoc.exists) {
-        const userData = userDoc.data();
+      if (userData) {
         if (typeof userData?.admin === 'boolean') return userData.admin;
       }
       throw new Error("Cannot access Clerk secret key");
     }
 
     if (!prodSecretKey) {
-      if (userDoc.exists) {
-        const userData = userDoc.data();
+      if (userData) {
         if (typeof userData?.admin === 'boolean') return userData.admin;
       }
       return false;
@@ -73,24 +70,22 @@ export async function syncAdminStatus(uid: string): Promise<boolean> {
             const devClient = createClerkClient({ secretKey: devSecretKey });
             clerkUser = await devClient.users.getUser(uid);
           } else {
-            await userRef.set({ admin: false, updatedAt: Date.now() }, { merge: true });
+            await mergeUserFields(uid, { admin: false, updatedAt: Date.now() });
             return false;
           }
         } catch (devError: unknown) {
           const devErr = devError as { status?: number; errors?: Array<{ code?: string }> };
           if (devErr?.status === 404 || devErr?.errors?.[0]?.code === 'resource_not_found') {
-            await userRef.set({ admin: false, updatedAt: Date.now() }, { merge: true });
+            await mergeUserFields(uid, { admin: false, updatedAt: Date.now() });
             return false;
           }
-          if (userDoc.exists) {
-            const userData = userDoc.data();
+          if (userData) {
             if (typeof userData?.admin === 'boolean') return userData.admin;
           }
           throw devError;
         }
       } else {
-        if (userDoc.exists) {
-          const userData = userDoc.data();
+        if (userData) {
           if (typeof userData?.admin === 'boolean') return userData.admin;
         }
         throw prodError;
@@ -98,20 +93,18 @@ export async function syncAdminStatus(uid: string): Promise<boolean> {
     }
 
     if (!clerkUser) {
-      await userRef.set({ admin: false, updatedAt: Date.now() }, { merge: true });
+      await mergeUserFields(uid, { admin: false, updatedAt: Date.now() });
       return false;
     }
 
     const isAdmin = clerkUser.publicMetadata?.admin === true;
-    await userRef.set({ admin: isAdmin, updatedAt: Date.now() }, { merge: true });
+    await mergeUserFields(uid, { admin: isAdmin, updatedAt: Date.now() });
     return isAdmin;
   } catch (error: unknown) {
     logger.error(`Error syncing admin status for ${uid}:`, error);
     try {
-      const userRef = firestore.collection('users').doc(uid);
-      const userDoc = await userRef.get();
-      if (userDoc.exists) {
-        const userData = userDoc.data();
+      const userData = await getUserById(uid);
+      if (userData) {
         if (typeof userData?.admin === 'boolean') return userData.admin;
       }
     } catch { /* noop */ }

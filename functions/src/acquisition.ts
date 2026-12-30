@@ -2,6 +2,7 @@ import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { firestore, auth } from "./init";
 import { ACQUISITION_MAX_ACCOUNT_AGE_MS, sanitizeAcquisition } from "./acquisition-policy";
+import { userRef } from "./users-repo";
 
 /**
  * Stores where a new signup came from on users/{uid}.acquisition.
@@ -34,7 +35,7 @@ export const recordAcquisition = onCall({ cors: true, maxInstances: 5 }, async (
   }
 
   const record = sanitizeAcquisition(request.data, now);
-  const ref = firestore.collection("users").doc(uid);
+  const ref = userRef(uid);
 
   const stored = await firestore.runTransaction(async (tx) => {
     const snap = await tx.get(ref);

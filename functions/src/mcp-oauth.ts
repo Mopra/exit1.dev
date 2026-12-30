@@ -29,6 +29,7 @@ import { firestore } from "./init";
 import { FixedWindowRateLimiter, getClientIp } from "./rate-limit";
 import { type ApiScope } from "./api-scopes";
 import { resolveAccount } from "./team-access";
+import { getUserById, mergeUserFields } from "./users-repo";
 import {
   DEFAULT_MCP_SCOPES,
   MAX_STATE_LENGTH,
@@ -1191,17 +1192,13 @@ export const approveMcpAuthorization = onCall({ cors: true, maxInstances: 10 }, 
   // Attribution: first MCP grant marks where this user came from. Never
   // overwritten: a Pro user connecting an agent later is not an MCP signup.
   // Stamped on the person who consented, not the account they consented in.
-  const userRef = firestore.collection("users").doc(account.actorUid);
-  const userSnap = await userRef.get();
-  const existingOrigin = userSnap.exists ? (userSnap.data() || {}).acquisitionOrigin : undefined;
-  await userRef.set(
-    {
-      ...(existingOrigin ? {} : { acquisitionOrigin: "mcp" }),
-      mcpConnectedAt: now,
-      mcpLastClientName: data.clientName,
-    },
-    { merge: true }
-  );
+  const userData = await getUserById(account.actorUid);
+  const existingOrigin = userData ? userData.acquisitionOrigin : undefined;
+  await mergeUserFields(account.actorUid, {
+    ...(existingOrigin ? {} : { acquisitionOrigin: "mcp" }),
+    mcpConnectedAt: now,
+    mcpLastClientName: data.clientName,
+  });
 
   logger.info("MCP authorization approved", { uid, memberUid, clientId: data.clientId, scopes: data.scopes });
 
