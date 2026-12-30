@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   AGENT_SIGNUP_LIMITS,
   attemptCounters,
+  counterBinding,
   countedDomain,
   countedMailbox,
   withoutTrailingDot,
@@ -351,6 +352,37 @@ test("plus tags get 3 places a day per domain, and an untagged address is not he
 
 // ── The owner's email ──
 
+test("a counter's binding tells whether two tries are held by the same full counter", () => {
+  const now = at("2026-12-23T10:00:00Z");
+  const of = (email: string, ip = "192.0.2.1") =>
+    new Map(
+      [...attemptCounters({ email, ip }, now), ...createCounters({ email }, now)].map((c) => [c.layer, counterBinding(c)] as const)
+    );
+  const tagged = of("jane+work@gmail.com");
+  const plain = of("jane@gmail.com");
+  const other = of("sam@agency.com");
+  // The untagged address has no tag counter at all, and shares the inbox and the domain.
+  assert.equal(plain.has("tagged"), false);
+  assert.equal(tagged.get("mailbox"), plain.get("mailbox"));
+  assert.equal(tagged.get("domain"), plain.get("domain"));
+  // Another person on another domain shares neither, nor the repeat share, which hangs on the domain.
+  for (const layer of ["mailbox", "domain", "repeat_hour", "repeat_day"] as const) {
+    assert.notEqual(other.get(layer), plain.get(layer), layer);
+  }
+  assert.equal(of("box1@gmail.com").get("repeat_hour"), plain.get("repeat_hour"));
+  // What holds every address: the network's tries and the route's ceilings.
+  for (const layer of ["network_hour", "network_day", "lookups", "global_hour", "global_day"] as const) {
+    assert.equal(other.get(layer), plain.get(layer), layer);
+  }
+  assert.notEqual(of("jane@gmail.com", "192.0.3.1").get("network_hour"), plain.get("network_hour"));
+
+  // A refusal carries the binding of the counter that was full.
+  const counters = createCounters({ email: "jane@gmail.com" }, now);
+  const mailbox = counters.find((c) => c.layer === "mailbox")!;
+  const decision = decideSignupLimit(counters, (id) => (id === mailbox.id ? mailbox.max : 0), now);
+  assert.ok(!decision.allowed && decision.binding === counterBinding(mailbox));
+});
+
 test("the owner is told once a day, and only when a global ceiling refused", () => {
   const now = at("2026-12-23T10:00:00Z");
   assert.equal(shouldSendCeilingNotice("global_hour", {}, now), true);
@@ -370,7 +402,7 @@ test("the owner is told once a day, and only when a global ceiling refused", () 
   assert.deepEqual(buildSignupCeilingEmail("2026-12-23"), buildSignupCeilingEmail("2026-12-23"));
   // Only counts that never go down may be remembered as full.
   const all: SignupLimitLayer[] = ["tagged", "network_hour", "network_day", "lookups", "mailbox", "domain", "repeat_hour", "repeat_day", "global_hour", "global_day"];
-  assert.deepEqual(all.filter(refusalStaysTrue), ["network_hour", "network_day", "lookups"]);
+  assert.deepEqual(all.filter(refusalStaysTrue), ["lookups"]);
   assert.match(buildSignupCeilingEmail("2026-12-23").text, /5 accounts an hour, 12 a day, of which 3 and 8 for email domains that already signed up that day/);
 });
 

@@ -14,7 +14,7 @@ const logger = require("firebase-functions/logger") as typeof import("firebase-f
 const init = require("../init") as typeof import("../init");
 const emailSend = require("../email-send") as typeof import("../email-send");
 const suppression = require("../email-suppression") as typeof import("../email-suppression");
-const { handleAgentSignup, forgetAgentSignupRefusalsForTests } = require("../agent-signup") as typeof import("../agent-signup");
+const { handleAgentSignup, forgetAgentSignupRefusalsForTests, rememberedAgentSignupRefusalsForTests } = require("../agent-signup") as typeof import("../agent-signup");
 const countersRepo = require("../system-counters-repo") as typeof import("../system-counters-repo");
 const { createHash } = require("crypto") as typeof import("crypto");
 /* eslint-enable @typescript-eslint/no-require-imports */
@@ -235,6 +235,8 @@ test("a failed owner notice costs no signup and is tried again with the same key
     assert.equal((await signup("dev@site1.com")).status, 201);
     assert.equal(ownerMails().length, 0);
     ownerMailFails = false;
+    // The failed try holds the claim for 5 minutes. Then the next signup sends.
+    nowMs += 5 * 60 * 1000;
     assert.equal((await signup("dev@site2.com")).status, 201);
   } finally {
     Object.assign(emailSend, { sendTransactionalEmail: send });
@@ -266,7 +268,8 @@ test("a failed claim mail logs the provider's own words, addresses masked", asyn
   assert.equal(reply.status, 201);
   assert.equal((reply.body.account as { claim_email_sent: boolean }).claim_email_sent, false);
   const logged = JSON.stringify(errorLogs);
-  assert.match(logged, /Invalid `to` field: j\*\*\*@outlook\.com/);
+  assert.match(logged, /Invalid `to` field: j\*\*\*@\*\*\*/);
+  assert.doesNotMatch(logged, /outlook/);
   assert.match(logged, /validation_error/);
   assert.doesNotMatch(logged, /jane@/);
 });
@@ -436,10 +439,9 @@ test("an account Clerk fails to make spends no place: five failures, then a sign
   }
   assert.deepEqual(accounts, []);
   assert.equal(mails.length, 0);
-  // The places are back. The tries are not: each caller made one, and it was looked up.
-  for (const kind of ["signups", "repeats", "mailbox", "domain"]) assert.equal(countedBy(kind), 0, kind);
+  // The places are back, and so are the callers' tries: Clerk failed, not they. The lookups happened.
+  for (const kind of ["signups", "repeats", "mailbox", "domain", "net"]) assert.equal(countedBy(kind), 0, kind);
   assert.equal(countedBy("lookups"), 5);
-  assert.equal(countedBy("net"), 10);
 
   createUserError = null;
   const ok = await signup("dev6@site.com");
@@ -466,8 +468,8 @@ test("a give-back that fails once is tried again", async () => {
   let calls = 0;
   Object.assign(init.firestore, {
     runTransaction: async (fn: never) => {
-      // The first transaction of a signup counts it. The second is the give-back.
-      if (++calls === 2) throw new Error("aborted");
+      // The first transaction of a signup counts it, the second counts Clerk's failure, the third is the give-back.
+      if (++calls === 3) throw new Error("aborted");
       return (runTransaction as (fn: never) => Promise<unknown>).call(init.firestore, fn);
     },
   });
@@ -477,7 +479,7 @@ test("a give-back that fails once is tried again", async () => {
   } finally {
     Object.assign(init.firestore, { runTransaction });
   }
-  assert.equal(calls, 3);
+  assert.equal(calls, 4);
   assert.equal(countOf(hourId()), 0);
   assert.equal(countOf(dayId()), 0);
 });
@@ -524,19 +526,129 @@ test("a place held by a signup in flight is not remembered once that signup fail
   assert.equal((await signup("jane@company.com")).status, 201);
 });
 
-test("an owner mail that fails is sent by the next refusal, and then no more that day", async () => {
+test("with the mail provider down, refusals neither wait nor write: one try, the next after 5 minutes", async () => {
   for (let i = 1; i <= 5; i++) await signup(`dev@site${i}.com`);
-  ownerMailFails = true;
-  assert.equal((await signup("dev@site6.com")).status, 429);
-  assert.equal(ownerMails().length, 0);
-  ownerMailFails = false;
-  assert.equal((await signup("dev@site7.com")).status, 429);
-  assert.equal(ownerMails().length, 1);
-  assert.equal((await signup("dev@site8.com")).status, 429);
-  nextHour();
-  for (let i = 9; i <= 13; i++) await signup(`dev@site${i}.com`);
-  assert.equal((await signup("dev@site14.com")).status, 429);
-  assert.equal(ownerMails().length, 1);
+  let sends = 0;
+  const send = emailSend.sendTransactionalEmail;
+  Object.assign(emailSend, {
+    sendTransactionalEmail: async (mail: Mail) => {
+      if (mail.category === "internal") sends++;
+      return send(mail);
+    },
+  });
+  try {
+    ownerMailFails = true;
+    assert.equal((await signup("dev@site6.com")).status, 429);
+    assert.equal(sends, 1);
+    const stored = structuredClone([...db.data.get("system_counters")!]);
+    db.reads.length = 0;
+    for (let i = 0; i < 20; i++) assert.equal((await signup(`flood${i}@other${i}.com`)).status, 429);
+    // Nothing but the look at the 9 counters: no claim, no send, no write.
+    assert.equal(sends, 1);
+    assert.equal(db.reads.length, 180);
+    assert.deepEqual([...db.data.get("system_counters")!], stored);
+
+    // Five minutes later the claim has run out: one more try, which fails again.
+    nowMs += 5 * 60 * 1000;
+    assert.equal((await signup("dev@site7.com")).status, 429);
+    assert.equal(sends, 2);
+    assert.equal(ownerMails().length, 0);
+
+    // The provider is back. Nothing until the claim runs out, then one mail, then no more that day.
+    ownerMailFails = false;
+    assert.equal((await signup("dev@site8.com")).status, 429);
+    assert.equal(sends, 2);
+    nowMs += 5 * 60 * 1000;
+    assert.equal((await signup("dev@site9.com")).status, 429);
+    assert.equal(ownerMails().length, 1);
+    nextHour();
+    for (let i = 10; i <= 14; i++) await signup(`dev@site${i}.com`);
+    assert.equal((await signup("dev@site15.com")).status, 429);
+    assert.equal(sends, 3);
+    assert.equal(ownerMails().length, 1);
+  } finally {
+    Object.assign(emailSend, { sendTransactionalEmail: send });
+  }
+});
+
+test("an agent that obeys our 503 while Clerk is down keeps its tries", async () => {
+  createUserError = Object.assign(new Error("clerk is down"), { status: 502 });
+  const from = "192.0.2.77";
+  // Five tries a minute apart: over the 3 an hour for one network.
+  for (let i = 1; i <= 5; i++) {
+    const reply = await signup("jane+work@company.com", "Claude Code", from);
+    assert.equal(reply.status, 503, `try ${i}`);
+    assert.equal(reply.headers["Retry-After"], "60");
+    nowMs += 60 * 1000;
+  }
+  assert.equal(countedBy("net"), 0);
+  assert.equal(countedBy("tagged"), 0);
+  assert.equal(countedBy("lookups"), 5);
+  assert.equal(countedBy("upfail"), 5);
+  createUserError = null;
+  assert.equal((await signup("jane+work@company.com", "Claude Code", from)).status, 201);
+  assert.equal(countedBy("net"), 2);
+});
+
+test("one network can't use up the day's lookups while Clerk is down: 5 tries back an hour, then they count", async () => {
+  createUserError = new Error("socket hang up"); // no status at all: a timeout or a network error
+  const statuses: number[] = [];
+  let last: Reply = { status: 0, body: {}, headers: {} };
+  // It ignores Retry-After and tries every 10 seconds from hosts of one /24.
+  for (let i = 1; i <= 12; i++) {
+    last = await signup(`dev${i}@site${i}.com`, "Claude Code", `192.0.2.${i}`);
+    statuses.push(last.status);
+    nowMs += 10 * 1000;
+  }
+  // Five forgiven, three counted (the network's 3 an hour), then the stored limit answers.
+  assert.deepEqual(statuses, [503, 503, 503, 503, 503, 503, 503, 503, 429, 429, 429, 429]);
+  assert.match(String(last.body.error_description), /from this network in the last hour/);
+  assert.equal(last.headers["Retry-After"], String(3600 - 110));
+  assert.equal(countedBy("upfail"), 5);
+  assert.equal(countedBy("lookups"), 8);
+  assert.equal(countedBy("signups"), 0);
+  // A bystander is not touched by any of it.
+  createUserError = null;
+  assert.equal((await signup("jane@company.com")).status, 201);
+});
+
+test("Clerk refusing us (401, 403, 404, 429) is a 503 that keeps the caller's tries and logs an error", async () => {
+  for (const [i, status] of [401, 403, 404, 429].entries()) {
+    errorLogs.length = 0;
+    createUserError = Object.assign(new Error("no"), { status });
+    const reply = await signup(`dev${i}@site${i}.com`);
+    assert.equal(reply.status, 503, String(status));
+    assert.equal(reply.headers["Retry-After"], "60");
+    assert.match(JSON.stringify(errorLogs), /Clerk refused our request, check the key and the quota/);
+  }
+  // Each of the four networks keeps its try. No place is held, and nothing is forgiven.
+  assert.equal(countedBy("net"), 8);
+  assert.equal(countedBy("upfail"), 0);
+  for (const kind of ["signups", "repeats", "mailbox", "domain"]) assert.equal(countedBy(kind), 0, kind);
+});
+
+test("the loser of two signups for one address has made a try: its network count stays", async () => {
+  createUserError = Object.assign(new Error("taken"), { status: 422, errors: [{ code: "form_identifier_exists" }] });
+  assert.equal((await signup("jane+x@site.com")).status, 409);
+  assert.equal(countedBy("net"), 2);
+  assert.equal(countedBy("tagged"), 1);
+  assert.equal(countedBy("lookups"), 1);
+  assert.equal(countedBy("upfail"), 0);
+  for (const kind of ["signups", "repeats", "mailbox", "domain"]) assert.equal(countedBy(kind), 0, kind);
+});
+
+test("a failed account takes exactly its own places back, not those of the account beside it", async () => {
+  assert.equal((await signup("ann@site.com")).status, 201);
+  assert.equal((await signup("bob@site.com")).status, 201);
+  createUserError = Object.assign(new Error("clerk is down"), { status: 500 });
+  assert.equal((await signup("cat@site.com")).status, 503);
+  // Two accounts stand: one first of its domain, one repeat.
+  assert.equal(countOf(hourId()), 2);
+  assert.equal(countOf(dayId()), 2);
+  assert.equal(countOf(`agent_signup_domain_${dk("site.com")}_${today()}`), 2);
+  assert.equal(countedBy("repeats"), 2);
+  assert.equal(countedBy("mailbox"), 2);
+  assert.equal(countedBy("net"), 4);
 });
 
 test("an address Clerk won't take is a 400, and the loser of two signups for one address a 409", async () => {
@@ -729,31 +841,165 @@ test("every counter is written with the expiry the TTL policy removes it by", as
 
 // ── What a flood costs ──
 
-test("a network that is out of tries is answered from memory until its window ends, then from the store again", async () => {
-  const from = (host: number) => `192.0.2.${host}`;
-  for (let i = 1; i <= 3; i++) assert.equal((await signup(`dev@site${i}.com`, "Claude Code", from(i))).status, 201);
-  // The first refusal is read from the store.
-  db.reads.length = 0;
-  assert.equal((await signup("dev@site4.com", "Claude Code", from(4))).status, 429);
-  assert.equal(db.reads.length, 9);
+test("one network in a loop on a refusal is answered from memory for 15 seconds at a time, the wait counting down", async () => {
+  // Its inbox has its 2 accounts. Then it keeps trying from one address.
+  const from = "192.0.2.50";
+  nowMs = DAY_START + 10 * HOUR;
+  assert.equal((await signup("jane@company.com", "Claude Code", from)).status, 201);
+  assert.equal((await signup("jane+a@company.com", "Claude Code", from)).status, 201);
 
-  // A flood from that network after it: no read, and the wait left at that moment.
   db.reads.length = 0;
-  nowMs += 15 * 60 * 1000;
-  for (let i = 0; i < 50; i++) {
-    const refused = await signup(`flood${i}@site.com`, "Claude Code", from(5 + (i % 200)));
-    assert.equal(refused.status, 429);
-    assert.equal(refused.headers["Retry-After"], "2700");
-    assert.match(String(refused.body.error_description), /from this network in the last hour/);
+  const first = await signup("jane+b@company.com", "Claude Code", from);
+  assert.equal(first.status, 429);
+  assert.equal(first.headers["Retry-After"], String(14 * 3600));
+  assert.equal(db.reads.length, 10);
+
+  db.reads.length = 0;
+  for (let second = 1; second <= 14; second++) {
+    nowMs += 1000;
+    // Any host of the network, any tag on that inbox: the same answer, one second less each time.
+    const again = await signup(`jane+t${second}@company.com`, "Claude Code", `192.0.2.${50 + second}`);
+    assert.equal(again.status, 429);
+    assert.equal(again.headers["Retry-After"], String(14 * 3600 - second));
+    assert.equal(again.body.retry_after, 14 * 3600 - second);
+    assert.match(String(again.body.error_description), /This mailbox already had 2 agent signups today/);
   }
   assert.deepEqual(db.reads, []);
-  // Another network is not held by it.
-  assert.equal((await signup("dev@site5.com")).status, 201);
 
-  // The window ends: the store is asked again and says yes.
+  // Another inbox was never held by that answer. This one is free, so it goes through.
+  nowMs += 1000;
+  assert.equal((await signup("john@company.com", "Claude Code", from)).status, 201);
+  // And the stored network limit (3 tries an hour) is what stops the next one.
+  const fourth = await signup("mary@company.com", "Claude Code", from);
+  assert.equal(fourth.status, 429);
+  assert.match(String(fourth.body.error_description), /from this network in the last hour/);
+});
+
+test("a remembered refusal holds nobody on another network, and its own network 15 seconds at most", async () => {
+  // Five signups hold the hour's places and wait on Clerk, which then fails them all.
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const getClerkClient = init.getClerkClient;
+  const clerk = getClerkClient("prod") as unknown as { users: Record<string, unknown> };
+  const createUser = async () => {
+    await gate;
+    throw Object.assign(new Error("clerk is down"), { status: 500 });
+  };
+  Object.assign(init, { getClerkClient: () => ({ ...clerk, users: { ...clerk.users, createUser } }) });
+  const unlucky = "192.0.2.60";
+  let refused: Reply;
+  try {
+    const pending = Promise.all([1, 2, 3, 4, 5].map((i) => signup(`dev@site${i}.com`)));
+    while (Number(countOf(hourId()) ?? 0) < 5) await new Promise((resolve) => setTimeout(resolve, 5));
+    refused = await signup("jane@company.com", "Claude Code", unlucky);
+    release();
+    await pending;
+  } finally {
+    Object.assign(init, { getClerkClient });
+  }
+  assert.equal(refused.status, 429);
+  assert.equal(refused.headers["Retry-After"], "3600");
+  assert.equal(countOf(hourId()), 0);
+
+  // The places are back. Another network is let in at once.
+  nowMs += 5000;
+  assert.equal((await signup("john@other.com")).status, 201);
+  // The refused network hears its old answer for the rest of the 15 seconds, never a longer wait.
+  db.reads.length = 0;
+  const still = await signup("jane@company.com", "Claude Code", unlucky);
+  assert.equal(still.status, 429);
+  assert.equal(still.headers["Retry-After"], "3595");
+  assert.deepEqual(db.reads, []);
+  // Then it is let in.
+  nowMs += 10000;
+  assert.equal((await signup("jane@company.com", "Claude Code", unlucky)).status, 201);
+});
+
+test("a remembered refusal is for the address it was given to: the way out our text names works at once", async () => {
+  const from = "203.0.113.9";
+  // The tag limit for gmail.com is full.
+  for (const name of ["ann", "bob", "cat"]) await signup(`${name}+x@gmail.com`);
   nextHour();
-  nowMs -= 15 * 60 * 1000;
-  assert.equal((await signup("dev@site6.com", "Claude Code", from(6))).status, 201);
+  const tagged = await signup("jane+work@gmail.com", "Claude Code", from);
+  assert.equal(tagged.status, 429);
+  assert.match(String(tagged.body.error_description), /Use the address without the \+tag/);
+  // Three seconds later the agent does what it was told, from the same address.
+  nowMs += 3000;
+  db.reads.length = 0;
+  const plain = await signup("jane@gmail.com", "Claude Code", from);
+  assert.equal(plain.status, 201);
+  assert.ok(db.reads.length > 0);
+  // The tagged one is still answered from memory, with the wait counted down.
+  db.reads.length = 0;
+  const again = await signup("jane+other@gmail.com", "Claude Code", from);
+  assert.equal(again.status, 429);
+  assert.equal(again.headers["Retry-After"], String(23 * 3600 - 3));
+  assert.deepEqual(db.reads, []);
+});
+
+test("a full inbox or a full repeat share is not answered to another person on the same network", async () => {
+  // An inbox with its 2 accounts, refused a third from 203.0.113.9.
+  await signup("jane@company.com");
+  await signup("jane+a@company.com");
+  nextHour();
+  assert.equal((await signup("jane+b@company.com", "Claude Code", "203.0.113.9")).status, 429);
+  // Another host of the /24, another person, another domain: the store decides, and says yes.
+  nowMs += 14999;
+  assert.equal((await signup("sam@agency.com", "Claude Code", "203.0.113.200")).status, 201);
+
+  // The hour's share for repeat domains is full (3): gmail.com had its first account and 3 more.
+  nextHour();
+  for (let i = 1; i <= 4; i++) await signup(`box${i}@gmail.com`);
+  const repeat = await signup("box5@gmail.com", "Claude Code", "203.0.113.9");
+  assert.equal(repeat.status, 429);
+  assert.match(String(repeat.body.error_description), /An address on another domain is not held up/);
+  nowMs += 3000;
+  // Another Gmail address from that network: the same answer, from memory.
+  db.reads.length = 0;
+  assert.equal((await signup("box6@gmail.com", "Claude Code", "203.0.113.10")).status, 429);
+  assert.deepEqual(db.reads, []);
+  // An address on a domain that is new today, as the text says: let in.
+  assert.equal((await signup("cto@startup.io", "Claude Code", "203.0.113.9")).status, 201);
+});
+
+test("a remembered refusal never outlives the window it came from", async () => {
+  for (let i = 1; i <= 5; i++) await signup(`dev@site${i}.com`);
+  const from = "192.0.2.61";
+  nowMs = DAY_START + HOUR - 5000;
+  const refused = await signup("jane@company.com", "Claude Code", from);
+  assert.equal(refused.status, 429);
+  assert.equal(refused.headers["Retry-After"], "5");
+  // Five seconds later the hour is over, though the 15 seconds are not.
+  nowMs += 5000;
+  assert.equal((await signup("jane@company.com", "Claude Code", from)).status, 201);
+});
+
+test("the memory holds 10,000 networks: the oldest goes first, and it only costs that one a look at the store", async () => {
+  for (let i = 1; i <= 5; i++) await signup(`dev@site${i}.com`);
+  const warn = logger.warn;
+  Object.assign(logger, { warn: () => undefined });
+  const net = (n: number) => `11.${Math.floor(n / 256)}.${n % 256}.1`;
+  try {
+    // Two networks in turn are both remembered (a memory of one would forget each in turn).
+    await signup("a@other.com", "Claude Code", net(0));
+    await signup("a@other.com", "Claude Code", net(1));
+    db.reads.length = 0;
+    for (const n of [0, 1, 0, 1]) assert.equal((await signup("a@other.com", "Claude Code", net(n))).status, 429);
+    assert.deepEqual(db.reads, []);
+    assert.equal(rememberedAgentSignupRefusalsForTests(), 2);
+
+    for (let n = 2; n < 10_050; n++) await signup("a@other.com", "Claude Code", net(n));
+    assert.equal(rememberedAgentSignupRefusalsForTests(), 10_000);
+    // The newest is held. The oldest was let go and reads the store again, with the same answer.
+    db.reads.length = 0;
+    assert.equal((await signup("a@other.com", "Claude Code", net(10_049))).status, 429);
+    assert.deepEqual(db.reads, []);
+    assert.equal((await signup("a@other.com", "Claude Code", net(0))).status, 429);
+    assert.equal(db.reads.length, 9);
+    assert.equal(rememberedAgentSignupRefusalsForTests(), 10_000);
+  } finally {
+    Object.assign(logger, { warn });
+  }
 });
 
 test("lookups used up for the day are answered from memory for every caller until midnight", async () => {

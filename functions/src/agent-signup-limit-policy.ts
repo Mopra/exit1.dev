@@ -25,7 +25,8 @@
  * counts in one transaction after. A refusal by these limits counts nothing,
  * so a try that a ceiling turns away does not spend the caller's own network
  * tries. A try that Clerk turns away is still a try: its per account places
- * go back, its per try counts stay.
+ * go back, its per try counts stay. When Clerk itself fails, the caller's
+ * network and tag tries go back too.
  *
  * Why these numbers. From 2026-10-12, when the route opened, to 2026-12-30 it
  * made 62 accounts. 55 of them came from one script in five days (the first
@@ -113,6 +114,12 @@ export const AGENT_SIGNUP_LIMITS = {
   /** Of the global places, how many may go to a domain that already got an account today. */
   repeatPerHour: 3,
   repeatPerDay: 8,
+  /**
+   * How often in an hour one network gets its tries back when Clerk fails
+   * under it. Past that, a failed try stays a try, so one network can't use up
+   * the day's lookups through an outage.
+   */
+  upstreamFailuresPerHour: 5,
   /** The ceilings for the whole route, whatever the addresses. */
   globalPerHour: 5,
   globalPerDay: 12,
@@ -263,6 +270,11 @@ function lookupsCounterId(now: number): string {
   return counterId("lookups", utcDay(now));
 }
 
+/** Where one network's Clerk failures of the hour are counted. */
+export function upstreamFailureCounterId(ip: string, now: number): string {
+  return counterId(`upfail_${hashed(signupNetwork(ip))}`, utcHour(now));
+}
+
 /** What every try is held against, whether the address turns out to be free or not. */
 export function attemptCounters(who: { email: string; ip: string }, now: number): SignupCounter[] {
   const limits = AGENT_SIGNUP_LIMITS;
@@ -310,6 +322,8 @@ export interface SignupRefusal {
   retryAfterSeconds: number;
   /** For `error_description`: what happened and what the agent can do instead. */
   message: string;
+  /** Which counter was full (see counterBinding). Not set on an answer rebuilt from memory. */
+  binding?: string;
 }
 
 export interface SignupGoAhead {
@@ -357,6 +371,19 @@ export function retryAfterSeconds(resetsAt: number, now: number): number {
   return Math.max(1, Math.ceil((resetsAt - now) / 1000));
 }
 
+/**
+ * What a counter is bound to, as one text: its id, and for a counter that only
+ * applies after another one, that one's id too. Two tries share a binding only
+ * when the same full counter holds them both. A tag, inbox or domain counter
+ * has the hashed domain or inbox in its id. The repeat share has the route in
+ * its id and the domain in the counter it comes after. The network counters
+ * and the global ceilings are bound to nothing the caller can change by
+ * picking another address.
+ */
+export function counterBinding(counter: SignupCounter): string {
+  return `${counter.id}|${counter.onlyAfter ?? ""}`;
+}
+
 /** The refusal for a layer whose window ends at `resetsAt`. */
 export function signupRefusal(layer: SignupLimitLayer, resetsAt: number, now: number): SignupRefusal {
   const seconds = retryAfterSeconds(resetsAt, now);
@@ -389,7 +416,7 @@ export function decideSignupLimit(
     if (next <= counter.max) counts[counter.id] = next;
     else if (!full || counter.resetsAt > full.resetsAt) full = counter;
   }
-  return full ? signupRefusal(full.layer, full.resetsAt, now) : { allowed: true, counts };
+  return full ? { ...signupRefusal(full.layer, full.resetsAt, now), binding: counterBinding(full) } : { allowed: true, counts };
 }
 
 /** The 429 body. The same shape as the route's other errors, plus the seconds for clients that never see headers. */
@@ -402,13 +429,14 @@ export function signupRefusalBody(refusal: { retryAfterSeconds: number; message:
 }
 
 /**
- * Whether a refusal by this layer stays true until its window ends. Only the
- * per try counts for a network and for the day's lookups: nothing ever takes
- * one off them. The per account counts can go down when a counted account is
- * not made, and a tag or an inbox is the caller's to change.
+ * Whether a refusal by this layer stays true until its window ends, whoever
+ * asks. Only the day's lookups: nothing ever takes one off that count. Every
+ * other count can go down (a counted account that is not made gives its
+ * places back, a caller Clerk could not serve gets its tries back), or hangs
+ * on something the caller can change (the tag, the inbox).
  */
 export function refusalStaysTrue(layer: SignupLimitLayer): boolean {
-  return layer === "network_hour" || layer === "network_day" || layer === "lookups";
+  return layer === "lookups";
 }
 
 // ── Telling the owner that a ceiling tripped ──

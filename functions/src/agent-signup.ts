@@ -60,8 +60,10 @@ import {
   type AgentSignupState,
 } from "./agent-signup-policy";
 import {
+  AGENT_SIGNUP_LIMITS,
   attemptCounters,
   buildSignupCeilingEmail,
+  counterBinding,
   createCounters,
   decideSignupLimit,
   refusalStaysTrue,
@@ -71,6 +73,7 @@ import {
   signupRefusal,
   signupRefusalBody,
   signupsDayCounterId,
+  upstreamFailureCounterId,
   utcDay,
   withoutTrailingDot,
   type CeilingNoticeState,
@@ -105,8 +108,10 @@ export const AGENT_SIGNUP_CLIENT_ID = "agent-signup";
 const CLAIM_TICKET_TTL_SECONDS = 7 * 24 * 60 * 60;
 const PAUSED_REASON = "Unclaimed agent account: open the claim email to resume";
 
-// How many networks one instance remembers a refusal for (see rememberRefusal).
-const REMEMBERED_NETWORKS_MAX = 10_000;
+// How many refusals one instance remembers (see rememberRefusal).
+const REMEMBERED_REFUSALS_MAX = 10_000;
+// And for how long. Short, because a full ceiling can open again at any moment.
+const REMEMBERED_REFUSAL_MS = 15 * 1000;
 // What a caller is told to wait when the counters or Clerk can't be reached.
 const UNAVAILABLE_RETRY_SECONDS = 60;
 // Tries at the counters before that answer, and the wait between them (grows, with jitter).
@@ -218,16 +223,22 @@ export function ipCounterKey(ip: string): string {
 /** What went wrong, for the log. An Error's message is lost when the object itself is logged. */
 function describeError(error: unknown): { message: string; code?: unknown; provider?: unknown } {
   const { code, provider } = (error ?? {}) as { code?: unknown; provider?: unknown };
-  return { message: maskAddressesIn(error instanceof Error ? error.message : String(error)), code, provider };
+  // maskAddressesIn hides the name ("j***@site.com"). The domain goes too: on
+  // a one person domain it names the person.
+  const message = maskAddressesIn(error instanceof Error ? error.message : String(error)).replace(
+    /\*\*\*@[^\s@<>"'`()[\],;:]+/g,
+    "***@***"
+  );
+  return { message, code, provider };
 }
 
 // ── The stored limits ──
 
 /** The two emails the owner of exit1 can get in a day, and the fields each keeps on the day's counter. */
 type OwnerNotice = "volume" | "ceiling";
-const NOTICE_FIELDS: Record<OwnerNotice, { claimedAt: string; sentAt: string }> = {
-  volume: { claimedAt: "noticeClaimedAt", sentAt: "noticeSentAt" },
-  ceiling: { claimedAt: "ceilingNoticeClaimedAt", sentAt: "ceilingNoticeSentAt" },
+const NOTICE_FIELDS: Record<OwnerNotice, { claimedAt: string; sentAt: string; failedAt: string }> = {
+  volume: { claimedAt: "noticeClaimedAt", sentAt: "noticeSentAt", failedAt: "noticeFailedAt" },
+  ceiling: { claimedAt: "ceilingNoticeClaimedAt", sentAt: "ceilingNoticeSentAt", failedAt: "ceilingNoticeFailedAt" },
 };
 
 const sleep = (ms: number): Promise<void> =>
@@ -334,15 +345,19 @@ async function claimCeilingNotice(layer: SignupLimitLayer, now: number): Promise
 
 /**
  * Send the owner's email. The caller has claimed it on the day's counter, so
- * nobody else is sending. A failure gives the claim back for the next signup.
- * The key covers a send that went through but was never recorded.
+ * nobody else is sending. After a failure the claim stands until it runs out,
+ * then the next signup or refusal tries again with the same key. The key also
+ * covers a send that went through but was never recorded.
  *
  * Never throws: a failed notice must not cost anyone their signup.
  */
 async function sendOwnerNotice(notice: OwnerNotice, now: number): Promise<void> {
   const day = utcDay(now);
   const fields = NOTICE_FIELDS[notice];
-  let outcome: Record<string, number> = { [fields.claimedAt]: 0 };
+  // A failed send leaves the claim standing, so the next try is only made when
+  // the claim runs out (SIGNUP_NOTICE_CLAIM_MS). With the mail provider down,
+  // the refusals in between cost no write and wait for nothing.
+  let outcome: Record<string, number> = { [fields.failedAt]: now };
   try {
     await emailSend().sendTransactionalEmail({
       to: SIGNUP_NOTICE_TO,
@@ -373,45 +388,71 @@ async function sendOwnerNoticeBriefly(notice: OwnerNotice, now: number): Promise
 
 // ── What an instance may remember ──
 //
-// Without this every refused try reads 9 counters, and a flood of 100,000
-// tries reads 900,000. An instance remembers a refusal only when it came from
-// the store and can't stop being true before its window ends: the caller's
-// network is out of tries, or the day's lookups are used up. Those counts
-// never go down. A full ceiling is never remembered, because a place counted
-// for a signup that then fails is given back, and a remembered "full" would
-// outlive it.
-const networkRefusals = new Map<string, { layer: SignupLimitLayer; resetsAt: number }>();
-let lookupsRefusal: { layer: SignupLimitLayer; resetsAt: number } | null = null;
+// Without this every refused try reads 9 or 10 counters, and one address in a
+// loop can read without end. Two memories, both set only by a refusal that was
+// just read from the store, and neither ever makes a wait longer:
+//
+//   - The day's lookups used up: true for everyone until midnight, because
+//     nothing ever takes one off that count. Remembered until then.
+//   - Any other refusal for 15 seconds, per network AND per counter that was
+//     full. Short on purpose: a place counted for a signup that then fails is
+//     given back, and so are the tries of a caller Clerk could not serve, so
+//     "full" can stop being true at any moment. A try is answered from here
+//     only when it would be held against that same counter: the same inbox,
+//     the same tagged domain, the same domain, or a counter that holds every
+//     address (the network's tries, the route's ceilings). Another address
+//     from the same network, which our own refusal texts tell the agent to
+//     try, goes to the store. So does another network.
+type Remembered = { layer: SignupLimitLayer; resetsAt: number; until: number };
+const shortRefusals = new Map<string, Remembered>();
+let lookupsRefusal: Remembered | null = null;
 
 export function forgetAgentSignupRefusalsForTests(): void {
-  networkRefusals.clear();
+  shortRefusals.clear();
   lookupsRefusal = null;
 }
 
-function rememberRefusal(refusal: SignupRefusal, network: string): void {
-  if (!refusalStaysTrue(refusal.layer)) return;
-  const entry = { layer: refusal.layer, resetsAt: refusal.resetsAt };
-  if (refusal.layer === "lookups") {
-    lookupsRefusal = entry;
-    return;
-  }
-  // Full: let the oldest go. It costs that network one more look at the store.
-  if (!networkRefusals.has(network) && networkRefusals.size >= REMEMBERED_NETWORKS_MAX) {
-    const oldest = networkRefusals.keys().next();
-    if (!oldest.done) networkRefusals.delete(oldest.value);
-  }
-  networkRefusals.set(network, entry);
+/** For the tests: how many short refusals this instance holds. */
+export function rememberedAgentSignupRefusalsForTests(): number {
+  return shortRefusals.size;
 }
 
-/** The refusal this instance still knows to be true for the caller, with the wait left now. Costs nothing. */
-function rememberedRefusal(network: string, now: number): SignupRefusal | null {
-  if (lookupsRefusal && now >= lookupsRefusal.resetsAt) lookupsRefusal = null;
-  const forNetwork = networkRefusals.get(network);
-  if (forNetwork && now >= forNetwork.resetsAt) networkRefusals.delete(network);
-  const known = [lookupsRefusal, networkRefusals.get(network)].filter((one) => one !== null && one !== undefined);
-  if (known.length === 0) return null;
-  const last = known.reduce((a, b) => (b.resetsAt > a.resetsAt ? b : a));
-  return signupRefusal(last.layer, last.resetsAt, now);
+function rememberRefusal(refusal: SignupRefusal, network: string, now: number): void {
+  if (refusalStaysTrue(refusal.layer)) {
+    lookupsRefusal = { layer: refusal.layer, resetsAt: refusal.resetsAt, until: refusal.resetsAt };
+    return;
+  }
+  if (refusal.binding === undefined) return;
+  const key = `${network}|${refusal.binding}`;
+  // Full: let the oldest go. It costs that caller one more look at the store.
+  shortRefusals.delete(key);
+  if (shortRefusals.size >= REMEMBERED_REFUSALS_MAX) {
+    const oldest = shortRefusals.keys().next();
+    if (!oldest.done) shortRefusals.delete(oldest.value);
+  }
+  shortRefusals.set(key, {
+    layer: refusal.layer,
+    resetsAt: refusal.resetsAt,
+    until: Math.min(refusal.resetsAt, now + REMEMBERED_REFUSAL_MS),
+  });
+}
+
+/**
+ * The refusal this instance still holds for this try, with the wait left now:
+ * the day's lookups, or a counter this try would be held against that was
+ * full for this network a moment ago. Costs nothing.
+ */
+function rememberedRefusal(network: string, counters: SignupCounter[], now: number): SignupRefusal | null {
+  if (lookupsRefusal && now >= lookupsRefusal.until) lookupsRefusal = null;
+  let last: Remembered | null = lookupsRefusal;
+  for (const counter of counters) {
+    const key = `${network}|${counterBinding(counter)}`;
+    const held = shortRefusals.get(key);
+    if (!held) continue;
+    if (now >= held.until) shortRefusals.delete(key);
+    else if (!last || held.resetsAt > last.resetsAt) last = held;
+  }
+  return last ? signupRefusal(last.layer, last.resetsAt, now) : null;
 }
 
 /**
@@ -426,7 +467,7 @@ async function answerRefusal(
   now: number,
   dayState: CeilingNoticeState | null
 ): Promise<void> {
-  rememberRefusal(refusal, network);
+  rememberRefusal(refusal, network, now);
   logger.warn("Agent signup refused by a limit", { layer: refusal.layer, retryAfterSeconds: refusal.retryAfterSeconds });
   if (shouldSendCeilingNotice(refusal.layer, dayState ?? {}, now) && (await claimCeilingNotice(refusal.layer, now))) {
     await sendOwnerNoticeBriefly("ceiling", now);
@@ -448,16 +489,49 @@ function answerUnavailable(res: HttpRes, what: string, error: unknown): void {
 }
 
 /**
- * The places counted for an account that was then not made go back: the
- * inbox, the domain and the route's ceilings. So a Clerk outage or an address
- * Clerk won't take can't use them up. The caller's own tries do not go back
- * (network, tag, lookup): a try is a try, and otherwise one line could try
- * without end with addresses Clerk refuses.
- * Never throws. Costs one read and one write per counter given back (4, or 6
- * on a domain that already had an account today).
+ * Whether a network whose try failed because Clerk failed gets that try back.
+ * Yes for its first few such failures of the hour, counted here in the store.
+ * After that a failed try stays a try, and the stored network limit (3 an
+ * hour, 5 a day) stops the caller with a 429 and that window's Retry-After.
+ * Without this cap one network could go on for ever during an outage, and
+ * each try takes one of the day's 1000 lookups from everyone.
+ *
+ * Never throws: when the count can't be stored the try is kept.
+ * Costs one read, and one write when the answer is yes.
  */
-async function giveBackPlaces(counted: SignupGoAhead, perAccount: SignupCounter[], now: number): Promise<void> {
-  const ids = perAccount.map((counter) => counter.id).filter((id) => id in counted.counts);
+async function forgiveUpstreamFailure(ip: string, now: number): Promise<boolean> {
+  const id = upstreamFailureCounterId(ip, now);
+  return withStoreRetries(() =>
+    transactSystemCounters<boolean>(
+      [id],
+      (stored) => {
+        const failures = Math.max(0, Math.floor(Number(stored.get(id)?.count)) || 0);
+        return failures < AGENT_SIGNUP_LIMITS.upstreamFailuresPerHour
+          ? { result: true, writes: [{ id, fields: { count: failures + 1 } }] }
+          : { result: false, writes: [] };
+      },
+      now
+    )
+  ).catch((error: unknown) => {
+    logger.warn("Agent signup: upstream failure not counted, the try is kept", { error: describeError(error) });
+    return false;
+  });
+}
+
+/**
+ * Counts that were made for an account that was then not made go back.
+ *
+ * `counters` says which. Always the per account places: the inbox, the
+ * domain and the route's ceilings. The caller's own network and tag tries
+ * only when the failure was Clerk's or ours and forgiveUpstreamFailure said
+ * yes. The day's lookups never go back: the lookup happened.
+ *
+ * Never throws. Costs one read and one write per counter given back.
+ */
+async function giveBackPlaces(counted: SignupGoAhead, counters: SignupCounter[], now: number): Promise<void> {
+  const ids = counters
+    .filter((counter) => counter.layer !== "lookups" && counter.id in counted.counts)
+    .map((counter) => counter.id);
   await withStoreRetries(() => giveBackSystemCounters(ids, now)).catch((error: unknown) =>
     logger.warn("Agent signup: counted places not given back", { error: describeError(error) })
   );
@@ -500,11 +574,6 @@ export async function handleAgentSignup(
   const now = clock();
   const ip = getClientIp(req);
   const network = signupNetwork(ip);
-  const remembered = rememberedRefusal(network, now);
-  if (remembered) {
-    refuse(res, remembered);
-    return;
-  }
   const agentName = sanitizeAgentName(body.agent_name);
 
   const instance = defaultInstance();
@@ -517,6 +586,12 @@ export async function handleAgentSignup(
 
   const perTry = attemptCounters({ email, ip }, now);
   const perAccount = createCounters({ email }, now);
+
+  const remembered = rememberedRefusal(network, [...perTry, ...perAccount], now);
+  if (remembered) {
+    refuse(res, remembered);
+    return;
+  }
 
   // Before the lookup: whoever would be refused is refused here, whether the
   // address has an account or not, and nothing is counted.
@@ -569,16 +644,27 @@ export async function handleAgentSignup(
       publicMetadata: { agentSignup: { status: "unclaimed" } },
     });
   } catch (error) {
-    // No account was made, so nobody's allowance is spent on it.
-    await giveBackPlaces(places, perAccount, now);
+    // No account was made, so no place is spent on it.
     const { status, errors } = (error ?? {}) as { status?: number; errors?: Array<{ code?: string }> };
     if (errors?.some((one) => one.code === "form_identifier_exists")) {
       // Two signups for one new address at the same moment: the other one won.
+      await giveBackPlaces(places, perAccount, now);
       fail(res, 409, "account_exists", ACCOUNT_EXISTS_TEXT);
     } else if (status === 400 || status === 422) {
+      await giveBackPlaces(places, perAccount, now);
       logger.warn("Agent signup: Clerk did not accept the address", { status, error: describeError(error) });
       fail(res, 400, "invalid_request", "email was not accepted. Use the user's own address, written plainly.");
+    } else if (status === 401 || status === 403 || status === 404 || status === 429) {
+      // Clerk is up and refuses us: a wrong key, a blocked request, our quota.
+      // That is ours to fix, and trying again does not help, so the try stays.
+      await giveBackPlaces(places, perAccount, now);
+      logger.error("Agent signup: Clerk refused our request, check the key and the quota", { status });
+      answerUnavailable(res, "Clerk refused our request", error);
     } else {
+      // Clerk is failing (5xx, a timeout, no answer), not the caller: its tries
+      // go back too, a few times an hour.
+      const forgiven = await forgiveUpstreamFailure(ip, now);
+      await giveBackPlaces(places, forgiven ? [...perTry, ...perAccount] : perAccount, now);
       answerUnavailable(res, "Clerk could not create the user", error);
     }
     return;
@@ -602,7 +688,8 @@ export async function handleAgentSignup(
     // app sends them to /claim, which finds nothing) and would block a retry
     // with a 409. Undo it.
     logger.error("Agent signup failed after creating the Clerk user, rolling back", { uid, error });
-    await giveBackPlaces(places, perAccount, now);
+    const forgiven = await forgiveUpstreamFailure(ip, now);
+    await giveBackPlaces(places, forgiven ? [...perTry, ...perAccount] : perAccount, now);
     await clerk.users.deleteUser(uid).catch((e: unknown) => logger.error("Agent signup rollback failed", { uid, e }));
     await deleteUserDoc(uid).catch(() => {});
     throw error;
