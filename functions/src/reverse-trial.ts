@@ -32,6 +32,8 @@ import { sendTransactionalEmail, isTransactionalEmailConfigured } from "./email-
 import { getClerkSecretKey } from "./env";
 import { fetchClerkUserFacts, isEligibleForCardTrial } from "./clerk-users";
 import { getActiveSuppressions } from "./email-suppression";
+import { listCheckFieldsForAccount } from "./checks-repo";
+import { getUserById, listUsersWithTrialEndingBetween, updateUserFields, userRef } from "./users-repo";
 
 // ----------------------------------------------------------------------------
 // Start
@@ -47,7 +49,7 @@ export async function startReverseTrial(opts: {
   createdAt: number | null;
   agentUnclaimed: boolean;
 }): Promise<ReverseTrialStartDecision> {
-  const ref = firestore.collection("users").doc(opts.uid);
+  const ref = userRef(opts.uid);
   const decision = await firestore.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     const d = decideReverseTrialStart({
@@ -88,21 +90,21 @@ export interface TrialCheck {
 }
 
 export async function loadTrialChecks(uid: string): Promise<TrialCheck[]> {
-  const snap = await firestore
-    .collection("checks")
-    .where("userId", "==", uid)
-    .select("url", "name", "checkFrequency", "domainExpiry", "checkRegionOverride", "disabled")
-    .limit(500)
-    .get();
-  return snap.docs.map((d) => {
-    const name = ((d.get("name") as string | undefined) ?? "").trim();
-    const freq = Number(d.get("checkFrequency"));
+  const rows = await listCheckFieldsForAccount(
+    uid,
+    ["url", "name", "checkFrequency", "domainExpiry", "checkRegionOverride", "disabled"],
+    { limit: 500 },
+  );
+  return rows.map((row) => {
+    const d = row.data;
+    const name = ((d.name as string | undefined) ?? "").trim();
+    const freq = Number(d.checkFrequency);
     return {
-      host: hostnameOf(d.get("url") as string | undefined) ?? (name || null),
+      host: hostnameOf(d.url as string | undefined) ?? (name || null),
       frequencyMinutes: Number.isFinite(freq) && freq > 0 ? freq : TIER_LIMITS.free.minCheckIntervalMinutes,
-      domainIntel: (d.get("domainExpiry") as { enabled?: unknown } | undefined)?.enabled === true,
-      pinnedRegion: typeof d.get("checkRegionOverride") === "string" && Boolean(d.get("checkRegionOverride")),
-      disabled: d.get("disabled") === true,
+      domainIntel: (d.domainExpiry as { enabled?: unknown } | undefined)?.enabled === true,
+      pinnedRegion: typeof d.checkRegionOverride === "string" && Boolean(d.checkRegionOverride),
+      disabled: d.disabled === true,
     };
   });
 }
@@ -204,15 +206,11 @@ export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult>
 
   // Single-field range, so no composite index. The lookback bounds the scan to
   // recent trials; the email window inside it is shorter still.
-  const snap = await firestore
-    .collection("users")
-    .where("reverseTrialEndsAt", ">=", now - REVERSE_TRIAL_EXPIRY_LOOKBACK_MS)
-    .where("reverseTrialEndsAt", "<=", now)
-    .get();
+  const users = await listUsersWithTrialEndingBetween(now - REVERSE_TRIAL_EXPIRY_LOOKBACK_MS, now);
 
-  for (const doc of snap.docs) {
-    const uid = doc.id;
-    let data = doc.data() || {};
+  for (const user of users) {
+    const uid = user.id;
+    let data = user.data || {};
     let s = readReverseTrial(data);
     result.examined++;
 
@@ -221,9 +219,9 @@ export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult>
       if (s.convertedAt === 0) {
         try {
           // The query may be minutes old by now, and the version below must be current.
-          const current = await doc.ref.get();
-          if (!current.exists) continue; // deleted meanwhile
-          data = current.data() || {};
+          const current = await getUserById(uid);
+          if (!current) continue; // deleted meanwhile
+          data = current;
           s = readReverseTrial(data);
           paid = await lookUpPaidPlan(uid);
         } catch (e) {
@@ -242,7 +240,7 @@ export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult>
       const previousTier = normalizeTier(data.tier) ?? "nano";
       try {
         if (decision.action === "close_converted") {
-          await doc.ref.update({ reverseTrialExpiredAt: Date.now(), reverseTrialOutcome: "paid" });
+          await updateUserFields(uid, { reverseTrialExpiredAt: Date.now(), reverseTrialOutcome: "paid" });
           result.keptPaid++;
           continue;
         }
@@ -264,7 +262,7 @@ export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult>
           }, { version: tierVersion(data), createDoc: false });
           if (overLimits) await applyTierChange(uid, decision.tier);
           else await backfillCheckUserTier(uid, decision.tier);
-          await doc.ref.update({
+          await updateUserFields(uid, {
             reverseTrialExpiredAt: Date.now(),
             reverseTrialOutcome: "paid",
             ...(overLimits ? { planEnforcementFrom: null } : {}),
@@ -296,7 +294,7 @@ export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult>
         const expiredAt = Date.now();
         // Not when they bought a plan while we were busy: no "trial ended" mail then.
         await runGuarded(uid, requireStoredTier((stored) => stored === "free"), (tx) => {
-          tx.update(doc.ref, {
+          tx.update(userRef(uid), {
             reverseTrialExpiredAt: expiredAt,
             reverseTrialOutcome: "free",
             reverseTrialChanges: changes,
@@ -317,7 +315,7 @@ export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult>
     if (!shouldSendEndedEmail({ s, now: Date.now(), endedEmailAt })) continue;
 
     // Re-read: when the downgrade ran in this same pass, `data` predates it.
-    const stored = (await doc.ref.get()).get("reverseTrialChanges") as Partial<DowngradeChanges> | undefined;
+    const stored = (await getUserById(uid))?.reverseTrialChanges as Partial<DowngradeChanges> | undefined;
     const changes: DowngradeChanges = {
       slowedChecks: Number(stored?.slowedChecks) || 0,
       pausedChecks: Number(stored?.pausedChecks) || 0,
@@ -333,7 +331,8 @@ export async function runReverseTrialExpiry(): Promise<ReverseTrialExpiryResult>
         continue;
       }
       // Stamp skipped sends too, so a missing address is not retried hourly.
-      await doc.ref.update({ "lifecycle.reverseTrialEndedEmailAt": Date.now() });
+      // update(), where the dotted key is a path. Never a merge: that would store a field with a dot in its name.
+      await updateUserFields(uid, { "lifecycle.reverseTrialEndedEmailAt": Date.now() });
       if (outcome === "sent") result.endedEmails++;
     } catch (e) {
       result.endedEmailsFailed++;

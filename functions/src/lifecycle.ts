@@ -29,6 +29,8 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { firestore, fetchTierFromClerkStrict } from "./init";
+import { listCheckFieldsForAccount } from "./checks-repo";
+import { updateUserFields } from "./users-repo";
 import {
   CLERK_SECRET_KEY_PROD,
   CLERK_SECRET_KEY_DEV,
@@ -146,7 +148,7 @@ async function releaseLease(token: string): Promise<void> {
 async function writeStamps(userId: string, stamps: Record<string, number | string>): Promise<boolean> {
   if (Object.keys(stamps).length === 0) return true;
   try {
-    await firestore.collection("users").doc(userId).update(stamps);
+    await updateUserFields(userId, stamps);
     return true;
   } catch (e) {
     logger.error("[lifecycle] STAMP FAILED after a successful send; this user may be contacted again", {
@@ -471,18 +473,14 @@ async function fetchBillingFacts(uid: string, secretKey: string): Promise<Billin
 async function loadInviteChecks(
   uid: string,
 ): Promise<Array<{ host: string | null; lastDowntime: number | null; disabled: boolean }>> {
-  const snap = await firestore
-    .collection("checks")
-    .where("userId", "==", uid)
-    .select("url", "name", "lastDowntime", "disabled")
-    .limit(200)
-    .get();
-  return snap.docs.map((d) => {
-    const name = ((d.get("name") as string | undefined) ?? "").trim();
+  const rows = await listCheckFieldsForAccount(uid, ["url", "name", "lastDowntime", "disabled"], { limit: 200 });
+  return rows.map((row) => {
+    const d = row.data;
+    const name = ((d.name as string | undefined) ?? "").trim();
     return {
-      host: hostnameOf(d.get("url") as string | undefined) ?? (name || null),
-      lastDowntime: typeof d.get("lastDowntime") === "number" ? (d.get("lastDowntime") as number) : null,
-      disabled: d.get("disabled") === true,
+      host: hostnameOf(d.url as string | undefined) ?? (name || null),
+      lastDowntime: typeof d.lastDowntime === "number" ? (d.lastDowntime as number) : null,
+      disabled: d.disabled === true,
     };
   });
 }

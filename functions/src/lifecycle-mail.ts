@@ -34,6 +34,7 @@ import * as logger from "firebase-functions/logger";
 import { FieldValue } from "firebase-admin/firestore";
 import { firestore, fetchTierFromClerkStrict } from "./init";
 import { getUserById, listUsersWithTrialStartedSince, mergeUserFields } from "./users-repo";
+import { listCheckFieldsForAccount } from "./checks-repo";
 import { TIER_LIMITS } from "./config";
 import { getClerkSecretKey, getDay3ApiKey } from "./env";
 import { getTimeWeightedUptime } from "./time-weighted-uptime";
@@ -165,20 +166,16 @@ interface MailCheck {
 
 /** The user's monitors with the few fields the copy needs. Only read for users about to be mailed. */
 async function loadMailChecks(uid: string): Promise<MailCheck[]> {
-  const snap = await firestore
-    .collection("checks")
-    .where("userId", "==", uid)
-    .select("url", "name", "disabled", "downtimeCount", "lastDowntime")
-    .limit(500)
-    .get();
-  return snap.docs.map((d) => {
-    const name = ((d.get("name") as string | undefined) ?? "").trim();
+  const rows = await listCheckFieldsForAccount(uid, ["url", "name", "disabled", "downtimeCount", "lastDowntime"], { limit: 500 });
+  return rows.map((row) => {
+    const d = row.data;
+    const name = ((d.name as string | undefined) ?? "").trim();
     return {
-      id: d.id,
-      host: hostnameOf(d.get("url") as string | undefined) ?? (name || null),
-      disabled: d.get("disabled") === true,
-      downtimeCount: Math.max(0, Number(d.get("downtimeCount")) || 0),
-      lastDowntime: Math.max(0, Number(d.get("lastDowntime")) || 0),
+      id: row.id,
+      host: hostnameOf(d.url as string | undefined) ?? (name || null),
+      disabled: d.disabled === true,
+      downtimeCount: Math.max(0, Number(d.downtimeCount) || 0),
+      lastDowntime: Math.max(0, Number(d.lastDowntime) || 0),
     };
   });
 }
