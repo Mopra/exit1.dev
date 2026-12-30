@@ -1,13 +1,13 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
-import { firestore, getUserTierLive } from "./init";
+import { getUserTierLive } from "./init";
 import { CONFIG } from "./config";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { resolveAccount } from "./team-access";
 import { ALL_SCOPES, type ApiScope } from "./api-scopes";
 import { REVOKED_BY_USER } from "./plan-cut-policy";
 import { KeyAccessError, parseExpiresInSeconds, parseKeyAccess, readStoredAccess, type KeyAccess } from "./public-api-access";
-
-const API_KEYS_COLLECTION = 'apiKeys';
+import { addApiKey, deleteApiKeyDoc, getApiKeyById, listApiKeysForAccount, updateApiKeyFields } from "./api-keys-repo";
+import { getChecksByIds } from "./checks-repo";
 
 type ApiKeyDoc = {
   userId: string;
@@ -69,11 +69,8 @@ export const createApiKey = onCall({
     throw new HttpsError("permission-denied", "API keys are not available on your plan. Upgrade to create API keys.");
   }
 
-  const existing = await firestore
-    .collection(API_KEYS_COLLECTION)
-    .where('userId', '==', uid)
-    .get();
-  if (existing.size >= maxKeys) {
+  const existing = await listApiKeysForAccount(uid);
+  if (existing.length >= maxKeys) {
     const nextTier = CONFIG.nextTierWithMore(userTier, 'maxApiKeys');
     const upsell = nextTier ? ` Upgrade to ${nextTier.name} for up to ${nextTier.max}.` : '';
     throw new HttpsError(
@@ -104,9 +101,8 @@ export const createApiKey = onCall({
 
   // Every granted check must be the caller's own.
   if (access && access.checkIds.length > 0) {
-    const refs = access.checkIds.map((id) => firestore.collection('checks').doc(id));
-    const docs = await firestore.getAll(...refs);
-    if (docs.some((d) => !d.exists || d.data()?.userId !== uid)) {
+    const granted = await getChecksByIds(access.checkIds);
+    if (granted.some((check) => check === null || check.userId !== uid)) {
       throw new HttpsError("invalid-argument", "One or more of the selected checks was not found");
     }
   }
@@ -116,7 +112,7 @@ export const createApiKey = onCall({
   const now = Date.now();
   const expiresAt = expiresIn === null ? null : now + expiresIn * 1000;
 
-  const docRef = await firestore.collection(API_KEYS_COLLECTION).add({
+  const newKeyId = await addApiKey({
     userId: uid,
     name: String(name).slice(0, 100),
     hash,
@@ -131,7 +127,7 @@ export const createApiKey = onCall({
   } as ApiKeyDoc);
 
   return {
-    id: docRef.id,
+    id: newKeyId,
     key, // show once
     name,
     prefix: extractPrefix(key),
@@ -150,15 +146,12 @@ export const listApiKeys = onCall({
   const account = await resolveAccount(request, "read");
   const uid = account.accountId;
 
-  const snap = await firestore
-    .collection(API_KEYS_COLLECTION)
-    .where('userId', '==', uid)
-    .get();
+  const rows = await listApiKeysForAccount(uid);
 
-  const keys = snap.docs.map((d) => {
-    const data = d.data() as ApiKeyDoc;
+  const keys = rows.map((row) => {
+    const data = row.data as ApiKeyDoc;
     return {
-      id: d.id,
+      id: row.id,
       name: data.name || '',
       prefix: data.prefix,
       last4: data.last4,
@@ -191,16 +184,15 @@ export const revokeApiKey = onCall({
   const { id } = request.data || {};
   if (!id) throw new HttpsError("invalid-argument", "Key ID required");
 
-  const ref = firestore.collection(API_KEYS_COLLECTION).doc(id);
-  const doc = await ref.get();
-  if (!doc.exists) throw new HttpsError("not-found", "Key not found");
-  const data = doc.data() as ApiKeyDoc;
+  const row = await getApiKeyById(id);
+  if (!row) throw new HttpsError("not-found", "Key not found");
+  const data = row.data as ApiKeyDoc;
   if (data.userId !== uid) throw new HttpsError("permission-denied", "Insufficient permissions");
   if (account.isMember && data.createdByUid !== account.actorUid) {
     throw new HttpsError("permission-denied", "Only the account owner can manage keys made by someone else");
   }
 
-  await ref.update({ ...REVOKED_BY_USER, lastUsedAt: Date.now() });
+  await updateApiKeyFields(id, { ...REVOKED_BY_USER, lastUsedAt: Date.now() });
   return { success: true };
 });
 
@@ -214,17 +206,16 @@ export const deleteApiKey = onCall({
   const { id } = request.data || {};
   if (!id) throw new HttpsError("invalid-argument", "Key ID required");
 
-  const ref = firestore.collection(API_KEYS_COLLECTION).doc(id);
-  const doc = await ref.get();
-  if (!doc.exists) throw new HttpsError("not-found", "Key not found");
-  const data = doc.data() as ApiKeyDoc;
+  const row = await getApiKeyById(id);
+  if (!row) throw new HttpsError("not-found", "Key not found");
+  const data = row.data as ApiKeyDoc;
   if (data.userId !== uid) throw new HttpsError("permission-denied", "Insufficient permissions");
   if (account.isMember && data.createdByUid !== account.actorUid) {
     throw new HttpsError("permission-denied", "Only the account owner can manage keys made by someone else");
   }
   if (data.enabled) throw new HttpsError("failed-precondition", "Revoke the key before deleting");
 
-  await ref.delete();
+  await deleteApiKeyDoc(id);
   return { success: true };
 });
 
