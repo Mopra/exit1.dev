@@ -83,6 +83,7 @@ import {
   HISTORY_MAX_WINDOW_DAYS,
   HISTORY_SCAN_DAYS_PER_USER_DAILY,
   HISTORY_SEARCH_MAX_LENGTH,
+  historyEntryView,
   historyQuotaExceededMessage,
   resolveHistoryWindow,
 } from "./public-api-history";
@@ -2608,19 +2609,7 @@ export const publicApi = onRequest({
       res.json({
         data: trimmedHistory.map((entry: BigQueryCheckHistoryRow) => {
           const timestampValue = parseBigQueryTimestamp(entry.timestamp, entry.id || 'unknown');
-          return {
-            id: entry.id || '',
-            checkId: entry.website_id || checkId,
-            // Deprecated alias of checkId, kept so existing integrations don't break.
-            websiteId: entry.website_id || checkId,
-            timestamp: timestampValue,
-            status: entry.status || 'unknown',
-            responseTime: entry.response_time ?? undefined,
-            statusCode: entry.status_code ?? undefined,
-            error: entry.error ?? undefined,
-            redirectLocation: entry.redirect_location ?? undefined,
-            createdAt: timestampValue
-          };
+          return historyEntryView(entry, checkId, timestampValue);
         }),
         meta: {
           page,

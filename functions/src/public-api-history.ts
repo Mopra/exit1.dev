@@ -97,3 +97,36 @@ export function resolveHistoryWindow(input: {
   const days = Math.max(1, Math.ceil((to - from) / DAY_MS));
   return { from, to, days, clamped };
 }
+
+/** The stored columns one history entry is made of. BigQuery gives null for an empty one. */
+export interface HistoryRow {
+  id?: string | null;
+  website_id?: string | null;
+  status?: string | null;
+  response_time?: number | null;
+  status_code?: number | null;
+  error?: string | null;
+  redirect_location?: string | null;
+  confirmed?: boolean | null;
+}
+
+/** One history entry as the API returns it. Fields that are not known are left out of the JSON. */
+export function historyEntryView(row: HistoryRow, checkId: string, timestamp: number) {
+  return {
+    id: row.id || '',
+    checkId: row.website_id || checkId,
+    // Deprecated alias of checkId, kept so existing integrations don't break.
+    websiteId: row.website_id || checkId,
+    timestamp,
+    status: row.status || 'unknown',
+    responseTime: row.response_time ?? undefined,
+    statusCode: row.status_code ?? undefined,
+    error: row.error ?? undefined,
+    redirectLocation: row.redirect_location ?? undefined,
+    // False on a failure that did not count as downtime: the re-check or the
+    // second region did not back it up. Not known for rows from before the
+    // column existed and for events that are not probe results.
+    confirmed: row.confirmed ?? undefined,
+    createdAt: timestamp,
+  };
+}

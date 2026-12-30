@@ -6,6 +6,7 @@ import {
   HISTORY_DEFAULT_WINDOW_DAYS,
   HISTORY_MAX_WINDOW_DAYS,
   HISTORY_SCAN_DAYS_PER_USER_DAILY,
+  historyEntryView,
   historyQuotaExceededMessage,
 } from "../public-api-history";
 import { FixedWindowRateLimiter } from "../rate-limit";
@@ -97,4 +98,16 @@ test("history quota 429 message explains the unit and points pollers at the stat
   assert.match(msg, /narrower from\/to window costs less/);
   assert.match(msg, /GET \/v1\/public\/checks\/status/);
   assert.ok(!/[–—]|--/.test(msg));
+});
+
+test("history entry: confirmed is added, and left out when it is not known", () => {
+  const row = { id: "h1", website_id: "c1", status: "offline", response_time: null, status_code: 503, error: "HTTP 503" };
+  const json = (r: object) => JSON.parse(JSON.stringify(historyEntryView(r, "c1", NOW)));
+  const before = {
+    id: "h1", checkId: "c1", websiteId: "c1", timestamp: NOW, status: "offline", statusCode: 503, error: "HTTP 503", createdAt: NOW,
+  };
+  assert.deepEqual(json({ ...row, confirmed: false }), { ...before, confirmed: false });
+  assert.deepEqual(json({ ...row, confirmed: true }), { ...before, confirmed: true });
+  assert.deepEqual(json({ ...row, confirmed: null }), before);
+  assert.deepEqual(json(row), before);
 });
