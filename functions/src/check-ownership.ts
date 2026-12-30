@@ -8,8 +8,7 @@
 // ============================================================================
 
 import { HttpsError } from "firebase-functions/v2/https";
-import * as logger from "firebase-functions/logger";
-import { firestore } from "./init";
+import { getCheckById } from "./checks-repo";
 import { decideCheckOwnership } from "./check-ownership-policy";
 
 /**
@@ -17,17 +16,15 @@ import { decideCheckOwnership } from "./check-ownership-policy";
  * One Firestore read per call.
  */
 export async function assertCheckOwnership(accountId: string, checkId: string): Promise<void> {
-  // TODO: move this read to checks-repo.ts once it exists.
-  const checkDoc = await firestore.collection("checks").doc(checkId).get();
+  // A check that exists always comes back as an object (an empty document is
+  // just its id), so the policy's "no-data" answer cannot come up here.
+  const check = await getCheckById(checkId);
   const decision = decideCheckOwnership({
     accountId,
-    exists: checkDoc.exists,
-    data: checkDoc.data() as { userId?: unknown } | undefined,
+    exists: check !== null,
+    data: check ?? undefined,
   });
   if (decision.ok) return;
 
-  if (decision.reason === "no-data") {
-    logger.error(`Website document exists but data is null for ${checkId}`);
-  }
   throw new HttpsError(decision.code, decision.message);
 }

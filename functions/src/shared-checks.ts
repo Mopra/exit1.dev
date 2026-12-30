@@ -29,6 +29,7 @@ import { FixedWindowRateLimiter } from "./rate-limit";
 import { compareByOrder, folderRange } from "./public-api-folder";
 import { openCheckRef, sealCheckRef, type SharedCheckTarget } from "./shared-check-ref";
 import { membershipId } from "./team-access";
+import { getCheckFieldsByIds, listCheckFieldsForAccount } from "./checks-repo";
 import {
   FOLDER_MEMBERS_COLLECTION,
   SHARED_CHECK_SOURCE_FIELDS,
@@ -181,16 +182,17 @@ const liveDeps: SharedChecksDeps = {
   },
   // Two queries, so that "A-old" is not read, and paid for, on behalf of "A".
   async loadChecksInFolder(ownerUid, folder) {
-    const owned = firestore.collection("checks").where("userId", "==", ownerUid);
-    const snaps = await Promise.all([
-      owned.where("folder", "==", folder),
-      owned.where("folder", ">=", `${folder}/`).where("folder", "<", folderRange(folder).end),
-    ].map((query) => query.select(...SHARED_CHECK_SOURCE_FIELDS).get()));
-    return snaps.flatMap((snap) => snap.docs.map((d) => ({ id: d.id, data: d.data() })));
+    const lists = await Promise.all([
+      listCheckFieldsForAccount(ownerUid, SHARED_CHECK_SOURCE_FIELDS, { folder }),
+      listCheckFieldsForAccount(ownerUid, SHARED_CHECK_SOURCE_FIELDS, {
+        folderRange: { start: `${folder}/`, end: folderRange(folder).end },
+      }),
+    ]);
+    return lists.flat();
   },
   async loadCheck(checkId) {
-    const [snap] = await firestore.getAll(firestore.collection("checks").doc(checkId), { fieldMask: ["userId", "folder"] });
-    return snap.exists ? snap.data() ?? null : null;
+    const [row] = await getCheckFieldsByIds([checkId], ["userId", "folder"]);
+    return row ? row.data : null;
   },
   sealRef: (guestUid, target) => sealCheckRef(refSecret(), guestUid, target),
   openRef: (guestUid, ref) => openCheckRef(refSecret(), guestUid, ref),

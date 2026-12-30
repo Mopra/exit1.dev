@@ -2,7 +2,7 @@
 
 import { onRequest } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
-import { firestore } from "./init";
+import { getCheckById } from "./checks-repo";
 import { FixedWindowRateLimiter, applyRateLimitHeaders, getClientIp } from "./rate-limit";
 import { renderBadgeSvg, badgeLabel, type BadgeType, type BadgeData } from "./badge-svg";
 import { trackBadgeView } from "./badge-analytics";
@@ -67,8 +67,7 @@ const VALID_TYPES = new Set<BadgeType>(['status', 'uptime', 'response']);
 async function loadCheck(checkId: string): Promise<FirebaseFirestore.DocumentData | null> {
   let check = getOrExpire(checkCache, checkId);
   if (check === undefined) {
-    const checkDoc = await firestore.collection('checks').doc(checkId).get();
-    check = checkDoc.exists ? checkDoc.data()! : null;
+    check = await getCheckById(checkId);
     setCache(checkCache, checkId, check);
   }
   return check;

@@ -2,6 +2,8 @@ import { onRequest } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { createBigQuery } from "./bigquery-client";
 import { firestore } from "./init";
+import { listPublicChecks } from "./checks-repo";
+import { getUsersByIds } from "./users-repo";
 import {
   WAF_BLOCK_ERROR_PREFIXES,
   buildPublicDay,
@@ -419,10 +421,10 @@ async function loadAdminOwners(userIds: string[]): Promise<Set<string>> {
   const distinct = [...new Set(userIds)];
   const admins = new Set<string>();
   if (!distinct.length) return admins;
-  const snaps = await firestore.getAll(...distinct.map((uid) => firestore.collection('users').doc(uid)));
-  for (const snap of snaps) {
-    if (snap.exists && snap.data()?.admin === true) admins.add(snap.id);
-  }
+  const users = await getUsersByIds(distinct);
+  users.forEach((user, i) => {
+    if (user?.admin === true) admins.add(distinct[i]);
+  });
   return admins;
 }
 
@@ -435,7 +437,7 @@ async function loadAdminOwners(userIds: string[]): Promise<Set<string>> {
 export async function buildPublicMonitors(
   incidentLookbackMs: number = INCIDENT_LOOKBACK_MS,
 ): Promise<{ index: MonitorIndexEntry[]; pages: MonitorPage[]; incidents: FreshIncidents; stored: StoredPages }> {
-  const snap = await firestore.collection('checks').where('public', '==', true).get();
+  const publicChecks = await listPublicChecks();
 
   type CheckMeta = {
     id: string;
@@ -452,8 +454,8 @@ export async function buildPublicMonitors(
   };
 
   const allChecks: CheckMeta[] = [];
-  for (const doc of snap.docs) {
-    const d = doc.data() as Record<string, unknown>;
+  for (const doc of publicChecks) {
+    const d = doc.data as Record<string, unknown>;
     if (d.type === 'domain') continue; // domain-only checks have no uptime data
     if (d.disabled === true) continue;
     const userId = typeof d.userId === 'string' ? d.userId : '';

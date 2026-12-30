@@ -6,6 +6,7 @@ import { CONFIG } from "./config";
 import type { Website } from "./types";
 import type { BigQueryCheckHistoryRow } from "./bigquery";
 import { resolveAccountId } from "./team-access";
+import { listCheckRowsForAccount } from "./checks-repo";
 
 /**
  * Column order must match `CSV_COLUMNS` in
@@ -293,11 +294,8 @@ export const exportChecksCsv = onCall(
     // comfortably in a single callable response — no pagination needed.
     let checks: Website[];
     try {
-      const snap = await firestore
-        .collection("checks")
-        .where("userId", "==", uid)
-        .get();
-      checks = snap.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as Website);
+      const rows = await listCheckRowsForAccount(uid);
+      checks = rows.map((row) => ({ id: row.id, ...(row.data as object) }) as Website);
     } catch (e) {
       logger.error("exportChecksCsv: Firestore query failed", {
         uid,

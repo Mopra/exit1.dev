@@ -3,6 +3,7 @@ import * as logger from "firebase-functions/logger";
 import { randomUUID } from "node:crypto";
 import { firestore } from "./init";
 import { resolveAccount } from "./team-access";
+import { getChecksByIds } from "./checks-repo";
 import {
   INCIDENT_LIMITS,
   IncidentValidationError,
@@ -48,9 +49,9 @@ async function loadOwnedStatusPage(statusPageId: string, accountId: string): Pro
 /** Affected checks must belong to the same account (one getAll, owner writes only). */
 async function assertChecksOwned(checkIds: string[], accountId: string): Promise<void> {
   if (checkIds.length === 0) return;
-  const snaps = await firestore.getAll(...checkIds.map((id) => firestore.collection("checks").doc(id)));
-  for (const snap of snaps) {
-    if (!snap.exists || (snap.data() as { userId?: string }).userId !== accountId) {
+  const checks = await getChecksByIds(checkIds);
+  for (const check of checks) {
+    if (!check || check.userId !== accountId) {
       throw new HttpsError("invalid-argument", "One of the affected checks was not found");
     }
   }
