@@ -79,6 +79,7 @@ import {
 } from '@/lib/analytics';
 import { readAcquisition } from '@/lib/acquisition';
 import { Logo } from "@/components/ui/Logo"
+import { type Answers, STEP_SOURCES, STEP_USE_CASES, STEP_TEAM_SIZE, STEP_FIRST_CHECK, STEP_ALERTS, STEP_PLAN, ALL_STEPS, readProgress, writeProgress, clearProgress } from '@/lib/onboarding-progress';
 
 const PREFILL_WEBSITE_URL_KEY = 'exit1_website_url';
 
@@ -87,12 +88,6 @@ const PREFILL_WEBSITE_URL_KEY = 'exit1_website_url';
 // speed-up cannot drift from what the backend actually enforces.
 const FREE_FLOOR_SECONDS = getMinCheckIntervalSecondsForTier('free');
 const FREE_FLOOR_MINUTES = Math.round(FREE_FLOOR_SECONDS / 60);
-
-type Answers = {
-  sources: string[];
-  useCases: string[];
-  teamSize: string | null;
-};
 
 const SOURCE_OPTIONS: { value: string; label: string; icon: React.ReactNode }[] = [
   { value: 'google', label: 'Google search', icon: <Search className="h-4 w-4" /> },
@@ -124,27 +119,6 @@ const TEAM_SIZE_OPTIONS: { value: string; label: string; detail: string; icon: R
   { value: '100_plus', label: '100+ people', detail: 'Large organization', icon: <Building className="h-4 w-4" /> },
 ];
 
-// Steps 1-3 are the survey, 4 adds the first check, 5 turns on alerts, 6 picks a
-// plan.
-//
-// Step 5 is the important one and it did not used to exist. The flow got a monitor
-// running, printed "we'll alert you the moment anything changes" on step 4, and
-// then never wired up a channel. An audit of production found 380 of 588 users
-// holding a live check with no reachable channel at all: no email settings, no
-// webhook, no SMS. Free users who went through this flow were covered 19.6% of the
-// time against 38.6% for users who predate it, because the one-click first check
-// removed the fumbling that used to make people find the Emails page.
-const STEP_SOURCES = 1;
-const STEP_USE_CASES = 2;
-const STEP_TEAM_SIZE = 3;
-const STEP_FIRST_CHECK = 4;
-const STEP_ALERTS = 5;
-const STEP_PLAN = 6;
-
-const ALL_STEPS = [
-  STEP_SOURCES, STEP_USE_CASES, STEP_TEAM_SIZE, STEP_FIRST_CHECK, STEP_ALERTS, STEP_PLAN,
-] as const;
-
 const SURVEY_STEPS: readonly number[] = [STEP_SOURCES, STEP_USE_CASES, STEP_TEAM_SIZE];
 
 /** Stable analytics slugs. Keyed by step id so a reorder cannot mislabel a step. */
@@ -160,53 +134,6 @@ const STEP_NAMES: Record<number, OnboardingStepName> = {
 // Onboarding shows the four live plans. Founders (legacy `nano` plan key) is
 // intentionally hidden: new users can only pick from plans currently for sale.
 // Plan data lives in `plan-matrix.tsx` so Billing and Onboarding stay in sync.
-
-// Answers and current step survive a reload and a re-login, per user. Before this,
-// state lived in component `useState` alone, so anyone who dropped at step 3 and
-// came back landed on step 1 with everything gone, facing the same three screens
-// again with no way past them.
-const PROGRESS_KEY_PREFIX = 'exit1_onboarding_progress:';
-
-type StoredProgress = { step: number; answers: Answers };
-
-function readProgress(userId: string | null | undefined): StoredProgress | null {
-  if (!userId) return null;
-  try {
-    const raw = localStorage.getItem(`${PROGRESS_KEY_PREFIX}${userId}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredProgress>;
-    const a = parsed.answers;
-    if (!a || !Array.isArray(a.sources) || !Array.isArray(a.useCases)) return null;
-    return {
-      step: typeof parsed.step === 'number' && ALL_STEPS.includes(parsed.step as 1) ? parsed.step : 1,
-      answers: {
-        sources: a.sources.filter((s): s is string => typeof s === 'string'),
-        useCases: a.useCases.filter((s): s is string => typeof s === 'string'),
-        teamSize: typeof a.teamSize === 'string' ? a.teamSize : null,
-      },
-    };
-  } catch {
-    return null;
-  }
-}
-
-function writeProgress(userId: string | null | undefined, value: StoredProgress): void {
-  if (!userId) return;
-  try {
-    localStorage.setItem(`${PROGRESS_KEY_PREFIX}${userId}`, JSON.stringify(value));
-  } catch {
-    // Private mode or quota. Losing resume is survivable; failing the flow is not.
-  }
-}
-
-function clearProgress(userId: string | null | undefined): void {
-  if (!userId) return;
-  try {
-    localStorage.removeItem(`${PROGRESS_KEY_PREFIX}${userId}`);
-  } catch {
-    /* ignore */
-  }
-}
 
 function ProgressIndicator({ currentIndex, total }: { currentIndex: number; total: number }) {
   return (
@@ -601,13 +528,13 @@ export default function Onboarding() {
     [answers.sources, answers.useCases, answers.teamSize],
   );
 
-  const finishOnboarding = (destination: string) => {
+  const finishOnboarding = useCallback((destination: string) => {
     if (userId) {
       markOnboardingCompleteLocally(userId);
       clearProgress(userId);
     }
     navigate(destination, { replace: true });
-  };
+  }, [userId, navigate]);
 
   /**
    * Speed the onboarding check up to what the new plan actually allows.
@@ -673,9 +600,9 @@ export default function Onboarding() {
         setSubmitting(false);
       }
     },
-    // finishOnboarding closes over `userId` and `navigate`; both are stable enough
-    // that re-creating this callback per change is fine.
-    [submitResponse, upgradeFirstCheckInterval, firstCheckResult, alertsEnabled, userId, navigate],
+    // finishOnboarding changes only with `userId` and `navigate`, the two values
+    // listed here before, so this callback is re-created exactly as often as it was.
+    [submitResponse, upgradeFirstCheckInterval, firstCheckResult, alertsEnabled, finishOnboarding],
   );
 
   const handleContinueFree = () => {

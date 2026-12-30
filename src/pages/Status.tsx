@@ -61,6 +61,7 @@ import type { StatusPage, StatusPageDisplay, StatusPageFont, StatusPageLayout, S
 import { buildFolderList, normalizeFolder } from '../lib/folder-utils';
 import { getMaxStatusPagesForTier, nextTierWithFlag, nextTierWithMore } from '../lib/subscription';
 import { billingPlansHref } from '@/lib/billing-links';
+import { normalizeBrandColor, formatBytes, hasBrandingSet } from '../lib/status-branding';
 
 // Server-side render endpoints (functions/src/status-pages.ts → MAX_CHECKS)
 // silently trim a status page to its first 50 resolved checks to bound the
@@ -93,21 +94,6 @@ const BRAND_LIMITS = {
   },
 } as const;
 
-const normalizeBrandColor = (value: string) => {
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  if (/^#?[0-9a-f]{3}([0-9a-f]{3})?$/i.test(trimmed)) {
-    return trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
-  }
-  return trimmed;
-};
-
-const formatBytes = (bytes: number) => {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-};
-
 const loadImageFromFile = (file: File) =>
   new Promise<HTMLImageElement>((resolve, reject) => {
     const previewUrl = URL.createObjectURL(file);
@@ -131,11 +117,6 @@ const validateImageDimensions = async (file: File, kind: BrandAssetKind) => {
       `${kind === 'logo' ? 'Logo' : 'Favicon'} must be <= ${maxWidth}x${maxHeight}px.`
     );
   }
-};
-
-const hasBrandingSet = (page: StatusPage) => {
-  const b = page.branding;
-  return !!(b && (b.logoUrl || b.faviconUrl || b.brandColor || b.accentColor || b.font)) || page.showPoweredBy === false;
 };
 
 const Status: React.FC = () => {
