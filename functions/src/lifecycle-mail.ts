@@ -33,6 +33,7 @@
 import * as logger from "firebase-functions/logger";
 import { FieldValue } from "firebase-admin/firestore";
 import { firestore, fetchTierFromClerkStrict } from "./init";
+import { getUserById, listUsersWithTrialStartedSince, mergeUserFields } from "./users-repo";
 import { TIER_LIMITS } from "./config";
 import { getClerkSecretKey, getDay3ApiKey } from "./env";
 import { getTimeWeightedUptime } from "./time-weighted-uptime";
@@ -231,10 +232,7 @@ async function deliver(
     return "failed";
   }
   try {
-    await firestore.collection("users").doc(opts.uid).set(
-      { lifecycle: { [LIFECYCLE_MAIL_STAMP[opts.kind]]: Date.now() } },
-      { merge: true },
-    );
+    await mergeUserFields(opts.uid, { lifecycle: { [LIFECYCLE_MAIL_STAMP[opts.kind]]: Date.now() } });
     return "sent";
   } catch (e) {
     logger.error("[lifecycle-mail] STAMP FAILED after a successful send; this user may be contacted again", {
@@ -279,8 +277,7 @@ export async function sendWelcomeEmail(opts: {
     const switches = await loadMailSwitches(now);
     if (!switches.welcome.on) return "off";
 
-    const snap = await firestore.collection("users").doc(opts.uid).get();
-    const data = snap.exists ? (snap.data() as Record<string, unknown>) : {};
+    const data: Record<string, unknown> = (await getUserById(opts.uid)) ?? {};
     const lc = (data.lifecycle as Record<string, unknown> | undefined) ?? {};
     const decision = decideWelcome({
       createdAt: opts.createdAt,
@@ -398,16 +395,12 @@ export async function sendLifecycleMails(opts: {
   };
   if (!SWEEP_MAIL_KINDS.some((k) => switches[k].on)) return result;
 
-  const snap = await firestore
-    .collection("users")
-    .where("reverseTrialStartedAt", ">=", now - LIFECYCLE_MAIL_LOOKBACK_MS)
-    .select(
-      "tier", "lifecycle", "agentSignup", "tierSource", "reverseTrialChanges",
-      "reverseTrialStartedAt", "reverseTrialEndsAt", "reverseTrialConvertedAt",
-      "reverseTrialExpiredAt", "reverseTrialOutcome",
-    )
-    .get();
-  result.examined = snap.size;
+  const users = await listUsersWithTrialStartedSince(now - LIFECYCLE_MAIL_LOOKBACK_MS, [
+    "tier", "lifecycle", "agentSignup", "tierSource", "reverseTrialChanges",
+    "reverseTrialStartedAt", "reverseTrialEndsAt", "reverseTrialConvertedAt",
+    "reverseTrialExpiredAt", "reverseTrialOutcome",
+  ]);
+  result.examined = users.length;
 
   interface Due {
     uid: string;
@@ -416,17 +409,17 @@ export async function sendLifecycleMails(opts: {
     changes: Record<string, unknown>;
   }
   const due: Due[] = [];
-  for (const doc of snap.docs) {
-    if ((doc.get("agentSignup") as { status?: string } | undefined)?.status === "unclaimed") continue;
+  for (const { id, data } of users) {
+    if ((data.agentSignup as { status?: string } | undefined)?.status === "unclaimed") continue;
     // No count row means the sweep did not see this account. Unknown is not zero.
-    const c = counts.get(doc.id);
+    const c = counts.get(id);
     if (!c) continue;
-    const lc = (doc.get("lifecycle") as Record<string, unknown> | undefined) ?? {};
-    const trial = readReverseTrial(doc.data());
+    const lc = (data.lifecycle as Record<string, unknown> | undefined) ?? {};
+    const trial = readReverseTrial(data);
     const stamp = (k: SweepMailKind) => Number(lc[LIFECYCLE_MAIL_STAMP[k]]) || 0;
     const user: SweepMailUser = {
       signupAt: trial.startedAt,
-      tier: typeof doc.get("tier") === "string" ? (doc.get("tier") as string) : "free",
+      tier: typeof data.tier === "string" ? (data.tier as string) : "free",
       trial,
       checkCount: c.checkCount,
       enabledCheckCount: c.enabledCheckCount,
@@ -435,7 +428,7 @@ export async function sendLifecycleMails(opts: {
     };
     const d = dueSweepMail(user, now, switches);
     if ("send" in d) {
-      due.push({ uid: doc.id, kind: d.send, user, changes: (doc.get("reverseTrialChanges") as Record<string, unknown> | undefined) ?? {} });
+      due.push({ uid: id, kind: d.send, user, changes: (data.reverseTrialChanges as Record<string, unknown> | undefined) ?? {} });
     }
   }
   result.due = due.length;

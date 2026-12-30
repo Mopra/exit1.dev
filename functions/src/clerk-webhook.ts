@@ -56,6 +56,7 @@ import { IDEMPOTENCY_CONFLICT } from "./day3-client";
 import { requireAdmin } from "./require-admin";
 import { startReverseTrial } from "./reverse-trial";
 import { sendWelcomeEmail } from "./lifecycle-mail";
+import { getUserById, getUsersByIds, mergeUserFields, newUserBatch, updateUserFields } from "./users-repo";
 import {
   buildPaymentFailedEmail,
   shouldSendPaymentFailedEmail,
@@ -245,7 +246,7 @@ async function pushTierProperty(userId: string, tier: UserTier): Promise<void> {
   if (Object.keys(stamps).length === 0) return;
 
   try {
-    await firestore.collection('users').doc(userId).set(stamps, { merge: true });
+    await mergeUserFields(userId, stamps);
   } catch (e) {
     logger.debug('Failed to stamp contact sync timestamps', {
       userId,
@@ -384,13 +385,10 @@ export async function syncSignupToEmailProviders(params: {
     // Stamp the sync timestamps so the bulk resyncs skip this user for 30 days.
     // Per-provider so one provider failing doesn't suppress the other's backfill.
     try {
-      await firestore.collection('users').doc(userId).set(
-        {
-          resendPropertiesSyncedAt: Date.now(),
-          ...(day3Ok ? { day3SyncedAt: Date.now() } : {}),
-        },
-        { merge: true },
-      );
+      await mergeUserFields(userId, {
+        resendPropertiesSyncedAt: Date.now(),
+        ...(day3Ok ? { day3SyncedAt: Date.now() } : {}),
+      });
     } catch (e) {
       logger.debug('Failed to stamp contact sync timestamps on user.created', {
         userId: userId,
@@ -400,10 +398,7 @@ export async function syncSignupToEmailProviders(params: {
   } else if (day3Ok) {
     // Resend failed but Day3 landed — still record the Day3 stamp.
     try {
-      await firestore.collection('users').doc(userId).set(
-        { day3SyncedAt: Date.now() },
-        { merge: true },
-      );
+      await mergeUserFields(userId, { day3SyncedAt: Date.now() });
     } catch (e) {
       logger.debug('Failed to stamp day3SyncedAt on user.created', {
         userId: userId,
@@ -551,10 +546,10 @@ const subscriptionSyncDeps: SubscriptionSyncDeps = {
   sleep,
   fetchEntitlement: (uid) => fetchEntitlement(uid, PLAN_RULES, Date.now()),
   readAccount: async (uid) => {
-    const snap = await firestore.collection('users').doc(uid).get();
-    const data = snap.data() ?? {};
+    const stored = await getUserById(uid);
+    const data = stored ?? {};
     return {
-      exists: snap.exists,
+      exists: stored !== null,
       cachedTier: normalizeTier(data.tier),
       cachedPlanKey: typeof data.subscribedPlanKey === 'string' ? data.subscribedPlanKey : null,
       enforceFrom: normalizeTier(data.planEnforcementFrom),
@@ -567,7 +562,7 @@ const subscriptionSyncDeps: SubscriptionSyncDeps = {
     ...fields,
     ...(stampConversion ? { reverseTrialConvertedAt: Date.now() } : {}),
   }, { version, createDoc }),
-  setEnforceFrom: (uid, from) => firestore.collection('users').doc(uid).update({ planEnforcementFrom: from }),
+  setEnforceFrom: (uid, from) => updateUserFields(uid, { planEnforcementFrom: from }),
   enforce: applyTierChange,
   backfill: backfillCheckUserTier,
 };
@@ -1306,11 +1301,10 @@ async function loadUserInfoBatch(userIds: string[]): Promise<Map<string, CachedU
   if (userIds.length === 0) return map;
 
   try {
-    const refs = userIds.map((uid) => firestore.collection('users').doc(uid));
-    const snaps = await firestore.getAll(...refs);
-    for (const snap of snaps) {
-      map.set(snap.id, normalizeUserDoc(snap.exists ? snap.data() : undefined));
-    }
+    const stored = await getUsersByIds(userIds);
+    stored.forEach((data, i) => {
+      map.set(userIds[i], normalizeUserDoc(data ?? undefined));
+    });
   } catch (e) {
     logger.warn('Failed to batch-read user docs; falling back to defaults', {
       error: e instanceof Error ? e.message : String(e),
@@ -1513,7 +1507,7 @@ export const resyncResendProperties = onCall({
 
       // Accumulate onboarding backfills + sync-timestamp writes for the page
       // into one batch commit, so Firestore writes don't pace-limit the loop.
-      const firestoreBatch = firestore.batch();
+      const firestoreBatch = newUserBatch();
       let pendingWrites = 0;
 
       const freshCutoff = Date.now() - RESEND_SYNC_FRESH_WINDOW_MS;
@@ -1557,13 +1551,11 @@ export const resyncResendProperties = onCall({
 
         if (onboarding) stats.withOnboarding++;
 
-        const userRef = firestore.collection('users').doc(user.id);
-
         // Backfill Firestore denormalization for users whose onboarding only
         // lives in BigQuery — makes future webhooks / resyncs cheaper.
         if (!dryRun && bqOnboarding && !info.hasOnboarding) {
-          firestoreBatch.set(
-            userRef,
+          mergeUserFields(
+            user.id,
             {
               onboarding: {
                 sources: bqOnboarding.sources,
@@ -1572,7 +1564,7 @@ export const resyncResendProperties = onCall({
                 backfilledAt: Date.now(),
               },
             },
-            { merge: true },
+            firestoreBatch,
           );
           pendingWrites++;
           stats.firestoreBackfilled++;
@@ -1621,11 +1613,7 @@ export const resyncResendProperties = onCall({
         // Only stamp the sync timestamp if every required operation succeeded.
         // A partial failure stays retriable on the next run.
         if (propsOk && topicsOk) {
-          firestoreBatch.set(
-            userRef,
-            { resendPropertiesSyncedAt: Date.now() },
-            { merge: true },
-          );
+          mergeUserFields(user.id, { resendPropertiesSyncedAt: Date.now() }, firestoreBatch);
           pendingWrites++;
         }
       }
@@ -1952,13 +1940,9 @@ export const backfillDay3Contacts = onCall({
       const now = Date.now();
       for (let i = 0; i < syncedUserIds.length; i += STAMP_CHUNK) {
         const slice = syncedUserIds.slice(i, i + STAMP_CHUNK);
-        const batch = firestore.batch();
+        const batch = newUserBatch();
         for (const userId of slice) {
-          batch.set(
-            firestore.collection('users').doc(userId),
-            { day3SyncedAt: now },
-            { merge: true },
-          );
+          mergeUserFields(userId, { day3SyncedAt: now }, batch);
         }
         try {
           await batch.commit();

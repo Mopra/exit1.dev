@@ -35,6 +35,7 @@ import {
   RESEND_FROM,
 } from "./env";
 import { sendTransactionalEmail } from "./email-send";
+import { getUserById, getUsersByIds } from "./users-repo";
 import { normalizeEmail } from "./email-suppression-policy";
 import {
   TEAM_INVITES_COLLECTION,
@@ -439,9 +440,9 @@ export const getTeamContext = onCall({
     ownerEmail?: string | null;
   });
 
-  const ownerRefs = memberships.map((m) => firestore.collection("users").doc(m.ownerUid));
-  const ownerSnaps = ownerRefs.length ? await firestore.getAll(...ownerRefs) : [];
-  const ownerTier = new Map(ownerSnaps.map((s) => [s.id, s.exists ? (s.data() || {}).tier : null]));
+  const ownerUids = memberships.map((m) => m.ownerUid);
+  const owners = ownerUids.length ? await getUsersByIds(ownerUids) : [];
+  const ownerTier = new Map(owners.map((owner, i) => [ownerUids[i], owner ? owner.tier : null]));
 
   const accounts = memberships.map((m) => ({
     accountId: m.ownerUid,
@@ -503,9 +504,9 @@ export const getTeam = onCall({
   const ctx = await resolveAccount(request, "read");
   const accountId = ctx.accountId;
 
-  const [seats, ownerSnap] = await Promise.all([
+  const [seats, owner] = await Promise.all([
     loadSeats(accountId),
-    firestore.collection("users").doc(accountId).get(),
+    getUserById(accountId),
   ]);
 
   const now = Date.now();
@@ -527,7 +528,7 @@ export const getTeam = onCall({
     .sort((a, b) => b.createdAt - a.createdAt);
   const used = members.length + invites.length + folderMembers.length + folderInvites.length;
 
-  const tier = ownerSnap.exists ? (ownerSnap.data() || {}).tier : null;
+  const tier = owner ? owner.tier : null;
 
   return {
     success: true,
@@ -668,8 +669,8 @@ export const acceptTeamInvite = onCall({
   await requireProOwnerReadOnly(ownerUid);
   // Team access is decided on the stored plan. Bring it up to date when it is
   // behind, or the new member would be refused.
-  const owner = await firestore.collection("users").doc(ownerUid).get();
-  if (owner.data()?.tier !== "pro") await requireProOwner(ownerUid);
+  const owner = await getUserById(ownerUid);
+  if (owner?.tier !== "pro") await requireProOwner(ownerUid);
 
   const memberRef = firestore.collection(TEAM_MEMBERS_COLLECTION).doc(membershipId(ownerUid, uid));
 
