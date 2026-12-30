@@ -18,6 +18,7 @@
 import * as logger from "firebase-functions/logger";
 import { firestore } from "./init";
 import { createBigQuery } from "./bigquery-client";
+import { listCheckFieldsSlowerThan } from "./checks-repo";
 import {
   SLA_DAILY_SCHEMA,
   SLA_DATASET_ID,
@@ -76,8 +77,8 @@ export async function ensureSlaDailyTableSchema(): Promise<void> {
  * few hundred checks with checkFrequency > 60.
  */
 export async function buildCarryList(): Promise<CarryEntry[]> {
-  const snap = await firestore.collection("checks").where("checkFrequency", ">", 60).select("checkFrequency").get();
-  return snap.docs.map((d) => ({ website_id: d.id, carry_ms: carryMsForFrequency(d.get("checkFrequency")) }));
+  const rows = await listCheckFieldsSlowerThan(60, ["checkFrequency"]);
+  return rows.map((row) => ({ website_id: row.id, carry_ms: carryMsForFrequency(row.data.checkFrequency) }));
 }
 
 export interface RollupDayResult {

@@ -13,6 +13,7 @@ import * as logger from "firebase-functions/logger";
 import { firestore, getUserTier } from "./init";
 import { TIER_LIMITS } from "./config";
 import { createBigQuery } from "./bigquery-client";
+import { getCheckFieldsByIds, listCheckFieldsForAccount } from "./checks-repo";
 import { buildReportRowsSql, reportRowsParams } from "./sla-rollup-sql";
 import { computePeriod, type SlaCheckInput, type SlaDailyRow, type SlaSegmentState } from "./sla-math";
 import { periodBounds, utcDay } from "./sla-time";
@@ -57,18 +58,18 @@ const CHECK_FIELDS = ["userId", "name", "url", "folder", "type", "createdAt"];
 
 /** All of an owner's checks (only the fields SLA needs). One query. */
 export async function loadOwnerChecks(ownerUid: string): Promise<OwnerCheck[]> {
-  const snap = await firestore.collection("checks").where("userId", "==", ownerUid).select(...CHECK_FIELDS).get();
-  return snap.docs.map((d) => toOwnerCheck(d.id, d.data()));
+  const rows = await listCheckFieldsForAccount(ownerUid, CHECK_FIELDS);
+  return rows.map((row) => toOwnerCheck(row.id, row.data));
 }
 
 /** Explicit checks by id; missing ones come back absent. */
 export async function loadChecksById(ids: string[]): Promise<OwnerCheck[]> {
   const out: OwnerCheck[] = [];
   for (let i = 0; i < ids.length; i += 300) {
-    const refs = ids.slice(i, i + 300).map((id) => firestore.collection("checks").doc(id));
-    if (refs.length === 0) continue;
-    const snaps = await firestore.getAll(...refs, { fieldMask: CHECK_FIELDS });
-    for (const s of snaps) if (s.exists) out.push(toOwnerCheck(s.id, s.data() ?? {}));
+    const chunk = ids.slice(i, i + 300);
+    if (chunk.length === 0) continue;
+    const rows = await getCheckFieldsByIds(chunk, CHECK_FIELDS);
+    for (const row of rows) if (row) out.push(toOwnerCheck(row.id, row.data));
   }
   return out;
 }

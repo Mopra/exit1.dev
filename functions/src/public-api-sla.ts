@@ -11,6 +11,7 @@
 import type { Response } from "express";
 import { firestore, getUserTier } from "./init";
 import { TIER_LIMITS } from "./config";
+import { listCheckFieldsForAccount } from "./checks-repo";
 import type { KeyAccess } from "./public-api-access";
 import { SLA_FEATURE_ERROR, formatSlaPeriod, iso, periodWithinAccess } from "./public-api-sla-format";
 import { currentPeriod, isValidPeriod } from "./sla-time";
@@ -23,8 +24,8 @@ async function ownerHasSla(userId: string): Promise<boolean> {
 async function checkFolders(userId: string, access: KeyAccess | null): Promise<Map<string, string | null>> {
   const map = new Map<string, string | null>();
   if (!access) return map;
-  const snap = await firestore.collection("checks").where("userId", "==", userId).select("folder").get();
-  for (const d of snap.docs) map.set(d.id, typeof d.get("folder") === "string" ? d.get("folder") : null);
+  const rows = await listCheckFieldsForAccount(userId, ["folder"]);
+  for (const row of rows) map.set(row.id, typeof row.data.folder === "string" ? row.data.folder : null);
   return map;
 }
 
