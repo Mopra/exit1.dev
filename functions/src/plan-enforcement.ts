@@ -6,6 +6,10 @@ import { CONFIG } from "./config";
 import { FieldValue } from "firebase-admin/firestore";
 import { notifySettingsEdit } from "./check-helpers";
 import { checkRef, listChecksForAccount, listEnabledChecksForAccount } from "./checks-repo";
+import { getUserById, userRef } from "./users-repo";
+import { listEnabledWebhooksForAccount, listWebhooksForAccount, webhookRef } from "./webhooks-repo";
+import { apiKeyRef, listApiKeysForAccount, listEnabledApiKeysForAccount } from "./api-keys-repo";
+import { smsSettingsRef } from "./sms-settings-repo";
 import { assertNotOnHold, PlanHoldError } from "./plan-hold-policy";
 import { createGuardedBatcher, PlanChangedError, requireStoredTier, runGuarded, type AccountGuard } from "./plan-batches";
 import { PLAN_CUT_TIER_FIELD, recordCut, stripPage, switchedOffByCut, type CutChange } from "./plan-cut-policy";
@@ -40,15 +44,15 @@ async function beginCutBack(userId: string, target: UserTier): Promise<AccountGu
   await runGuarded(userId, guard, (tx, userDoc) => {
     const cutTo = normalizeTier(userDoc?.[PLAN_CUT_TIER_FIELD]);
     if (cutTo && !ceilingTightens(cutTo, target)) return;
-    tx.update(firestore.collection('users').doc(userId), { [PLAN_CUT_TIER_FIELD]: target });
+    tx.update(userRef(userId), { [PLAN_CUT_TIER_FIELD]: target });
   });
   return guard;
 }
 
 /** Put back what an earlier cut-back to a lower tier changed, as far as `tier` allows. */
 async function restoreIfCutLower(userId: string, tier: UserTier): Promise<void> {
-  const snap = await firestore.collection('users').doc(userId).get();
-  const cutTo = normalizeTier(snap.data()?.[PLAN_CUT_TIER_FIELD]);
+  const user = await getUserById(userId);
+  const cutTo = normalizeTier(user?.[PLAN_CUT_TIER_FIELD]);
   if (cutTo && ceilingTightens(tier, cutTo)) await restorePlanCut(userId, tier);
 }
 
@@ -236,14 +240,11 @@ async function pruneChecksToLimit(userId: string, newTier: UserTier, guard: Acco
  * createdAt.
  */
 async function pruneWebhooksToLimit(userId: string, maxAllowed: number, guard: AccountGuard): Promise<number> {
-  const snap = await firestore.collection('webhooks')
-    .where('userId', '==', userId)
-    .where('enabled', '==', true)
-    .get();
-  if (snap.size <= maxAllowed) return 0;
+  const rows = await listEnabledWebhooksForAccount(userId);
+  if (rows.length <= maxAllowed) return 0;
 
-  const sorted = snap.docs
-    .map((d) => ({ ref: d.ref, createdAt: Number(d.data().createdAt) || 0 }))
+  const sorted = rows
+    .map((row) => ({ ref: webhookRef(row.id), createdAt: Number(row.data.createdAt) || 0 }))
     .sort((a, b) => a.createdAt - b.createdAt);
 
   const excess = sorted.slice(0, sorted.length - maxAllowed);
@@ -276,12 +277,12 @@ async function pruneStatusPagesToLimit(userId: string, maxAllowed: number, guard
 }
 
 async function disableAllApiKeys(userId: string, guard: AccountGuard): Promise<number> {
-  const snap = await firestore.collection('apiKeys').where('userId', '==', userId).get();
+  const rows = await listApiKeysForAccount(userId);
   const batcher = createGuardedBatcher(guard);
   let n = 0;
-  for (const doc of snap.docs) {
-    if (doc.data().enabled !== false) {
-      batcher.add(doc.ref, switchedOffByCut(Date.now()));
+  for (const row of rows) {
+    if (row.data.enabled !== false) {
+      batcher.add(apiKeyRef(row.id), switchedOffByCut(Date.now()));
       n++;
     }
   }
@@ -290,7 +291,7 @@ async function disableAllApiKeys(userId: string, guard: AccountGuard): Promise<n
 }
 
 async function disableSmsSettings(userId: string, guard: AccountGuard): Promise<boolean> {
-  const ref = firestore.collection('smsSettings').doc(userId);
+  const ref = smsSettingsRef(userId);
   const snap = await ref.get();
   if (!snap.exists) return false;
   if (snap.data()?.enabled === false) return false;
@@ -319,12 +320,12 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
   const freeLimits = CONFIG.getTierLimits('free');
 
   // Collect all queries in parallel
-  const [checks, apiKeysSnap, webhooksSnap, statusPagesSnap, smsSettingsSnap] = await Promise.all([
+  const [checks, apiKeyRows, webhookRows, statusPagesSnap, smsSettingsSnap] = await Promise.all([
     listChecksForAccount(userId),
-    firestore.collection("apiKeys").where("userId", "==", userId).get(),
-    firestore.collection("webhooks").where("userId", "==", userId).get(),
+    listApiKeysForAccount(userId),
+    listWebhooksForAccount(userId),
     firestore.collection("status_pages").where("userId", "==", userId).get(),
-    firestore.collection("smsSettings").doc(userId).get(),
+    smsSettingsRef(userId).get(),
   ]);
 
   const batcher = createGuardedBatcher(guard);
@@ -376,23 +377,23 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
 
   // Step 2: Prune API keys to the Free cap (Free mints 1), oldest-first.
   let apiKeysDisabled = 0;
-  const enabledKeys = apiKeysSnap.docs
-    .filter((d) => d.data().enabled !== false)
-    .map((d) => ({ doc: d, createdAt: Number(d.data().createdAt) || 0 }))
+  const enabledKeys = apiKeyRows
+    .filter((row) => row.data.enabled !== false)
+    .map((row) => ({ row, createdAt: Number(row.data.createdAt) || 0 }))
     .sort((a, b) => a.createdAt - b.createdAt);
-  for (const { doc } of enabledKeys.slice(0, Math.max(0, enabledKeys.length - freeLimits.maxApiKeys))) {
-    batcher.add(doc.ref, switchedOffByCut(Date.now()));
+  for (const { row } of enabledKeys.slice(0, Math.max(0, enabledKeys.length - freeLimits.maxApiKeys))) {
+    batcher.add(apiKeyRef(row.id), switchedOffByCut(Date.now()));
     apiKeysDisabled++;
   }
 
   // Step 3: Prune webhooks to the Free cap, oldest-first.
   let webhooksDisabled = 0;
-  const enabledWebhooks = webhooksSnap.docs
-    .filter((d) => d.data().enabled !== false)
-    .map((d) => ({ doc: d, createdAt: Number(d.data().createdAt) || 0 }))
+  const enabledWebhooks = webhookRows
+    .filter((row) => row.data.enabled !== false)
+    .map((row) => ({ row, createdAt: Number(row.data.createdAt) || 0 }))
     .sort((a, b) => a.createdAt - b.createdAt);
-  for (const { doc } of enabledWebhooks.slice(0, Math.max(0, enabledWebhooks.length - freeLimits.maxWebhooks))) {
-    batcher.add(doc.ref, switchedOffByCut(Date.now()));
+  for (const { row } of enabledWebhooks.slice(0, Math.max(0, enabledWebhooks.length - freeLimits.maxWebhooks))) {
+    batcher.add(webhookRef(row.id), switchedOffByCut(Date.now()));
     webhooksDisabled++;
   }
 
@@ -429,7 +430,7 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
   }
 
   // Write downgradedAt on user doc
-  batcher.add(firestore.collection("users").doc(userId), {
+  batcher.add(userRef(userId), {
     downgradedAt: FieldValue.serverTimestamp(),
   });
 
@@ -476,14 +477,11 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
 async function pruneApiKeysToLimit(userId: string, maxAllowed: number, guard: AccountGuard): Promise<number> {
   if (maxAllowed <= 0) return disableAllApiKeys(userId, guard);
 
-  const snap = await firestore.collection('apiKeys')
-    .where('userId', '==', userId)
-    .where('enabled', '==', true)
-    .get();
-  if (snap.size <= maxAllowed) return 0;
+  const rows = await listEnabledApiKeysForAccount(userId);
+  if (rows.length <= maxAllowed) return 0;
 
-  const sorted = snap.docs
-    .map((d) => ({ ref: d.ref, createdAt: Number(d.data().createdAt) || 0 }))
+  const sorted = rows
+    .map((row) => ({ ref: apiKeyRef(row.id), createdAt: Number(row.data.createdAt) || 0 }))
     .sort((a, b) => a.createdAt - b.createdAt);
   const excess = sorted.slice(0, sorted.length - maxAllowed);
   const batcher = createGuardedBatcher(guard);
@@ -667,8 +665,8 @@ export const enforcePlanDowngrade = onCall({
   if (!uid) throw new HttpsError("unauthenticated", "Authentication required");
 
   // Verify caller is admin
-  const callerSnap = await firestore.collection("users").doc(uid).get();
-  if (!callerSnap.exists || callerSnap.data()?.admin !== true) {
+  const caller = await getUserById(uid);
+  if (!caller || caller.admin !== true) {
     throw new HttpsError("permission-denied", "Admin access required");
   }
 

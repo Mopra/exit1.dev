@@ -5,6 +5,7 @@
  */
 import * as logger from "firebase-functions/logger";
 import { firestore, normalizeTier, type UserTier } from "./init";
+import { userRef } from "./users-repo";
 
 /** The stored plan is no longer the one this work was started for. */
 export class PlanChangedError extends Error {
@@ -31,7 +32,7 @@ export function runGuarded<T>(
   work: (tx: FirebaseFirestore.Transaction, userDoc: Doc | undefined) => Promise<T> | T,
 ): Promise<T> {
   return firestore.runTransaction(async (tx) => {
-    const userDoc = (await tx.get(firestore.collection("users").doc(userId))).data();
+    const userDoc = (await tx.get(userRef(userId))).data();
     guard(userDoc);
     return work(tx, userDoc);
   });

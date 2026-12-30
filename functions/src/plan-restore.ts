@@ -16,6 +16,11 @@ import { firestore, type UserTier } from "./init";
 import { CONFIG } from "./config";
 import { notifySettingsEdit } from "./check-helpers";
 import { addCheckEdit, requireStoredTier, runGuarded, type AccountGuard } from "./plan-batches";
+import { checkRef, listCheckRowsForAccount } from "./checks-repo";
+import { userRef } from "./users-repo";
+import { listWebhooksForAccount, webhookRef } from "./webhooks-repo";
+import { apiKeyRef, listApiKeysForAccount } from "./api-keys-repo";
+import { smsSettingsRef } from "./sms-settings-repo";
 import {
   isPausedByCut, isSwitchedOffByCut, PLAN_CUT_TIER_FIELD, restoreCheck, restorePage, SWITCH_BACK_ON, wasSwitchedOffByCut,
 } from "./plan-cut-policy";
@@ -24,30 +29,36 @@ const CHUNK = 150;
 
 type Snap = FirebaseFirestore.QueryDocumentSnapshot;
 
-const newestFirst = (a: Snap, b: Snap) => (Number(b.data().createdAt) || 0) - (Number(a.data().createdAt) || 0);
+type Doc = Record<string, unknown>;
+
+/** A stored document next to its reference: a repo row or a snapshot, whichever the read gave. */
+type Item = { ref: FirebaseFirestore.DocumentReference; data: Doc };
+
+const newestFirst = (a: { data: Doc }, b: { data: Doc }) => (Number(b.data.createdAt) || 0) - (Number(a.data.createdAt) || 0);
 
 const chunksOf = <T>(items: T[], size: number): T[][] =>
   Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));
 
+/** For status pages, which have no data module yet. */
 const ownedBy = (collection: string, userId: string) =>
   firestore.collection(collection).where("userId", "==", userId).get();
 
 async function restoreChecks(userId: string, tier: UserTier, guard: AccountGuard): Promise<{ changed: number; resumed: number; left: boolean }> {
   const limits = CONFIG.getTierLimits(tier);
-  const { docs } = await ownedBy("checks", userId);
-  const running = docs.filter((d) => d.data().disabled !== true).length;
+  const docs = await listCheckRowsForAccount(userId);
+  const running = docs.filter((d) => d.data.disabled !== true).length;
   const mayResume = new Set(
-    docs.filter((d) => isPausedByCut(d.data())).sort(newestFirst)
+    docs.filter((d) => isPausedByCut(d.data)).sort(newestFirst)
       .slice(0, Math.max(0, limits.maxChecks - running))
       .map((d) => d.id),
   );
 
   const total = { changed: 0, resumed: 0, left: false };
-  for (const chunk of chunksOf(docs.filter((d) => d.data().planCut), CHUNK)) {
+  for (const chunk of chunksOf(docs.filter((d) => d.data.planCut), CHUNK)) {
     // Read again inside the transaction: the user may be editing right now.
     const done = await runGuarded(userId, guard, async (tx) => {
       const result = { changed: 0, resumed: 0, left: false };
-      for (const doc of await tx.getAll(...chunk.map((d) => d.ref))) {
+      for (const doc of await tx.getAll(...chunk.map((d) => checkRef(d.id)))) {
         const plan = doc.exists ? restoreCheck(doc.data()!, limits, mayResume.has(doc.id), Date.now()) : null;
         if (!plan) continue;
         tx.update(doc.ref, plan.updates as FirebaseFirestore.DocumentData);
@@ -66,21 +77,19 @@ async function restoreChecks(userId: string, tier: UserTier, guard: AccountGuard
   return total;
 }
 
-type Doc = Record<string, unknown>;
-
 /**
  * Webhooks, status pages, API keys and SMS settings: back on, newest first, up
  * to the plan's cap. `cutOff` says which ones the cut-back switched off.
  */
 async function switchBackOn(
   userId: string,
-  docs: Snap[],
+  docs: Item[],
   cap: number,
   guard: AccountGuard,
   cutOff: (item: Doc) => boolean = isSwitchedOffByCut,
 ): Promise<{ on: number; left: boolean }> {
-  const paused = docs.filter((d) => cutOff(d.data())).sort(newestFirst);
-  const running = docs.filter((d) => d.data().enabled !== false).length;
+  const paused = docs.filter((d) => cutOff(d.data)).sort(newestFirst);
+  const running = docs.filter((d) => d.data.enabled !== false).length;
   const chosen = paused.slice(0, Math.max(0, cap - running));
   if (chosen.length > 0) {
     await runGuarded(userId, guard, async (tx) => {
@@ -118,22 +127,26 @@ export async function restorePlanCut(userId: string, tier: UserTier): Promise<vo
   const limits = CONFIG.getTierLimits(tier);
   const checks = await restoreChecks(userId, tier, guard);
 
-  const [webhookDocs, pageDocs, keyDocs, smsDoc] = await Promise.all([
-    ownedBy("webhooks", userId),
+  const [webhookRows, pageDocs, keyRows, smsDoc] = await Promise.all([
+    listWebhooksForAccount(userId),
     ownedBy("status_pages", userId),
-    ownedBy("apiKeys", userId),
-    firestore.collection("smsSettings").doc(userId).get(),
+    listApiKeysForAccount(userId),
+    smsSettingsRef(userId).get(),
   ]);
-  const webhooks = await switchBackOn(userId, webhookDocs.docs, limits.maxWebhooks, guard);
+  const webhookItems = webhookRows.map((row): Item => ({ ref: webhookRef(row.id), data: row.data as unknown as Doc }));
+  const pageItems = pageDocs.docs.map((d): Item => ({ ref: d.ref, data: d.data() }));
+  const keyItems = keyRows.map((row): Item => ({ ref: apiKeyRef(row.id), data: row.data }));
+  const smsItems: Item[] = smsDoc.exists ? [{ ref: smsDoc.ref, data: smsDoc.data()! }] : [];
+  const webhooks = await switchBackOn(userId, webhookItems, limits.maxWebhooks, guard);
   // No switch in the app for these two, so an edit since the cut-back does not count as a choice.
-  const pages = await switchBackOn(userId, pageDocs.docs, limits.maxStatusPages, guard, wasSwitchedOffByCut);
-  const keys = await switchBackOn(userId, keyDocs.docs, limits.maxApiKeys, guard, wasSwitchedOffByCut);
+  const pages = await switchBackOn(userId, pageItems, limits.maxStatusPages, guard, wasSwitchedOffByCut);
+  const keys = await switchBackOn(userId, keyItems, limits.maxApiKeys, guard, wasSwitchedOffByCut);
   const looks = await restorePages(userId, pageDocs.docs, limits.statusPageBuilder, guard);
-  const sms = await switchBackOn(userId, smsDoc.exists ? [smsDoc as Snap] : [], limits.smsAlerts ? 1 : 0, guard);
+  const sms = await switchBackOn(userId, smsItems, limits.smsAlerts ? 1 : 0, guard);
 
   const left = checks.left || webhooks.left || pages.left || keys.left || looks.left || sms.left;
   await runGuarded(userId, guard, (tx) => {
-    tx.update(firestore.collection("users").doc(userId), { [PLAN_CUT_TIER_FIELD]: left ? tier : null });
+    tx.update(userRef(userId), { [PLAN_CUT_TIER_FIELD]: left ? tier : null });
   });
   if (webhooks.on > 0 || sms.on > 0) await notifySettingsEdit(userId);
   logger.info(`[plan-restore] put back what an earlier cut-back changed for ${userId}`, {
