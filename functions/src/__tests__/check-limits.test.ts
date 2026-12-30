@@ -59,6 +59,8 @@ class FakeFirestore {
   /** Commits that go through but whose reply is lost. */
   lostReplies = 0;
   commits = 0;
+  /** select() field lists, in order. */
+  selects: string[][] = [];
 
   put(path: string, data: Doc | null) {
     if (data) this.docs.set(path, data);
@@ -72,7 +74,7 @@ class FakeFirestore {
       path.startsWith(`${name}/`) && filters.every(([field, value]) => data[field] === value));
     const query = {
       where: (field: string, _op: string, value: unknown) => { filters.push([field, value]); return query; },
-      select: () => query,
+      select: (...fields: string[]) => { this.selects.push(fields); return query; },
       get: async () => {
         await tick();
         const docs = matches().map(([path, data]) => ({ id: path.split("/")[1], data: () => data }));
@@ -541,4 +543,6 @@ test("recount: corrects the count, keeps the daily allowance already used", asyn
   assert.equal(result.checkCount, 2);
   assert.equal(result.checksAddedLastDay, 500);
   assert.equal(Object.keys(result.urlHashes ?? {}).length, 2);
+  // One query on the client that was handed in, and only these fields travel.
+  assert.deepEqual(fake.selects, [["orderIndex", "createdAt", "url"]]);
 });

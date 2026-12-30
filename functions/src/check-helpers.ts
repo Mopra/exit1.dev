@@ -4,7 +4,9 @@
  */
 import * as crypto from "crypto";
 import { FieldPath, FieldValue, type DocumentReference, type Firestore } from "firebase-admin/firestore";
+import * as logger from "firebase-functions/logger";
 import { firestore } from "./init";
+import { getCheckById, listCheckFieldsForAccount } from "./checks-repo";
 import {
   decideEnable,
   isCompleteStats,
@@ -92,7 +94,7 @@ export const notifySettingsEdit = (userId: string): Promise<unknown> =>
     timestamp: Date.now(),
     expiresAt: new Date(Date.now() + 60 * 60 * 1000),
   }).catch((err) => {
-    console.warn(`notifySettingsEdit failed for ${userId} (VPS falls back to settings-cache TTL):`, err);
+    logger.warn(`notifySettingsEdit failed for ${userId} (VPS falls back to settings-cache TTL):`, err);
   });
 
 // --- Firestore retry helper ---
@@ -149,12 +151,12 @@ export const urlHashSet = (hash: string, checkId: string) => ({ urlHashes: { [ha
 export const urlHashDelete = (hash: string) => ({ urlHashes: { [hash]: FieldValue.delete() } });
 
 const buildUrlHashIndex = async (uid: string): Promise<Record<string, string>> => {
-  const snap = await firestore.collection("checks").where("userId", "==", uid).select("url").get();
+  const rows = await listCheckFieldsForAccount(uid, ["url"]);
   const urlHashes: Record<string, string> = {};
-  snap.docs.forEach((doc) => {
-    const url = doc.data().url;
+  rows.forEach((row) => {
+    const url = row.data.url;
     const canonical = typeof url === "string" ? getCanonicalUrlKeySafe(url) : null;
-    if (canonical) urlHashes[hashCanonicalUrl(canonical)] = doc.id;
+    if (canonical) urlHashes[hashCanonicalUrl(canonical)] = row.id;
   });
   return urlHashes;
 };
@@ -194,8 +196,8 @@ export const findDuplicateCheckId = async (
 ): Promise<string | null> => {
   const checkId = stats.urlHashes?.[hash];
   if (!checkId) return null;
-  const snap = await firestore.collection("checks").doc(checkId).get();
-  if (snap.exists && snap.data()?.userId === uid) return checkId;
+  const check = await getCheckById(checkId);
+  if (check !== null && check.userId === uid) return checkId;
   await firestore.collection("user_check_stats").doc(uid).set(urlHashDelete(hash), { merge: true });
   if (stats.urlHashes) delete stats.urlHashes[hash];
   return null;
@@ -212,10 +214,7 @@ const recountStats = async (
   now: number,
   db: Firestore,
 ): Promise<UserCheckStats> => {
-  const checksSnapshot = await db.collection("checks")
-    .where("userId", "==", uid)
-    .select("orderIndex", "createdAt", "url")
-    .get();
+  const rows = await listCheckFieldsForAccount(uid, ["orderIndex", "createdAt", "url"], { db });
 
   const oneMinuteAgo = now - (60 * 1000);
   const oneHourAgo = now - (60 * 60 * 1000);
@@ -227,8 +226,8 @@ const recountStats = async (
   let checksLastDay = 0;
   const urlHashes: Record<string, string> = {};
 
-  checksSnapshot.docs.forEach(doc => {
-    const data = doc.data();
+  rows.forEach(row => {
+    const data = row.data;
     if (typeof data.orderIndex === 'number' && data.orderIndex > maxOrderIndex) {
       maxOrderIndex = data.orderIndex;
     }
@@ -241,13 +240,13 @@ const recountStats = async (
       const canonical = getCanonicalUrlKeySafe(data.url);
       if (canonical) {
         const hash = hashCanonicalUrl(canonical);
-        urlHashes[hash] = doc.id;
+        urlHashes[hash] = row.id;
       }
     }
   });
 
   const counted: UserCheckStats = {
-    checkCount: checksSnapshot.size,
+    checkCount: rows.length,
     maxOrderIndex,
     lastCheckAddedAt: now,
     checksAddedLastMinute: checksLastMinute,
@@ -467,7 +466,7 @@ export const deleteChecksAndCount = async (
       part.forEach((id) => results.set(id, deleted.has(id) ? "deleted" : "not_found"));
     } catch (error) {
       if (i === 0) throw error;
-      console.warn(`deleteChecksAndCount stopped after ${i} checks for ${uid}:`, error);
+      logger.warn(`deleteChecksAndCount stopped after ${i} checks for ${uid}:`, error);
       checkIds.slice(i).forEach((id) => { if (!results.has(id)) results.set(id, "failed"); });
       break;
     }
@@ -577,7 +576,7 @@ export const enableChecksWithinLimits = async (
       part = await enableChunk(uid, checkIds.slice(i, i + ENABLE_CHUNK), limits, now, db);
     } catch (error) {
       if (i === 0) throw error;
-      console.warn(`enableChecksWithinLimits stopped after ${i} checks for ${uid}:`, error);
+      logger.warn(`enableChecksWithinLimits stopped after ${i} checks for ${uid}:`, error);
       checkIds.slice(i).forEach((id) => { if (!results.has(id)) results.set(id, { status: "failed" }); });
       break;
     }
