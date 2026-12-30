@@ -1,14 +1,40 @@
 // Jobs that switch something off, or store a tier, must not do it on a tier
 // that Clerk did not confirm.
+//
+// Nothing here may reach the network. Every fetch but Clerk's is refused by
+// the fake Clerk. WHOIS opens a socket of its own, so it is replaced below,
+// and a socket that is opened anyway throws. Only "not a domain" is meant to
+// reach a lookup, and it fails there as it does for real.
 
-import test, { beforeEach } from "node:test";
+import test, { afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import net from "node:net";
 import { FakeFirestore } from "./fake-firestore";
 import { clerk, FREE, installFakeClerk, item, resetClerk } from "./fake-clerk";
 
 installFakeClerk();
 
+/** Every attempt to leave the process. Each test must end with none. */
+const strayNetwork: string[] = [];
+/** The domains that reached the WHOIS lookup. */
+const whoisLookups: string[] = [];
+const NOT_A_DOMAIN = "not a domain";
+Object.assign(net.Socket.prototype, {
+  connect(...args: unknown[]) {
+    strayNetwork.push(`socket ${JSON.stringify(args[0])}`);
+    throw new Error("no network in tests: a socket was opened");
+  },
+});
+
 /* eslint-disable @typescript-eslint/no-require-imports */
+Object.assign(require("../whois-client") as typeof import("../whois-client"), {
+  queryWhois: async (domain: string) => {
+    whoisLookups.push(domain);
+    if (domain !== NOT_A_DOMAIN) strayNetwork.push(`whois ${domain}`);
+    // What the real lookup ends in: IANA knows no WHOIS server for this "TLD".
+    throw new Error(`No WHOIS server found for TLD: .${domain}`);
+  },
+});
 const { firestore, fetchTierFromClerkStrict } = require("../init") as typeof import("../init");
 const { LOOKUP_COOLDOWN_MS } = require("../lookup-cooldown") as typeof import("../lookup-cooldown");
 const { ownerSlaEntitlement } = require("../sla-email") as typeof import("../sla-email");
@@ -36,7 +62,12 @@ beforeEach(async () => {
   await fetchTierFromClerkStrict("user_warmup");
   Date.now = now;
   resetClerk();
+  strayNetwork.length = 0;
+  whoisLookups.length = 0;
   USER = `user_d${++n}`; // a failed lookup is remembered per user for a while
+});
+afterEach(() => {
+  assert.deepEqual(strayNetwork, [], "the test reached for the network");
 });
 
 // ── Domain monitoring ───────────────────────────────────────────────────────
@@ -44,10 +75,11 @@ beforeEach(async () => {
 const domainCheck = () => db.peek("checks", "c1")!;
 const runDomains = async (userDoc: Record<string, unknown> | null) => {
   if (userDoc) db.put("users", USER, userDoc);
-  // The fake matches on literal field names. The domain lookup itself fails, there is no network here.
+  // The fake matches on literal field names. When the lookup is reached it fails in the
+  // WHOIS stub above (RDAP has no server for it and falls back), with no network involved.
   db.put("checks", "c1", {
     userId: USER, "domainExpiry.enabled": true, "domainExpiry.nextCheckAt": 1,
-    domainExpiry: { enabled: true, domain: "not a domain", nextCheckAt: 1 },
+    domainExpiry: { enabled: true, domain: NOT_A_DOMAIN, nextCheckAt: 1 },
   });
   await runDomainExpiryCheck();
 };
@@ -98,6 +130,7 @@ test("outage, last known tier is Pro: the domain is checked as usual", async () 
   await runDomains({ tier: "pro", tierUpdatedAt: STALE });
   assert.equal(domainCheck()["domainExpiry.enabled"], true);
   assert.notEqual(domainCheck()["domainExpiry.nextCheckAt"], 1);
+  assert.deepEqual(whoisLookups, [NOT_A_DOMAIN], "the lookup was reached, and answered here");
 });
 
 // ── Custom status domains ───────────────────────────────────────────────────
