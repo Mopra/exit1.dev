@@ -1,7 +1,6 @@
 import { onRequest } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
-import { getFirestore, FieldPath, FieldValue } from "firebase-admin/firestore";
-import type { QueryDocumentSnapshot } from "firebase-admin/firestore";
+import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { Website, ApiKeyDoc, EmailSettings, WebhookSettings } from "./types";
 import { normalizeEventList } from "./webhook-events";
 import { BigQueryCheckHistoryRow, CheckStatsResult } from './bigquery';
@@ -89,6 +88,18 @@ import {
   historyQuotaExceededMessage,
   resolveHistoryWindow,
 } from "./public-api-history";
+import {
+  countChecksForAccount,
+  findCheckByMonitoredDomain,
+  getCheckById,
+  listCheckFieldsForAccount,
+  listCheckRowsForAccount,
+  listCheckRowsPageForAccount,
+  moveCheckUrlHash,
+  newCheckRef,
+  updateCheckFields,
+  type CheckRow,
+} from "./checks-repo";
 
 const firestore = getFirestore();
 const API_KEYS_COLLECTION = 'apiKeys';
@@ -247,10 +258,10 @@ const parseCursor = (cursor: string | undefined): { orderIndex: number; id: stri
   }
 };
 
-const buildCursor = (doc: QueryDocumentSnapshot): string => {
-  const data = doc.data() as { orderIndex?: number };
+const buildCursor = (row: CheckRow): string => {
+  const data = row.data as { orderIndex?: number };
   const orderIndex = typeof data.orderIndex === 'number' ? data.orderIndex : 0;
-  return Buffer.from(JSON.stringify({ orderIndex, id: doc.id }), 'utf8').toString('base64');
+  return Buffer.from(JSON.stringify({ orderIndex, id: row.id }), 'utf8').toString('base64');
 };
 
 // --- Status poll snapshots (GET /v1/public/checks/status) ---
@@ -258,8 +269,8 @@ const buildCursor = (doc: QueryDocumentSnapshot): string => {
 const statusSnapshots = new Map<string, StatusSnapshot>();
 const statusRefreshes = new Map<string, Promise<StatusSnapshot>>();
 
-const toSourceRows = (docs: QueryDocumentSnapshot[]) =>
-  docs.map((d) => ({ id: d.id, data: d.data() as StatusSourceDoc }));
+const toSourceRows = (rows: CheckRow[]) =>
+  rows.map((row) => ({ id: row.id, data: row.data as StatusSourceDoc }));
 
 async function refreshStatusSnapshot(userId: string): Promise<StatusSnapshot> {
   const now = Date.now();
@@ -267,18 +278,17 @@ async function refreshStatusSnapshot(userId: string): Promise<StatusSnapshot> {
   const plan = planRefresh(prev, now);
   if (plan === 'cached' && prev) return prev;
 
-  const userChecks = firestore.collection('checks').where('userId', '==', userId);
   let next: StatusSnapshot | null = null;
   if (plan === 'delta' && prev) {
-    const [countSnap, deltaSnap] = await Promise.all([
-      userChecks.count().get(),
-      userChecks.where('updatedAt', '>', deltaSince(prev)).select(...STATUS_SELECT_FIELDS).get(),
+    const [count, deltaRows] = await Promise.all([
+      countChecksForAccount(userId),
+      listCheckFieldsForAccount(userId, STATUS_SELECT_FIELDS, { updatedAfter: deltaSince(prev) }),
     ]);
-    next = mergeDelta(prev, toSourceRows(deltaSnap.docs), countSnap.data().count, now);
+    next = mergeDelta(prev, toSourceRows(deltaRows), count, now);
   }
   if (!next) {
-    const fullSnap = await userChecks.select(...STATUS_SELECT_FIELDS).get();
-    next = buildSnapshot(toSourceRows(fullSnap.docs), now);
+    const fullRows = await listCheckFieldsForAccount(userId, STATUS_SELECT_FIELDS);
+    next = buildSnapshot(toSourceRows(fullRows), now);
   }
 
   statusSnapshots.delete(userId);
@@ -898,23 +908,22 @@ async function getOwnedCheck(
     res.status(400).json({ error: 'Invalid check ID format' });
     return null;
   }
-  const doc = await firestore.collection('checks').doc(checkId).get();
-  if (!doc.exists) {
+  const check = await getCheckById(checkId);
+  if (!check) {
     res.status(404).json({ error: 'Check not found' });
     return null;
   }
-  const data = doc.data() as Website;
-  if (data.userId !== userId) {
+  if (check.userId !== userId) {
     res.status(403).json({ error: 'Forbidden' });
     return null;
   }
   // A restricted key gets the same answer as for a check that doesn't exist,
   // so it can't probe for check ids outside its grant.
-  if (!canAccessCheck(access, doc.id, data.folder)) {
+  if (!canAccessCheck(access, check.id, check.folder)) {
     res.status(404).json({ error: 'Check not found' });
     return null;
   }
-  return { ...data, id: doc.id };
+  return check;
 }
 
 // ============================================================
@@ -1105,14 +1114,8 @@ async function handleCreateCheck(
       return;
     }
     // Per-user, per-domain DI monitoring uniqueness — see addCheck for rationale.
-    const existingMonitor = await firestore.collection('checks')
-      .where('userId', '==', userId)
-      .where('domainExpiry.enabled', '==', true)
-      .where('domainExpiry.domain', '==', inputDomain)
-      .limit(1)
-      .get();
-    if (!existingMonitor.empty) {
-      const existing = existingMonitor.docs[0].data() as Website;
+    const existing = await findCheckByMonitoredDomain(userId, inputDomain);
+    if (existing) {
       // A restricted key must not learn the name of a check outside its grant.
       res.status(409).json({
         error: access
@@ -1298,7 +1301,7 @@ async function handleCreateCheck(
   }
   const checkRegion: CheckRegion = effectiveRegionOverride ?? "vps-eu-1";
 
-  const docRef = firestore.collection("checks").doc();
+  const docRef = newCheckRef();
   const newCheck = {
       url: effectiveUrl,
       // Never default a heartbeat's name to its url: the url is the ping token.
@@ -1676,16 +1679,12 @@ async function handleUpdateCheck(
     }
   }
 
-  await withFirestoreRetry(() => firestore.collection("checks").doc(checkId).update(updateData));
+  await withFirestoreRetry(() => updateCheckFields(checkId, updateData));
   await checksModule().notifyCheckEdit(checkId, 'modified');
 
   // Update URL hash index if URL changed
   if (urlChanged) {
-    const urlHashes: Record<string, unknown> = { [newUrlHash]: checkId };
-    if (oldUrlHash) {
-      urlHashes[oldUrlHash] = FieldValue.delete();
-    }
-    await firestore.collection("user_check_stats").doc(userId).set({ urlHashes }, { merge: true });
+    await moveCheckUrlHash(userId, checkId, newUrlHash, oldUrlHash);
   }
 
   res.json({
@@ -1797,7 +1796,7 @@ async function handleToggleCheck(
   }
 
   const disabledReason = (typeof reason === 'string' && reason) ? reason : "Disabled via API";
-  await withFirestoreRetry(() => firestore.collection("checks").doc(checkId).update({
+  await withFirestoreRetry(() => updateCheckFields(checkId, {
     disabled,
     updatedAt: now,
     disabledAt: now,
@@ -1824,13 +1823,12 @@ async function handleRegenerateHeartbeatToken(
   userId: string,
   checkId: string,
 ): Promise<void> {
-  const checkDoc = await firestore.collection('checks').doc(checkId).get();
-  if (!checkDoc.exists) {
+  const check = await getCheckById(checkId);
+  if (!check) {
     res.status(404).json({ error: 'Check not found' });
     return;
   }
 
-  const check = checkDoc.data()!;
   if (check.userId !== userId) {
     res.status(403).json({ error: 'Forbidden' });
     return;
@@ -1845,7 +1843,7 @@ async function handleRegenerateHeartbeatToken(
   const newToken = crypto.randomBytes(32).toString('hex');
   const newUrl = `heartbeat://${newToken}`;
 
-  await firestore.collection('checks').doc(checkId).update({
+  await updateCheckFields(checkId, {
     heartbeatToken: newToken,
     url: newUrl,
     updatedAt: Date.now(),
@@ -1863,12 +1861,11 @@ async function handleAcceptBaseline(
   userId: string,
   checkId: string,
 ): Promise<void> {
-  const doc = await firestore.collection('checks').doc(checkId).get();
-  if (!doc.exists) {
+  const data = await getCheckById(checkId);
+  if (!data) {
     res.status(404).json({ error: 'Check not found' });
     return;
   }
-  const data = doc.data() as Website;
   if (data.userId !== userId) {
     res.status(403).json({ error: 'Forbidden' });
     return;
@@ -1890,7 +1887,7 @@ async function handleAcceptBaseline(
     newBaseline[rt] = { values: result.values, capturedAt: now };
   }
 
-  await doc.ref.update({
+  await updateCheckFields(checkId, {
     'dnsMonitoring.baseline': newBaseline,
     'dnsMonitoring.changes': [],
     'dnsMonitoring.autoAcceptConsecutiveCount': 0,
@@ -2910,16 +2907,12 @@ export const publicApi = onRequest({
       // is no folder param) so its grant filters before paging.
       if (folder || access) {
         const recursive = recursiveParam === 'true';
-        let folderQuery = firestore.collection('checks').where('userId', '==', userId);
-        if (statusFilter !== 'all') folderQuery = folderQuery.where('status', '==', statusFilter);
-        if (folder) {
-          const range = folderRange(folder);
-          folderQuery = folderQuery.where('folder', '>=', range.start).where('folder', '<', range.end);
-        }
-
-        const folderSnap = await folderQuery.get();
-        const matched = folderSnap.docs
-          .map(d => ({ id: d.id, data: d.data(), orderIndex: typeof d.data().orderIndex === 'number' ? d.data().orderIndex as number : 0 }))
+        const folderRows = await listCheckRowsForAccount(userId, {
+          status: statusFilter !== 'all' ? statusFilter : undefined,
+          folderRange: folder ? folderRange(folder) : undefined,
+        });
+        const matched = folderRows
+          .map(d => ({ id: d.id, data: d.data, orderIndex: typeof d.data.orderIndex === 'number' ? d.data.orderIndex as number : 0 }))
           .filter(row => !folder || folderMatches(row.data.folder, folder, recursive))
           .filter(row => canAccessCheck(access, row.id, row.data.folder))
           .sort(compareByOrder);
@@ -2949,17 +2942,7 @@ export const publicApi = onRequest({
         return;
       }
 
-      let countQuery = firestore.collection('checks')
-        .where('userId', '==', userId);
-      let baseQuery = firestore.collection('checks')
-        .where('userId', '==', userId)
-        .orderBy('orderIndex', 'asc')
-        .orderBy(FieldPath.documentId(), 'asc');
-
-      if (statusFilter !== 'all') {
-        countQuery = countQuery.where('status', '==', statusFilter);
-        baseQuery = baseQuery.where('status', '==', statusFilter);
-      }
+      const statusOnly = statusFilter !== 'all' ? statusFilter : undefined;
 
       let total: number | null = null;
       if (includeTotal) {
@@ -2968,31 +2951,30 @@ export const publicApi = onRequest({
         if (cachedTotal !== null) {
           total = cachedTotal;
         } else {
-          const totalSnap = await countQuery.count().get();
-          total = totalSnap.data().count;
+          total = await countChecksForAccount(userId, statusOnly);
           setCachedChecksTotal(totalCacheKey, total);
         }
       }
 
-      let dataQuery = baseQuery;
-      if (cursor) {
-        dataQuery = dataQuery.startAfter(cursor.orderIndex, cursor.id);
-      } else if (page > 1) {
-        dataQuery = dataQuery.offset((page - 1) * limit);
-      }
-
-      const snap = await dataQuery.limit(limit).get();
-      const pageData = snap.docs.map(d => sanitizeCheck({ id: d.id, ...d.data() }, canSeeSecrets));
+      // A cursor wins over the page number. Without one, page 2 and up skip by
+      // offset, and Firestore bills the skipped checks as reads.
+      const pageRows = await listCheckRowsPageForAccount(userId, {
+        limit,
+        status: statusOnly,
+        after: cursor,
+        offset: !cursor && page > 1 ? (page - 1) * limit : undefined,
+      });
+      const pageData = pageRows.map(d => sanitizeCheck({ id: d.id, ...d.data }, canSeeSecrets));
       const data = includeUptime ? await attachUptime(pageData, userId) : pageData;
-      const lastDoc = snap.docs[snap.docs.length - 1];
-      const nextCursor = lastDoc ? buildCursor(lastDoc) : null;
+      const lastRow = pageRows[pageRows.length - 1];
+      const nextCursor = lastRow ? buildCursor(lastRow) : null;
 
       const totalPages = total !== null ? Math.ceil(total / limit) : null;
       const hasNext = cursor
-        ? snap.docs.length === limit
+        ? pageRows.length === limit
         : total !== null
           ? page < (totalPages || 0)
-          : snap.docs.length === limit;
+          : pageRows.length === limit;
 
       res.json({
         data,
@@ -3032,17 +3014,16 @@ export const publicApi = onRequest({
         res.status(400).json({ error: 'Invalid check ID format' });
         return;
       }
-      const doc = await firestore.collection('checks').doc(checkId).get();
-      if (!doc.exists) {
+      const data = await getCheckById(checkId);
+      if (!data) {
         res.status(404).json({ error: 'Not found' });
         return;
       }
-      const data = doc.data() as Website;
       if (data.userId !== userId) {
         res.status(403).json({ error: 'Forbidden' });
         return;
       }
-      res.json({ data: sanitizeCheck({ ...data, id: doc.id }, canSeeSecrets) });
+      res.json({ data: sanitizeCheck({ ...data }, canSeeSecrets) });
       return;
     }
 
@@ -3053,12 +3034,11 @@ export const publicApi = onRequest({
         res.status(400).json({ error: 'Invalid check ID format' });
         return;
       }
-      const doc = await firestore.collection('checks').doc(checkId).get();
-      if (!doc.exists) {
+      const data = await getCheckById(checkId);
+      if (!data) {
         res.status(404).json({ error: 'Not found' });
         return;
       }
-      const data = doc.data() as Website;
       if (data.userId !== userId) {
         res.status(403).json({ error: 'Forbidden' });
         return;
@@ -3170,12 +3150,11 @@ export const publicApi = onRequest({
         res.status(400).json({ error: 'Invalid check ID format' });
         return;
       }
-      const doc = await firestore.collection('checks').doc(checkId).get();
-      if (!doc.exists) {
+      const data = await getCheckById(checkId);
+      if (!data) {
         res.status(404).json({ error: 'Not found' });
         return;
       }
-      const data = doc.data() as Website;
       if (data.userId !== userId) {
         res.status(403).json({ error: 'Forbidden' });
         return;
