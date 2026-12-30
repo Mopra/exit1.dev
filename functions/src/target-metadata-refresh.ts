@@ -1,12 +1,17 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
-import { firestore } from "./init";
 import { Website } from "./types";
 import { buildTargetMetadataBestEffort, resolveTarget, TargetMetadata } from "./target-metadata";
 import { CONFIG } from "./config";
 import { resolveAccountId } from "./team-access";
 import { FixedWindowRateLimiter } from "./rate-limit";
-import { pagedDocs } from "./paged-docs";
+import {
+  getCheckById,
+  newCheckBatch,
+  pagesOfEnabledChecks,
+  updateCheckFields,
+  type CheckFields,
+} from "./checks-repo";
 
 // Each refresh does a DNS lookup, a GeoIP request and a Firestore write.
 const REFRESH_METADATA_PER_MINUTE = 10;
@@ -84,11 +89,9 @@ const flushPendingUpdates = async (): Promise<void> => {
 const processBatchUpdates = async (batchUpdates: PendingUpdate[]): Promise<void> => {
   if (batchUpdates.length === 0) return;
 
-  const batch = firestore.batch();
+  const batch = newCheckBatch();
   for (const { docId, updateData } of batchUpdates) {
-    const docRef = firestore.collection("checks").doc(docId);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    batch.update(docRef, updateData as any);
+    updateCheckFields(docId, updateData as CheckFields, batch);
   }
 
   try {
@@ -108,10 +111,8 @@ const processUpdatesIndividually = async (updates: PendingUpdate[]): Promise<voi
     const chunk = updates.slice(i, i + MAX_PARALLEL_LOOKUPS);
     await Promise.allSettled(
       chunk.map(async ({ docId, updateData }) => {
-        const docRef = firestore.collection("checks").doc(docId);
         try {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          await docRef.update(updateData as any);
+          await updateCheckFields(docId, updateData as CheckFields);
           successfulUpdateCount++;
         } catch (error) {
           writeFailureCount++;
@@ -190,13 +191,12 @@ const buildUpdateData = (meta: TargetMetadata, now: number): Partial<Website> =>
 };
 
 const processWebsite = async (
-  doc: FirebaseFirestore.QueryDocumentSnapshot,
+  website: Website,
   now: number
 ): Promise<void> => {
   if (isShuttingDown) return;
 
-  const website = doc.data() as Website;
-  const docId = doc.id;
+  const docId = website.id;
 
   try {
     // Only pay for the geo lookup when geo is actually due. A check that just
@@ -253,17 +253,16 @@ export async function runTargetMetadataRefresh(): Promise<void> {
   let scanned = 0;
   let stale = 0;
   try {
-    const enabledChecks = firestore.collection("checks").where("disabled", "!=", true);
-    for await (const docs of pagedDocs(enabledChecks, CHECK_PAGE_SIZE)) {
+    for await (const checks of pagesOfEnabledChecks(CHECK_PAGE_SIZE)) {
       if (isShuttingDown) break;
-      const staleDocs = docs.filter((doc) => needsRefresh(doc.data() as Website, now));
-      scanned += docs.length;
-      stale += staleDocs.length;
+      const staleChecks = checks.filter((check) => needsRefresh(check, now));
+      scanned += checks.length;
+      stale += staleChecks.length;
 
       // Process with bounded concurrency
-      for (let i = 0; i < staleDocs.length; i += MAX_PARALLEL_LOOKUPS) {
-        const chunk = staleDocs.slice(i, i + MAX_PARALLEL_LOOKUPS);
-        await Promise.all(chunk.map((doc) => processWebsite(doc, now)));
+      for (let i = 0; i < staleChecks.length; i += MAX_PARALLEL_LOOKUPS) {
+        const chunk = staleChecks.slice(i, i + MAX_PARALLEL_LOOKUPS);
+        await Promise.all(chunk.map((check) => processWebsite(check, now)));
       }
     }
     skippedCount = scanned - stale;
@@ -299,13 +298,11 @@ export const refreshCheckMetadata = onCall(async (request) => {
     );
   }
 
-  const docRef = firestore.collection("checks").doc(checkId);
-  const snapshot = await docRef.get();
-  if (!snapshot.exists) {
+  const website = await getCheckById(checkId);
+  if (!website) {
     throw new HttpsError("not-found", "Check not found");
   }
 
-  const website = snapshot.data() as Website;
   if (website.userId !== uid) {
     throw new HttpsError("permission-denied", "Insufficient permissions");
   }
@@ -318,8 +315,7 @@ export const refreshCheckMetadata = onCall(async (request) => {
     return { success: false, hasGeo: false, message: "No metadata could be resolved" };
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  await docRef.update(updateData as any);
+  await updateCheckFields(checkId, updateData as CheckFields);
 
   const hasGeo =
     typeof meta.geo?.latitude === "number" && typeof meta.geo?.longitude === "number";
