@@ -63,7 +63,27 @@ import {
   type DeleteCheckResult,
   type NewCheck,
 } from "./check-helpers";
-import { NO_KNOWN_DNS_RECORD_TYPE, bulkAddLimits, decideNewCheck, readDnsRecordTypes, refuseAdd, refuseBulkType, refuseCheckUpdate, singleAddLimits, type AddRefusal } from "./check-limits-policy";
+import { bulkAddLimits, decideNewCheck, refuseAdd, refuseBulkType, singleAddLimits, type AddRefusal } from "./check-limits-policy";
+import { duplicateUrlRefusal, namesPublicFields, newDnsMonitoring, readPublicFields, refuseSeverity, type Refusal } from "./check-field-rules";
+import {
+  NO_DOMAIN_IN_INPUT,
+  addRefusal,
+  domainAlreadyMonitored,
+  domainCheckUrl,
+  heartbeatCheckUrl,
+  newCheckDocument,
+  newCheckHttpSettings,
+  newDomainExpiry,
+  unsupportedDomain,
+} from "./check-create-plan";
+import {
+  DELETE_FIELD,
+  planCheckUpdate,
+  refuseUpdateInput,
+  resolveUpdateTarget,
+  startCheckUpdate,
+  updatePayload,
+} from "./check-update-plan";
 import { resolveAccountId } from "./team-access";
 import { enforceCallableRateLimit } from "./callable-rate-limit";
 import { FixedWindowRateLimiter } from "./rate-limit";
@@ -2691,15 +2711,8 @@ export const notifyCheckEdit = (checkId: string, action: CheckEditAction): Promi
     expiresAt: new Date(Date.now() + 60 * 60 * 1000),
   });
 
-/** The DNS state a check starts with. The first probe fills the baseline, without an alert. */
-const newDnsMonitoring = (recordTypes: string[]) => ({
-  recordTypes,
-  baseline: {},
-  lastResult: {},
-  changes: [],
-  autoAccept: false,
-  autoAcceptConsecutiveCount: 0,
-});
+/** A rule's refusal as the error a callable throws: the same code and words. */
+const refused = (rule: Refusal): HttpsError => new HttpsError(rule.code, rule.reason);
 
 /**
  * Whether this account's checks belong in the default region. A plan without
@@ -2722,30 +2735,24 @@ export const addCheck = onCall({
   secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV, VPS_MANUAL_CHECK_SECRET],
 }, async (request) => {
   try {
+    const input = request.data || {};
     const {
       url,
       name: rawName,
       checkFrequency,
       type = 'website',
       httpMethod,
-      expectedStatusCodes,
-      requestHeaders = {},
       requestBody = '',
-      responseValidation = {},
-      redirectValidation,
       responseTimeLimit,
       downConfirmationAttempts,
-      cacheControlNoCache,
-      ignoreSslErrors,
       checkRegionOverride,
       pingPackets,
-      timezone,
       dnsRecordTypes,
       severity,
       runImmediately,
       public: isPublic,
       publicSlug,
-    } = request.data || {};
+    } = input;
 
     const uid = await resolveAccountId(request, "write");
 
@@ -2769,13 +2776,6 @@ export const addCheck = onCall({
     // Enforce tier-based maximum checks per user (honours the legacy Free cap)
     const maxChecks = await getMaxChecksForUser(uid, userTier);
     const addLimits = singleAddLimits(maxChecks);
-    const addRefusedError = (reason: AddRefusal): HttpsError => {
-      if (reason === "cap") {
-        return new HttpsError("resource-exhausted", `You have reached the maximum of ${maxChecks} checks for your plan. Please delete some checks or upgrade your plan to add more.`);
-      }
-      const max = { minute: addLimits.perMinute, hour: addLimits.perHour, day: addLimits.perDay }[reason];
-      return new HttpsError("resource-exhausted", `Rate limit exceeded: Maximum ${max} checks per ${reason}. Please wait before adding more.`);
-    };
     if (stats.checkCount >= maxChecks) {
       // Safety check: re-initialize from actual Firestore data in case stats are stale
       // (e.g., checks were deleted without updating user_check_stats)
@@ -2783,7 +2783,7 @@ export const addCheck = onCall({
     }
     // The transaction below decides; this only spares a refused call the work.
     const earlyRefusal = refuseAdd(stats, 1, addLimits);
-    if (earlyRefusal) throw addRefusedError(earlyRefusal);
+    if (earlyRefusal) throw refused(addRefusal(earlyRefusal, addLimits));
 
     const resolvedType = normalizeCheckType(type);
 
@@ -2805,67 +2805,26 @@ export const addCheck = onCall({
     if (!decision.ok) throw new HttpsError(decision.code, decision.reason);
     const { checkFrequency: finalCheckFrequency, checkRegion, checkRegionOverride: effectiveRegionOverride } = decision;
 
-    // Generate heartbeat token and synthetic URL.
-    // Domain-only checks (type='domain') also use a synthetic URL form
-    // (`domain://example.com`) so they get a distinct duplicate-detection
-    // key from a DNS check on the same hostname.
+    // Heartbeat and domain-only checks get a synthetic url from us.
     let heartbeatToken: string | undefined;
     let domainExpirySeed: DomainExpiry | undefined;
     let effectiveUrl = url;
     if (resolvedType === 'heartbeat') {
       heartbeatToken = crypto.randomBytes(32).toString('hex');
-      effectiveUrl = `heartbeat://${heartbeatToken}`;
+      effectiveUrl = heartbeatCheckUrl(heartbeatToken);
     } else if (resolvedType === 'domain') {
       const inputDomain = extractDomain(typeof url === 'string' ? url : '');
-      if (!inputDomain) {
-        throw new HttpsError(
-          'invalid-argument',
-          'Could not extract a domain. Enter a bare domain like "example.com".'
-        );
-      }
+      if (!inputDomain) throw refused(NO_DOMAIN_IN_INPUT);
       const validation = validateDomainForRdap(inputDomain);
-      if (!validation.valid) {
-        throw new HttpsError('invalid-argument', validation.error || 'Domain not supported');
-      }
-      // Refuse if any other check (including a regular HTTP check with DI
-      // enabled) already monitors this domain — the DI scheduler would
-      // otherwise run RDAP for both rows and double-alert on expiry.
+      if (!validation.valid) throw refused(unsupportedDomain(validation.error));
       const existing = await findCheckByMonitoredDomain(uid, inputDomain);
-      if (existing) {
-        throw new HttpsError(
-          'already-exists',
-          `Domain "${inputDomain}" is already monitored on check "${existing.name}"`
-        );
-      }
-      effectiveUrl = `domain://${inputDomain}`;
-      domainExpirySeed = {
-        enabled: true,
-        domain: inputDomain,
-        status: 'unknown',
-        lastCheckedAt: 0,
-        nextCheckAt: now, // pick up on next DI scheduler tick
-        consecutiveErrors: 0,
-        alertThresholds: DEFAULT_ALERT_THRESHOLDS,
-        alertsSent: [],
-      };
+      if (existing) throw refused(domainAlreadyMonitored(inputDomain, existing.name));
+      effectiveUrl = domainCheckUrl(inputDomain);
+      domainExpirySeed = newDomainExpiry(inputDomain, now, DEFAULT_ALERT_THRESHOLDS);
     }
 
-    // Map CheckType to Website["type"] for compatibility with default functions
-    const websiteType: Website["type"] = resolvedType === "rest_endpoint" ? "rest" : resolvedType;
-    const isHttpCheck = resolvedType === "website" || resolvedType === "rest_endpoint" || resolvedType === "llm" || resolvedType === "redirect";
-    const resolvedHttpMethod = isHttpCheck ? (httpMethod || getDefaultHttpMethod(resolvedType)) : undefined;
-    const resolvedExpectedStatusCodes =
-      isHttpCheck
-        ? Array.isArray(expectedStatusCodes) && expectedStatusCodes.length > 0
-          ? expectedStatusCodes
-          : getDefaultExpectedStatusCodes(websiteType)
-        : undefined;
-
-    if (severity !== undefined && severity !== null) {
-      if (!Number.isInteger(severity) || severity < 1 || severity > 5) {
-        throw new HttpsError("invalid-argument", "Severity must be an integer between 1 (P1) and 5 (P5)");
-      }
-    }
+    const severityRefusal = refuseSeverity(severity);
+    if (severityRefusal) throw refused(severityRefusal);
 
     // OPTIMIZATION: Use URL hash index for O(1) duplicate detection
     // Instead of querying all checks, we check the hash index in user stats
@@ -2873,111 +2832,42 @@ export const addCheck = onCall({
     const urlHash = hashCanonicalUrl(canonicalUrl);
     
     // Check hash index first (O(1) lookup)
-    const duplicateError = (): HttpsError => {
-      const typeLabel =
-        resolvedType === 'rest_endpoint'
-          ? 'API'
-          : resolvedType === 'tcp'
-            ? 'TCP'
-            : resolvedType === 'udp'
-              ? 'UDP'
-              : resolvedType === 'ping'
-                ? 'Ping'
-                : resolvedType === 'redirect'
-                  ? 'Redirect'
-                  : resolvedType === 'domain'
-                    ? 'Domain'
-                    : 'website';
-      return new HttpsError("already-exists", `A ${typeLabel} check already exists for this URL`);
-    };
+    const duplicateError = (): HttpsError => refused(duplicateUrlRefusal(resolvedType));
     if (await findDuplicateCheckId(uid, stats, urlHash)) throw duplicateError();
 
     // Public landing-page exposure is admin-only (surfaces on exit1.dev/status).
-    const adminPublicFields: Record<string, unknown> = {};
-    if (isPublic !== undefined || publicSlug !== undefined) {
+    // The admin lookup runs only when the request names one of the fields,
+    // and the values are read only for an admin.
+    let adminPublicFields: Record<string, unknown> = {};
+    if (namesPublicFields(isPublic, publicSlug)) {
       if (await callerIsVerifiedAdmin(request)) {
-        if (isPublic !== undefined) adminPublicFields.public = isPublic === true;
-        if (publicSlug !== undefined) {
-          const slug = String(publicSlug || '')
-            .toLowerCase()
-            .replace(/[^a-z0-9.-]+/g, '-')
-            .replace(/^-+|-+$/g, '')
-            .replace(/-{2,}/g, '-');
-          adminPublicFields.publicSlug = slug || null;
-        }
+        adminPublicFields = readPublicFields(isPublic, publicSlug);
       } else {
         logger.warn(`Non-admin ${uid} attempted to create a public check — ignored`);
       }
     }
 
-    // Add check with new cost optimization fields. The transaction adds orderIndex.
     const docRef = newCheckRef();
-    const newCheck = {
-      url: effectiveUrl,
-      name: name || effectiveUrl,
-      userId: uid,
-      userTier,
-      checkRegion,
-      ...(effectiveRegionOverride ? { checkRegionOverride: effectiveRegionOverride } : {}),
-      checkFrequency: finalCheckFrequency,
-      consecutiveFailures: 0,
-      lastFailureTime: null,
-      disabled: false,
-      immediateRecheckEnabled: true, // Default to enabled for new checks
-      createdAt: now,
-      updatedAt: now,
-      downtimeCount: 0,
-      lastDowntime: null,
-      status: "unknown",
-      lastChecked: 0, // Will be checked on next scheduled run
-      // If we're running the check inline below, push the scheduler's next
-      // pickup to the standard interval so it doesn't race our manual run.
-      // Domain-only checks aren't probed by the uptime scheduler. The DI
-      // scheduler runs them via `domainExpiry.nextCheckAt` instead, so leave
-      // `nextCheckAt` null to keep them out of `paginateDueChecks`.
-      nextCheckAt: resolvedType === 'domain'
-        ? null
-        : runImmediately === true
-          ? CONFIG.getNextCheckAtMs(finalCheckFrequency, now)
-          : now,
+    const httpSettings = newCheckHttpSettings(resolvedType, input);
+    const newCheck = newCheckDocument(input, {
+      uid,
+      tier: userTier,
+      now,
       type: resolvedType,
-      ...(isHttpCheck
-        ? {
-          httpMethod: resolvedHttpMethod,
-          expectedStatusCodes: resolvedExpectedStatusCodes,
-          requestHeaders,
-          requestBody,
-          responseValidation,
-          cacheControlNoCache: cacheControlNoCache === true,
-          ignoreSslErrors: ignoreSslErrors === true,
-          ...(resolvedType === 'redirect' && redirectValidation && typeof redirectValidation === 'object' && redirectValidation.expectedTarget
-            ? { redirectValidation: { expectedTarget: String(redirectValidation.expectedTarget).slice(0, 2000), matchMode: redirectValidation.matchMode === 'exact' ? 'exact' : 'contains' } }
-            : {}),
-        }
-        : {}),
-      ...(typeof responseTimeLimit === 'number' ? { responseTimeLimit } : {}),
-      ...(typeof downConfirmationAttempts === 'number' ? { downConfirmationAttempts } : {}),
-      ...(typeof pingPackets === 'number' && pingPackets >= 1 && pingPackets <= 5 ? { pingPackets } : {}),
-      ...(typeof severity === 'number' ? { severity } : {}),
-      ...(typeof timezone === 'string' && timezone ? { timezone } : {}),
-      ...(resolvedType === 'dns' ? {
-        dnsMonitoring: newDnsMonitoring(decision.dnsRecordTypes),
-      } : {}),
-      ...(resolvedType === 'heartbeat' ? {
-        heartbeatToken,
-        lastPingAt: null,
-        lastPingMetadata: null,
-      } : {}),
-      ...(domainExpirySeed ? { domainExpiry: domainExpirySeed } : {}),
-      ...adminPublicFields,
-    };
+      name,
+      url: effectiveUrl,
+      decision,
+      heartbeatToken,
+      domainExpiry: domainExpirySeed,
+      adminFields: adminPublicFields,
+    });
 
     // The cap, the rate limits and the counter move in one transaction, so
     // parallel calls can't all pass on the same count.
     const created = await createChecksWithinLimits(
       uid, [{ ref: docRef, urlHash, data: newCheck }], addLimits, now,
     );
-    if (created.status === "refused") throw addRefusedError(created.reason);
+    if (created.status === "refused") throw refused(addRefusal(created.reason, addLimits));
     if (created.status === "invalid") {
       throw new HttpsError("invalid-argument", `The check could not be saved: ${created.error}`);
     }
@@ -3008,17 +2898,7 @@ export const addCheck = onCall({
           status: 'unknown',
           lastChecked: 0,
           type: resolvedType,
-          ...(isHttpCheck
-            ? {
-              httpMethod: resolvedHttpMethod,
-              expectedStatusCodes: resolvedExpectedStatusCodes,
-              requestHeaders,
-              requestBody,
-              responseValidation,
-              cacheControlNoCache: cacheControlNoCache === true,
-              ignoreSslErrors: ignoreSslErrors === true,
-            }
-            : {}),
+          ...(httpSettings ?? {}),
           ...(typeof responseTimeLimit === 'number' ? { responseTimeLimit } : {}),
           ...(typeof pingPackets === 'number' ? { pingPackets } : {}),
         } as Website;
@@ -3370,78 +3250,20 @@ export const updateCheck = onCall({
   maxInstances: 10,
   secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
 }, async (request) => {
-  const {
-    id,
-    url,
-    name: rawName,
-    checkFrequency,
-    type,
-    httpMethod,
-    expectedStatusCodes,
-    requestHeaders,
-    requestBody,
-    responseValidation,
-    redirectValidation,
-    immediateRecheckEnabled,
-    downConfirmationAttempts,
-    peerConfirmDisabled,
-    responseTimeLimit,
-    cacheControlNoCache,
-    ignoreSslErrors,
-    checkRegionOverride,
-    pingPackets,
-    dnsRecordTypes,
-    timezone,
-    severity,
-    public: isPublic,
-    publicSlug
-  } = request.data || {};
+  const input = request.data || {};
+  const { id } = input;
   const uid = await resolveAccountId(request, "write");
   if (!id) {
     throw new HttpsError("invalid-argument", "Check ID required");
   }
 
-  // Get user tier for region enforcement
-  const userTierForUpdate = await getUserTierLive(uid);
+  // The rules live in check-update-plan.ts. Four reads below depend on what a
+  // rule found, so the rules run in stages, and every await stays where it is:
+  // moving one changes what a refused call costs and which refusal wins.
+  const tier = await getUserTierLive(uid);
 
-  // Validate checkRegionOverride if provided. What is stored is decided
-  // further down, once we know whether this update touches the probe at all.
-  const VALID_REGIONS: CheckRegion[] = ["vps-eu-1", "vps-us-1"];
-  if (checkRegionOverride !== undefined && checkRegionOverride !== null) {
-    if (!VALID_REGIONS.includes(checkRegionOverride)) {
-      throw new HttpsError("invalid-argument", `Invalid region. Must be one of: ${VALID_REGIONS.join(", ")}`);
-    }
-  }
-
-  if (responseTimeLimit !== undefined && responseTimeLimit !== null) {
-    if (typeof responseTimeLimit !== 'number' || !Number.isFinite(responseTimeLimit) || responseTimeLimit <= 0) {
-      throw new HttpsError("invalid-argument", "Response time limit must be a positive number in milliseconds");
-    }
-    if (responseTimeLimit > CONFIG.RESPONSE_TIME_LIMIT_MAX_MS) {
-      throw new HttpsError(
-        "invalid-argument",
-        `Response time limit cannot exceed ${CONFIG.RESPONSE_TIME_LIMIT_MAX_MS}ms`
-      );
-    }
-  }
-
-  if (downConfirmationAttempts !== undefined && downConfirmationAttempts !== null) {
-    if (typeof downConfirmationAttempts !== 'number' || !Number.isFinite(downConfirmationAttempts)) {
-      throw new HttpsError("invalid-argument", "Down confirmation attempts must be a number");
-    }
-    if (downConfirmationAttempts < 1 || downConfirmationAttempts > 99) {
-      throw new HttpsError(
-        "invalid-argument",
-        "Down confirmation attempts must be between 1 and 99"
-      );
-    }
-  }
-
-  if (severity !== undefined && severity !== null) {
-    if (!Number.isInteger(severity) || severity < 1 || severity > 5) {
-      throw new HttpsError("invalid-argument", "Severity must be an integer between 1 (P1) and 5 (P5)");
-    }
-  }
+  const inputRefusal = refuseUpdateInput(input);
+  if (inputRefusal) throw refused(inputRefusal);
 
   // Check if check exists and belongs to user
   const storedCheck = await getCheckById(id);
@@ -3451,276 +3273,85 @@ export const updateCheck = onCall({
   if (storedCheck.userId !== uid) {
     throw new HttpsError("permission-denied", "Insufficient permissions");
   }
-  // The rules below read the stored fields loosely, as they always have.
+  // The rules read the stored fields loosely, as they always have.
   const checkData: FirebaseFirestore.DocumentData = storedCheck;
+  const existingType = normalizeCheckType(checkData.type);
+  const targetType = normalizeCheckType(input.type ?? checkData.type);
 
-    const existingType = normalizeCheckType(checkData.type);
-    const targetType = normalizeCheckType(type ?? checkData.type);
+  const start = startCheckUpdate(checkData, input, { existingType, targetType, tier });
+  if (!start.ok) throw refused(start);
 
-    // The name is validated only when it changes. Clients resend the stored
-    // name with every save, and a name that predates the rules (too long, a
-    // stray control character) must not block an unrelated edit.
-    const storedName = typeof checkData.name === 'string' ? checkData.name : '';
-    const nameUnchanged =
-      rawName === undefined || rawName === null ||
-      (typeof rawName === 'string' && (rawName === storedName || rawName.trim() === storedName.trim()));
-    let name = checkData.name;
-    if (!nameUnchanged) {
-      const nameCheck = validateCheckName(rawName);
-      if (!nameCheck.ok) {
-        throw new HttpsError('invalid-argument', nameCheck.reason);
-      }
-      // An empty name keeps the stored one.
-      name = nameCheck.name ?? checkData.name;
-    }
+  // Read 1 of 4: the admin lookup, only for an admin-only type.
+  if (start.adminOnly && !(await callerIsVerifiedAdmin(request))) throw refused(start.adminOnly);
 
-    // Plan rules for the type and interval, held only against what changes.
-    const planRefusal = refuseCheckUpdate(
-      { type: existingType, checkFrequency: checkData.checkFrequency },
-      { type: targetType, checkFrequency },
-      userTierForUpdate,
-    );
-    if (planRefusal) throw new HttpsError(planRefusal.code, planRefusal.reason);
-
-    // LLM checks are in admin-only preview — gate setting/keeping the type.
-    if (targetType === 'llm' && !(await callerIsVerifiedAdmin(request))) {
-      throw new HttpsError('permission-denied', 'LLM checks are currently in admin-only preview.');
-    }
-
-    // Domain-only checks have a synthetic URL and only meaningful settings are
-    // name and alert thresholds. Type changes into or out of `domain` would
-    // leave the row in an inconsistent state, so reject them.
-    if (existingType === 'domain' && targetType !== 'domain') {
-      throw new HttpsError(
-        "failed-precondition",
-        "Domain-only checks can't be converted to another type. Delete and re-create instead."
-      );
-    }
-    if (existingType !== 'domain' && targetType === 'domain') {
-      throw new HttpsError(
-        "failed-precondition",
-        "A check can't be converted into a domain-only check. Create a new domain entry instead."
-      );
-    }
-
+  const target = resolveUpdateTarget(checkData, input, {
+    existingType,
+    targetType,
+    tier,
     // A heartbeat needs the ping token that only create hands out.
-    const heartbeatUrl = targetType === 'heartbeat' ? heartbeatUrlOf(checkData) : null;
-    if (targetType === 'heartbeat' && existingType !== 'heartbeat' && !heartbeatUrl) {
-      throw new HttpsError(
-        "failed-precondition",
-        "A check can't be converted into a heartbeat check. Create a new heartbeat check instead."
-      );
-    }
+    heartbeatUrl: targetType === 'heartbeat' ? heartbeatUrlOf(checkData) : null,
+  });
+  if (!target.ok) throw refused(target);
 
-    // Domain-only checks have a synthetic URL keyed off the registered domain;
-    // the user can't change the domain via update (delete + recreate instead).
-    // Force-preserve the existing URL so we don't desync the dedup hash from
-    // `domainExpiry.domain`.
-    // Partial input is accepted: a call that names no url keeps the stored one.
-    // A heartbeat's url is its ping token: the form has no url to send for it.
-    const effectiveUrlForUpdate =
-      targetType === 'heartbeat' ? heartbeatUrl ?? checkData.url
-        : existingType === 'domain' || url === undefined || url === null ? checkData.url : url;
-    const urlProvidedAndDiffers = effectiveUrlForUpdate !== checkData.url;
-    const typeChanged = targetType !== existingType;
+  // Read 2 of 4: duplicate detection through the URL hash index, and only when
+  // the url changes. An update that leaves the url alone cannot create a
+  // duplicate, so it skips the index reads, and a legacy duplicate no longer
+  // fails an unrelated edit (the bulk editor calls this once per check).
+  let newUrlHash = '';
+  let oldUrlHash: string | null = null;
+  let urlChanged = false;
+  if (target.urlDiffers) {
+    newUrlHash = hashCanonicalUrl(getCanonicalUrlKey(target.url as string));
 
-    // The stored url was validated when it was saved. It is validated again
-    // only when it, or the type that decides its rules, actually changes.
-    if (urlProvidedAndDiffers || typeChanged) {
-      const urlValidation = CONFIG.validateUrl(effectiveUrlForUpdate, targetType);
-      if (!urlValidation.valid) {
-        throw new HttpsError("invalid-argument", `URL validation failed: ${urlValidation.reason}`);
-      }
-    }
-
-    if (targetType === 'rest_endpoint' || targetType === 'llm') {
-      const effectiveMethod = httpMethod ?? checkData.httpMethod ?? getDefaultHttpMethod(targetType);
-      if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(effectiveMethod)) {
-        throw new HttpsError("invalid-argument", "Invalid HTTP method. Must be one of: GET, POST, PUT, PATCH, DELETE, HEAD");
-      }
-
-      if (requestBody && ['POST', 'PUT', 'PATCH'].includes(effectiveMethod)) {
-        try {
-          JSON.parse(requestBody);
-        } catch {
-          throw new HttpsError("invalid-argument", "Request body must be valid JSON");
-        }
-      }
-
-      if (expectedStatusCodes && (!Array.isArray(expectedStatusCodes) || expectedStatusCodes.length === 0)) {
-        throw new HttpsError("invalid-argument", "Expected status codes must be a non-empty array");
-      }
-    }
-
-    // Duplicate detection through the URL hash index, and only when the url
-    // changes. An update that leaves the url alone cannot create a duplicate,
-    // so it skips the index reads, and a legacy duplicate no longer fails an
-    // unrelated edit (the bulk editor calls this once per check).
-    let newUrlHash = '';
-    let oldUrlHash: string | null = null;
-    let urlChanged = false;
-    if (urlProvidedAndDiffers) {
-      const canonicalUrl = getCanonicalUrlKey(effectiveUrlForUpdate);
-      newUrlHash = hashCanonicalUrl(canonicalUrl);
-
-      // Get old URL hash to update index if URL changed
-      const oldCanonicalUrl = getCanonicalUrlKeySafe(checkData.url);
-      oldUrlHash = oldCanonicalUrl ? hashCanonicalUrl(oldCanonicalUrl) : null;
-      urlChanged = oldUrlHash !== newUrlHash;
-    }
-
-    if (urlChanged) {
-      // Check hash index for duplicate (exclude current check by checking if hash points to this check)
-      let stats = await getUserCheckStats(uid);
-      if (!stats) {
-        stats = await initializeUserCheckStats(uid);
-      }
-
-      const existingCheckId = await findDuplicateCheckId(uid, stats, newUrlHash);
-      if (existingCheckId && existingCheckId !== id) {
-        const typeLabel =
-          targetType === 'rest_endpoint'
-            ? 'API'
-            : targetType === 'tcp'
-              ? 'TCP'
-              : targetType === 'udp'
-                ? 'UDP'
-                : targetType === 'ping'
-                  ? 'Ping'
-                  : targetType === 'redirect'
-                    ? 'Redirect'
-                    : 'website';
-        throw new HttpsError("already-exists", `A ${typeLabel} check already exists for this URL`);
-      }
-    }
-
-  // Does this update change what the probe does or when it runs? Only then is
-  // the check re-probed at once and its region re-evaluated. A change of name,
-  // severity, timezone or alert-side settings leaves the schedule alone, so
-  // editing many checks at once does not fire a probe for each.
-  const differs = (key: string, value: unknown): boolean =>
-    value !== undefined && JSON.stringify(value ?? null) !== JSON.stringify(checkData[key] ?? null);
-  const probeChanged =
-    urlProvidedAndDiffers ||
-    typeChanged ||
-    differs('checkFrequency', checkFrequency) ||
-    differs('httpMethod', httpMethod) ||
-    differs('expectedStatusCodes', expectedStatusCodes) ||
-    differs('requestHeaders', requestHeaders) ||
-    differs('requestBody', requestBody) ||
-    differs('responseValidation', responseValidation) ||
-    differs('redirectValidation', redirectValidation) ||
-    differs('responseTimeLimit', responseTimeLimit) ||
-    differs('cacheControlNoCache', cacheControlNoCache) ||
-    differs('ignoreSslErrors', ignoreSslErrors) ||
-    differs('pingPackets', pingPackets) ||
-    differs('checkRegionOverride', checkRegionOverride);
-
-  // Region choice is gated to tiers with regionChoice = true (Pro/Agency).
-  // Other tiers are locked to vps-eu-1 whatever they pass, enforced whenever
-  // the update names a region or changes the probe. An update that does
-  // neither leaves both region fields as they are, and so does one made while
-  // we can't be sure of the plan.
-  const effectiveRegionOverride: typeof checkRegionOverride =
-    TIER_LIMITS[userTierForUpdate].regionChoice
-      ? checkRegionOverride
-      : (checkRegionOverride !== undefined || probeChanged)
-        && await regionLockedFor(uid, userTierForUpdate, [checkRegionOverride, checkData.checkRegionOverride, checkData.checkRegion])
-        ? "vps-eu-1"
-        : undefined;
-
-  // Prepare update data.
-  // Domain-only checks: keep the synthetic URL untouched and don't reschedule
-  // the uptime probe (they aren't probed at all, see processOneCheck guard).
-  const updateData: Record<string, unknown> = existingType === 'domain' || !probeChanged
-    ? {
-        name,
-        updatedAt: Date.now(),
-      }
-    : {
-        url: effectiveUrlForUpdate,
-        name,
-        updatedAt: Date.now(),
-        lastChecked: 0, // Force re-check on next scheduled run
-        nextCheckAt: Date.now(), // Check immediately on next scheduler run
-      };
-
-  // Add checkFrequency if provided
-  if (checkFrequency !== undefined) updateData.checkFrequency = checkFrequency;
-
-  // Add immediate re-check setting if provided
-  if (immediateRecheckEnabled !== undefined) updateData.immediateRecheckEnabled = immediateRecheckEnabled;
-
-  // Add down confirmation attempts if provided
-  if (downConfirmationAttempts !== undefined) updateData.downConfirmationAttempts = downConfirmationAttempts;
-
-  // Phase 2: per-check peer-confirmation escape hatch.
-  if (peerConfirmDisabled !== undefined) updateData.peerConfirmDisabled = peerConfirmDisabled === true;
-
-  if (responseTimeLimit !== undefined) updateData.responseTimeLimit = responseTimeLimit;
-
-  // Becoming DNS starts the same DNS state a new check gets. Leaving DNS drops
-  // it, so a later switch back can't be compared with the old records.
-  if (typeChanged && targetType === 'dns') {
-    const recordTypes = readDnsRecordTypes(dnsRecordTypes);
-    if (!recordTypes) throw new HttpsError("invalid-argument", NO_KNOWN_DNS_RECORD_TYPE);
-    updateData.dnsMonitoring = newDnsMonitoring(recordTypes);
-  } else if (typeChanged && existingType === 'dns') {
-    const { FieldValue } = await import("firebase-admin/firestore");
-    updateData.dnsMonitoring = FieldValue.delete();
+    // Get old URL hash to update index if URL changed
+    const oldCanonicalUrl = getCanonicalUrlKeySafe(checkData.url);
+    oldUrlHash = oldCanonicalUrl ? hashCanonicalUrl(oldCanonicalUrl) : null;
+    urlChanged = oldUrlHash !== newUrlHash;
   }
 
-  // Add REST endpoint fields if provided
-  if (type !== undefined) updateData.type = type;
-  if (httpMethod !== undefined) updateData.httpMethod = httpMethod;
-  if (expectedStatusCodes !== undefined) updateData.expectedStatusCodes = expectedStatusCodes;
-  if (requestHeaders !== undefined) updateData.requestHeaders = requestHeaders;
-  if (requestBody !== undefined) updateData.requestBody = requestBody;
-  if (responseValidation !== undefined) updateData.responseValidation = responseValidation;
-  if (redirectValidation !== undefined) {
-    if (redirectValidation && typeof redirectValidation === 'object' && redirectValidation.expectedTarget) {
-      updateData.redirectValidation = {
-        expectedTarget: String(redirectValidation.expectedTarget).slice(0, 2000),
-        matchMode: redirectValidation.matchMode === 'exact' ? 'exact' : 'contains',
-      };
-    } else {
-      updateData.redirectValidation = null;
+  if (urlChanged) {
+    let stats = await getUserCheckStats(uid);
+    if (!stats) {
+      stats = await initializeUserCheckStats(uid);
     }
-  }
-  if (cacheControlNoCache !== undefined) updateData.cacheControlNoCache = cacheControlNoCache;
-  if (ignoreSslErrors !== undefined) updateData.ignoreSslErrors = ignoreSslErrors === true;
-  if (typeof pingPackets === 'number' && pingPackets >= 1 && pingPackets <= 5) updateData.pingPackets = pingPackets;
-  if (timezone !== undefined) updateData.timezone = timezone || null;
-  if (severity !== undefined) updateData.severity = severity; // P1–P5 importance; null clears back to default
 
-  // Public landing-page exposure is admin-only — these checks surface on the
-  // marketing site (exit1.dev/status). Silently ignore the fields for
-  // non-admins so normal updates from other users still succeed.
-  if (isPublic !== undefined || publicSlug !== undefined) {
-    const callerIsAdmin = await callerIsVerifiedAdmin(request);
-    if (callerIsAdmin) {
-      if (isPublic !== undefined) updateData.public = isPublic === true;
-      if (publicSlug !== undefined) {
-        const slug = String(publicSlug || '')
-          .toLowerCase()
-          .replace(/[^a-z0-9.-]+/g, '-')
-          .replace(/^-+|-+$/g, '')
-          .replace(/-{2,}/g, '-');
-        updateData.publicSlug = slug || null;
-      }
-    } else {
+    // A hash that points at this very check is no duplicate.
+    const existingCheckId = await findDuplicateCheckId(uid, stats, newUrlHash);
+    if (existingCheckId && existingCheckId !== id) throw refused(duplicateUrlRefusal(targetType));
+  }
+
+  // Read 3 of 4: whether the plan is known for certain to have no region
+  // choice, only when a region is at stake.
+  const regionLocked = target.regionsAtStake
+    ? await regionLockedFor(uid, tier, target.regionsAtStake)
+    : false;
+
+  const plan = planCheckUpdate(input, {
+    existingType,
+    targetType,
+    tier,
+    name: start.name,
+    target,
+    regionLocked,
+    now: Date.now(),
+  });
+  if (!plan.ok) throw refused(plan);
+
+  // Read 4 of 4: the admin lookup for the public landing-page fields, only
+  // when the request names one. For everyone else they are ignored, so normal
+  // updates still succeed.
+  let callerIsAdmin = false;
+  if (plan.publicRequest) {
+    callerIsAdmin = await callerIsVerifiedAdmin(request);
+    if (!callerIsAdmin) {
       logger.warn(`Non-admin ${uid} attempted to set public flag on check ${id} — ignored`);
     }
   }
 
-  // Handle region override: null clears the override (back to auto), a valid region pins it
-  // Free-tier users are always forced to vps-eu-1 via effectiveRegionOverride
-  if (effectiveRegionOverride !== undefined) {
-    updateData.checkRegionOverride = effectiveRegionOverride; // null or a valid region string
-    // When user sets a manual region, also update checkRegion immediately so the correct scheduler picks it up
-    if (effectiveRegionOverride !== null) {
-      updateData.checkRegion = effectiveRegionOverride;
-    }
+  const updateData = updatePayload(plan, callerIsAdmin);
+  if (updateData.dnsMonitoring === DELETE_FIELD) {
+    const { FieldValue } = await import("firebase-admin/firestore");
+    updateData.dnsMonitoring = FieldValue.delete();
   }
 
   // Update check directly so caller gets immediate error feedback
