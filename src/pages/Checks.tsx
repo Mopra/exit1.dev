@@ -17,7 +17,7 @@ import { tellsSomeone } from '../../functions/src/check-coverage';
 import { SilentChecksBanner } from '../components/check/SilentChecksBanner';
 import { httpsCallable } from "@/lib/callable";
 import { functions } from '../firebase';
-import { Button, DowngradeBanner, ErrorModal, SearchInput, Tabs, TabsContent, TabsList, TabsTrigger, UpgradeBanner } from '../components/ui';
+import { Button, DowngradeBanner, ErrorModal, SearchInput, Skeleton, Tabs, TabsContent, TabsList, TabsTrigger, UpgradeBanner } from '../components/ui';
 import { PageHeader, PageContainer } from '../components/layout';
 import { Plus, Globe, Upload, Download } from 'lucide-react';
 import { useAuthReady } from '../AuthReadyProvider';
@@ -42,6 +42,7 @@ import BulkImportModal from '../components/check/BulkImportModal';
 import { ExportChecksModal, type ExportSubmitParams } from '../components/check/ExportChecksModal';
 import { MaintenanceDialog } from '../components/check/MaintenanceDialog';
 import { billingPlansHref } from '../lib/billing-links';
+import { checksListView } from '../lib/checks-list-view';
 
 const CheckMapView = lazy(() => import("../components/check/CheckMapView"));
 
@@ -114,6 +115,7 @@ const Checks: React.FC = () => {
   // Use enhanced hook with direct Firestore operations
   const {
     checks: firestoreChecks,
+    loading: checksLoading,
     deleteCheck,
     bulkDeleteChecks,
     reorderAndCommit,
@@ -833,6 +835,16 @@ const Checks: React.FC = () => {
         {/* Checks content */}
         <div className="flex-1 px-2 pt-4 pb-2 sm:p-4 md:p-6 min-h-0 max-w-full overflow-x-hidden">
           <div className="max-w-full overflow-x-hidden">
+            {/* Until the first snapshot an empty list means "not known yet": no view may show its empty state. */}
+            {checksListView({ loading: checksLoading, count: firestoreChecks.length }) === 'loading' ? (
+              <div className="space-y-3" role="status" aria-label="Loading checks">
+                <Skeleton className="h-14 w-full" />
+                <Skeleton className="h-14 w-full" />
+                <Skeleton className="h-14 w-full" />
+                <span className="sr-only">Loading checks...</span>
+              </div>
+            ) : (
+            <>
             <TabsContent value="table" className="h-full">
               <CheckTable
                 checks={filteredChecks}
@@ -921,6 +933,8 @@ const Checks: React.FC = () => {
                   <CheckMapView checks={filteredChecks} onOpenCheck={(id) => navigate(`/checks/${id}`)} />
                 </Suspense>
               </TabsContent>
+            )}
+            </>
             )}
           </div>
         </div>
