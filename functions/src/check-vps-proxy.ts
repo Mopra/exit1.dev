@@ -5,6 +5,7 @@ import { Website } from "./types";
 import { VPS_MANUAL_CHECK_SECRET } from "./env";
 import { checkRestEndpoint, checkTcpEndpoint, checkUdpEndpoint, checkPingEndpoint, checkWebSocketEndpoint } from "./check-utils";
 import { type CheckType } from "./check-helpers";
+import { heartbeatNoVerdict } from "./heartbeat-policy";
 
 // ── VPS proxy for manual checks ──
 // Routes check execution through the VPS so the request comes from a static IP
@@ -39,6 +40,9 @@ export async function executeCheckViaVps(website: Website, checkType: CheckType)
       logger.warn('VPS manual check proxy failed, falling back to local execution', { error: String(err) });
     }
   }
+
+  // Only the runner knows the latest ping, and there is no address to probe.
+  if (checkType === "heartbeat") return heartbeatNoVerdict("The monitoring server did not answer");
 
   // Fallback: execute locally (no static IP)
   return checkType === "tcp"

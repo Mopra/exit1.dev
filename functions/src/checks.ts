@@ -3693,6 +3693,10 @@ export const manualCheck = onCall({
         logger.warn(`Manual check: probe blocked for ${checkId}: ${checkResult.error}`);
         return { status: website.status ?? 'unknown', lastChecked: Date.now() };
       }
+      // Same for a heartbeat that has no ping to judge (heartbeat-policy.ts).
+      if ((checkResult as { noVerdict?: boolean }).noVerdict === true) {
+        return { status: website.status ?? 'unknown', lastChecked: Date.now() };
+      }
       // Same for a host known to reset our probes (host-block.ts): one reading
       // without the peer region must not flip the check. The schedule decides.
       if (isPossibleHostBlock(checkResult.targetIp, checkResult)) {

@@ -66,13 +66,13 @@ const { CONFIG } = await import('../../functions/lib/config.js');
 // @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
 const { publicCurrentStatus } = await import('../../functions/lib/public-monitor-blocked.js');
 // @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
-const { heartbeatIntervalMs, isHeartbeatLate } = await import('../../functions/lib/heartbeat-policy.js');
+const { heartbeatIntervalMs, heartbeatNoVerdict, isHeartbeatLate } = await import('../../functions/lib/heartbeat-policy.js');
 import { CheckSchedule } from './check-schedule.js';
 import type { ScheduledCheck } from './check-types.js';
 import { InFlightGuard } from './in-flight-guard.js';
 import { SlotLimiter, describeSlotLimits, readSlotLimits, slotLimitWarnings, type SlotLease } from './slot-limiter.js';
 import { FORWARDED_HEADER, createHeartbeatForwarder } from './heartbeat-forward.js';
-import { pingWasReset } from './heartbeat-reset.js';
+import { mustStoreHeldPing, pingWasReset } from './heartbeat-reset.js';
 import { NOT_READY_RETRY_AFTER_S, routeUnknownPing } from './heartbeat-route.js';
 import { wakeForPing } from './heartbeat-wake.js';
 import { isUnconfirmedTier, tierCacheTtlMs, tierToStamp, TIMED_OUT_TIER_LOOKUP, type TierLookup } from './tier-cache-ttl.js';
@@ -1042,15 +1042,7 @@ function evaluateHeartbeatManualCheck(website: Record<string, unknown>) {
   const lastPingAt = memState?.lastPingAt ?? docLastPingAt;
   const checkFreqMs = heartbeatIntervalMs(website) as number;
 
-  if (lastPingAt == null) {
-    return {
-      status: 'offline' as const,
-      detailedStatus: 'DOWN' as const,
-      responseTime: 0,
-      statusCode: 0,
-      error: 'No heartbeat ping received yet',
-    };
-  }
+  if (lastPingAt == null) return heartbeatNoVerdict('No heartbeat ping received yet');
 
   const now = Date.now();
   const elapsed = now - lastPingAt;
@@ -1663,13 +1655,16 @@ schedule.setHeartbeatChangeCallback((action, checkId, check) => {
       }
     }
     heartbeatTokenIndex.set(check.heartbeatToken, checkId);
-    if (pingWasReset(check, {
+    const held = {
       heldAt: heartbeatPingState.get(checkId)?.lastPingAt,
       storedAt: heartbeatLastWritten.get(checkId)?.lastPingAt,
       pending: heartbeatPingPendingWrites.has(checkId),
-    })) {
+    };
+    if (pingWasReset(check, held)) {
       heartbeatPingState.delete(checkId);
       heartbeatLastWritten.delete(checkId);
+    } else if (mustStoreHeldPing(check, held)) {
+      heartbeatPingPendingWrites.add(checkId);
     }
   }
 });

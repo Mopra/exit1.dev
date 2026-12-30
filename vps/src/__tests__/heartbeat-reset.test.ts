@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { pingWasReset } from '../heartbeat-reset.js';
+import { mustStoreHeldPing, pingWasReset } from '../heartbeat-reset.js';
 
 // Resumed at 5000 with an interval of 3 seconds.
 const resumed = { lastPingAt: null, updatedAt: 5000, checkFrequency: 0.05 };
@@ -24,4 +24,13 @@ test('a real ping stays', () => {
   assert.equal(pingWasReset(resumed, { ...old, pending: true }), false, 'not stored yet');
   assert.equal(pingWasReset(resumed, { ...old, storedAt: undefined }), false, 'first ping of a new check, then an edit');
   assert.equal(pingWasReset(resumed, { heldAt: undefined, storedAt: undefined, pending: false }), false);
+});
+
+test('resume with a fresh ping the check does not have: it is stored, or a restart forgets it', () => {
+  const fresh = { ...old, heldAt: 4990 };
+  assert.equal(mustStoreHeldPing(resumed, fresh), true, 'also when a write is thought to be done');
+  assert.equal(mustStoreHeldPing(resumed, { ...fresh, storedAt: undefined }), true);
+  assert.equal(mustStoreHeldPing(resumed, old), false, 'dropped, not stored');
+  assert.equal(mustStoreHeldPing({ ...resumed, lastPingAt: 4990 }, fresh), false, 'an ordinary edit costs no write');
+  assert.equal(mustStoreHeldPing(resumed, { heldAt: undefined, storedAt: undefined, pending: false }), false);
 });

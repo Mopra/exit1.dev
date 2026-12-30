@@ -27,3 +27,13 @@ export function pingWasReset(
   if (check.lastPingAt != null || held.heldAt === undefined || held.storedAt === undefined || held.pending) return false;
   return pingIsOverdue(held.heldAt, check.checkFrequency, Number(check.updatedAt || 0));
 }
+
+/**
+ * True when a ping that stays after an edit has to be written to the check. The
+ * resume cleared the stored one, and only this runner knows the ping. Without the
+ * write a restart, or a later edit, would forget it: a job that then stops would
+ * count as never started and raise no alert.
+ */
+export function mustStoreHeldPing(check: Parameters<typeof pingWasReset>[0], held: HeldPing): boolean {
+  return check.lastPingAt == null && held.heldAt !== undefined && !pingWasReset(check, held);
+}

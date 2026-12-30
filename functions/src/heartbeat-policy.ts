@@ -54,3 +54,20 @@ export function nextHeartbeatLookAt(lastPingAt: number | null | undefined, inter
   // A ping stamped ahead of our clock must not push the look out of reach.
   return Math.min(heartbeatLateAt(lastPingAt, intervalMs), heartbeatLateAt(now, intervalMs));
 }
+
+/**
+ * The answer to "check now" when nobody can say how the job is doing: it has not
+ * pinged since it was created or resumed, or the runner that holds the pings did
+ * not answer. manualCheck then keeps the stored status and alerts nobody. The
+ * status is for a caller that does not know `noVerdict` yet.
+ */
+export function heartbeatNoVerdict(error: string) {
+  return {
+    noVerdict: true,
+    status: "offline" as const,
+    detailedStatus: "DOWN" as const,
+    responseTime: 0,
+    statusCode: 0,
+    error,
+  };
+}
