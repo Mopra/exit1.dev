@@ -100,9 +100,11 @@ import {
   updateCheckFields,
   type CheckRow,
 } from "./checks-repo";
+import { addWebhook, countWebhooksForAccount, deleteWebhookDoc, getWebhookById, listWebhooksForAccount } from "./webhooks-repo";
+import { getEmailSettings, mergeEmailSettings } from "./email-settings-repo";
+import { findApiKeyByHash, updateApiKeyFields } from "./api-keys-repo";
 
 const firestore = getFirestore();
-const API_KEYS_COLLECTION = 'apiKeys';
 const API_KEY_USAGE_DEBOUNCE_MS = 10 * 60 * 1000; // 10 minutes
 const API_KEY_USAGE_CACHE_MAX = 5000;
 const apiKeyUsageCache = new Map<string, { lastWriteAt: number }>();
@@ -1913,19 +1915,15 @@ async function handleAcceptBaseline(
 // rather than reimplementing the rules.
 // ============================================================
 
-const ALERT_EMAIL_COLLECTION = 'emailSettings';
-const WEBHOOKS_COLLECTION = 'webhooks';
-
 async function handleGetEmailAlerts(
   res: Parameters<Parameters<typeof onRequest>[0]>[1],
   userId: string
 ): Promise<void> {
-  const doc = await firestore.collection(ALERT_EMAIL_COLLECTION).doc(userId).get();
-  if (!doc.exists) {
+  const data = await getEmailSettings(userId);
+  if (!data) {
     res.json({ data: null });
     return;
   }
-  const data = doc.data() as EmailSettings;
   res.json({
     data: {
       enabled: !!data.enabled,
@@ -2021,12 +2019,11 @@ async function handleUpdateEmailAlerts(
     update.emailFormat = emailFormat;
   }
 
-  const docRef = firestore.collection(ALERT_EMAIL_COLLECTION).doc(userId);
-  const existing = await docRef.get();
+  const existingData = await getEmailSettings(userId);
 
   // Creating settings from scratch needs both halves — enabling alerts with no
   // recipients, or recipients with no events, silently delivers nothing.
-  if (!existing.exists) {
+  if (!existingData) {
     if (!update.recipients) {
       res.status(400).json({ error: 'recipients is required when creating email alert settings' });
       return;
@@ -2046,21 +2043,20 @@ async function handleUpdateEmailAlerts(
   // user has already scoped alerts to particular checks or folders. Only when
   // the request is about who gets alerts or whether they're on: a format
   // change must not quietly start mail the user never asked for.
-  const existingData = existing.exists ? (existing.data() as EmailSettings) : null;
   const hasScoping =
     !!existingData?.checkFilter ||
     Object.keys(existingData?.perCheck ?? {}).length > 0 ||
     Object.keys(existingData?.perFolder ?? {}).length > 0;
-  const asksForDelivery = !existing.exists || recipients !== undefined || enabled === true;
+  const asksForDelivery = !existingData || recipients !== undefined || enabled === true;
   if (!hasScoping && asksForDelivery) {
     update.checkFilter = { mode: 'all' };
   }
 
-  await docRef.set(update, { merge: true });
+  await mergeEmailSettings(userId, update);
   await notifySettingsEdit(userId);
 
-  const saved = await docRef.get();
-  const data = saved.data() as EmailSettings;
+  // Just written, so it is there.
+  const data = (await getEmailSettings(userId))!;
   res.json({
     data: {
       enabled: !!data.enabled,
@@ -2075,12 +2071,11 @@ async function handleTestEmailAlert(
   res: Parameters<Parameters<typeof onRequest>[0]>[1],
   userId: string
 ): Promise<void> {
-  const snap = await firestore.collection(ALERT_EMAIL_COLLECTION).doc(userId).get();
-  if (!snap.exists) {
+  const settings = await getEmailSettings(userId);
+  if (!settings) {
     res.status(412).json({ error: 'No email alert settings configured. PATCH /v1/public/alerts/email first.' });
     return;
   }
-  const settings = snap.data() as EmailSettings;
   const recipients = getConfiguredEmailRecipients(settings);
   if (recipients.length === 0) {
     res.status(412).json({ error: 'No recipient emails configured' });
@@ -2149,11 +2144,11 @@ async function handleListWebhookAlerts(
   res: Parameters<Parameters<typeof onRequest>[0]>[1],
   userId: string
 ): Promise<void> {
-  const snap = await firestore.collection(WEBHOOKS_COLLECTION).where('userId', '==', userId).get();
-  const data = snap.docs.map((doc) => {
-    const w = doc.data() as WebhookSettings;
+  const rows = await listWebhooksForAccount(userId);
+  const data = rows.map((row) => {
+    const w = row.data;
     return {
-      id: doc.id,
+      id: row.id,
       name: w.name,
       url: redactWebhookUrl(w.url),
       webhookType: w.webhookType || 'generic',
@@ -2221,18 +2216,18 @@ async function handleCreateWebhookAlert(
   const userTier = await getUserTier(userId);
   const maxWebhooks = CONFIG.getMaxWebhooksForTier(userTier);
 
-  const existing = await firestore.collection(WEBHOOKS_COLLECTION).where('userId', '==', userId).get();
-  if (existing.size >= maxWebhooks) {
+  const existing = await listWebhooksForAccount(userId);
+  if (existing.length >= maxWebhooks) {
     res.status(409).json({ error: `You have reached the maximum of ${maxWebhooks} webhook${maxWebhooks === 1 ? '' : 's'} for your plan.` });
     return;
   }
-  if (existing.docs.some((doc) => doc.data().url === url)) {
+  if (existing.some((row) => row.data.url === url)) {
     res.status(409).json({ error: 'A webhook already exists for this URL' });
     return;
   }
 
   const now = Date.now();
-  const docRef = await firestore.collection(WEBHOOKS_COLLECTION).add({
+  const newWebhookId = await addWebhook({
     url,
     name: name.trim(),
     userId,
@@ -2250,7 +2245,7 @@ async function handleCreateWebhookAlert(
 
   res.status(201).json({
     data: {
-      id: docRef.id,
+      id: newWebhookId,
       name: name.trim(),
       url: redactWebhookUrl(url),
       webhookType: webhookType || inferWebhookType(url),
@@ -2278,17 +2273,16 @@ async function handleDeleteWebhookAlert(
     res.status(400).json({ error: 'Invalid webhook ID format' });
     return;
   }
-  const ref = firestore.collection(WEBHOOKS_COLLECTION).doc(webhookId);
-  const doc = await ref.get();
-  if (!doc.exists) {
+  const row = await getWebhookById(webhookId);
+  if (!row) {
     res.status(404).json({ error: 'Webhook not found' });
     return;
   }
-  if ((doc.data() as WebhookSettings).userId !== userId) {
+  if (row.data.userId !== userId) {
     res.status(403).json({ error: 'Forbidden' });
     return;
   }
-  await ref.delete();
+  await deleteWebhookDoc(webhookId);
   await notifySettingsEdit(userId);
   res.json({ data: { id: webhookId, deleted: true } });
 }
@@ -2302,12 +2296,12 @@ async function handleTestWebhookAlert(
     res.status(400).json({ error: 'Invalid webhook ID format' });
     return;
   }
-  const doc = await firestore.collection(WEBHOOKS_COLLECTION).doc(webhookId).get();
-  if (!doc.exists) {
+  const row = await getWebhookById(webhookId);
+  if (!row) {
     res.status(404).json({ error: 'Webhook not found' });
     return;
   }
-  const webhook = doc.data() as WebhookSettings;
+  const webhook = row.data;
   if (webhook.userId !== userId) {
     res.status(403).json({ error: 'Forbidden' });
     return;
@@ -2437,15 +2431,14 @@ async function handleGetAccount(
   key: { expiresAt: number | null; access: KeyAccess | null } | null,
   accountUnclaimed = false
 ): Promise<void> {
-  const [tier, stats, webhookSnap, emailSnap] = await Promise.all([
+  const [tier, stats, webhookCount, emailSettings] = await Promise.all([
     getUserTier(userId),
     getUserCheckStats(userId),
-    firestore.collection(WEBHOOKS_COLLECTION).where('userId', '==', userId).count().get(),
-    firestore.collection(ALERT_EMAIL_COLLECTION).doc(userId).get(),
+    countWebhooksForAccount(userId),
+    getEmailSettings(userId),
   ]);
 
   const tierLimits = TIER_LIMITS[tier];
-  const emailSettings = emailSnap.exists ? (emailSnap.data() as EmailSettings) : null;
   // Report the effective cap for THIS user, not a hardcoded tier number — this
   // endpoint is what the MCP server and agents plan against, so an inaccurate
   // figure makes them either stop short or plan past a limit they'll hit.
@@ -2467,12 +2460,12 @@ async function handleGetAccount(
       },
       usage: {
         checks: stats?.checkCount ?? 0,
-        webhooks: webhookSnap.data().count,
+        webhooks: webhookCount,
       },
       alerts: {
         emailConfigured: !!emailSettings && getConfiguredEmailRecipients(emailSettings).length > 0,
         emailEnabled: !!emailSettings?.enabled,
-        webhookCount: webhookSnap.data().count,
+        webhookCount: webhookCount,
       },
       dashboardUrl: 'https://app.exit1.dev/checks',
       // Agent-signup accounts: alerts are held until the owner claims it.
@@ -2588,22 +2581,17 @@ export const publicApi = onRequest({
         access = cachedKey.access;
         memberUid = cachedKey.createdByUid;
       } else {
-        const keySnap = await firestore
-          .collection(API_KEYS_COLLECTION)
-          .where('hash', '==', hash)
-          .limit(1)
-          .get();
+        const keyRow = await findApiKeyByHash(hash);
 
-        if (keySnap.empty) {
+        if (!keyRow) {
           apiKeyValidationCache.delete(hash);
           cacheApiKeyMiss(hash, Date.now());
           res.status(401).json({ error: 'Invalid API key' });
           return;
         }
 
-        const keyDoc = keySnap.docs[0];
-        const key = keyDoc.data() as ApiKeyDoc;
-        principalId = keyDoc.id;
+        const key: ApiKeyDoc = keyRow.data;
+        principalId = keyRow.id;
         userId = key.userId;
         keyEnabled = key.enabled;
         keyScopes = key.scopes || [];
@@ -2713,11 +2701,11 @@ export const publicApi = onRequest({
     // an OAuth principal id is a token doc, so writing there would 404-loop.
     const usageNow = Date.now();
     if (shouldWriteApiKeyUsage(keyDocId, usageNow)) {
-      const usageCollection = isAgentSession ? MCP_TOKENS_COLLECTION : API_KEYS_COLLECTION;
-      const usagePayload = isAgentSession
-        ? { lastUsedAt: usageNow }
-        : { lastUsedAt: usageNow, lastUsedPath: reqPath };
-      firestore.collection(usageCollection).doc(keyDocId).update(usagePayload).catch(() => {});
+      if (isAgentSession) {
+        firestore.collection(MCP_TOKENS_COLLECTION).doc(keyDocId).update({ lastUsedAt: usageNow }).catch(() => {});
+      } else {
+        updateApiKeyFields(keyDocId, { lastUsedAt: usageNow, lastUsedPath: reqPath }).catch(() => {});
+      }
     }
 
     // --- Scope enforcement ---
