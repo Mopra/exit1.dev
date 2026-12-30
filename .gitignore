@@ -58,6 +58,7 @@ functions/src/migrations/
 functions/scripts/*
 !functions/scripts/deploy-changed.mjs
 !functions/scripts/deploy-lib.mjs
+!functions/scripts/deploy-safety.mjs
 !functions/scripts/predeploy.mjs
 !functions/scripts/deploy-history-check.mjs
 !functions/scripts/__tests__/

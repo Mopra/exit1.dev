@@ -13,9 +13,16 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { parseDeployOutput, remainingAfterStop, slowCallNote, stopReport, waitBeforeBatchMs } from './deploy-safety.mjs';
 
-export const CHUNK_DEFAULT = 20;
-export const CHUNK_MAX = 30; // Google allows 60 writes per 60 s. One function is one write.
+// Batch size. Google allows 60 function writes per 60 s per region and one
+// function is one write (159 UpdateFunction entries in the audit log for 159
+// functions). 53 leaves 7 for the next call's first writes: a call writes the
+// 1 to 5 functions that own a build well before its main burst.
+// THE WAY BACK: set CHUNK_DEFAULT to CHUNK_SAFE, or pass --chunk 20 for one run.
+export const CHUNK_SAFE = 20; // what every deploy used until 2026-12-30
+export const CHUNK_DEFAULT = 53;
+export const CHUNK_MAX = 53;
 export const HASH_ENV = 'EXIT1_PREBUILT_LIB_HASH';
 export const SKIP_TESTS_ENV = 'EXIT1_SKIP_TESTS';
 // Set by deploy-changed.mjs for --per-batch-predeploy: the tests ran once, up front.
@@ -35,6 +42,9 @@ const BOOLEAN_FLAGS = {
   '--committed-only': 'committedOnly',
   '--per-batch-predeploy': 'perBatchPredeploy',
   '--skip-tests': 'skipTests',
+  '--gate': 'gate',
+  '--resume': 'resume',
+  '--fake-firebase': 'fakeFirebase',
 };
 const VALUE_FLAGS = {
   '--base': 'base',
@@ -54,7 +64,11 @@ export function parseArgs(argv) {
     committedOnly: false,
     perBatchPredeploy: false,
     skipTests: false,
+    gate: false,
+    resume: false,
+    fakeFirebase: false,
     chunk: CHUNK_DEFAULT,
+    chunkGiven: false,
     delaySec: 0,
     graph: 'lib',
     pretendChanged: [],
@@ -88,8 +102,11 @@ export function parseArgs(argv) {
     const key = VALUE_FLAGS[arg];
     if (key === 'chunk') {
       const n = wholeNumber(arg, value);
-      if (n < 1 || n > CHUNK_MAX) throw new Error(`--chunk must be 1 to ${CHUNK_MAX}, got ${n}.`);
+      if (n < 1 || n > CHUNK_MAX) {
+        throw new Error(`--chunk must be 1 to ${CHUNK_MAX}, got ${n}. Google allows 60 function writes per 60 s.`);
+      }
       opt.chunk = n;
+      opt.chunkGiven = true;
     } else if (key === 'delaySec') {
       opt.delaySec = wholeNumber(arg, value);
     } else if (key === 'graph') {
@@ -106,6 +123,14 @@ export function parseArgs(argv) {
   }
   if (opt.pretendChanged.length && !opt.dryRun) {
     throw new Error('--pretend-changed only works with --dry-run.');
+  }
+  if (opt.gate) {
+    // The gate exists to run the tests. It cannot be asked to leave them out.
+    const clash = ['dryRun', 'skipTests', 'all', 'resume', 'perBatchPredeploy'].find((k) => opt[k]) ?? (opt.base ? 'base' : null);
+    if (clash) throw new Error('--gate runs lint, build and tests and deploys nothing. It takes no other mode flag.');
+  }
+  if (opt.resume && (opt.all || opt.base || opt.pretendChanged.length)) {
+    throw new Error('--resume deploys what a stopped run left behind. It cannot be mixed with --all, --base or --pretend-changed.');
   }
   return opt;
 }
@@ -747,22 +772,32 @@ const sleepOrAbort = (ms, signal) =>
 /**
  * Deploy batch after batch. Nothing in here knows about firebase: `deploy`
  * does the work, so the tests can run this without deploying.
- *   deploy(batch, i)  resolves to an exit code
- *   verify(i)         false when lib changed under the run (the fleet is split)
- *   signal            an AbortSignal, aborted on Ctrl+C
- * Returns { status, finished, exitCode, seconds, batchSeconds }. status is
- * 'done', 'failed', 'interrupted' or 'split'. `finished` counts the batches
- * that came back clean.
+ *   deploy(batch, i)   resolves to an exit code, or to { code, output } with
+ *                      what the call printed
+ *   beforeBatch(i)     a reason (string) not to start batch i, else null. The
+ *                      caller checks the gate stamp and the lock here.
+ *   verify(i)          false when lib changed under the run (the fleet is split)
+ *   signal             an AbortSignal, aborted on Ctrl+C
+ *   commands           { resumeCommand, rerunCommand } for the stop report
+ * Batches run one after the other. Before each one it waits as long as
+ * waitBeforeBatchMs says, so two write bursts never share a 60 s window.
+ * A call that fails, or that prints a quota answer from Google, stops the run
+ * with a list of what is live and what is not.
+ * Returns { status, finished, exitCode, seconds, batchSeconds, batchWaitSeconds,
+ * remaining, stoppedAt }. status is 'done', 'failed', 'quota', 'refused',
+ * 'interrupted' or 'split'. `finished` counts the batches that came back
+ * clean. `remaining` lists the functions that are not live.
  */
 export async function runBatches({
   batches,
   deploy,
+  beforeBatch = () => null,
   verify = () => true,
   delaySec = 0,
   signal,
   sleep = sleepOrAbort,
-  longBatchSec = 300,
   onProgress = () => {},
+  commands = { resumeCommand: 'npm run deploy:changed -- --resume --chunk 20', rerunCommand: 'npm run deploy:changed -- --chunk 20' },
   now = Date.now,
   log = console.log,
   warn = console.warn,
@@ -770,39 +805,80 @@ export async function runBatches({
 }) {
   const t0 = now();
   const batchSeconds = [];
-  const result = (status, finished, exitCode) => ({
+  const batchWaitSeconds = [];
+  const started = [];
+  const nothing = { updated: [], failed: [], unknown: [], quota: false, quotaLines: [] };
+  const result = (status, finished, exitCode, extra = {}) => ({
     status,
     finished,
     exitCode,
     seconds: Math.round((now() - t0) / 1000),
     batchSeconds,
+    batchWaitSeconds,
+    remaining: batches.slice(finished).flat(),
+    stoppedAt: status === 'done' ? null : Math.min(finished, batches.length - 1),
+    ...extra,
   });
   for (let i = 0; i < batches.length; i++) {
     if (signal?.aborted) {
       error(interruptReport(batches, i));
       return result('interrupted', i, 130);
     }
+
+    // Keep the write bursts of two batches out of the same 60 s window.
+    const waitMs = waitBeforeBatchMs({ started, nextCount: batches[i].length, nowMs: now() });
+    if (waitMs > 0) {
+      log(`  waiting ${Math.ceil(waitMs / 1000)}s so this batch and the one before cannot write in the same 60 s (limit: 60 writes)`);
+      await sleep(waitMs, signal);
+      if (signal?.aborted) {
+        error(interruptReport(batches, i));
+        return result('interrupted', i, 130);
+      }
+    }
+    batchWaitSeconds.push(Math.ceil(waitMs / 1000));
+
+    const refusal = beforeBatch(i);
+    if (refusal) {
+      batchWaitSeconds.pop();
+      error(stopReport({ batches, index: i, parsed: nothing, started: false, reason: refusal, ...commands }));
+      return result('refused', i, 1);
+    }
+
     onProgress({ finished: i, running: i });
     log(`\n▶ Batch ${i + 1}/${batches.length}: ${batches[i].join(', ')}`);
     const b0 = now();
-    const code = await deploy(batches[i], i);
+    started.push({ atMs: b0, count: batches[i].length });
+    const answer = await deploy(batches[i], i);
+    const code = typeof answer === 'object' && answer !== null ? answer.code : answer;
+    const output = typeof answer === 'object' && answer !== null ? answer.output : undefined;
     const tookSec = Math.round((now() - b0) / 1000);
     batchSeconds.push(tookSec);
-    if (code !== 0) {
-      if (signal?.aborted) {
-        error(interruptReport(batches, i, i));
-        return result('interrupted', i, 130);
-      }
-      error(`\n✖ Batch ${i + 1} failed (exit ${code ?? '?'}).`);
-      if (i > 0) error(`  Deployed before it:\n${batchLines(batches, 0, i)}`);
-      error(`  Not deployed, or only partly:\n${batchLines(batches, i, batches.length)}`);
-      error('  Re-run to deploy the rest.');
-      return result('failed', i, code || 1);
+    // With no output to read, an exit code of 0 means the whole batch is live.
+    const parsed = output === undefined
+      ? { ...nothing, updated: code === 0 ? [...batches[i]] : [], unknown: code === 0 ? [] : [...batches[i]] }
+      : parseDeployOutput(output, batches[i]);
+
+    if (code !== 0 && signal?.aborted) {
+      error(interruptReport(batches, i, i));
+      return result('interrupted', i, 130, { remaining: remainingAfterStop(batches, i, parsed) });
+    }
+    if (code !== 0 || parsed.quota) {
+      // A clean exit means every function of the batch went out, whatever the lines say.
+      const seen = code === 0 ? { ...parsed, updated: [...batches[i]], failed: [], unknown: [] } : parsed;
+      const reason = parsed.quota
+        ? `Google's write quota was hit${code === 0 ? ' (the CLI retried and the batch went through)' : ` (exit ${code ?? '?'})`}. Not starting another batch.`
+        : `Batch ${i + 1} failed (exit ${code ?? '?'}).`;
+      if (parsed.quotaLines.length) error(`\n  Quota lines from the CLI:\n${parsed.quotaLines.slice(0, 5).map((l) => `    ${l}`).join('\n')}`);
+      error(stopReport({ batches, index: i, parsed: seen, reason, quota: parsed.quota, ...commands }));
+      const finished = code === 0 ? i + 1 : i;
+      return result(parsed.quota ? 'quota' : 'failed', finished, code || 1, {
+        remaining: remainingAfterStop(batches, i, seen),
+        stoppedAt: i,
+      });
     }
     log(`  batch ${i + 1} took ${tookSec}s`);
-    if (tookSec > longBatchSec) {
-      warn(`  Warning: that is long for ${batches[i].length} functions. The CLI hides quota waits as retries. If this keeps happening, use a smaller --chunk.`);
-    }
+    const slow = slowCallNote(batches[i].length, tookSec);
+    if (slow) warn(slow);
 
     // Did anything rewrite lib while this batch was uploading? Then this batch,
     // or the next one, ships different code than the batches before it.
@@ -818,7 +894,7 @@ export async function runBatches({
     onProgress({ finished: i + 1, running: null });
 
     if (i < batches.length - 1 && delaySec > 0 && !signal?.aborted) {
-      log(`  waiting ${delaySec}s before the next batch (Gen2 quota: 60 writes / 60s)`);
+      log(`  waiting ${delaySec}s before the next batch (--delay)`);
       await sleep(delaySec * 1000, signal);
     }
   }

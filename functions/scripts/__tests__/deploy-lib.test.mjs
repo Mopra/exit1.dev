@@ -368,7 +368,11 @@ const bad = (n) => require(n);
 test('parseArgs: defaults', () => {
   const opt = parseArgs([]);
   assert.equal(opt.chunk, CHUNK_DEFAULT);
-  assert.equal(opt.chunk, 20);
+  assert.equal(opt.chunk, 53);
+  assert.equal(lib.CHUNK_MAX, 53, 'one function is one write, the limit is 60, the margin is 7');
+  assert.equal(lib.CHUNK_SAFE, 20, 'the way back');
+  assert.equal(opt.gate, false);
+  assert.equal(opt.resume, false);
   assert.equal(opt.delaySec, 0);
   assert.equal(opt.graph, 'lib');
   assert.equal(opt.dryRun, false);
@@ -381,6 +385,10 @@ test('parseArgs: --delay 0 gives 0, and other values parse', () => {
   assert.equal(parseArgs(['--delay', '15']).delaySec, 15);
   assert.equal(parseArgs(['--delay=7']).delaySec, 7);
   assert.equal(parseArgs(['--chunk', '30']).chunk, 30);
+  assert.equal(parseArgs(['--chunk', '20']).chunk, 20, 'the way back to the old batch size');
+  assert.equal(parseArgs(['--chunk', '53']).chunk, 53);
+  assert.equal(parseArgs(['--resume', '--chunk', '20']).resume, true);
+  assert.equal(parseArgs(['--gate']).gate, true);
   assert.equal(parseArgs(['--chunk', '1']).chunk, 1);
   const old = parseArgs(['--chunk', '10', '--delay', '15', '--graph', 'source', '--per-batch-predeploy']);
   assert.deepEqual([old.chunk, old.delaySec, old.graph, old.perBatchPredeploy], [10, 15, 'source', true]);
@@ -395,7 +403,14 @@ test('parseArgs: bad input is rejected, never guessed', () => {
   for (const bad of [
     ['--chunk', '0'],
     ['--chunk', 'abc'],
-    ['--chunk', '31'],
+    ['--chunk', '54'],
+    ['--chunk', '60'],
+    // The gate cannot be told to leave the tests out, and it never deploys.
+    ['--gate', '--skip-tests'],
+    ['--gate', '--dry-run'],
+    ['--gate', '--all'],
+    ['--resume', '--all'],
+    ['--resume', '--base', 'abc'],
     ['--chunk', '2.5'],
     ['--chunk', '-3'],
     ['--chunk'],
@@ -421,7 +436,7 @@ test('parseArgs: bad input is rejected, never guessed', () => {
 
 test('toBatches: every target lands in exactly one batch', () => {
   const targets = Array.from({ length: 159 }, (_, i) => `fn${i}`);
-  for (const [chunk, count] of [[20, 8], [30, 6], [10, 16], [1, 159], [159, 1]]) {
+  for (const [chunk, count] of [[53, 3], [20, 8], [30, 6], [10, 16], [1, 159], [159, 1]]) {
     const batches = toBatches(targets, chunk);
     assert.equal(batches.length, count, `chunk ${chunk}`);
     assert.ok(batches.every((b) => b.length >= 1 && b.length <= chunk));
@@ -547,8 +562,10 @@ test('runBatches: a failed batch stops the run and lists what is left', async ()
   assert.deepEqual([res.status, res.finished, res.exitCode], ['failed', 1, 2]);
   const text = run.out.join('\n');
   assert.match(text, /Batch 2 failed \(exit 2\)/);
-  assert.match(text, /Deployed before it:\n {4}batch 1: a, b/);
-  assert.match(text, /Not deployed, or only partly:\n {4}batch 2: c, d\n {4}batch 3: e/);
+  assert.match(text, /Updated in this run, the new code is live:\n {4}batch 1 \(2\): a, b/);
+  assert.match(text, /No result line, treat as not deployed:\n {4}batch 2 \(2\): c, d/);
+  assert.match(text, /Not started:\n {4}batch 3 \(1\): e/);
+  assert.deepEqual(res.remaining, ['c', 'd', 'e']);
 });
 
 test('runBatches: Ctrl+C during a batch reports finished, cut short and not deployed', async () => {
@@ -745,7 +762,7 @@ test('predeploy as a process: a wrong hash exits 1, the right hash exits 0', () 
   const dir = makeHashDir('pre-process');
   // A copy of the two scripts next to the temp lib, so the hook looks at the temp folder.
   mkdirSync(path.join(dir, 'scripts'));
-  for (const f of ['predeploy.mjs', 'deploy-lib.mjs']) {
+  for (const f of ['predeploy.mjs', 'deploy-lib.mjs', 'deploy-safety.mjs']) {
     writeFileSync(path.join(dir, 'scripts', f), readFileSync(path.join(SCRIPTS_DIR, f)));
   }
   const run = (hash) => {
@@ -879,9 +896,10 @@ test('deploy-changed --dry-run on a temp repo: plan, type-only skip, stale lib, 
   const before = libState();
 
   assert.match(dryRun(), /No changes under functions\/\. Nothing to deploy\./);
-  assert.match(dryRun('--all'), /Deploy plan {2}\(9\/9 functions, 1 batch\(es\) of <=20\)/);
+  assert.match(dryRun('--all'), /Deploy plan {2}\(9\/9 functions, 1 batch\(es\) of <=53\)/);
   assert.match(dryRun('--all', '--chunk', '4'), /9\/9 functions, 3 batch/);
-  assert.match(dryRun('--chunk', '31'), /EXIT 1[\s\S]*--chunk must be 1 to 30/);
+  assert.match(dryRun('--all', '--chunk', '20'), /1 batch\(es\) of <=20\)/);
+  assert.match(dryRun('--chunk', '54'), /EXIT 1[\s\S]*--chunk must be 1 to 53/);
 
   // An uncommitted edit to shapes.ts, with lib still at least as new as source.
   const shapes = path.join(fx.srcDir, 'shapes.ts');

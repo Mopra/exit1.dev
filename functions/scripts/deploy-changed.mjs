@@ -6,7 +6,11 @@
  * `firebase deploy --only functions` issues one WRITE call per function and
  * blows past Gen2's hard quota of 60 deploy/delete calls per 60s per region
  * (not increasable). This script deploys only the functions your changes
- * affect, in batches of 20.
+ * affect, in batches of 53 (one function is one write, so 53 leaves a margin
+ * of 7). Batches run one after the other, and a batch never starts less than
+ * 90 s after the one before it when the two together would pass 60 writes.
+ * THE WAY BACK to the old batches of 20: `--chunk 20` for one run, or set
+ * CHUNK_DEFAULT to CHUNK_SAFE in deploy-lib.mjs for every run.
  *
  * Rule for all of it: when in doubt, deploy more, never less.
  *
@@ -38,15 +42,71 @@
  * `export { a, b } from './x'` and `lazy(...)`, nothing else.
  *
  * What a real run does, in order:
- *   1. lint, delete lib/, build. Once, not once per batch.
- *   2. run the test suite. A failure stops the deploy.
- *   3. hash lib/ and hand the hash to every batch. The predeploy hook
- *      (predeploy.mjs) skips lint and build when the hash still matches.
- *   4. deploy batch after batch, checking the hash after each one.
- *   5. print one summary line: functions, batches, seconds.
+ *   1. check the firebase-tools version. Only a cleared version may deploy
+ *      (FIREBASE_TOOLS_CLEARED in deploy-safety.mjs).
+ *   2. take the deploy lock. It is one file per Firebase project, in the
+ *      user's home folder (~/.exit1-deploy/lock-<project id>.json, the id is
+ *      the default project in .firebaserc), so every checkout and every
+ *      session of this user on this machine sees the same one. A second run
+ *      stops and says who holds it. The script touches the lock every 20 s,
+ *      and while a firebase call runs the pid it started is in the lock too.
+ *      What the lock does:
+ *      - A run that ends by itself, by an error, by the second Ctrl+C or by
+ *        SIGTERM stops a firebase call that still runs (on Windows the whole
+ *        process tree, taskkill /T) and only then removes the lock.
+ *      - A run that was killed hard (Task Manager, taskkill /F, a wrapper
+ *        that ends the process, usually also a closed console window) runs
+ *        no code. Its lock stays, and its firebase call may live on: on
+ *        Windows the pid in the lock is the cmd.exe wrapper, which dies with
+ *        the script, while the firebase process under it does not. So pids
+ *        cannot tell, and the next run waits by the clock: such a lock is
+ *        taken over, with a note, only after 6 quiet minutes. Until then
+ *        the next run refuses and says how long to wait.
+ *      What it does not do: it does not see a deploy from another machine
+ *      or another Windows user, it does not see a plain `firebase deploy`
+ *      typed by hand, and the 6 minutes do not cover a call that keeps
+ *      retrying after quota answers for longer than that.
+ *      A lock nobody touched for 45 minutes is stale whatever its pids say.
+ *   3. the gate, once per run: lint, delete lib/, build, run the test suite,
+ *      then write a stamp (functions/.deploy-gate.local) with a hash of what
+ *      was tested: src, lib with its tests, scripts, package files. The
+ *      inputs are hashed before lint and again after the tests: if a file was
+ *      saved in between, no stamp is written and the run stops. When a stamp
+ *      for exactly these files is already there and lib is not older than
+ *      src, the gate is not repeated. `--gate` runs the gate alone, ahead of
+ *      a deploy, under the same lock.
+ *   4. before every batch: the stamp must still match the files on disk, and
+ *      the lock must still be ours. If not, the batch is not started. The
+ *      predeploy hook (predeploy.mjs) still gets the hash of lib and skips
+ *      lint and build when it matches.
+ *   5. deploy batch after batch, checking the hash of lib after each one.
+ *   6. stop when a call fails or Google answers with its write quota (429,
+ *      "Quota Exceeded", RESOURCE_EXHAUSTED). The run then lists what is live,
+ *      what failed and what was not started, and writes those names to
+ *      functions/.deploy-resume.local. `--resume` deploys exactly them. A
+ *      function leaves that list only when a run really deployed it. A run
+ *      that ends clean but leaves entries behind says so in its last lines.
+ *   7. print the summary line and the timing: total, gate, every batch.
  * Ctrl+C stops it: it waits for the running step, then lists the batches that
  * finished and the functions that were not deployed. A second Ctrl+C leaves at
  * once.
+ *
+ * There is no way to deploy without the gate except --skip-tests, which says
+ * so loudly at the start and at the end of the run.
+ *
+ * Exit codes:
+ *     0  everything this run selected is live, and no older run left
+ *        functions behind on the resume list
+ *     1  nothing was deployed (bad arguments, lock held, lint, build or tests
+ *        failed, files changed during the gate, CLI version not cleared), or
+ *        lib changed under the run and the fleet is split
+ *     3  not everything is live: a call failed or a batch was refused, or the
+ *        run itself was clean but an older stopped run still has functions
+ *        on the resume list. The last lines name them and the command.
+ *     4  Google answered with its write quota. Also when the CLI retried
+ *        through it and everything is live: the next deploy should use
+ *        --chunk 20.
+ *   130  Ctrl+C
  *
  * Usage (run from functions/):
  *   npm run deploy:changed                 # deploy fns affected by uncommitted changes
@@ -59,8 +119,22 @@
  *   npm run deploy:changed -- --dry-run    # print the plan. Deploys nothing, builds nothing,
  *                                          # never touches lib/.
  *   npm run deploy:changed -- --yes        # allow an unexpected full deploy (otherwise it aborts)
- *   npm run deploy:changed -- --chunk 30   # batch size, 1 to 30. Default 20.
- *   npm run deploy:changed -- --delay 15   # seconds to wait between batches. Default 0.
+ *   npm run deploy:changed -- --chunk 20   # batch size, 1 to 53. Default 53. 20 is the old,
+ *                                          # proven size: use it after any quota trouble.
+ *   npm run deploy:changed -- --delay 15   # extra seconds to wait between batches. Default 0.
+ *   npm run deploy:changed -- --gate       # lint, build and tests only, and stamp the result.
+ *                                          # Deploys nothing. The next deploy of the same files
+ *                                          # does not run them again.
+ *   npm run deploy:changed -- --resume --chunk 20
+ *                                          # finish what a stopped run left behind, from the
+ *                                          # same build. Refuses when the code changed since.
+ *                                          # Without --chunk a resume uses batches of 20.
+ *   EXIT1_FIREBASE_BIN=<fake> ... -- --fake-firebase
+ *                                          # tests of this script only: the calls go to a fake
+ *                                          # program. Nothing is deployed and the run says so
+ *                                          # in its last line. The variable without the flag is
+ *                                          # ignored with a warning. A fake run keeps its own
+ *                                          # stamp and resume files, which a real run never reads.
  *   npm run deploy:changed -- --graph source   # count every import in the source text
  *   npm run deploy:changed -- --skip-tests     # emergencies only: deploy without running the tests
  *   npm run deploy:changed -- --per-batch-predeploy   # lint and build again in every batch
@@ -69,13 +143,15 @@
  *                                          # what would a change to this file deploy?
  *
  * Old behaviour, if the new one misbehaves:
- *   --chunk 10 --delay 15 --graph source --per-batch-predeploy
+ *   --chunk 20                                             batches as before 2026-12-30
+ *   --chunk 10 --delay 15 --graph source --per-batch-predeploy    the oldest, slowest way
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import {
+  CHUNK_SAFE,
   HASH_ENV,
   SKIP_TESTS_ENV,
   TESTS_RAN_ENV,
@@ -98,8 +174,33 @@ import {
   selectTargets,
   toBatches,
 } from './deploy-lib.mjs';
+import {
+  GATE_FILE,
+  GATE_FILE_FAKE,
+  RESUME_FILE,
+  RESUME_FILE_FAKE,
+  checkGate,
+  clearResume,
+  cliVersionVerdict,
+  exitCodeFor,
+  firebaseCommand,
+  gateHash,
+  gateInputHash,
+  holdLockForProcess,
+  lockPathFor,
+  nextResume,
+  parseCliVersion,
+  projectIdFrom,
+  readResume,
+  resumeCommands,
+  resumeInputs,
+  resumeVerdict,
+  saveResume,
+  timingLines,
+  writeGateStamp,
+} from './deploy-safety.mjs';
 
-const LONG_BATCH_SEC = 300;
+const ARGV = process.argv.slice(2);
 const STARTED = Date.now();
 const elapsedSec = () => Math.round((Date.now() - STARTED) / 1000);
 
@@ -111,16 +212,27 @@ const fail = (msg, code = 1) => {
 // ---- args ----------------------------------------------------------------
 let OPT;
 try {
-  OPT = parseArgs(process.argv.slice(2));
+  OPT = parseArgs(ARGV);
 } catch (err) {
   fail(`${err.message} Nothing was deployed.`);
 }
+
+// Which program the deploy calls go to. The tests of this script use a fake,
+// and only --fake-firebase together with EXIT1_FIREBASE_BIN gets one.
+const CLI = firebaseCommand({ fakeFlag: OPT.fakeFirebase, envBin: process.env.EXIT1_FIREBASE_BIN });
+if (CLI.error) fail(`${CLI.error} Nothing was deployed.`);
+if (CLI.warning) console.warn(`\n${CLI.warning}\n`);
+const FIREBASE = CLI.command;
+const FAKE = CLI.fake;
+const fakeLine = () => `!!! FAKE RUN (--fake-firebase): NOTHING WAS DEPLOYED. Every call went to "${FIREBASE}", not to firebase. !!!`;
+if (FAKE) console.warn(`\n${fakeLine()}\n`);
 
 // ---- Ctrl+C --------------------------------------------------------------
 // The console sends Ctrl+C to the child process as well, so the running step
 // ends on its own. This script waits for it and then says where things stand.
 const interrupt = new AbortController();
 let child = null; // the running npm or firebase process
+let lock = null; // the deploy lock, once taken
 let deploying = false;
 let batches = [];
 const progress = { finished: 0, running: null };
@@ -141,24 +253,57 @@ process.on('SIGINT', () => {
     return;
   }
   console.error(interruptReport(batches, progress.finished, progress.running));
-  if (child) console.error('  The firebase process may still be running.');
+  // Leaving ends the lock, and the lock is not released over a live call: the
+  // exit handler of the lock stops the firebase call first.
   process.exit(130);
 });
 
-/** Run a shell command in functions/, output straight to the terminal. Resolves to its exit code. */
-function run(command, env = process.env) {
+const CAPTURE_MAX = 8 * 1024 * 1024;
+
+/**
+ * Run a shell command in functions/. Resolves to its exit code. The output
+ * goes straight to the terminal. With `capture` it is also kept, and the
+ * promise resolves to { code, output }: a firebase call is read afterwards
+ * for what it deployed and for quota answers.
+ */
+function run(command, env = process.env, { capture = false } = {}) {
   return new Promise((resolve) => {
-    const proc = spawn(command, { cwd: FUNCTIONS_DIR, stdio: 'inherit', shell: true, env });
+    const proc = spawn(command, { cwd: FUNCTIONS_DIR, stdio: capture ? ['inherit', 'pipe', 'pipe'] : 'inherit', shell: true, env });
     child = proc;
+    // A firebase call writes to Google. Its pid goes into the lock, so a run
+    // that dies leaves a lock that holds for as long as the call lives.
+    if (capture && proc.pid) lock?.setChild(proc.pid);
+    let output = '';
+    const keep = (stream, target) =>
+      stream?.on('data', (chunk) => {
+        target.write(chunk);
+        if (output.length < CAPTURE_MAX) output += chunk.toString('utf8');
+      });
+    keep(proc.stdout, process.stdout);
+    keep(proc.stderr, process.stderr);
     const done = (code) => {
       if (child === proc) child = null;
-      resolve(code);
+      resolve(capture ? { code, output } : code);
     };
+    // The moment the call is gone its pid is taken out of the lock: a pid that
+    // stays could later belong to another program.
+    if (capture) proc.once('exit', () => lock?.setChild(null));
     proc.on('error', (err) => {
       console.error(`  could not start "${command}": ${err.message}`);
+      if (capture) lock?.setChild(null);
       done(1);
     });
-    proc.on('exit', (code, signal) => done(code ?? (signal ? 130 : 1)));
+    // 'close' comes after the output streams have ended, so nothing is lost.
+    // A helper process that outlives the command can hold a stream open, so
+    // 3 s after 'exit' the answer is given anyway.
+    let settled = false;
+    const finish = (code, signal) => {
+      if (settled) return;
+      settled = true;
+      done(code ?? (signal ? 130 : 1));
+    };
+    proc.on('close', finish);
+    proc.on('exit', (code, signal) => setTimeout(() => finish(code, signal), 3000).unref());
   });
 }
 
@@ -174,8 +319,116 @@ const SRC_DIR = path.join(FUNCTIONS_DIR, 'src');
 const LIB_DIR = path.join(FUNCTIONS_DIR, 'lib');
 const INDEX_TS = path.join(SRC_DIR, 'index.ts');
 
+// A fake run keeps its own stamp and resume list. A real run never reads them.
+const GATE_PATH = path.join(FUNCTIONS_DIR, FAKE ? GATE_FILE_FAKE : GATE_FILE);
+const RESUME_PATH = path.join(FUNCTIONS_DIR, FAKE ? RESUME_FILE_FAKE : RESUME_FILE);
+
 const norm = (p) => p.split(path.sep).join('/');
 const rel = (f) => norm(path.relative(REPO_ROOT, f));
+
+// ---- the lock, the CLI version and the gate -------------------------------
+/**
+ * One deploy per Firebase project at a time, whatever checkout it starts from.
+ * Released when this process ends, after any running firebase call is stopped.
+ */
+function takeLock() {
+  let projectId = null;
+  try {
+    projectId = projectIdFrom(readFileSync(path.join(REPO_ROOT, '.firebaserc'), 'utf8'));
+  } catch {
+    // no .firebaserc
+  }
+  if (!projectId) fail('Cannot read the default project id from .firebaserc, so there is no telling which deploy lock to take. Nothing was deployed.');
+  // The lock is for the default project, also when `firebase use` points elsewhere. This repo has one project.
+  const file = lockPathFor(projectId);
+  let got;
+  try {
+    got = holdLockForProcess({ file, command: `deploy-changed ${ARGV.join(' ')}`.trim(), cwd: FUNCTIONS_DIR });
+  } catch (err) {
+    fail(`Cannot write the deploy lock ${file} (${err.code ?? err.message}). Without it two deploys could run at once. Nothing was deployed.`);
+  }
+  if (!got.ok) fail(got.message);
+  lock = got;
+}
+
+function checkCli() {
+  const out = spawnSync(`${FIREBASE} --version`, { cwd: FUNCTIONS_DIR, shell: true, encoding: 'utf8' });
+  const verdict = cliVersionVerdict(parseCliVersion(out.stdout));
+  if (!verdict.ok) fail(`${verdict.message}\n  Nothing was deployed.`);
+  console.log(`CLI:         ${verdict.message}`);
+}
+
+async function step(label, command) {
+  const t0 = Date.now();
+  console.log(`\n▶ ${label}: ${command}`);
+  const code = await run(command);
+  if (interrupt.signal.aborted) fail(`Interrupted during ${label.toLowerCase()}. Nothing was deployed.`, 130);
+  if (code !== 0) fail(`${label} failed (exit ${code}). Nothing was deployed.`, code);
+  const sec = Math.round((Date.now() - t0) / 1000);
+  console.log(`  ${label} took ${sec}s`);
+  return sec;
+}
+
+const gateTiming = { mode: 'ran', lintSec: 0, buildSec: 0, testsSec: 0, passedAt: null };
+
+/**
+ * Lint, clean build, tests, then the stamp. Once per run. With a stamp that
+ * matches the files on disk it does nothing, unless `force` is set. The stamp
+ * is written only when all three came back clean and no file moved meanwhile.
+ */
+async function runGate({ force = false } = {}) {
+  if (!force) {
+    const verdict = checkGate(FUNCTIONS_DIR, GATE_PATH);
+    // A matching stamp is not enough: lib must also be at least as new as src.
+    const fresh = verdict.ok && existsSync(path.join(LIB_DIR, 'index.js')) ? libFreshness(FUNCTIONS_DIR) : null;
+    if (fresh?.fresh) {
+      console.log(`\nGate: lint, build and tests passed for exactly these files at ${verdict.passedAt}. Not running them again.`);
+      Object.assign(gateTiming, { mode: 'reused', passedAt: verdict.passedAt });
+      return;
+    }
+    const why = !verdict.ok
+      ? verdict.message
+      : fresh
+        ? `lib is older than ${fresh.stale.length} source file(s) (${fresh.stale.slice(0, 3).map((f) => path.basename(f)).join(', ')}), so it may not be built from them.`
+        : 'lib is missing.';
+    console.log(`\nGate: ${why} Running lint, build and tests now.`);
+  }
+  const changedDuringGate =
+    'Files changed during the gate: source, scripts, package files or lib moved between the start of lint and the end of the tests. ' +
+    'So lib may not match src, and the result is for other files. No stamp written, nothing was deployed. ' +
+    'Run it again when nothing else edits or builds in this tree.';
+  // What goes in. Taken before anything runs, compared when everything has run.
+  const inputs = gateInputHash(FUNCTIONS_DIR);
+  // Lint first: a lint error should not cost us the existing lib.
+  gateTiming.lintSec = await step('Lint', 'npm run lint');
+  // A clean build, so no stale .js from a deleted source file is uploaded.
+  rmSync(LIB_DIR, { recursive: true, force: true });
+  gateTiming.buildSec = await step('Build', 'npm run build');
+  if (!existsSync(path.join(LIB_DIR, 'index.js'))) fail('Build left no lib/index.js. Nothing was deployed.');
+  if (OPT.skipTests) {
+    if (gateInputHash(FUNCTIONS_DIR) !== inputs) fail(changedDuringGate);
+    console.warn('\n!!! --skip-tests: DEPLOYING WITHOUT RUNNING THE TEST SUITE. Emergencies only. No gate stamp is written. !!!\n');
+    gateTiming.mode = 'no-tests';
+    return;
+  }
+  const tested = gateHash(FUNCTIONS_DIR);
+  gateTiming.testsSec = await step('Tests', 'npm run test:built');
+  if (gateInputHash(FUNCTIONS_DIR) !== inputs || gateHash(FUNCTIONS_DIR) !== tested) fail(changedDuringGate);
+  writeGateStamp(GATE_PATH, { hash: tested, seconds: gateTiming.lintSec + gateTiming.buildSec + gateTiming.testsSec });
+  gateTiming.passedAt = new Date().toISOString();
+  console.log('  Gate passed. Stamp written.');
+}
+
+// --gate: the gate alone. It takes the lock too, because it deletes and
+// rebuilds lib, and a deploy in flight uploads from lib.
+if (OPT.gate) {
+  takeLock();
+  await runGate({ force: true });
+  console.log(timingLines({ totalSec: elapsedSec(), gate: gateTiming, batches: [], planned: 0 }));
+  console.log('\n✓ Gate passed. Nothing was deployed. A deploy of these same files will not run the tests again.');
+  if (FAKE) console.warn(`\n${fakeLine()}`);
+  process.exit(0);
+}
 
 // A git error must never read as "no changes". runGit throws, and this stops the run.
 function git(args, opts) {
@@ -198,6 +451,15 @@ try {
 if (fnToFile.size === 0) fail('Could not parse any functions from src/index.ts. Aborting.');
 const ALL_FNS = [...fnToFile.keys()].sort();
 
+// --resume: the targets come from the file a stopped run left, not from git.
+let RESUME = null;
+if (OPT.resume) {
+  const file = readResume(RESUME_PATH);
+  const verdict = resumeVerdict(file, { allFns: ALL_FNS, libHash: null });
+  if (!verdict.ok) fail(`${verdict.message} Nothing was deployed.`);
+  RESUME = { ...file, targets: verdict.targets };
+}
+
 // ---- 2. changed files ----------------------------------------------------
 function changedFiles() {
   if (OPT.pretendChanged.length) {
@@ -219,7 +481,7 @@ let inFunctions = [];
 let changedSrc = [];
 let fixedFullReason; // set when every function must go, whatever the graph says
 
-if (!OPT.all) {
+if (!OPT.all && !RESUME) {
   const changed = changedFiles();
   inFunctions = changed.filter((f) => f.startsWith(FUNCTIONS_DIR + path.sep) || isFullDeployTrigger(rel(f)));
 
@@ -270,7 +532,8 @@ if (!OPT.all) {
 // resolves to every function without an explicit --all, stop and make the human
 // opt in.
 function refuseSurpriseFullDeploy(reason) {
-  if (OPT.all || OPT.yes || OPT.dryRun) return;
+  // A resume was already agreed to when the stopped run was started.
+  if (OPT.all || OPT.yes || OPT.dryRun || RESUME) return;
   console.error(`✖ This resolved to a FULL deploy of all ${ALL_FNS.length} functions (${reason}).`);
   console.error('  That is the slow path you are trying to avoid.');
   console.error('  If you really mean it, re-run with --all (batched) or add --yes. Or commit that change and deploy only what you touched.');
@@ -289,6 +552,9 @@ const computedReason = (where) => `a require() or import() with a computed targe
 
 /** Plan for one graph: { targets, reason }. */
 function planWith(graph) {
+  if (RESUME) {
+    return { targets: RESUME.targets, reason: `--resume: what the run stopped at ${RESUME.stoppedAt} left behind (${RESUME.reason})` };
+  }
   if (OPT.all) return { targets: ALL_FNS, reason: '--all flag' };
   if (fixedFullReason) return { targets: ALL_FNS, reason: fixedFullReason };
   const sel = selectTargets({ fnToFile, graph, indexFile: INDEX_TS, changed: changedSrc });
@@ -301,7 +567,7 @@ function planWith(graph) {
 }
 
 const sourceGraph = buildSourceGraph(SRC_DIR, ts);
-if (!OPT.all && !fixedFullReason && sourceGraph.nonLiteral.length) {
+if (!OPT.all && !RESUME && !fixedFullReason && sourceGraph.nonLiteral.length) {
   fixedFullReason = computedReason(sourceGraph.nonLiteral.map((w) => `src/${w}`).join('; '));
 }
 const sourcePlan = planWith(sourceGraph);
@@ -320,6 +586,7 @@ if (sourcePlan.targets.length === 0) nothingToDeploy();
  */
 function choosePlan({ preBuild = false } = {}) {
   const out = { plan: sourcePlan, graphNote: 'source (--graph source)', skippedTypeOnly: [] };
+  if (RESUME) return { ...out, graphNote: 'not needed (--resume)' };
   if (OPT.all) return { ...out, graphNote: 'not needed (--all)' };
   if (OPT.graph !== 'lib') return out;
   if (OPT.dryRun) {
@@ -353,7 +620,7 @@ function choosePlan({ preBuild = false } = {}) {
 // Refuse a surprise full deploy now, before lint, lib delete, build and tests,
 // wherever the answer is already known. The check after the build stays.
 if (fixedFullReason) refuseSurpriseFullDeploy(fixedFullReason);
-if (!OPT.dryRun && !OPT.all && !OPT.yes) {
+if (!OPT.dryRun && !OPT.all && !OPT.yes && !RESUME) {
   const isFull = (plan) => plan.targets.length === ALL_FNS.length;
   if (OPT.graph === 'source') {
     if (isFull(sourcePlan)) refuseSurpriseFullDeploy(sourcePlan.reason);
@@ -364,34 +631,26 @@ if (!OPT.dryRun && !OPT.all && !OPT.yes) {
   }
 }
 
-// ---- 5. build once (real runs only) --------------------------------------
-async function step(label, command) {
-  const t0 = Date.now();
-  console.log(`\n▶ ${label}: ${command}`);
-  const code = await run(command);
-  if (interrupt.signal.aborted) fail(`Interrupted during ${label.toLowerCase()}. Nothing was deployed.`, 130);
-  if (code !== 0) fail(`${label} failed (exit ${code}). Nothing was deployed.`, code);
-  console.log(`  ${label} took ${Math.round((Date.now() - t0) / 1000)}s`);
-}
-
+// ---- 5. version, lock and gate (real runs only) --------------------------
 if (!OPT.dryRun) {
-  // Lint first: a lint error should not cost us the existing lib.
-  await step('Lint', 'npm run lint');
-  // A clean build, so no stale .js from a deleted source file is uploaded.
-  rmSync(LIB_DIR, { recursive: true, force: true });
-  await step('Build', 'npm run build');
-  if (!existsSync(path.join(LIB_DIR, 'index.js'))) fail('Build left no lib/index.js. Nothing was deployed.');
-  if (OPT.skipTests) {
-    console.warn('\n!!! --skip-tests: DEPLOYING WITHOUT RUNNING THE TEST SUITE. Emergencies only. !!!\n');
-  } else {
-    await step('Tests', 'npm run test:built');
+  checkCli();
+  takeLock();
+  await runGate();
+  if (RESUME) {
+    // The functions the stopped run did update run that build. The rest must get the same one.
+    const verdict = resumeVerdict(RESUME, { allFns: ALL_FNS, libHash: hashLib(FUNCTIONS_DIR) });
+    if (!verdict.ok) fail(`${verdict.message}\n  Nothing was deployed.`);
+  } else if (readResume(RESUME_PATH)) {
+    console.log(`\nNote: a stopped run left ${readResume(RESUME_PATH).remaining.length} function(s) behind (${rel(RESUME_PATH)}). This run takes off that list only what it deploys itself.`);
   }
 }
 
 // ---- 6. pick the graph and the final plan --------------------------------
 const { plan, graphNote, skippedTypeOnly } = choosePlan();
 const { targets, reason } = plan;
-batches = toBatches(targets, OPT.chunk);
+// After a stop the write window may still be full: a resume goes in batches of 20 unless told otherwise.
+const CHUNK = RESUME && !OPT.chunkGiven ? CHUNK_SAFE : OPT.chunk;
+batches = toBatches(targets, CHUNK);
 
 // An ignored .env file never shows up in git, so an edit to it cannot be seen.
 function unseenEnvFiles() {
@@ -404,7 +663,7 @@ function unseenEnvFiles() {
 }
 
 console.log('');
-console.log(`Deploy plan  (${targets.length}/${ALL_FNS.length} functions, ${batches.length} batch(es) of <=${OPT.chunk})`);
+console.log(`Deploy plan  (${targets.length}/${ALL_FNS.length} functions, ${batches.length} batch(es) of <=${CHUNK})`);
 console.log(`Reason:      ${reason}`);
 console.log(`Graph:       ${graphNote}`);
 if (targets.length) console.log(`Functions:   ${targets.join(', ')}`);
@@ -420,7 +679,10 @@ console.log('');
 if (targets.length === 0) nothingToDeploy();
 
 if (OPT.dryRun) {
-  batches.forEach((b, i) => console.log(`  batch ${i + 1}: ${b.join(', ')}`));
+  const gateNow = checkGate(FUNCTIONS_DIR, GATE_PATH);
+  if (gateNow.ok && !libFreshness(FUNCTIONS_DIR).fresh) gateNow.ok = false; // a real run would not reuse it either
+  console.log(`Gate:        ${gateNow.ok ? `passed for these files at ${gateNow.passedAt}, a real run will not repeat it` : 'a real run runs lint, build and tests first'}`);
+  batches.forEach((b, i) => console.log(`  batch ${i + 1} (${b.length}): ${b.join(', ')}`));
   console.log('\n(dry run: nothing deployed, nothing built)');
   process.exit(0);
 }
@@ -441,31 +703,92 @@ delete deployEnv[HASH_ENV];
 delete deployEnv[TESTS_RAN_ENV];
 
 // The hash tells the predeploy hook that lint, build and tests already ran for
-// exactly these files. With --per-batch-predeploy the hook lints and builds in
-// every batch, as it did before. The tests still ran once, above, and the hook
-// is told so. After --skip-tests nobody ran them, and the hook says that instead.
+// exactly these files. From firebase-tools 15.27.0 the CLI skips that hook on a
+// filtered deploy, so the same check also runs here, before every batch.
+// With --per-batch-predeploy the hook lints and builds in every batch, as it
+// did before. The tests still ran once, above, and the hook is told so. After
+// --skip-tests nobody ran them, and the hook says that instead.
 const builtHash = hashLib(FUNCTIONS_DIR);
 if (!OPT.perBatchPredeploy) deployEnv[HASH_ENV] = builtHash;
 else if (OPT.skipTests) deployEnv[SKIP_TESTS_ENV] = '1';
 else deployEnv[TESTS_RAN_ENV] = '1';
 
+// Before every batch: is the lock still ours, and were exactly these files tested?
+const untested = gateTiming.mode === 'no-tests';
+function beforeBatch() {
+  if (!lock.touch()) {
+    return 'This run no longer holds the deploy lock. Another run took it over.';
+  }
+  if (untested) {
+    // --skip-tests left no stamp. The files must at least be the ones this run built.
+    return OPT.perBatchPredeploy || hashLib(FUNCTIONS_DIR) === builtHash ? null : 'lib, package.json or .env changed since this run built them.';
+  }
+  const verdict = checkGate(FUNCTIONS_DIR, GATE_PATH);
+  return verdict.ok ? null : `${verdict.message} Untested code is not deployed.`;
+}
+
+const originalArgs = RESUME ? String(RESUME.command ?? '').split(' ').filter(Boolean) : ARGV;
+
 deploying = true;
 const result = await runBatches({
   batches,
-  deploy: (batch) => run(`firebase deploy --only ${batch.map((fn) => `functions:${fn}`).join(',')}`, deployEnv),
+  deploy: (batch) => run(`${FIREBASE} deploy --only ${batch.map((fn) => `functions:${fn}`).join(',')}`, deployEnv, { capture: true }),
+  beforeBatch,
   // With --per-batch-predeploy every batch rebuilds lib, so there is no one build to hold on to.
   verify: () => OPT.perBatchPredeploy || hashLib(FUNCTIONS_DIR) === builtHash,
   delaySec: OPT.delaySec,
   signal: interrupt.signal,
-  longBatchSec: LONG_BATCH_SEC,
+  commands: resumeCommands(originalArgs),
   onProgress: (p) => Object.assign(progress, p),
 });
 
+// The resume list. A function leaves it only when this run really deployed
+// it. After a split nobody knows what runs where, so nothing is taken off.
+const split = result.status === 'split';
+const { deployed: deployedNow, own } = resumeInputs({ status: result.status, targets, remaining: result.remaining });
+const oldResume = readResume(RESUME_PATH);
+const next = nextResume({ old: oldResume, deployed: deployedNow, own, builtHash, command: originalArgs.join(' '), reason: result.status });
+if (next.body) saveResume(RESUME_PATH, next.body);
+else clearResume(RESUME_PATH);
+
 if (result.status === 'done') {
-  console.log(`\n✓ Done: ${targets.length} functions in ${batches.length} batch(es), ${elapsedSec()}s in all (batches alone ${result.seconds}s).`);
-  console.log('  Verify nothing was silently skipped:  firebase functions:list');
+  console.log(`\n${FAKE ? 'Fake run finished' : '✓ Done'}: ${targets.length} functions in ${batches.length} batch(es), ${elapsedSec()}s in all (batches alone ${result.seconds}s).`);
+  if (!FAKE) console.log('  Verify nothing was silently skipped:  firebase functions:list');
+} else if (split) {
+  console.error(`\n  Stopped after ${elapsedSec()}s with a split fleet, see above. Run the whole deploy again.`);
 } else {
-  const deployed = batches.slice(0, result.finished).flat().length;
-  console.error(`\n  Stopped after ${elapsedSec()}s: ${deployed} of ${targets.length} functions deployed, ${result.finished} of ${batches.length} batch(es) finished.`);
+  const left = result.remaining.length;
+  console.error(`\n  Stopped after ${elapsedSec()}s: ${targets.length - left} of ${targets.length} functions are live on the new code, ${result.finished} of ${batches.length} batch(es) finished.`);
 }
-process.exit(result.exitCode);
+if (untested) console.warn('\n!!! This run used --skip-tests: what it deployed was NOT tested. !!!');
+console.log(timingLines({
+  totalSec: elapsedSec(),
+  gate: gateTiming,
+  batches: result.batchSeconds.map((sec, i) => ({
+    count: batches[i].length,
+    sec,
+    waitSec: result.batchWaitSeconds[i] ?? 0,
+    status: result.status !== 'done' && i === result.stoppedAt ? result.status : 'ok',
+  })),
+  planned: batches.length,
+}));
+
+// Last, so it cannot be missed: what is still not deployed, and the command for it.
+if (next.body) {
+  const names = next.body.remaining;
+  console.error(`\n✖ NOT EVERYTHING IS LIVE: ${names.length} function(s) are still not deployed (${rel(RESUME_PATH)}):`);
+  console.error(`    ${names.join(', ')}`);
+  if (own.length === 0 && next.carried.length) {
+    console.error(`  This run finished what it was asked to do. They are left from the run that stopped at ${oldResume.stoppedAt}, and this run did not deploy them.`);
+  }
+  if (own.length || next.sameBuild) {
+    console.error(`  To finish them: ${resumeCommands(originalArgs).resumeCommand}`);
+  } else {
+    console.error('  They were meant for another build than the one on disk, so --resume refuses. Deploy them with the whole run again:');
+    console.error(`    ${resumeCommands(String(oldResume.command ?? '').split(' ').filter(Boolean)).rerunCommand}`);
+  }
+}
+const exitCode = exitCodeFor({ status: result.status, leftovers: next.body ? next.body.remaining.length : 0 });
+if (exitCode !== 0) console.error(`\nExit code ${exitCode}. The exit codes are listed at the top of scripts/deploy-changed.mjs.`);
+if (FAKE) console.warn(`\n${fakeLine()}`);
+process.exit(exitCode);
