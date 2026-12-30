@@ -9,6 +9,7 @@
   "hosting": {
     "public": "dist",
     "predeploy": [
+      "npm test",
       "npm run build"
     ],
     "ignore": [
@@ -212,7 +213,12 @@
         "*.local",
         ".mrr",
         "scripts",
-        "__tests__"
+        "__tests__",
+        "src",
+        "*.map",
+        "tsconfig*.json",
+        "*.tsbuildinfo",
+        ".eslintrc.js"
       ],
       "predeploy": [
         "node functions/scripts/predeploy.mjs"

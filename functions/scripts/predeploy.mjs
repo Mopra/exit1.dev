@@ -13,12 +13,16 @@
  *    hook only checks that lib still matches, so every batch uploads the same
  *    code without paying for lint and build again. On a mismatch it waits 3 s
  *    and looks once more (a file may be mid-write), then fails the batch.
+ *
+ * With --per-batch-predeploy that script passes no hash, so the hook lints and
+ * builds in every batch. It sets EXIT1_TESTS_ALREADY_RAN=1 instead: the tests
+ * ran once at the start of the run and are not repeated per batch.
  */
 
 import { execSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { HASH_ENV, SKIP_TESTS_ENV, hashLib } from './deploy-lib.mjs';
+import { HASH_ENV, SKIP_TESTS_ENV, TESTS_RAN_ENV, hashLib } from './deploy-lib.mjs';
 
 const FUNCTIONS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -34,8 +38,12 @@ export async function verifyPrebuilt(functionsDir, expected, { retryMs = 3000, w
   return hashLib(functionsDir) === expected;
 }
 
-/** Lint, build and test, as a manual deploy needs. Returns the commands it ran. */
-export function fullPredeploy(functionsDir, { skipTests = false, run, log = console.log } = {}) {
+/**
+ * Lint, build and test, as a manual deploy needs. Returns the commands it ran.
+ *   skipTests        nobody ran the tests. Said loudly.
+ *   testsAlreadyRan  deploy-changed.mjs ran them once before the first batch.
+ */
+export function fullPredeploy(functionsDir, { skipTests = false, testsAlreadyRan = false, run, log = console.log } = {}) {
   const exec = run ?? ((command) => execSync(command, { cwd: functionsDir, stdio: 'inherit' }));
   const ran = [];
   for (const command of ['npm run lint', 'npm run build']) {
@@ -44,6 +52,8 @@ export function fullPredeploy(functionsDir, { skipTests = false, run, log = cons
   }
   if (skipTests) {
     log(`\n!!! ${SKIP_TESTS_ENV} is set: DEPLOYING WITHOUT RUNNING THE TEST SUITE. Emergencies only. !!!\n`);
+  } else if (testsAlreadyRan) {
+    log('predeploy: the tests ran once at the start of this run. Not running them again for this batch.');
   } else {
     exec('npm run test:built');
     ran.push('npm run test:built');
@@ -63,7 +73,10 @@ async function main() {
     process.exit(1);
   }
   try {
-    fullPredeploy(FUNCTIONS_DIR, { skipTests: process.env[SKIP_TESTS_ENV] === '1' });
+    fullPredeploy(FUNCTIONS_DIR, {
+      skipTests: process.env[SKIP_TESTS_ENV] === '1',
+      testsAlreadyRan: process.env[TESTS_RAN_ENV] === '1',
+    });
   } catch (err) {
     console.error(`✖ predeploy failed (exit ${err.status ?? '?'}). Nothing is deployed.`);
     process.exit(err.status || 1);

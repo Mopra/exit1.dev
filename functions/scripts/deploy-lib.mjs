@@ -8,6 +8,7 @@
  * Rule for all of it: when in doubt, deploy more, never less.
  */
 
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -17,6 +18,8 @@ export const CHUNK_DEFAULT = 20;
 export const CHUNK_MAX = 30; // Google allows 60 writes per 60 s. One function is one write.
 export const HASH_ENV = 'EXIT1_PREBUILT_LIB_HASH';
 export const SKIP_TESTS_ENV = 'EXIT1_SKIP_TESTS';
+// Set by deploy-changed.mjs for --per-batch-predeploy: the tests ran once, up front.
+export const TESTS_RAN_ENV = 'EXIT1_TESTS_ALREADY_RAN';
 
 /** TypeScript from functions/node_modules. The build needs it anyway. */
 export function loadTypescript() {
@@ -107,9 +110,76 @@ export function parseArgs(argv) {
   return opt;
 }
 
+// ---- git -----------------------------------------------------------------
+
+export const GIT_MAX_BUFFER = 256 * 1024 * 1024;
+
+/**
+ * Run git and return its stdout, untrimmed. Any failure throws: an empty
+ * answer from a failed git would read as "no changes" and deploy nothing.
+ * An exit code listed in `allowExit` returns null instead (for commands that
+ * answer a yes or no question through their exit code).
+ */
+export function runGit(cwd, args, { allowExit = [], maxBuffer = GIT_MAX_BUFFER } = {}) {
+  try {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer });
+  } catch (err) {
+    if (typeof err.status === 'number' && allowExit.includes(err.status)) return null;
+    const why = typeof err.status === 'number' ? `exit ${err.status}` : err.code || 'no exit code';
+    const detail = String(err.stderr || '').trim().split('\n')[0];
+    throw new Error(`git ${args.join(' ')} failed (${why})${detail ? `: ${detail}` : ''}`);
+  }
+}
+
+/** Paths from git output written with -z. No quoting, so any file name survives. */
+export const splitNul = (out) => out.split('\0').filter(Boolean);
+
+/**
+ * Paths (from the repo root, forward slashes) that differ from what is deployed.
+ *   base           also count the commits from `base` to HEAD
+ *   committedOnly  leave the uncommitted tree out
+ * Renames are listed as a delete plus an add, so the old path is seen too.
+ * Throws when git fails, when `base` is not a commit, and when `base` is not an
+ * ancestor of HEAD: changes on the other side of the fork would be missed.
+ */
+export function listChangedPaths(repoRoot, { base, committedOnly = false } = {}) {
+  const set = new Set();
+  const add = (args) => splitNul(runGit(repoRoot, args)).forEach((p) => set.add(p));
+  if (base) {
+    if (runGit(repoRoot, ['rev-parse', '--verify', '--quiet', `${base}^{commit}`], { allowExit: [1] }) === null) {
+      throw new Error(`--base ${base} is not a commit git knows.`);
+    }
+    if (runGit(repoRoot, ['merge-base', '--is-ancestor', base, 'HEAD'], { allowExit: [1] }) === null) {
+      throw new Error(
+        `--base ${base} is not an ancestor of HEAD, so commits on its side of the fork would be missed. ` +
+          `Give a commit HEAD is built on (try: git merge-base ${base} HEAD), or run with --all.`,
+      );
+    }
+    add(['diff', '--name-only', '--no-renames', '-z', base, 'HEAD']);
+  }
+  if (!committedOnly) {
+    add(['diff', '--name-only', '--no-renames', '-z', 'HEAD']); // staged and unstaged
+    add(['ls-files', '--others', '--exclude-standard', '-z']); // untracked
+  }
+  return [...set];
+}
+
+// Files whose change sends every function out again. Paths from the repo root.
+const FULL_DEPLOY_FILES = ['functions/package.json', 'functions/package-lock.json', 'functions/tsconfig.json', 'firebase.json'];
+
+/** Does a change to this path (from the repo root, forward slashes) mean a full deploy? */
+export function isFullDeployTrigger(relPath) {
+  // .env files are uploaded and become the environment of every function.
+  return FULL_DEPLOY_FILES.includes(relPath) || /^functions\/\.env[^/]*$/.test(relPath);
+}
+
 // ---- small helpers -------------------------------------------------------
 
 export const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+
+/** Comments turned into spaces. Every character keeps its place, so offsets still map to lines. */
+const blankComments = (src) =>
+  src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' ')).replace(/\/\/[^\n]*/g, (m) => ' '.repeat(m.length));
 
 /** All files under `dir` (absolute paths), skipping directories named in `skipDirs`. */
 export function walkFiles(dir, skipDirs = ['__tests__', 'node_modules']) {
@@ -153,22 +223,45 @@ export function resolveSourceImport(fromFile, spec) {
 /**
  * Map every exported function name to the file it comes from.
  * `resolve(spec)` turns a relative import in index.ts into a file path, or null.
- * Throws when a lazy() export does not parse: mapping a function to nothing
- * would under-deploy without a word.
+ * Throws when a lazy() export does not parse, and on any export it does not
+ * understand (`export *`, `export const`, a re-export it cannot resolve):
+ * a function it cannot see would be left out without a word.
+ * Understood: `export { a, b as c } from './x'`, `export type { T } ...` and lazy().
  */
 export function parseIndexExports(src, resolve) {
   const map = new Map();
-  const reExport = /export\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/gs;
-  for (const m of src.matchAll(reExport)) {
+  const blanked = blankComments(src);
+  const lineAt = (offset) => blanked.slice(0, offset).split('\n').length;
+  const lineText = (offset) => src.split('\n')[lineAt(offset) - 1].trim();
+  let rest = blanked; // what is left once every understood export is taken out
+  const consume = (m) => {
+    rest = rest.slice(0, m.index) + ' '.repeat(m[0].length) + rest.slice(m.index + m[0].length);
+  };
+  // A type export emits nothing, so it cannot be a function.
+  for (const m of blanked.matchAll(/\bexport\s+type\s*\{[^}]*\}(\s*from\s*['"][^'"]+['"])?/g)) consume(m);
+  const reExport = /\bexport\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/gs;
+  for (const m of blanked.matchAll(reExport)) {
+    consume(m);
     const file = resolve(m[2]);
-    if (!file) continue;
-    for (const raw of stripComments(m[1]).split(',')) {
+    if (!file) {
+      throw new Error(`src/index.ts line ${lineAt(m.index)}: the export points at a module that cannot be resolved (${m[2]}).`);
+    }
+    for (const raw of m[1].split(',')) {
       const name = raw.trim();
-      if (!name) continue;
+      if (!name || /^type\s/.test(name)) continue;
       // `orig as alias`: the deployed name is the alias.
       const deployed = name.includes(' as ') ? name.split(/\s+as\s+/)[1].trim() : name;
       if (deployed) map.set(deployed, file);
     }
+  }
+  // The word inside a string ('./csv-export') is not an export.
+  rest = rest.replace(/'[^'\n]*'|"[^"\n]*"|`[^`]*`/g, (m) => ' '.repeat(m.length));
+  const unknown = rest.match(/\bexport\b/);
+  if (unknown) {
+    throw new Error(
+      `src/index.ts line ${lineAt(unknown.index)}: an export this script does not understand: ${lineText(unknown.index)}\n` +
+        "  It only reads export { a, b } from './x' and lazy(...). Use one of those, or teach parseIndexExports the new form.",
+    );
   }
   // Lazy exports: lazy((): typeof import('./x') => require('./x'), ['a', 'b']).
   // index.ts exports almost every function this way so a cold start only loads
@@ -231,6 +324,8 @@ export function regexSpecs(text) {
  *   constEnums names of `const enum` declarations
  * `eager` means the module loads as soon as this file loads. A require inside a
  * function body is not eager.
+ * `inLazyCall` means the import sits inside the function handed to a
+ * `lazy(() => ...)` call, the one place index.ts may defer a module.
  */
 export function astImports(ts, text, fileName) {
   const kind = /\.[cm]?js$/.test(fileName) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
@@ -249,9 +344,17 @@ export function astImports(ts, text, fileName) {
     return !!cur.parent && ts.isCallExpression(cur.parent) && cur.parent.expression === cur;
   };
 
-  const visit = (node, lazy) => {
+  const isLazyArg = (node) => {
+    if (!ts.isFunctionExpression(node) && !ts.isArrowFunction(node)) return false;
+    let cur = node;
+    while (cur.parent && ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+    const call = cur.parent;
+    return !!call && ts.isCallExpression(call) && ts.isIdentifier(call.expression) && call.expression.text === 'lazy' && call.arguments[0] === cur;
+  };
+
+  const visit = (node, lazy, inLazyCall) => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
-      const edge = { spec: node.moduleSpecifier.text, eager: true, reexport: false };
+      const edge = { spec: node.moduleSpecifier.text, eager: true, inLazyCall: false, reexport: false };
       edges.push(edge);
       // `import type` and `export type` can never emit a require, whatever the
       // target turns into, so they are not re-exports that could come back.
@@ -266,7 +369,7 @@ export function astImports(ts, text, fileName) {
       }
     } else if (ts.isExportDeclaration(node)) {
       if (node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
-        edges.push({ spec: node.moduleSpecifier.text, eager: true, reexport: !node.isTypeOnly });
+        edges.push({ spec: node.moduleSpecifier.text, eager: true, inLazyCall: false, reexport: !node.isTypeOnly });
       } else if (!node.isTypeOnly && node.exportClause && ts.isNamedExports(node.exportClause)) {
         for (const el of node.exportClause.elements) {
           if (!el.isTypeOnly) exportedLocals.add((el.propertyName ?? el.name).text);
@@ -277,7 +380,7 @@ export function astImports(ts, text, fileName) {
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
       const expr = node.moduleReference.expression;
       if (expr && ts.isStringLiteralLike(expr)) {
-        const edge = { spec: expr.text, eager: true, reexport: false };
+        const edge = { spec: expr.text, eager: true, inLazyCall: false, reexport: false };
         edges.push(edge);
         importsByName.set(node.name.text, edge);
       } else {
@@ -290,14 +393,15 @@ export function astImports(ts, text, fileName) {
       const isImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
       if (isRequire || isImport) {
         const arg = node.arguments[0];
-        if (arg && ts.isStringLiteralLike(arg)) edges.push({ spec: arg.text, eager: !lazy, reexport: false });
+        if (arg && ts.isStringLiteralLike(arg)) edges.push({ spec: arg.text, eager: !lazy, inLazyCall, reexport: false });
         else nonLiteral.push(lineOf(node));
       }
     }
     const childLazy = lazy || (ts.isFunctionLike(node) && !isIife(node));
-    ts.forEachChild(node, (child) => visit(child, childLazy));
+    const childInLazyCall = inLazyCall || isLazyArg(node);
+    ts.forEachChild(node, (child) => visit(child, childLazy, childInLazyCall));
   };
-  visit(sf, false);
+  visit(sf, false, false);
 
   // `import { X } from './b'` followed by `export { X }` is a re-export too.
   for (const name of exportedLocals) {
@@ -310,10 +414,17 @@ export function astImports(ts, text, fileName) {
 // ---- graphs --------------------------------------------------------------
 
 /**
- * A graph is { edges, eagerEdges }. Both map a file to the set of files it
- * imports. Files are absolute source paths in both the source graph and the lib
- * graph, so the two can be compared.
+ * A graph is { edges, eagerEdges, nonLiteral }. The two maps take a file to the
+ * set of files it imports. Files are absolute source paths in both the source
+ * graph and the lib graph, so the two can be compared. `nonLiteral` lists every
+ * require() or import() whose target is computed: no graph can follow those, so
+ * one entry means all functions.
+ *
+ * index is special. Its top-level code runs on every cold start, and a require
+ * inside one of its functions may be called from there. So every import in
+ * index counts as eager unless it sits inside a `lazy(() => ...)` call.
  */
+const isEagerEdge = (edge, file, indexFile) => edge.eager || (file === indexFile && !edge.inLazyCall);
 const addEdge = (map, from, to) => {
   if (!map.has(from)) map.set(from, new Set());
   map.get(from).add(to);
@@ -330,10 +441,12 @@ export function listSourceFiles(srcDir) {
  */
 export function buildSourceGraph(srcDir, ts) {
   const files = listSourceFiles(srcDir);
+  const indexFile = path.join(srcDir, 'index.ts');
   const edges = new Map();
   const eagerEdges = new Map();
   const reexportEdges = new Map();
   const constEnums = [];
+  const nonLiteral = [];
   for (const file of files) {
     const text = readFileSync(file, 'utf8');
     for (const spec of regexSpecs(text)) {
@@ -346,12 +459,15 @@ export function buildSourceGraph(srcDir, ts) {
       const target = resolveSourceImport(file, e.spec);
       if (!target) continue;
       addEdge(edges, file, target);
-      if (e.eager) addEdge(eagerEdges, file, target);
+      if (isEagerEdge(e, file, indexFile)) addEdge(eagerEdges, file, target);
       if (e.reexport) addEdge(reexportEdges, file, target);
     }
     for (const name of ast.constEnums) constEnums.push(`${path.basename(file)}: ${name}`);
+    if (ast.nonLiteral.length) {
+      nonLiteral.push(`${path.relative(srcDir, file).split(path.sep).join('/')} line ${ast.nonLiteral.join(', ')}`);
+    }
   }
-  return { files, edges, eagerEdges, reexportEdges, constEnums };
+  return { files, edges, eagerEdges, reexportEdges, constEnums, nonLiteral };
 }
 
 /** The source file an emitted lib file was built from, or null. */
@@ -368,7 +484,11 @@ export function libToSource(libFile, libDir, srcDir) {
  * are only used as types, so a type-only change does not reach the functions.
  *
  *   orphans    lib .js files with no source file
- *   reasons    why this graph must not be trusted (empty when it is fine)
+ *   reasons    why this graph must not be trusted (empty when it is fine).
+ *              The source graph is the fallback: it counts type imports too.
+ *   nonLiteral computed require() or import() targets, in lib or in source.
+ *              The source graph is just as blind to those, so there is no
+ *              fallback: selectTargets answers with every function.
  *   regexOnly / astOnly  edge counts seen by one reader and not the other
  *
  * `source` is the result of buildSourceGraph for the same tree. Its re-export
@@ -384,6 +504,8 @@ export function buildLibGraph(functionsDir, ts, source) {
   const astEdges = new Map();
   const orphans = [];
   const reasons = [];
+  const nonLiteral = source.nonLiteral.map((where) => `src/${where}`);
+  const indexFile = path.join(srcDir, 'index.ts');
   const libFiles = walkFiles(libDir).filter((f) => f.endsWith('.js'));
 
   const resolveLib = (fromLib, spec) => {
@@ -420,11 +542,11 @@ export function buildLibGraph(functionsDir, ts, source) {
       for (const target of resolveLib(libFile, e.spec)) {
         addEdge(edges, from, target);
         addEdge(astEdges, from, target);
-        if (e.eager) addEdge(eagerEdges, from, target);
+        if (isEagerEdge(e, from, indexFile)) addEdge(eagerEdges, from, target);
       }
     }
     if (ast.nonLiteral.length) {
-      reasons.push(`${path.relative(functionsDir, libFile)} has a require() or import() with a computed target (line ${ast.nonLiteral.join(', ')})`);
+      nonLiteral.push(`${path.relative(functionsDir, libFile).split(path.sep).join('/')} line ${ast.nonLiteral.join(', ')}`);
     }
   }
 
@@ -444,7 +566,7 @@ export function buildLibGraph(functionsDir, ts, source) {
     reasons.push('tsconfig.json could not be read');
   }
 
-  return { edges, eagerEdges, regexEdges, astEdges, orphans, reasons };
+  return { edges, eagerEdges, regexEdges, astEdges, orphans, reasons, nonLiteral };
 }
 
 /**
@@ -522,14 +644,28 @@ export function coldStartFiles(graph, indexFile) {
 }
 
 /**
+ * The first changed source path that is no longer on disk, or undefined. A
+ * deleted or renamed file has no node in the graph, so nothing can be said
+ * about who used it. Test files are left out: the graphs never read them.
+ */
+export function missingSource(changed) {
+  return changed.find((f) => !f.split(/[\\/]/).includes('__tests__') && !existsSync(f));
+}
+
+/**
  * Which functions do these changed files reach?
  *   fnToFile  Map of function name -> source file
- *   graph     { edges, eagerEdges }
- * Returns { all, targets, coldStartHit }. `all` is true when a changed file is
- * loaded by every function on cold start.
+ *   graph     { edges, eagerEdges, nonLiteral }
+ * Returns { all, targets, missing, computed, coldStartHit }. Every function is
+ * selected when a changed path is gone from disk (`missing`), when the code has
+ * a require() or import() with a computed target (`computed`), or when a
+ * changed file is loaded by every function on cold start (`coldStartHit`).
  */
 export function selectTargets({ fnToFile, graph, indexFile, changed }) {
   const allFns = [...fnToFile.keys()].sort();
+  const missing = missingSource(changed);
+  if (missing) return { all: true, targets: allFns, missing };
+  if (graph.nonLiteral?.length) return { all: true, targets: allFns, computed: graph.nonLiteral.join('; ') };
   const cold = coldStartFiles(graph, indexFile);
   const coldStartHit = changed.find((f) => cold.has(f));
   if (coldStartHit) return { all: true, targets: allFns, coldStartHit };
@@ -555,9 +691,11 @@ export function toBatches(targets, chunk) {
  * One hash over everything a deploy uploads that a build or an edit can change:
  * lib/**\/*.js, package.json, package-lock.json and any .env* file. Relative
  * paths and contents both count, so a file that appears or vanishes changes it.
+ * lib/__tests__ is left out: it is not uploaded, and by the time the hash is
+ * taken the tests have already run.
  */
 export function hashLib(functionsDir) {
-  const files = walkFiles(path.join(functionsDir, 'lib'), ['node_modules']).filter((f) => f.endsWith('.js'));
+  const files = walkFiles(path.join(functionsDir, 'lib'), ['node_modules', '__tests__']).filter((f) => f.endsWith('.js'));
   for (const name of ['package.json', 'package-lock.json']) {
     const p = path.join(functionsDir, name);
     if (isFile(p)) files.push(p);
@@ -574,4 +712,115 @@ export function hashLib(functionsDir) {
     hash.update('\0');
   }
   return hash.digest('hex');
+}
+
+// ---- running the batches -------------------------------------------------
+
+const batchLines = (batches, from, to) =>
+  batches.slice(from, to).map((b, i) => `    batch ${from + i + 1}: ${b.join(', ')}`).join('\n');
+
+/**
+ * What to tell the human after Ctrl+C.
+ *   finished  how many batches came back clean
+ *   running   index of the batch that was cut short, or null
+ */
+export function interruptReport(batches, finished, running = null) {
+  const lines = ['', '✖ Interrupted (Ctrl+C).'];
+  if (finished > 0) lines.push(`  Finished:\n${batchLines(batches, 0, finished)}`);
+  else if (running === null) lines.push('  Nothing was deployed.');
+  let next = finished;
+  if (running !== null) {
+    lines.push(`  Cut short, may be partly deployed:\n${batchLines(batches, running, running + 1)}`);
+    next = running + 1;
+  }
+  if (next < batches.length) lines.push(`  Not deployed:\n${batchLines(batches, next, batches.length)}`);
+  if (running !== null || next < batches.length) lines.push('  Re-run to deploy the rest.');
+  return lines.join('\n');
+}
+
+const sleepOrAbort = (ms, signal) =>
+  new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
+
+/**
+ * Deploy batch after batch. Nothing in here knows about firebase: `deploy`
+ * does the work, so the tests can run this without deploying.
+ *   deploy(batch, i)  resolves to an exit code
+ *   verify(i)         false when lib changed under the run (the fleet is split)
+ *   signal            an AbortSignal, aborted on Ctrl+C
+ * Returns { status, finished, exitCode, seconds, batchSeconds }. status is
+ * 'done', 'failed', 'interrupted' or 'split'. `finished` counts the batches
+ * that came back clean.
+ */
+export async function runBatches({
+  batches,
+  deploy,
+  verify = () => true,
+  delaySec = 0,
+  signal,
+  sleep = sleepOrAbort,
+  longBatchSec = 300,
+  onProgress = () => {},
+  now = Date.now,
+  log = console.log,
+  warn = console.warn,
+  error = console.error,
+}) {
+  const t0 = now();
+  const batchSeconds = [];
+  const result = (status, finished, exitCode) => ({
+    status,
+    finished,
+    exitCode,
+    seconds: Math.round((now() - t0) / 1000),
+    batchSeconds,
+  });
+  for (let i = 0; i < batches.length; i++) {
+    if (signal?.aborted) {
+      error(interruptReport(batches, i));
+      return result('interrupted', i, 130);
+    }
+    onProgress({ finished: i, running: i });
+    log(`\n▶ Batch ${i + 1}/${batches.length}: ${batches[i].join(', ')}`);
+    const b0 = now();
+    const code = await deploy(batches[i], i);
+    const tookSec = Math.round((now() - b0) / 1000);
+    batchSeconds.push(tookSec);
+    if (code !== 0) {
+      if (signal?.aborted) {
+        error(interruptReport(batches, i, i));
+        return result('interrupted', i, 130);
+      }
+      error(`\n✖ Batch ${i + 1} failed (exit ${code ?? '?'}).`);
+      if (i > 0) error(`  Deployed before it:\n${batchLines(batches, 0, i)}`);
+      error(`  Not deployed, or only partly:\n${batchLines(batches, i, batches.length)}`);
+      error('  Re-run to deploy the rest.');
+      return result('failed', i, code || 1);
+    }
+    log(`  batch ${i + 1} took ${tookSec}s`);
+    if (tookSec > longBatchSec) {
+      warn(`  Warning: that is long for ${batches[i].length} functions. The CLI hides quota waits as retries. If this keeps happening, use a smaller --chunk.`);
+    }
+
+    // Did anything rewrite lib while this batch was uploading? Then this batch,
+    // or the next one, ships different code than the batches before it.
+    if (!verify(i)) {
+      error(`\n✖ lib/, package.json or .env changed during batch ${i + 1}. Stopping.`);
+      error('  THE FLEET IS SPLIT: the functions below run the build from the start of this run,');
+      error(`  except batch ${i + 1}, which may have shipped either version.`);
+      error(`  Returned:\n${batchLines(batches, 0, i + 1)}`);
+      if (i < batches.length - 1) error(`  Not deployed:\n${batchLines(batches, i + 1, batches.length)}`);
+      error('  Something else is building in this tree. Stop it, then re-run the whole deploy.');
+      return result('split', i + 1, 1);
+    }
+    onProgress({ finished: i + 1, running: null });
+
+    if (i < batches.length - 1 && delaySec > 0 && !signal?.aborted) {
+      log(`  waiting ${delaySec}s before the next batch (Gen2 quota: 60 writes / 60s)`);
+      await sleep(delaySec * 1000, signal);
+    }
+  }
+  return result('done', batches.length, 0);
 }

@@ -8,7 +8,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -29,6 +29,7 @@ import {
   selectTargets,
   toBatches,
 } from '../deploy-lib.mjs';
+import * as lib from '../deploy-lib.mjs';
 import { fullPredeploy, verifyPrebuilt } from '../predeploy.mjs';
 
 const ts = loadTypescript();
@@ -220,22 +221,94 @@ lazy((): typeof import('./other') => require('./other'), ['fnOther']);
     'user.ts': `import { foo } from './foo';\nexport const fnUser = () => foo;\n`,
     'other.ts': `export const fnOther = 1;\n`,
   });
-  // git reports the old path as deleted and the new one as added.
   for (const graph of [fx.lib, fx.source]) {
-    assert.deepEqual(fx.pick(graph, 'foo.ts', 'foo/index.ts'), ['fnUser']);
+    assert.deepEqual(fx.pick(graph, 'foo/index.ts'), ['fnUser']);
+    // git reports the old path as deleted and the new one as added. A path that
+    // is gone has no node in the graph, so it selects every function.
+    assert.deepEqual(fx.pick(graph, 'foo.ts', 'foo/index.ts'), ['fnOther', 'fnUser']);
   }
 });
 
-test('guards: a computed require, a const enum and emitDecoratorMetadata each distrust the lib graph', () => {
+test('a changed source path that is gone from disk selects every function', () => {
+  const fx = makeFixture('gone', {
+    'index.ts': `${LAZY_HELPER}
+lazy((): typeof import('./user') => require('./user'), ['fnUser']);
+lazy((): typeof import('./other') => require('./other'), ['fnOther']);
+`,
+    'user.ts': `export const fnUser = 1;\n`,
+    'other.ts': `export const fnOther = 1;\n`,
+  });
+  for (const graph of [fx.lib, fx.source]) {
+    assert.deepEqual(fx.pick(graph, 'deleted.ts'), ['fnOther', 'fnUser']);
+    assert.deepEqual(fx.pick(graph, 'sub/renamed-away.ts', 'user.ts'), ['fnOther', 'fnUser']);
+    // A deleted test file is not source the graphs read.
+    assert.deepEqual(fx.pick(graph, '__tests__/old.test.ts'), []);
+  }
+  const sel = selectTargets({ fnToFile: fx.fnToFile, graph: fx.lib, indexFile: fx.index, changed: [path.join(fx.srcDir, 'deleted.ts')] });
+  assert.equal(sel.all, true);
+  assert.equal(sel.missing, path.join(fx.srcDir, 'deleted.ts'));
+});
+
+test('a require inside a function of index counts as loaded on cold start, unless it sits in lazy()', () => {
+  const fx = makeFixture('index-hidden', {
+    'index.ts': `${LAZY_HELPER}
+function warm() { return require('./hidden'); }
+warm();
+const later = () => import('./hidden2.js');
+void later;
+lazy((): typeof import('./user') => require('./user'), ['fnUser']);
+lazy((): typeof import('./other') => require('./other'), ['fnOther']);
+`,
+    'hidden.ts': `import { deep } from './deep';\nexport const hidden = deep;\n`,
+    'hidden2.ts': `export const hidden2 = 1;\n`,
+    'deep.ts': `export const deep = 1;\n`,
+    'user.ts': `export const fnUser = 1;\n`,
+    'other.ts': `export const fnOther = 1;\n`,
+  });
+  for (const graph of [fx.lib, fx.source]) {
+    assert.equal(fx.has(graph.eagerEdges, 'index.ts', 'hidden.ts'), true, 'require in a function of index');
+    assert.equal(fx.has(graph.eagerEdges, 'index.ts', 'hidden2.ts'), true, 'import() in an arrow of index');
+    assert.equal(fx.has(graph.eagerEdges, 'index.ts', 'user.ts'), false, 'lazy() stays lazy');
+    assert.deepEqual(fx.pick(graph, 'hidden.ts'), ['fnOther', 'fnUser']);
+    assert.deepEqual(fx.pick(graph, 'hidden2.ts'), ['fnOther', 'fnUser']);
+    assert.deepEqual(fx.pick(graph, 'deep.ts'), ['fnOther', 'fnUser']);
+    assert.deepEqual(fx.pick(graph, 'user.ts'), ['fnUser']);
+  }
+});
+
+test('a computed require or import, in lib or in source, selects every function in both graphs', () => {
+  const index = `${LAZY_HELPER}
+lazy((): typeof import('./user') => require('./user'), ['fnUser']);
+lazy((): typeof import('./other') => require('./other'), ['fnOther']);
+`;
+  const rest = { 'index.ts': index, 'user.ts': `export const fnUser = 1;\n`, 'other.ts': `export const fnOther = 1;\n` };
   const computed = makeFixture('guard-computed', {
+    ...rest,
     'a.ts': `declare const require: any;\nexport const load = (name: string) => require('./' + name);\n`,
   });
-  assert.match(computed.lib.reasons.join('|'), /computed target/);
-
   const dynamic = makeFixture('guard-dynamic', {
+    ...rest,
     'a.ts': `export const load = (name: string) => import(name);\n`,
   });
-  assert.match(dynamic.lib.reasons.join('|'), /computed target/);
+  for (const fx of [computed, dynamic]) {
+    // The source graph is just as blind to a computed target, so it is no fallback.
+    assert.match(fx.source.nonLiteral.join('|'), /^a\.ts line \d$/);
+    assert.match(fx.lib.nonLiteral.join('|'), /lib\/a\.js line \d+/);
+    for (const graph of [fx.lib, fx.source]) {
+      assert.deepEqual(fx.pick(graph, 'user.ts'), ['fnOther', 'fnUser']);
+    }
+    const sel = selectTargets({ fnToFile: fx.fnToFile, graph: fx.source, indexFile: fx.index, changed: [path.join(fx.srcDir, 'user.ts')] });
+    assert.match(sel.computed, /a\.ts line \d/);
+  }
+  // Seen in lib alone (the source graph of another tree is passed in): still every function.
+  const clean = makeFixture('guard-lib-only', rest);
+  const libOnly = buildLibGraph(computed.dir, ts, { ...clean.source, nonLiteral: [], reexportEdges: new Map(), constEnums: [] });
+  assert.equal(libOnly.nonLiteral.length, 1);
+  assert.deepEqual(clean.source.nonLiteral, []);
+  assert.deepEqual(clean.pick(clean.lib, 'user.ts'), ['fnUser']);
+});
+
+test('guards: a const enum and emitDecoratorMetadata each distrust the lib graph', () => {
 
   const constEnum = makeFixture('guard-const-enum', {
     'a.ts': `export const enum Level { Low = 1 }\n`,
@@ -376,6 +449,180 @@ test('parseIndexExports: aliases, and a lazy() call that does not parse aborts',
   );
 });
 
+test('parseIndexExports: an export it does not understand aborts and names the line', () => {
+  const resolve = (spec) => (spec === './missing' ? null : spec);
+  const lazyLine = `lazy((): typeof import('./y') => require('./y'), ['d']);`;
+  for (const [bad, line, text] of [
+    [`${lazyLine}\nexport * from './x';\n`, 2, /export \* from '\.\/x'/],
+    [`${lazyLine}\n\nexport * as ns from './x';\n`, 3, /export \* as ns/],
+    [`/* a\n   block */\n${lazyLine}\nexport const direct = 1;\n`, 4, /export const direct/],
+    [`export function f() {}\n${lazyLine}\n`, 1, /export function f/],
+    [`import { a } from './x';\n${lazyLine}\nexport { a };\n`, 3, /export \{ a \}/],
+    [`${lazyLine}\nexport default 1;\n`, 2, /export default/],
+    [`${lazyLine}\nexport { a } from './missing';\n`, 2, /cannot be resolved \(\.\/missing\)/],
+    [`${lazyLine}\nexport { a } from 'some-package';\n`, 2, /some-package|understand/],
+  ]) {
+    const resolveRelative = (spec) => (spec.startsWith('.') ? resolve(spec) : null);
+    assert.throws(
+      () => parseIndexExports(bad, resolveRelative),
+      (err) => new RegExp(`line ${line}\\b`).test(err.message) && text.test(err.message),
+      `should abort on line ${line}: ${bad}`,
+    );
+  }
+  // Comments and type exports are not functions.
+  const ok = parseIndexExports(
+    `// export * from './x';\n/* export const no = 1; */\nexport type { T } from './x';\nexport { type U, a } from './x';\n${lazyLine}\n`,
+    resolve,
+  );
+  assert.deepEqual([...ok.keys()].sort(), ['a', 'd']);
+});
+
+// ---- git -----------------------------------------------------------------
+
+test('runGit: a failure throws instead of reading as empty output', () => {
+  assert.match(lib.runGit(TMP, ['--version']), /^git version/);
+  assert.throws(() => lib.runGit(TMP, ['no-such-subcommand']), /git no-such-subcommand failed \(exit \d+\)/);
+  // Output over the buffer (thousands of untracked files) must not turn into "".
+  assert.throws(() => lib.runGit(TMP, ['--version'], { maxBuffer: 4 }), /git --version failed \(ENOBUFS\)/);
+  assert.ok(lib.GIT_MAX_BUFFER >= 64 * 1024 * 1024);
+  // An exit code that is an answer, not a failure.
+  assert.equal(lib.runGit(TMP, ['no-such-subcommand'], { allowExit: [1] }), null);
+  assert.deepEqual(lib.splitNul('a b.ts\0functions/src/bl\u00e5b\u00e6r.ts\0'), ['a b.ts', 'functions/src/bl\u00e5b\u00e6r.ts']);
+});
+
+test('isFullDeployTrigger: package files, tsconfig, firebase.json and functions/.env*', () => {
+  for (const p of [
+    'functions/package.json',
+    'functions/package-lock.json',
+    'functions/tsconfig.json',
+    'firebase.json',
+    'functions/.env',
+    'functions/.env.exit1-dev',
+    'functions/.env.local',
+  ]) {
+    assert.equal(lib.isFullDeployTrigger(p), true, p);
+  }
+  for (const p of ['package.json', '.env', 'functions/src/.env', 'functions/src/env.ts', 'functions/scripts/x.mjs', 'functions/.envrc/x']) {
+    assert.equal(lib.isFullDeployTrigger(p), false, p);
+  }
+});
+
+// ---- running the batches (no firebase anywhere near this) -----------------
+
+function batchRun(overrides) {
+  const out = [];
+  const say = (line) => out.push(String(line));
+  const calls = [];
+  const sleeps = [];
+  const opts = {
+    batches: [['a', 'b'], ['c', 'd'], ['e']],
+    deploy: async (batch) => {
+      calls.push(batch.join('+'));
+      return 0;
+    },
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    log: say,
+    warn: say,
+    error: say,
+    ...overrides,
+  };
+  return { out, calls, sleeps, promise: lib.runBatches(opts) };
+}
+
+test('runBatches: every batch in order, with the delay between them', async () => {
+  const run = batchRun({ delaySec: 15 });
+  const res = await run.promise;
+  assert.deepEqual([res.status, res.finished, res.exitCode], ['done', 3, 0]);
+  assert.deepEqual(run.calls, ['a+b', 'c+d', 'e']);
+  assert.deepEqual(run.sleeps, [15000, 15000]);
+  assert.equal(res.batchSeconds.length, 3);
+  assert.equal(typeof res.seconds, 'number');
+});
+
+test('runBatches: a failed batch stops the run and lists what is left', async () => {
+  const run = batchRun({ deploy: async (batch) => (batch[0] === 'c' ? 2 : 0) });
+  const res = await run.promise;
+  assert.deepEqual([res.status, res.finished, res.exitCode], ['failed', 1, 2]);
+  const text = run.out.join('\n');
+  assert.match(text, /Batch 2 failed \(exit 2\)/);
+  assert.match(text, /Deployed before it:\n {4}batch 1: a, b/);
+  assert.match(text, /Not deployed, or only partly:\n {4}batch 2: c, d\n {4}batch 3: e/);
+});
+
+test('runBatches: Ctrl+C during a batch reports finished, cut short and not deployed', async () => {
+  const seen = [];
+  const stop = new AbortController();
+  const run = batchRun({
+    signal: stop.signal,
+    deploy: async (batch) => {
+      seen.push(batch.join('+'));
+      if (batch[0] !== 'c') return 0;
+      stop.abort(); // the console also stops the child, which then exits non-zero
+      return 130;
+    },
+  });
+  const res = await run.promise;
+  assert.deepEqual([res.status, res.finished, res.exitCode], ['interrupted', 1, 130]);
+  assert.deepEqual(seen, ['a+b', 'c+d'], 'no batch starts after Ctrl+C');
+  const text = run.out.join('\n');
+  assert.match(text, /Interrupted \(Ctrl\+C\)/);
+  assert.match(text, /Finished:\n {4}batch 1: a, b/);
+  assert.match(text, /Cut short, may be partly deployed:\n {4}batch 2: c, d/);
+  assert.match(text, /Not deployed:\n {4}batch 3: e/);
+  assert.doesNotMatch(text, /failed/);
+});
+
+test('runBatches: Ctrl+C while a batch still comes back clean counts that batch as finished', async () => {
+  const seen = [];
+  const stop = new AbortController();
+  const run = batchRun({
+    signal: stop.signal,
+    delaySec: 5,
+    deploy: async (batch) => {
+      seen.push(batch.join('+'));
+      if (batch[0] === 'c') stop.abort();
+      return 0;
+    },
+  });
+  const res = await run.promise;
+  assert.deepEqual([res.status, res.finished, res.exitCode], ['interrupted', 2, 130]);
+  assert.deepEqual(seen, ['a+b', 'c+d']);
+  assert.deepEqual(run.sleeps, [5000], 'no wait after Ctrl+C');
+  const text = run.out.join('\n');
+  assert.match(text, /Finished:\n {4}batch 1: a, b\n {4}batch 2: c, d/);
+  assert.match(text, /Not deployed:\n {4}batch 3: e/);
+  assert.doesNotMatch(text, /Cut short/);
+});
+
+test('runBatches: Ctrl+C in the last batch that comes back clean is a finished run', async () => {
+  const stop = new AbortController();
+  const run = batchRun({
+    signal: stop.signal,
+    deploy: async (batch) => {
+      if (batch[0] === 'e') stop.abort();
+      return 0;
+    },
+  });
+  const res = await run.promise;
+  assert.deepEqual([res.status, res.finished, res.exitCode], ['done', 3, 0]);
+});
+
+test('runBatches: lib changing under the run stops it as a split fleet', async () => {
+  const run = batchRun({ verify: (i) => i !== 1 });
+  const res = await run.promise;
+  assert.deepEqual([res.status, res.finished, res.exitCode], ['split', 2, 1]);
+  assert.deepEqual(run.calls, ['a+b', 'c+d']);
+  assert.match(run.out.join('\n'), /THE FLEET IS SPLIT[\s\S]*Not deployed:\n {4}batch 3: e/);
+});
+
+test('interruptReport: before the first batch nothing was deployed', () => {
+  const text = lib.interruptReport([['a'], ['b']], 0, null);
+  assert.match(text, /Nothing was deployed\./);
+  assert.match(text, /Not deployed:\n {4}batch 1: a\n {4}batch 2: b/);
+});
+
 // ---- build hash and the predeploy hook -----------------------------------
 
 function makeHashDir(name) {
@@ -422,6 +669,15 @@ test('hashLib: stable, and it moves with contents, names, package files and .env
 
   writeFileSync(file('lib', 'a.js.map'), 'other map');
   assert.equal(hashLib(dir), base, 'source maps do not count');
+
+  // lib/__tests__ is not uploaded, and the tests have run before the hash is taken.
+  mkdirSync(file('lib', '__tests__'));
+  writeFileSync(file('lib', '__tests__', 'x.test.js'), 'test');
+  assert.equal(hashLib(dir), base, 'compiled tests do not count');
+  // .env.local stays in: more, never less.
+  writeFileSync(file('.env.local'), 'L=1');
+  assert.notEqual(hashLib(dir), base, '.env.local counts');
+  rmSync(file('.env.local'));
 });
 
 test('predeploy: a matching hash passes without waiting', async () => {
@@ -463,6 +719,14 @@ test('predeploy without a hash: lint, build, then tests. A failure stops it.', (
   fullPredeploy('unused', { skipTests: true, run: (c) => skipped.push(c), log: (l) => lines.push(l) });
   assert.deepEqual(skipped, ['npm run lint', 'npm run build']);
   assert.match(lines.join('\n'), /WITHOUT RUNNING THE TEST SUITE/);
+
+  // --per-batch-predeploy: the tests ran once up front. Calm words, no alarm.
+  const perBatch = [];
+  const calm = [];
+  fullPredeploy('unused', { testsAlreadyRan: true, run: (c) => perBatch.push(c), log: (l) => calm.push(l) });
+  assert.deepEqual(perBatch, ['npm run lint', 'npm run build']);
+  assert.match(calm.join('\n'), /tests ran once at the start of this run/);
+  assert.doesNotMatch(calm.join('\n'), /WITHOUT|!!!/);
 
   const partial = [];
   assert.throws(() =>
@@ -659,4 +923,152 @@ test('deploy-changed --dry-run on a temp repo: plan, type-only skip, stale lib, 
   assert.match(dryRun(), /10\/10 functions[\s\S]*src\/index\.ts changed the export surface/);
 
   assert.equal(libState(), before, 'a dry run never writes to lib');
+});
+
+test('deploy-changed --dry-run on a temp repo: the selection gaps (more, never less)', () => {
+  const BERRY = 'bl\u00e5b\u00e6r';
+  const fx = makeFixture('repo2/functions', {
+    'index.ts': `import './init';
+${LAZY_HELPER}
+function warm() { return require('./hidden'); }
+warm();
+lazy((): typeof import('./alone') => require('./alone'), ['fnAlone']);
+lazy((): typeof import('./user') => require('./user'), ['fnUser']);
+lazy((): typeof import('./third') => require('./third'), ['fnThird']);
+`,
+    'init.ts': `export const ready = true;\n`,
+    'hidden.ts': `export const hidden = 1;\n`,
+    'alone.ts': `export const fnAlone = 1;\n`,
+    [`${BERRY}.ts`]: `export const berry = 1;\n`,
+    'user.ts': `import { berry } from './${BERRY}';\nexport const fnUser = () => berry;\n`,
+    'third.ts': `export const fnThird = 1;\n`,
+    'gone.ts': `export const gone = 1;\n`,
+  });
+  const repo = path.join(TMP, 'repo2');
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'core.autocrlf=false', ...args], {
+      cwd: repo,
+      encoding: 'utf8',
+      stdio: 'pipe',
+    }).trim();
+  writeFileSync(path.join(repo, '.gitignore'), 'functions/lib/\n');
+  git('init', '-q');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'fixture');
+  const shaA = git('rev-parse', 'HEAD');
+
+  // Always with --dry-run. This test must never start a deploy.
+  const dryRun = (...args) => {
+    try {
+      return execFileSync(process.execPath, [path.join(SCRIPTS_DIR, 'deploy-changed.mjs'), '--dry-run', ...args], {
+        cwd: fx.dir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+    } catch (err) {
+      return `EXIT ${err.status}\n${err.stdout}\n${err.stderr}`;
+    }
+  };
+  const src = (name) => path.join(fx.srcDir, name);
+  const old = new Date(Date.now() - 60_000);
+  /** Write a source file and keep it older than lib, so the lib graph is used. */
+  const write = (name, text) => {
+    writeFileSync(src(name), text);
+    utimesSync(src(name), old, old);
+  };
+  const original = (name) => git('show', `HEAD:functions/src/${name}`) + '\n';
+  const ALL = /Deploy plan {2}\(3\/3 functions/;
+  assert.match(dryRun(), /No changes under functions\/\. Nothing to deploy\./);
+
+  // 7. A require inside a function of index runs at module load.
+  const hidden = dryRun('--pretend-changed', 'functions/src/hidden.ts');
+  assert.match(hidden, ALL);
+  assert.match(hidden, /hidden\.ts is loaded by every function on cold start/);
+  assert.match(hidden, /Graph: {7}lib /);
+
+  // 2. A path git would quote (non-ASCII) is still seen.
+  write(`${BERRY}.ts`, `export const berry = 2;\n`);
+  assert.match(dryRun(), /Functions: {3}fnUser\n/);
+  assert.deepEqual(lib.listChangedPaths(repo), [`functions/src/${BERRY}.ts`]);
+  write(`${BERRY}.ts`, original(`${BERRY}.ts`));
+  assert.match(dryRun(), /No changes under functions\//);
+
+  // 8. functions/.env* changes the environment of every function.
+  writeFileSync(path.join(fx.dir, '.env.exit1-dev'), 'A=1\n');
+  const env = dryRun();
+  assert.match(env, ALL);
+  assert.match(env, /functions\/\.env\.exit1-dev changed \(affects all functions\)/);
+  rmSync(path.join(fx.dir, '.env.exit1-dev'));
+
+  // 4. A deleted source file, and one renamed away.
+  rmSync(src('gone.ts'));
+  const deleted = dryRun();
+  assert.match(deleted, ALL);
+  assert.match(deleted, /functions\/src\/gone\.ts is gone from disk/);
+  write('gone.ts', original('gone.ts'));
+  renameSync(src('gone.ts'), src('gone-moved.ts'));
+  git('add', '-A'); // staged, so git would report it as a rename
+  assert.deepEqual(lib.listChangedPaths(repo).sort(), ['functions/src/gone-moved.ts', 'functions/src/gone.ts']);
+  const renamed = dryRun();
+  assert.match(renamed, ALL);
+  assert.match(renamed, /functions\/src\/gone\.ts is gone from disk/);
+  renameSync(src('gone-moved.ts'), src('gone.ts'));
+  git('add', '-A');
+  assert.match(dryRun(), /No changes under functions\//);
+
+  // 3. A computed require anywhere: no graph can follow it.
+  write('alone.ts', `export const fnAlone = 2;\n`);
+  assert.match(dryRun(), /Functions: {3}fnAlone\n/);
+  writeFileSync(src('loader.ts'), `declare const require: any;\nexport const load = (n: string) => require('./' + n);\n`);
+  const computed = dryRun();
+  assert.match(computed, ALL);
+  assert.match(computed, /computed target cannot be traced \(src\/loader\.ts line 2\)/);
+  rmSync(src('loader.ts'));
+  write('alone.ts', original('alone.ts'));
+
+  // 6. An export form the parser does not read stops the run and names the line.
+  const indexText = readFileSync(fx.index, 'utf8');
+  write('index.ts', `${indexText}export * from './alone';\n`);
+  const star = dryRun();
+  assert.match(star, /EXIT 1/);
+  assert.match(star, new RegExp(`src/index\\.ts line ${indexText.split('\n').length}: an export this script does not understand: export \\* from './alone';`));
+  assert.doesNotMatch(star, /Deploy plan/);
+
+  // 1. A committed edit to index.ts is seen through --base.
+  write('index.ts', `${indexText}void 0;\n`);
+  git('add', '-A');
+  git('commit', '-q', '-m', 'index code');
+  assert.match(dryRun(), /No changes under functions\//);
+  for (const args of [['--base', shaA], ['--base', shaA, '--committed-only']]) {
+    const based = dryRun(...args);
+    assert.match(based, ALL, args.join(' '));
+    assert.match(based, /src\/index\.ts code changed/, args.join(' '));
+  }
+
+  // 5. A base that is not an ancestor of HEAD: its side of the fork would be missed.
+  const side = git('commit-tree', `${shaA}^{tree}`, '-p', shaA, '-m', 'the deployed side of a fork');
+  const fork = dryRun('--base', side);
+  assert.match(fork, /EXIT 1/);
+  assert.match(fork, /is not an ancestor of HEAD/);
+  assert.doesNotMatch(fork, /Nothing to deploy|Deploy plan/);
+  assert.match(dryRun('--base', 'no-such-ref'), /EXIT 1[\s\S]*is not a commit git knows/);
+
+  // 2. A git that fails must stop the run, not read as "no changes".
+  const badIndex = path.join(TMP, 'not-a-git-index');
+  writeFileSync(badIndex, 'this is not a git index file, so every listing fails\n');
+  const broken = (() => {
+    try {
+      return execFileSync(process.execPath, [path.join(SCRIPTS_DIR, 'deploy-changed.mjs'), '--dry-run'], {
+        cwd: fx.dir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+        env: { ...process.env, GIT_INDEX_FILE: badIndex },
+      });
+    } catch (err) {
+      return `EXIT ${err.status}\n${err.stdout}\n${err.stderr}`;
+    }
+  })();
+  assert.match(broken, /EXIT 1/);
+  assert.match(broken, /git .* failed/);
+  assert.doesNotMatch(broken, /Nothing to deploy/);
 });
