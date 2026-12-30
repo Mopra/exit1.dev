@@ -15,15 +15,13 @@
 import type { Firestore, Query, DocumentData } from '@google-cloud/firestore';
 import { LIVE_FIELD_NAMES, type LiveFields } from './ws-protocol.js';
 import { MISSED_BOUNDARY_RETRY_MS, maintenanceWakeAt } from './maintenance-wake.js';
+import type { CheckRegion, DnsMonitoring, ScheduledCheck, TimedCheck } from './check-types.js';
 // @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
 import { lastSeenFrom, serverResume } from '../../functions/lib/server-resume.js';
 
-// Website type mirrors functions/src/types.ts. We use a lightweight alias here
-// to avoid importing from the compiled functions/lib/ at module level (the VPS
-// loads those via dynamic import after .env is loaded).
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Website = any;
-type CheckRegion = 'us-central1' | 'europe-west1' | 'asia-southeast1' | 'vps-eu-1' | 'vps-us-1';
+// The check document, for the fields the VPS reads (see check-types.ts). The
+// name `Website` is the backend's name for it.
+type Website = ScheduledCheck;
 
 interface ScheduleEntry {
   id: string;
@@ -159,7 +157,8 @@ export function withFreshestDnsState(prev: Website | undefined, doc: Website): W
     merged.lastResult = mem.lastResult;
     replaced = true;
   }
-  return replaced ? { ...doc, dnsMonitoring: merged } : doc;
+  // `merged` is the stored object with whole sub-fields swapped in from memory.
+  return replaced ? { ...doc, dnsMonitoring: merged as unknown as DnsMonitoring } : doc;
 }
 
 /**
@@ -173,7 +172,8 @@ export function mergeResyncedCheck(prev: Website | undefined, doc: Website): { c
 
   const check = withFreshestDnsState(prev, { ...doc });
   for (const key of RUNNER_OWNED_FIELDS) {
-    if (key in prev) check[key] = prev[key];
+    // Written through a loose view: one assignment for a union of keys does not type-check.
+    if (key in prev) (check as unknown as Record<string, unknown>)[key] = prev[key];
   }
   // The certificate and its alert state travel together, and a cron also
   // writes them. Whichever side observed the certificate last wins.
@@ -188,7 +188,7 @@ export function mergeResyncedCheck(prev: Website | undefined, doc: Website): { c
  * Delay for one overdue check when a resync finds a herd of them: uniform
  * over one check interval, capped at RESYNC_SPREAD_MAX_MS.
  */
-export function resyncSpreadDelayMs(check: Website, random: () => number): number {
+export function resyncSpreadDelayMs(check: Pick<Website, 'checkFrequency'>, random: () => number): number {
   const intervalMs = num(check.checkFrequency) * 60_000;
   const windowMs = intervalMs > 0 ? Math.min(intervalMs, RESYNC_SPREAD_MAX_MS) : RESYNC_SPREAD_MAX_MS;
   return Math.floor(random() * windowMs);
@@ -311,14 +311,14 @@ export class CheckSchedule {
     this.schedule = [];
     this.userIndex.clear();
 
-    const overdue: Website[] = [];
+    const overdue: TimedCheck[] = [];
     for (const doc of snapshot.docs) {
       const data = { ...doc.data(), id: doc.id } as Website;
       this.checks.set(doc.id, data);
       this.indexUserAdd(data.userId, doc.id);
       if (!data.disabled && data.nextCheckAt != null) {
         const wakeAt = maintenanceWakeAt(data, data.nextCheckAt, now, 0);
-        if (wakeAt <= now) overdue.push(data);
+        if (wakeAt <= now) overdue.push(data as TimedCheck); // nextCheckAt != null, checked above
         else this.schedule.push({ id: doc.id, nextCheckAt: wakeAt });
       }
     }
@@ -530,16 +530,17 @@ export class CheckSchedule {
         }
 
         const wasScheduled = prev && !prev.disabled && prev.nextCheckAt != null;
+        // Below, `data.nextCheckAt!` is safe wherever shouldBeScheduled is true.
         const shouldBeScheduled = !data.disabled && data.nextCheckAt != null;
 
         if (wasScheduled && !shouldBeScheduled) {
           this.removeFromSchedule(checkId);
         } else if (!wasScheduled && shouldBeScheduled) {
-          this.insertIntoSchedule(checkId, maintenanceWakeAt(data, data.nextCheckAt, Date.now(), 0));
+          this.insertIntoSchedule(checkId, maintenanceWakeAt(data, data.nextCheckAt!, Date.now(), 0));
         } else if (shouldBeScheduled) {
           // Always reposition on edit — user may have changed frequency, URL, etc.
           this.removeFromSchedule(checkId);
-          this.insertIntoSchedule(checkId, maintenanceWakeAt(data, data.nextCheckAt, Date.now(), 0));
+          this.insertIntoSchedule(checkId, maintenanceWakeAt(data, data.nextCheckAt!, Date.now(), 0));
         }
 
         console.info(`[CheckSchedule] Check ${action}: ${checkId}`);
@@ -569,13 +570,17 @@ export class CheckSchedule {
    * window that has opened or closed.
    * Returns full Website objects for passing to `processCheckBatches`.
    */
-  getDueChecks(now: number): Website[] {
+  getDueChecks(now: number): TimedCheck[] {
     if (!this.initialized) return [];
 
-    const due: Website[] = [];
+    const due: TimedCheck[] = [];
     for (const entry of this.schedule) {
       if (entry.nextCheckAt > now) break;
-      const check = this.checks.get(entry.id);
+      // TimedCheck: an entry is only ever inserted for a check whose
+      // nextCheckAt is set (every insert sits behind `!= null` or follows an
+      // assignment), and nothing unsets it while the entry exists. The
+      // compiler cannot see that, so it is stated here once.
+      const check = this.checks.get(entry.id) as TimedCheck | undefined;
       if (check && !check.disabled) {
         // Woken by a maintenance boundary before its regular time. From here
         // on it is an ordinary overdue check. The runner only backs off a run
@@ -678,7 +683,7 @@ export class CheckSchedule {
     const newSchedule: ScheduleEntry[] = [];
     const newUserIndex = new Map<string, Set<string>>();
     // Overdue checks whose schedule time came from the doc, not from memory.
-    const overdueFromDoc: Website[] = [];
+    const overdueFromDoc: TimedCheck[] = [];
     let kept = 0;
 
     for (const doc of snapshot.docs) {
@@ -698,7 +703,7 @@ export class CheckSchedule {
       }
       if (!data.disabled && data.nextCheckAt != null) {
         const wakeAt = maintenanceWakeAt(data, data.nextCheckAt, now, 0);
-        if (!merged.kept && wakeAt <= now) overdueFromDoc.push(data);
+        if (!merged.kept && wakeAt <= now) overdueFromDoc.push(data as TimedCheck); // nextCheckAt != null, checked above
         else newSchedule.push({ id: doc.id, nextCheckAt: wakeAt });
       }
     }

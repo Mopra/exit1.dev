@@ -246,7 +246,8 @@ export async function simulate(opts: SimOptions): Promise<SimResult> {
         let next = startedAt + interval * (0.8 + 0.4 * rnd());
         if (isSilent) {
           const failures = check.consecutiveFailures + 1;
-          const since = failures > 1 ? check.lastFailureTime : startedAt;
+          // Set below on the first failure of every streak, so it is there for the second.
+          const since = failures > 1 ? check.lastFailureTime! : startedAt;
           const inWindow = startedAt - since <= CONFIRM_WINDOW_MS;
           if (failures === 1) streakStart.set(check.id, startedAt);
           const attempts = attemptsForDown(run, ATTEMPTS, { peerConfirmedDown: true, immediateRecheck: true });

@@ -66,6 +66,7 @@ const { CONFIG } = await import('../../functions/lib/config.js');
 // @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
 const { publicCurrentStatus } = await import('../../functions/lib/public-monitor-blocked.js');
 import { CheckSchedule } from './check-schedule.js';
+import type { ScheduledCheck } from './check-types.js';
 import { InFlightGuard } from './in-flight-guard.js';
 import { SlotLimiter, describeSlotLimits, readSlotLimits, slotLimitWarnings, type SlotLease } from './slot-limiter.js';
 import { FORWARDED_HEADER, createHeartbeatForwarder } from './heartbeat-forward.js';
@@ -1358,7 +1359,7 @@ const server = createServer(handleRequest);
 // Doing the projection here (not inside ws-server) keeps ws-server unaware
 // of the full Website schema.
 type VerifiedTokenLike = { uid: string; exp: number };
-function toLiveCheck(check: Record<string, unknown> & { id: string }): LiveCheck {
+function toLiveCheck(check: ScheduledCheck): LiveCheck {
   const live: LiveCheck = { checkId: check.id };
   const liveBag = live as unknown as Record<string, unknown>;
   for (const key of LIVE_FIELD_NAMES) {
@@ -1419,7 +1420,7 @@ attachWsServer(server, {
   canAccessAccount: async (actorUid: string, accountId: string) =>
     ((await getMemberAccess(accountId, actorUid)) as { active: boolean }).active,
   getChecksForUser: (userId: string) =>
-    (schedule.getChecksForUser(userId) as Array<Record<string, unknown> & { id: string }>)
+    schedule.getChecksForUser(userId)
       .map(toLiveCheck),
   // Ownership-guarded read for the subscribe_history handler. We pass uid
   // so ws-server can verify before we waste a buffer slice on someone
@@ -1512,13 +1513,13 @@ await schedule.init(REGION, firestore);
     const kinds: Array<{ k: CheckStateKind; on: boolean; at: number | undefined }> = [
       {
         k: 'disabled',
-        on: Boolean((check as { disabled?: boolean }).disabled),
-        at: (check as { disabledAt?: number | null }).disabledAt ?? undefined,
+        on: Boolean(check.disabled),
+        at: check.disabledAt ?? undefined,
       },
       {
         k: 'maintenance',
-        on: Boolean((check as { maintenanceMode?: boolean }).maintenanceMode),
-        at: (check as { maintenanceStartedAt?: number }).maintenanceStartedAt,
+        on: Boolean(check.maintenanceMode),
+        at: check.maintenanceStartedAt,
       },
     ];
     for (const { k, on, at } of kinds) {
@@ -1666,13 +1667,13 @@ schedule.setLiveFieldsChangeCallback((checkId, ownerUid, delta) => {
     const fresh = schedule.getCheck(checkId);
     const at = Date.now();
     if (delta.disabled === true) {
-      const start = (fresh as { disabledAt?: number | null } | undefined)?.disabledAt;
+      const start = fresh?.disabledAt;
       applyStateOpen(checkId, 'disabled', typeof start === 'number' ? start : at, ownerUid);
     } else if (delta.disabled === false) {
       applyStateClose(checkId, 'disabled', at, ownerUid);
     }
     if (delta.maintenanceMode === true) {
-      const start = (fresh as { maintenanceStartedAt?: number } | undefined)?.maintenanceStartedAt;
+      const start = fresh?.maintenanceStartedAt;
       applyStateOpen(checkId, 'maintenance', typeof start === 'number' ? start : at, ownerUid);
     } else if (delta.maintenanceMode === false) {
       applyStateClose(checkId, 'maintenance', at, ownerUid);
@@ -1805,7 +1806,7 @@ setStatusUpdateHook((checkId: string, data: {
   // `onLiveFieldsChange` path and are handled there; both paths are
   // idempotent on the underlying state store.
   const priorDisabled = data.disabled != null
-    ? Boolean((schedule.getCheck(checkId) as { disabled?: boolean } | undefined)?.disabled)
+    ? Boolean(schedule.getCheck(checkId)?.disabled)
     : null;
   const patch: Record<string, unknown> = {};
   if (data.disabled != null) patch.disabled = data.disabled;
@@ -1869,7 +1870,7 @@ setStatusUpdateHook((checkId: string, data: {
   const dnsKeys = Object.keys(anyData).filter(k => k.startsWith('dnsMonitoring.'));
   if (dnsKeys.length > 0) {
     const existing = schedule.getCheck(checkId);
-    const dnsMon = existing?.dnsMonitoring ? { ...existing.dnsMonitoring } : {};
+    const dnsMon: Record<string, unknown> = existing?.dnsMonitoring ? { ...existing.dnsMonitoring } : {};
     for (const key of dnsKeys) {
       const subField = key.slice('dnsMonitoring.'.length);
       dnsMon[subField] = anyData[key];
@@ -1924,9 +1925,7 @@ setStatusUpdateHook((checkId: string, data: {
   // recover the last-known values — without this, the buffer would only
   // grow on state transitions and stay empty for steady-state checks.
   if (data.lastChecked != null) {
-    const full = schedule.getCheck(checkId) as
-      | { status?: string; responseTime?: number; lastStatusCode?: number }
-      | undefined;
+    const full = schedule.getCheck(checkId);
     const status = data.status ?? full?.status;
     if (status === 'online' || status === 'offline') {
       const responseTime =
@@ -2309,7 +2308,7 @@ async function dispatch() {
           // (a late throw after the hook fired must not pull the next run
           // earlier than the real schedule). A timeout lands here too, so a
           // timed-out check reschedules on the same backoff as any failure.
-          const cur = (schedule.getCheck(check.id) as { nextCheckAt?: number } | undefined)?.nextCheckAt;
+          const cur = schedule.getCheck(check.id)?.nextCheckAt;
           if (typeof cur !== 'number' || cur <= Date.now()) {
             schedule.updateNextCheckAt(check.id, Date.now() + FAILED_CHECK_BACKOFF_MS);
           }

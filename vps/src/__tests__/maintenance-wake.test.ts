@@ -10,6 +10,7 @@ import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Firestore } from '@google-cloud/firestore';
 import { CheckSchedule } from '../check-schedule.js';
+import type { ScheduledCheck } from '../check-types.js';
 import { BOUNDARY_SPREAD_MS, MISSED_BOUNDARY_RETRY_MS, boundarySpreadMs, maintenanceWakeAt } from '../maintenance-wake.js';
 
 type Doc = Record<string, unknown>;
@@ -93,7 +94,7 @@ async function loaded(docs: Map<string, Doc>, now = T0, region = EU) {
 type Run = { at: number; flag: boolean };
 
 /** What checks.ts does with the maintenance fields in a run, then reschedules. */
-function runLikeChecksTs(schedule: CheckSchedule, check: Doc & { id: string }, now: number): Run {
+function runLikeChecksTs(schedule: CheckSchedule, check: ScheduledCheck, now: number): Run {
   const start = check.maintenanceScheduledStart as number | undefined;
   const rule = check.maintenanceRecurring as { startTimeMinutes: number; durationMinutes: number } | undefined;
   if (!check.maintenanceMode && start) {
@@ -182,7 +183,7 @@ test('a run that ends without rescheduling is backed off, not repeated on every 
     for (const check of schedule.getDueChecks(now)) {
       starts.push(now);
       // The runner's rule for a run that threw or timed out (runner.ts, dispatch).
-      const current = schedule.getCheck(check.id).nextCheckAt;
+      const current = schedule.getCheck(check.id)?.nextCheckAt;
       if (typeof current !== 'number' || current <= now) schedule.updateNextCheckAt(check.id, now + 30 * SEC, now);
     }
   }
