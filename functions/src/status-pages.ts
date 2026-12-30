@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { onCall, HttpsError, type CallableRequest } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
-import { FieldPath } from "firebase-admin/firestore";
 import { firestore } from "./init";
+import { getChecksByIds, listChecksForAccount, listChecksInFoldersPage } from "./checks-repo";
 import { resolveAccount } from "./team-access";
 import { floorUptime } from "./badge-svg";
 import { measuredUptimeMap, UPTIME_RETRY_TTL_MS, uptimeWindowStart, type DailyUptime, type TimeWeightedUptime } from "./time-weighted-uptime-sql";
@@ -532,7 +532,7 @@ const resolveInFlight = new Map<string, Promise<ResolvedPage>>();
  * the explicit and domain-only checks that sit in the same folders (at least
  * 1 for an empty folder). Uses the existing userId + folder index.
  */
-async function queryFolderChecks(
+export async function queryFolderChecks(
   userId: string,
   folderPaths: string[],
   explicitCheckIds: string[],
@@ -546,25 +546,18 @@ async function queryFolderChecks(
   for (let i = 0; i < paths.length; i += FOLDER_IN_LIMIT) {
     const chunk = paths.slice(i, i + FOLDER_IN_LIMIT);
     let usable = 0;
-    let cursor: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+    // The id of the last check of the page before.
+    let cursor: string | null = null;
     for (;;) {
-      let query = firestore
-        .collection('checks')
-        .where('userId', '==', userId)
-        .where('folder', 'in', chunk)
-        .orderBy(FieldPath.documentId())
-        .limit(slots);
-      if (cursor) query = query.startAfter(cursor);
-      const page = await query.get();
-      for (const doc of page.docs) {
-        const data = doc.data();
-        docs.set(doc.id, data);
+      const page = await listChecksInFoldersPage(userId, chunk, slots, cursor);
+      for (const check of page) {
+        docs.set(check.id, check);
         // Explicit checks already have a place and domain-only checks are not
         // shown, so neither fills a slot.
-        if (data.type !== 'domain' && !explicit.has(doc.id)) usable++;
+        if (check.type !== 'domain' && !explicit.has(check.id)) usable++;
       }
-      if (page.size < slots || usable >= slots) break;
-      cursor = page.docs[page.docs.length - 1];
+      if (page.length < slots || usable >= slots) break;
+      cursor = page[page.length - 1].id;
     }
   }
   return docs;
@@ -572,14 +565,9 @@ async function queryFolderChecks(
 
 /** Fallback: every check the owner has, one read per check. */
 async function scanOwnerChecks(userId: string, sources: PageSources): Promise<string[]> {
-  const checksSnapshot = await firestore
-    .collection('checks')
-    .where('userId', '==', userId)
-    .get();
-  const ownerChecks = checksSnapshot.docs.map((doc) => {
-    const data = doc.data() as { folder?: string | null; type?: string };
-    return { id: doc.id, folder: data.folder, type: data.type };
-  });
+  const ownerChecks = (await listChecksForAccount(userId)).map((check) => (
+    { id: check.id, folder: check.folder, type: check.type }
+  ));
   return matchFolderCheckIds(sources.explicitCheckIds, sources.folderPaths, ownerChecks);
 }
 
@@ -659,7 +647,7 @@ async function resolvePageCheckIds(
  * are written by the client, so without this anyone could list another
  * account's check id on their own page and read its name and URL.
  */
-async function readCheckDocs(
+export async function readCheckDocs(
   checkIds: string[],
   prefetched: Map<string, CheckDocData> | null,
   ownerId: string,
@@ -677,10 +665,9 @@ async function readCheckDocs(
     }
   }
   if (missing.length > 0) {
-    const snaps = await firestore.getAll(...missing.map((id) => firestore.collection('checks').doc(id)));
-    for (const snap of snaps) {
-      const data = snap.data();
-      if (snap.exists && data && owned(data)) out.set(snap.id, data);
+    // Guarded above: Firestore refuses a read of no documents.
+    for (const check of await getChecksByIds(missing)) {
+      if (check && owned(check)) out.set(check.id, check);
     }
   }
   return out;
