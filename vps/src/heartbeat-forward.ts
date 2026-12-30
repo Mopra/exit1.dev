@@ -141,6 +141,12 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
     contentType: string | undefined,
     /** The sender's address. Without it the per-sender limit is skipped. */
     clientIp?: string,
+    /**
+     * False while this runner still loads its own checks. The token may be one
+     * of ours then, so a 404 from the peer proves nothing: the sender is asked
+     * to come back, and the miss is neither remembered nor counted.
+     */
+    ownChecksLoaded = true,
   ): Promise<ForwardResult> {
     if (!opts.peerUrl || !isWellFormedToken(token)) return json(404, 'not_found');
 
@@ -185,6 +191,7 @@ export function createHeartbeatForwarder(opts: ForwarderOptions) {
       }
       if (resp.status === 404) {
         stats.peerMisses++;
+        if (!ownChecksLoaded) return json(503, 'starting');
         rememberMiss(token);
         countMiss(clientIp);
         return json(404, 'not_found');

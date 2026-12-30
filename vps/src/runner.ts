@@ -71,6 +71,7 @@ import { InFlightGuard } from './in-flight-guard.js';
 import { SlotLimiter, describeSlotLimits, readSlotLimits, slotLimitWarnings, type SlotLease } from './slot-limiter.js';
 import { FORWARDED_HEADER, createHeartbeatForwarder } from './heartbeat-forward.js';
 import { pingWasReset } from './heartbeat-reset.js';
+import { NOT_READY_RETRY_AFTER_S, routeUnknownPing } from './heartbeat-route.js';
 import { isUnconfirmedTier, tierCacheTtlMs, tierToStamp, TIMED_OUT_TIER_LOOKUP, type TierLookup } from './tier-cache-ttl.js';
 import { startCronHost } from './cron.js';
 import { attachWsServer, broadcastState, broadcastUpdate, getDeepWsStats, getWsStats } from './ws-server.js';
@@ -422,9 +423,21 @@ async function handleHeartbeatPing(req: IncomingMessage, res: ServerResponse) {
 
   const checkId = heartbeatTokenIndex.get(token);
   if (!checkId) {
+    // Read before any await: the checks may finish loading meanwhile, and then
+    // a 404 from the peer says nothing about this token.
+    const indexLoaded = heartbeatIndexLoaded;
+    const route = routeUnknownPing({
+      indexLoaded,
+      mayForward: heartbeatForwarder.shouldForward(token, req.headers[FORWARDED_HEADER]),
+    });
+    if (route === 'not_ready') {
+      res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': String(NOT_READY_RETRY_AFTER_S) });
+      res.end(JSON.stringify({ error: 'starting' }));
+      return;
+    }
     // Not one of ours. The one public ping URL reaches a single box, so the
     // check may live in the other region: ask the peer once.
-    if (heartbeatForwarder.shouldForward(token, req.headers[FORWARDED_HEADER])) {
+    if (route === 'forward') {
       let result: { status: number; body: string };
       try {
         const body = req.method === 'POST' ? await readBody(req) : undefined;
@@ -434,11 +447,15 @@ async function handleHeartbeatPing(req: IncomingMessage, res: ServerResponse) {
           body,
           req.headers['content-type'],
           proxyClientIp(req),
+          indexLoaded,
         );
       } catch {
         result = { status: 400, body: JSON.stringify({ error: 'bad_request' }) };
       }
-      res.writeHead(result.status, { 'Content-Type': 'application/json' });
+      res.writeHead(result.status, {
+        'Content-Type': 'application/json',
+        ...(result.status === 503 ? { 'Retry-After': String(NOT_READY_RETRY_AFTER_S) } : {}),
+      });
       res.end(result.body);
       return;
     }
@@ -953,6 +970,9 @@ const smsMonthlyBudgetCache = new Map<string, number>();
 // lastWritten: per-check snapshot of the last committed Firestore write, used
 //   to throttle steady-state ping writes (firestore-write-reduction.md Tier 1c)
 const heartbeatTokenIndex = new Map<string, string>();
+// False until the index holds this region's checks. The HTTP server listens
+// before that (heartbeat-route.ts).
+let heartbeatIndexLoaded = false;
 // The other runner, for pings whose token is not in the index above.
 const heartbeatForwarder = createHeartbeatForwarder({
   peerUrl: CONFIG.VPS_REGION_URLS[REGION === 'vps-eu-1' ? 'vps-us-1' : 'vps-eu-1'],
@@ -1591,6 +1611,7 @@ for (const { checkId, token } of schedule.getHeartbeatTokens()) {
     });
   }
 }
+heartbeatIndexLoaded = true;
 console.info(
   `[Heartbeat] Loaded ${heartbeatTokenIndex.size} tokens, ${heartbeatPingState.size} with prior ping state`
 );
