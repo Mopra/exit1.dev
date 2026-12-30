@@ -7,6 +7,14 @@ import { createClerkClient } from '@clerk/backend';
 import { createBigQuery } from './bigquery-client';
 import type { BigQueryCheckHistoryRow } from "./bigquery";
 import { Query } from "firebase-admin/firestore";
+import {
+  countAllChecks,
+  countChecksCreatedSince,
+  countDisabledChecks,
+  countEnabledChecksWithStatus,
+  getCheckById,
+  getChecksByIds,
+} from "./checks-repo";
 
 const bigquery = createBigQuery();
 
@@ -228,9 +236,18 @@ const getSafeCount = async (query: Query): Promise<number> => {
   }
 };
 
-const collectCheckStats = async (sevenDaysAgo: number): Promise<CheckStatsResult> => {
-  const checksCollection = firestore.collection('checks');
+// The same safety net for a count that comes from a repository function:
+// a failing count logs and reads as 0, it never fails the dashboard.
+const getSafeCountOf = async (count: () => Promise<number>): Promise<number> => {
+  try {
+    return (await count()) ?? 0;
+  } catch (error) {
+    logger.error('Aggregate count failed', error);
+    return 0;
+  }
+};
 
+const collectCheckStats = async (sevenDaysAgo: number): Promise<CheckStatsResult> => {
   // Use aggregation queries for status counts (1 read per 1,000 docs instead of 1 read per doc)
   // Run all count queries in parallel for better performance
   const [
@@ -242,15 +259,15 @@ const collectCheckStats = async (sevenDaysAgo: number): Promise<CheckStatsResult
     activeUsersCount,
   ] = await Promise.all([
     // Total checks
-    getSafeCount(checksCollection),
+    getSafeCountOf(() => countAllChecks()),
     // Disabled checks
-    getSafeCount(checksCollection.where('disabled', '==', true)),
+    getSafeCountOf(() => countDisabledChecks()),
     // Online checks (status = 'up' or 'online', not disabled)
-    getSafeCount(checksCollection.where('disabled', '!=', true).where('status', 'in', ['up', 'online'])),
+    getSafeCountOf(() => countEnabledChecksWithStatus(['up', 'online'])),
     // Offline checks (status = 'down' or 'offline', not disabled)
-    getSafeCount(checksCollection.where('disabled', '!=', true).where('status', 'in', ['down', 'offline'])),
+    getSafeCountOf(() => countEnabledChecksWithStatus(['down', 'offline'])),
     // Recent checks (created in last 7 days)
-    getSafeCount(checksCollection.where('createdAt', '>=', sevenDaysAgo)),
+    getSafeCountOf(() => countChecksCreatedSince(sevenDaysAgo)),
     // Active users - count unique userIds using a separate aggregation approach
     // Note: Firestore doesn't support COUNT(DISTINCT), so we query user_check_stats collection
     // which has one doc per user with checks
@@ -367,7 +384,7 @@ export const getAdminStats = onCall({
     const sevenDaysAgo = now - (7 * 24 * 60 * 60 * 1000);
 
     const [totalChecksFromAggregate, checkStats] = await Promise.all([
-      getSafeCount(firestore.collection('checks')),
+      getSafeCountOf(() => countAllChecks()),
       collectCheckStats(sevenDaysAgo),
     ]);
 
@@ -383,7 +400,7 @@ export const getAdminStats = onCall({
     const [webhooksSnapshot, enabledWebhooksSnapshot, recentChecks24h] = await Promise.all([
       firestore.collection('webhooks').count().get(),
       firestore.collection('webhooks').where('enabled', '==', true).count().get(),
-      getSafeCount(firestore.collection('checks').where('createdAt', '>=', oneDayAgo)),
+      getSafeCountOf(() => countChecksCreatedSince(oneDayAgo)),
     ]);
     const totalWebhooks = webhooksSnapshot.data().count || 0;
     const enabledWebhooks = enabledWebhooksSnapshot.data().count || 0;
@@ -690,13 +707,11 @@ export const getBadgeAnalytics = onCall({
     const checkNames: Record<string, string> = {};
     if (checkIds.length > 0) {
       // Firestore getAll supports up to 500 docs at once
-      const refs = checkIds.map((id) => firestore.collection('checks').doc(id));
       try {
-        const docs = await firestore.getAll(...refs);
-        for (const doc of docs) {
-          if (doc.exists) {
-            const d = doc.data();
-            checkNames[doc.id] = d?.name || d?.url || doc.id;
+        const checks = await getChecksByIds(checkIds);
+        for (const check of checks) {
+          if (check) {
+            checkNames[check.id] = check.name || check.url || check.id;
           }
         }
       } catch (e) {
@@ -754,14 +769,11 @@ export const investigateCheck = onCall({
   }
 
   // Get check document
-  const checkDoc = await firestore.collection("checks").doc(checkId).get();
-  if (!checkDoc.exists) {
-    throw new HttpsError("not-found", "Check not found");
-  }
-
-  const check = checkDoc.data();
+  // An existing document always has data, so the old second not-found
+  // ("Check data not found") could not happen and is gone.
+  const check = await getCheckById(checkId);
   if (!check) {
-    throw new HttpsError("not-found", "Check data not found");
+    throw new HttpsError("not-found", "Check not found");
   }
 
   // Verify user owns this check (or is admin - you can add admin check here)
