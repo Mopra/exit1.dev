@@ -431,7 +431,7 @@ const Profile: React.FC = () => {
                   <CardHeader className="p-4 sm:p-6 lg:p-8">
                     <CardTitle className="text-xl">Security</CardTitle>
                     <CardDescription>
-                      Manage your password, active devices, and multi-factor authentication.
+                      Manage your password and active devices.
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="pt-0 pb-4 sm:pb-6 lg:pb-8 px-4 sm:px-6 lg:px-8 space-y-6">
