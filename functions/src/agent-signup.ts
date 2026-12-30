@@ -66,6 +66,7 @@ import {
   type AgentSignupState,
   type SignupNoticeState,
 } from "./agent-signup-policy";
+import { resumedPingFields } from "./heartbeat-resume-policy";
 import {
   CLERK_SECRET_KEY_PROD,
   CLERK_SECRET_KEY_DEV,
@@ -504,11 +505,12 @@ export const getAgentClaim = onCall(
 async function setChecksClaimed(uid: string): Promise<number> {
   const checks = await listChecksForAccount(uid);
   const touched: string[] = [];
+  const now = Date.now();
   const batchSize = 400;
   for (let i = 0; i < checks.length; i += batchSize) {
     const batch = firestore.batch();
     for (const check of checks.slice(i, i + batchSize)) {
-      const update: { [field: string]: FirebaseFirestore.FieldValue | boolean } = {
+      const update: { [field: string]: FirebaseFirestore.FieldValue | boolean | number | string | null } = {
         agentUnclaimed: FieldValue.delete(),
       };
       // Undo the expiry sweep's pause, and only that pause.
@@ -516,6 +518,10 @@ async function setChecksClaimed(uid: string): Promise<number> {
         update.disabled = false;
         update.disabledReason = FieldValue.delete();
         update.disabledAt = FieldValue.delete();
+        const pingFields = resumedPingFields(check, now);
+        // Without a ping the check holds its status, and an old "online" would
+        // stay green for a job that never reports again.
+        if (pingFields.lastPingAt === null) Object.assign(update, pingFields, { status: "unknown" });
       }
       updateCheckFields(check.id, update, batch);
       touched.push(check.id);

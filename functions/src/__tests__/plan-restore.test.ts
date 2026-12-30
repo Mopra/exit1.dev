@@ -149,8 +149,10 @@ test("a restore stops when the plan is gone again", async () => {
 test("heartbeat: an old ping is forgotten, a fresh one is not", () => {
   const paused = { type: "heartbeat", disabled: true, disabledReason: "plan_downgrade", disabledAt: 1000, planCut: { pausedAt: 1000 } };
   const limits = { minCheckIntervalMinutes: 1, regionChoice: true };
-  assert.equal(restoreCheck({ ...paused, lastPingAt: 900 }, limits, true, 5000)?.updates.lastPingAt, null);
-  assert.ok(!("lastPingAt" in restoreCheck({ ...paused, lastPingAt: 4900 }, limits, true, 5000)!.updates));
+  const hour = 3_600_000;
+  assert.equal(restoreCheck({ ...paused, lastPingAt: 900 }, limits, true, 2 * hour)?.updates.lastPingAt, null);
+  assert.ok(!("lastPingAt" in restoreCheck({ ...paused, lastPingAt: 900 }, limits, true, 5000)!.updates), "a short pause");
+  assert.ok(!("lastPingAt" in restoreCheck({ ...paused, lastPingAt: 2 * hour - 100 }, limits, true, 2 * hour)!.updates));
 });
 
 test("heartbeat: the interval stays slow, everything else comes back", async () => {

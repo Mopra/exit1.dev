@@ -6,6 +6,7 @@
  * while it still has the exact value the cut-back gave it. A value that differs
  * was changed by the user since, and stays theirs.
  */
+import { resumedPingFields } from "./heartbeat-resume-policy";
 
 /**
  * On the user doc: the tier the account's resources were last cut to. Absent
@@ -124,7 +125,7 @@ export function restoreCheck(
   }
 
   if (isPausedByCut(check)) {
-    if (mayResume) Object.assign(updates, resumeFields(check, cut.pausedAt!, now));
+    if (mayResume) Object.assign(updates, resumeFields(check, now));
     else left.pausedAt = cut.pausedAt;
   }
 
@@ -153,8 +154,7 @@ export function restoreCheck(
  * alerts on its first result. Alerts still owed from before the pause are
  * dropped, or the first probe would send news that is weeks old.
  */
-function resumeFields(check: Doc, pausedAt: number, now: number): Doc {
-  const pingIsOld = check.type === "heartbeat" && Number(check.lastPingAt ?? 0) < pausedAt;
+function resumeFields(check: Doc, now: number): Doc {
   return {
     disabled: false,
     disabledAt: null,
@@ -175,7 +175,7 @@ function resumeFields(check: Doc, pausedAt: number, now: number): Doc {
     pendingDownWebhooks: false,
     pendingUpWebhooks: false,
     // Wait for the next ping instead of calling the pause a missed one.
-    ...(pingIsOld ? { lastPingAt: null } : {}),
+    ...resumedPingFields(check, now),
   };
 }
 

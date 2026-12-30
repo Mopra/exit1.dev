@@ -18,6 +18,7 @@ import {
   type AddRefusal,
   type UserCheckStats,
 } from "./check-limits-policy";
+import { resumedPingFields } from "./heartbeat-resume-policy";
 
 export { refreshRateLimitWindows, type UserCheckStats };
 
@@ -538,6 +539,8 @@ const enableChunk = (
         nextCheckAt: now,
         status: "unknown",
         ...(decision.raisedInterval !== null ? { checkFrequency: decision.raisedInterval } : {}),
+        // Wait for the next ping instead of calling the pause a missed one.
+        ...resumedPingFields({ ...snap.data(), checkFrequency: decision.raisedInterval ?? snap.data()?.checkFrequency }, now),
       });
       results.set(snap.id, { status: "enabled", raisedInterval: decision.raisedInterval });
       enabledCount++;

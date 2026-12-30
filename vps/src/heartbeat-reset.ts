@@ -1,3 +1,6 @@
+// @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
+import { pingIsOverdue } from '../../functions/lib/heartbeat-resume-policy.js';
+
 /** A ping the runner holds in memory for one heartbeat check. */
 interface HeldPing {
   /** When the ping in memory came in, undefined when there is none. */
@@ -10,12 +13,17 @@ interface HeldPing {
 
 /**
  * A resumed heartbeat starts with an empty `lastPingAt`. True when the ping in
- * memory is from before that, so it must go: it would read as a missed ping.
+ * memory was overdue at that moment too, so it must go: it would read as a missed
+ * ping. A fresh one stays, also when the check does not have it yet: writes are
+ * throttled to one a minute, and a write under way is no longer `pending`.
  *
  * A ping that never reached the check, still has to, or came in after the edit
  * is a real one and stays. Dropping it would delay the DOWN of a job that stops.
  */
-export function pingWasReset(check: { lastPingAt?: unknown; updatedAt?: unknown }, held: HeldPing): boolean {
+export function pingWasReset(
+  check: { lastPingAt?: unknown; updatedAt?: unknown; checkFrequency?: unknown },
+  held: HeldPing,
+): boolean {
   if (check.lastPingAt != null || held.heldAt === undefined || held.storedAt === undefined || held.pending) return false;
-  return held.heldAt < Number(check.updatedAt || 0);
+  return pingIsOverdue(held.heldAt, check.checkFrequency, Number(check.updatedAt || 0));
 }

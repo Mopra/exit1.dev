@@ -744,6 +744,17 @@ const transactional: Scenario[] = [
     },
   },
   {
+    name: "bulk enable: a heartbeat check that reported while paused",
+    run: (w) => {
+      seedAccount(w, 1, 0);
+      w.fake.put("checks/hb", {
+        userId: UID, type: "heartbeat", url: "heartbeat://tok", heartbeatToken: "tok", disabled: true, disabledAt: NOW - 86_400_000,
+        lastPingAt: NOW - 2_000, checkFrequency: 60, status: "offline",
+      });
+      return w.h.enableChecksWithinLimits(UID, ["hb"], enableLimits(5), NOW, w.db);
+    },
+  },
+  {
     name: "bulk enable: no stats doc, the merge creates one",
     run: (w) => {
       seedAccount(w, 1, 1, {}, false);
@@ -1141,6 +1152,14 @@ test("enable: at the cap nothing is written, and with nothing disabled nothing i
     "shared tx commit 0",
   ]);
   assert.ok(none.log.at(-1)!.includes('"o1" => {"status": "not_found"}'));
+});
+
+test("enable: a heartbeat forgets an overdue ping and keeps one that came in while paused", async () => {
+  const update = async (name: string) => io(await one(name)).find((line) => line.startsWith("shared tx update checks/hb "))!;
+  const old = await update("bulk enable: a heartbeat check keeps its other fields");
+  assert.ok(old.endsWith('"status": "unknown", "lastPingAt": null}'), old);
+  const fresh = await update("bulk enable: a heartbeat check that reported while paused");
+  assert.ok(fresh.endsWith('"status": "unknown"}'), fresh);
 });
 
 test("enable: a raised interval rides the same update", async () => {

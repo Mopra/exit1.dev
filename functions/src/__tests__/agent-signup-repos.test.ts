@@ -385,6 +385,21 @@ test("claim without agent access: every read and write, in order", async () => {
   assert.equal((db.peek("users", "u1")?.agentSignup as { status: string; email: string }).email, "jane@site.com");
 });
 
+test("claim: a resumed heartbeat forgets an overdue ping and keeps a fresh one", async () => {
+  db.put("users", "u1", unclaimed(8, { pausedAt: 5 }));
+  const paused = { userId: "u1", type: "heartbeat", checkFrequency: 60, disabled: true, disabledReason: PAUSED_REASON, disabledAt: 5, status: "online" };
+  const fresh = Date.now() - 1_000;
+  db.put("checks", "old", { ...paused, lastPingAt: 1, updatedAt: 1 });
+  db.put("checks", "fresh", { ...paused, lastPingAt: fresh });
+  db.put("checks", "byHand", { ...paused, disabledReason: "by hand", lastPingAt: 1 });
+  await call(agentSignup.claimAgentAccount, "u1", { keepAgentAccess: false });
+  const stored = (id: string) => db.peek("checks", id) as { disabled: boolean; lastPingAt: number | null; updatedAt: number; status: string };
+  assert.deepEqual([stored("old").disabled, stored("old").lastPingAt, stored("old").status], [false, null, "unknown"]);
+  assert.ok(stored("old").updatedAt > 1, "the runner needs the moment of the resume");
+  assert.deepEqual([stored("fresh").disabled, stored("fresh").lastPingAt, stored("fresh").status], [false, fresh, "online"]);
+  assert.deepEqual([stored("byHand").disabled, stored("byHand").lastPingAt, stored("byHand").status], [true, 1, "online"]);
+});
+
 test("claim keeping agent access: channels stay, the settings merge keeps what is there", async () => {
   db.put("users", "u1", unclaimed(1));
   db.put("webhooks", "w1", { userId: "u1", url: "https://hooks.site.com/x" });
