@@ -15,6 +15,8 @@ function isChunkLoadError(err: unknown): boolean {
   );
 }
 
+// React.lazy itself requires ComponentType<any>, and unknown rejects components with props.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function lazyWithRetry<T extends ComponentType<any>>(
   factory: () => Promise<{ default: T }>
 ) {

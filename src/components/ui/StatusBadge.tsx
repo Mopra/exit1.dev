@@ -16,7 +16,7 @@ interface StatusTooltipData {
   uptime7dPct?: number;
   lastCheckTs?: number; // epoch ms
   sinceTs?: number; // epoch ms (last status change)
-  failureReason?: string;
+  failureReason?: string | null;
   regionCodes?: string[];
   ssl?: { valid?: boolean; daysUntilExpiry?: number };
 }

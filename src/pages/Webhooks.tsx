@@ -34,6 +34,12 @@ const bulkDeleteWebhooks = httpsCallable(functions, 'bulkDeleteWebhooks');
 const bulkUpdateWebhookStatus = httpsCallable(functions, 'bulkUpdateWebhookStatus');
 const testWebhook = httpsCallable(functions, 'testWebhook');
 
+// The message of a thrown value (callable errors carry one), or the fallback.
+const errorMessage = (error: unknown, fallback: string): string => {
+  const message = typeof error === 'object' && error !== null && 'message' in error ? error.message : undefined;
+  return typeof message === 'string' && message ? message : fallback;
+};
+
 interface WebhooksContentProps {
   // Scope determines which webhook docs are shown on this page and which
   // labels/icons/copy/platforms are used. Both scopes share the same backend
@@ -166,7 +172,7 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
 
       setShowForm(false);
       setEditingWebhook(null);
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error('Error saving webhook:', error);
     } finally {
       setFormLoading(false);
@@ -184,8 +190,8 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
       setOptimisticDeletes(prev => [...prev, id]);
 
       await deleteWebhook({ id });
-    } catch (error: any) {
-      toast.error(error.message || 'Failed to delete webhook');
+    } catch (error: unknown) {
+      toast.error(errorMessage(error, 'Failed to delete webhook'));
     } finally {
       // Remove optimistic delete
       setOptimisticDeletes(prev => prev.filter(webhookId => webhookId !== id));
@@ -199,8 +205,8 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
 
       // Use bulk endpoint instead of N individual calls
       await bulkDeleteWebhooks({ ids });
-    } catch (error: any) {
-      toast.error(error.message || 'Failed to delete webhooks');
+    } catch (error: unknown) {
+      toast.error(errorMessage(error, 'Failed to delete webhooks'));
     } finally {
       // Remove optimistic deletes
       setOptimisticDeletes(prev => prev.filter(webhookId => !ids.includes(webhookId)));
@@ -226,8 +232,8 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
         webhookType: webhook.webhookType,
         enabled
       });
-    } catch (error: any) {
-      toast.error(error.message || 'Failed to update webhook status');
+    } catch (error: unknown) {
+      toast.error(errorMessage(error, 'Failed to update webhook status'));
       // Revert the optimistic flip
       setOptimisticPatches(prev => {
         const next = { ...prev };
@@ -252,8 +258,8 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
     try {
       // Use bulk endpoint instead of N individual calls
       await bulkUpdateWebhookStatus({ ids, enabled });
-    } catch (error: any) {
-      toast.error(error.message || 'Failed to update webhook statuses');
+    } catch (error: unknown) {
+      toast.error(errorMessage(error, 'Failed to update webhook statuses'));
       setOptimisticPatches(prev => {
         const next = { ...prev };
         ids.forEach(id => { delete next[id]; });
@@ -309,8 +315,8 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
         webhookType: webhook.webhookType,
         enabled: newEnabled
       });
-    } catch (error: any) {
-      toast.error(error.message || 'Failed to update webhook events');
+    } catch (error: unknown) {
+      toast.error(errorMessage(error, 'Failed to update webhook events'));
       setOptimisticPatches(prev => {
         const next = { ...prev };
         delete next[webhookId];
@@ -331,10 +337,10 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
       
       // Auto-hide test result after 5 seconds
       setTimeout(() => setTestResult(null), 5000);
-    } catch (error: any) {
+    } catch (error: unknown) {
       setTestResult({
         success: false,
-        message: error.message || 'Test failed'
+        message: errorMessage(error, 'Test failed')
       });
       setTimeout(() => setTestResult(null), 5000);
     } finally {

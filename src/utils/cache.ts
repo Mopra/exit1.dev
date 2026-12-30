@@ -1,3 +1,5 @@
+import type { ReportMetrics } from '../api/types';
+
 // In-memory cache utility for frequently accessed data
 interface CacheEntry<T> {
   data: T;
@@ -12,7 +14,7 @@ interface CacheConfig {
   cleanupInterval: number; // Cleanup interval in milliseconds
 }
 
-class MemoryCache<T = any> {
+class MemoryCache<T = unknown> {
   private cache = new Map<string, CacheEntry<T>>();
   private config: CacheConfig;
   private cleanupInterval: NodeJS.Timeout | null = null;
@@ -138,7 +140,7 @@ export const webhooksCache = new MemoryCache({
   cleanupInterval: 300 * 1000
 });
 
-export const statsCache = new MemoryCache({
+export const statsCache = new MemoryCache<ReportMetrics['stats']>({
   maxSize: 200,
   ttl: 10 * 60 * 1000, // 10 minutes for statistics (was 2 min) - BigQuery cost savings
   cleanupInterval: 600 * 1000

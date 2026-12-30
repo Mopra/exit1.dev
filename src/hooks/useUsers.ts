@@ -55,29 +55,6 @@ export const useUsers = (page: number = 1, pageSize: number = 50, sortBy: SortOp
     }
   }, [page, pageSize, sortBy]);
 
-  const updateUser = useCallback(async (userId: string, updates: Partial<PlatformUser>) => {
-    try {
-      setError(null);
-
-      const updateUserFn = httpsCallable(functions, 'updateUser');
-      const result = await updateUserFn({ userId, updates });
-
-      if (result.data && typeof result.data === 'object' && 'success' in result.data) {
-        const data = result.data as { success: boolean; error?: string };
-        if (data.success) {
-          await fetchUsers();
-        } else {
-          throw new Error(data.error || 'Failed to update user');
-        }
-      } else {
-        throw new Error('Invalid response format');
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update user');
-      throw err;
-    }
-  }, [fetchUsers]);
-
   const deleteUser = useCallback(async (userId: string) => {
     try {
       setError(null);
@@ -135,7 +112,6 @@ export const useUsers = (page: number = 1, pageSize: number = 50, sortBy: SortOp
     error,
     pagination,
     refresh: fetchUsers,
-    updateUser,
     deleteUser,
     bulkDeleteUsers
   };

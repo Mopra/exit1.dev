@@ -62,7 +62,7 @@ export interface Website {
   detailedStatus?: 'UP' | 'REDIRECT' | 'REACHABLE_WITH_ERROR' | 'DEGRADED' | 'DOWN';
   redirectLocation?: string | null;
   disabled?: boolean;
-  lastError?: string; // The backend can also send null; not typed here until StatusBadge callers handle it.
+  lastError?: string | null; // The backend sends null when there is no error.
   orderIndex?: number;
 
   // Best-effort target geo metadata (cached on check doc by backend)

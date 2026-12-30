@@ -1,4 +1,4 @@
-import { serverReason } from '../lib/callable-error.ts';
+import { serverReason, type CallableError } from '../lib/callable-error.ts';
 
 export interface ParsedError {
   title: string;
@@ -7,8 +7,8 @@ export interface ParsedError {
   suggestions?: string[];
 }
 
-export function parseFirebaseError(error: any): ParsedError {
-  const errorMessage = error?.message || 'Unknown error occurred';
+export function parseFirebaseError(error: unknown): ParsedError {
+  const errorMessage = (error as CallableError | null | undefined)?.message || 'Unknown error occurred';
   
   // The server refused and said why. A plan limit gets its own title.
   const reason = serverReason(error);

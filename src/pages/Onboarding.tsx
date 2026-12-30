@@ -489,8 +489,9 @@ export default function Onboarding() {
         responseTime: addRes.data.responseTime,
         detailedStatus: addRes.data.detailedStatus,
       });
-    } catch (err: any) {
-      setFirstCheckError(err?.message || 'Failed to run check');
+    } catch (err: unknown) {
+      const message = typeof err === 'object' && err !== null && 'message' in err ? err.message : undefined;
+      setFirstCheckError(typeof message === 'string' && message ? message : 'Failed to run check');
     } finally {
       window.clearTimeout(phaseTimer);
       setFirstCheckLoading(false);

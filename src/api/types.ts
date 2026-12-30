@@ -241,7 +241,7 @@ export interface SmsSettings {
 }
 
 // API Response types
-export interface ApiResponse<T = any> {
+export interface ApiResponse<T = unknown> {
   success: boolean;
   data?: T;
   error?: string;
@@ -402,7 +402,7 @@ export interface ApiConfig {
 export interface ApiError {
   code: string;
   message: string;
-  details?: any;
+  details?: unknown;
 }
 
 // Common API error codes
