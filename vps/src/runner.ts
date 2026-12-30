@@ -75,6 +75,7 @@ import { isUnconfirmedTier, tierCacheTtlMs, tierToStamp, TIMED_OUT_TIER_LOOKUP, 
 import { startCronHost } from './cron.js';
 import { attachWsServer, broadcastState, broadcastUpdate, getDeepWsStats, getWsStats } from './ws-server.js';
 import { LIVE_FIELD_NAMES, type ChartPoint, type CheckStateKind, type LiveCheck, type LiveFields, type StateSegment } from './ws-protocol.js';
+import { flushPings } from './heartbeat-writes.js';
 import { CheckTimeseries } from './check-timeseries.js';
 import { CheckTimeseriesStore } from './check-timeseries-store.js';
 import { CheckState } from './check-state.js';
@@ -974,38 +975,21 @@ const HEARTBEAT_WRITE_FLUSH_MS = 5_000;
 const HEARTBEAT_MIN_WRITE_INTERVAL_MS = 60_000;
 
 async function flushHeartbeatWrites(): Promise<void> {
-  if (heartbeatPingPendingWrites.size === 0) return;
-  const pending = Array.from(heartbeatPingPendingWrites);
-  heartbeatPingPendingWrites.clear();
-
-  const batch = firestore.batch();
-  const written: Array<{ checkId: string; lastPingAt: number; metadataStatus: string | null }> = [];
-  for (const checkId of pending) {
-    const state = heartbeatPingState.get(checkId);
-    if (!state) continue;
-    const ref = firestore.collection('checks').doc(checkId);
-    batch.update(ref, {
-      lastPingAt: state.lastPingAt,
-      lastPingMetadata: state.metadata,
-    });
-    written.push({ checkId, lastPingAt: state.lastPingAt, metadataStatus: state.metadata?.status ?? null });
-  }
-  if (written.length === 0) return;
-
-  try {
-    await batch.commit();
+  const { failed, error } = await flushPings(heartbeatPingPendingWrites, {
+    pingOf: (checkId) => heartbeatPingState.get(checkId),
+    store: (checkId, ping) => firestore.collection('checks').doc(checkId).update({
+      lastPingAt: ping.lastPingAt,
+      lastPingMetadata: ping.metadata,
+    }),
     // Record committed values so the ping handler can throttle steady-state
     // writes against what's actually durable (not what was merely attempted).
-    for (const w of written) {
-      heartbeatLastWritten.set(w.checkId, { lastPingAt: w.lastPingAt, metadataStatus: w.metadataStatus });
-    }
-  } catch (err) {
-    // Re-queue for retry. Individual doc failures (e.g. deleted check)
-    // will keep erroring, but removal callback clears pending entries, so
-    // this self-heals on the next edit notification.
-    for (const id of pending) heartbeatPingPendingWrites.add(id);
-    console.warn('[Heartbeat] Failed to flush ping writes:', err);
-  }
+    onStored: (checkId, ping) => heartbeatLastWritten.set(checkId, {
+      lastPingAt: ping.lastPingAt,
+      metadataStatus: ping.metadata?.status ?? null,
+    }),
+    onGone: (checkId) => schedule.dropDeletedCheck(checkId),
+  });
+  if (failed > 0) console.warn(`[Heartbeat] Failed to store ${failed} pings, trying again:`, error);
 }
 
 // Manual "Check Now" evaluator for heartbeat checks. The scheduled path

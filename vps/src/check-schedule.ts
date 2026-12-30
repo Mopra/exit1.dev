@@ -261,6 +261,13 @@ export class CheckSchedule {
     this.onCheckResynced = cb;
   }
 
+  /** The runner found out by itself that a check no longer exists: let go of it, as after a "removed" notice. */
+  dropDeletedCheck(checkId: string): void {
+    this.handleCheckEdit(checkId, 'removed');
+    // A resync may have dropped the check already. Its ping address is still known then.
+    this.onHeartbeatChange?.('removed', checkId);
+  }
+
   /** Register a callback for heartbeat check changes (add/modify/remove). */
   setHeartbeatChangeCallback(cb: (action: 'added' | 'modified' | 'removed', checkId: string, check?: Website) => void): void {
     this.onHeartbeatChange = cb;
@@ -451,6 +458,8 @@ export class CheckSchedule {
           this.onCheckEdited?.(checkId, true);
           this.checks.delete(checkId);
           this.removeFromSchedule(checkId);
+          // Does nothing for a check that is not a heartbeat.
+          this.onHeartbeatChange?.('removed', checkId);
           return;
         }
 
