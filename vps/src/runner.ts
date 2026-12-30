@@ -72,6 +72,7 @@ import { SlotLimiter, describeSlotLimits, readSlotLimits, slotLimitWarnings, typ
 import { FORWARDED_HEADER, createHeartbeatForwarder } from './heartbeat-forward.js';
 import { pingWasReset } from './heartbeat-reset.js';
 import { NOT_READY_RETRY_AFTER_S, routeUnknownPing } from './heartbeat-route.js';
+import { wakeForPing } from './heartbeat-wake.js';
 import { isUnconfirmedTier, tierCacheTtlMs, tierToStamp, TIMED_OUT_TIER_LOOKUP, type TierLookup } from './tier-cache-ttl.js';
 import { startCronHost } from './cron.js';
 import { attachWsServer, broadcastState, broadcastUpdate, getDeepWsStats, getWsStats } from './ws-server.js';
@@ -484,6 +485,7 @@ async function handleHeartbeatPing(req: IncomingMessage, res: ServerResponse) {
 
   const pingAt = Date.now();
   heartbeatPingState.set(checkId, { lastPingAt: pingAt, metadata });
+  wakeHeartbeat(checkId, pingAt);
 
   // Throttle steady-state doc writes: skip when the last committed write is
   // recent and the ping carries no status change. In-memory state above is
@@ -982,6 +984,19 @@ const heartbeatPingState = new Map<string, { lastPingAt: number; metadata: { sta
 const heartbeatPingPendingWrites = new Set<string>();
 const heartbeatLastWritten = new Map<string, { lastPingAt: number; metadataStatus: string | null }>();
 const HEARTBEAT_WRITE_FLUSH_MS = 5_000;
+
+const heartbeatLastWake = new Map<string, number>();
+// Run a heartbeat on the next tick when this ping brings it up
+// (heartbeat-wake.ts). Memory only: the ping itself costs no extra write.
+function wakeHeartbeat(checkId: string, pingAt: number): void {
+  const check = schedule.getCheck(checkId);
+  if (!check) return;
+  const wakeAt = wakeForPing(check, pingAt, heartbeatLastWake.get(checkId), Date.now());
+  if (wakeAt === null) return;
+  heartbeatLastWake.set(checkId, wakeAt);
+  schedule.updateNextCheckAt(checkId, wakeAt);
+}
+
 // Cap on steady-state lastPingAt write frequency per check. Pings landing
 // inside this window only update in-memory state (which the evaluator and
 // manual checks read); the Firestore doc catches up on the next ping outside
@@ -1609,6 +1624,8 @@ for (const { checkId, token } of schedule.getHeartbeatTokens()) {
       lastPingAt: check.lastPingAt,
       metadataStatus: check.lastPingMetadata?.status ?? null,
     });
+    // The ping came in while no checks ran, or just before the restart.
+    wakeHeartbeat(checkId, check.lastPingAt);
   }
 }
 heartbeatIndexLoaded = true;
@@ -1634,6 +1651,7 @@ schedule.setHeartbeatChangeCallback((action, checkId, check) => {
     heartbeatPingState.delete(checkId);
     heartbeatPingPendingWrites.delete(checkId);
     heartbeatLastWritten.delete(checkId);
+    heartbeatLastWake.delete(checkId);
   } else if (check?.heartbeatToken) {
     // Remove old token if exists (handles token regeneration)
     for (const [token, id] of heartbeatTokenIndex) {
@@ -2280,6 +2298,8 @@ async function dispatch() {
           id: check.id, start, released: false, controller: new AbortController(), inFlightToken, slotLease,
         };
         executing.set(check.id, task);
+        // The ping this run judges, see the finally below.
+        const judgedPingAt = heartbeatPingState.get(check.id)?.lastPingAt;
         try {
           // Waiting for a slot must not shorten down confirmation.
           const failureStart = slotLimiter.failureStart(check, slotLease);
@@ -2318,6 +2338,10 @@ async function dispatch() {
             schedule.updateNextCheckAt(check.id, Date.now() + FAILED_CHECK_BACKOFF_MS);
           }
         } finally {
+          // A ping that came in during this run was not seen by it. If the run
+          // still ended in DOWN, look again now.
+          const newestPingAt = heartbeatPingState.get(check.id)?.lastPingAt;
+          if (newestPingAt !== undefined && newestPingAt !== judgedPingAt) wakeHeartbeat(check.id, newestPingAt);
           // Stop the abandoned invocation from doing further work or writing a
           // stale status update if it settles after the timeout. Harmless on
           // the normal path — nothing reads the signal once the work is done.
