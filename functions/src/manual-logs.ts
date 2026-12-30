@@ -1,8 +1,8 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
-import { firestore } from "./init";
 import { resolveAccount, resolveAccountId } from "./team-access";
 import { assertCheckOwnership } from "./check-ownership";
+import { addManualLogDoc, listManualLogs } from "./user-logs-repo";
 
 const MANUAL_LOG_MESSAGE_MAX = 2000;
 const MANUAL_LOG_LIMIT = 500;
@@ -47,26 +47,10 @@ export const getManualLogs = onCall({ cors: true }, async (request) => {
   const cappedLimit = Math.min(Number(limit) || MANUAL_LOG_LIMIT, MANUAL_LOG_LIMIT);
 
   try {
-    let query = firestore
-      .collection("users")
-      .doc(uid)
-      .collection("manualLogs")
-      .where("websiteId", "==", String(websiteId));
+    const rows = await listManualLogs(uid, String(websiteId), { start, end, limit: cappedLimit });
 
-    if (typeof start === "number") {
-      query = query.where("timestamp", ">=", start);
-    }
-    if (typeof end === "number") {
-      query = query.where("timestamp", "<=", end);
-    }
-
-    const snapshot = await query
-      .orderBy("timestamp", "desc")
-      .limit(cappedLimit)
-      .get();
-
-    const logs = snapshot.docs.map((doc) => {
-      const data = doc.data() as {
+    const logs = rows.map((row) => {
+      const data = row.data as {
         websiteId: string;
         message: string;
         status?: string;
@@ -75,7 +59,7 @@ export const getManualLogs = onCall({ cors: true }, async (request) => {
         updatedAt: number;
       };
       return {
-        id: doc.id,
+        id: row.id,
         websiteId: data.websiteId,
         message: data.message,
         status: data.status || "unknown",
@@ -118,8 +102,6 @@ export const addManualLog = onCall({ cors: true }, async (request) => {
     const now = Date.now();
     const logTimestamp = normalizeTimestamp(timestamp);
     const normalizedStatus = normalizeStatus(status);
-    const logsRef = firestore.collection("users").doc(uid).collection("manualLogs");
-    const docRef = logsRef.doc();
     const payload = {
       userId: uid,
       // The signed-in person who wrote it, which differs from userId for team members.
@@ -131,12 +113,12 @@ export const addManualLog = onCall({ cors: true }, async (request) => {
       createdAt: now,
       updatedAt: now,
     };
-    await docRef.set(payload);
+    const logDocId = await addManualLogDoc(uid, payload);
 
     return {
       success: true,
       data: {
-        id: docRef.id,
+        id: logDocId,
         websiteId: payload.websiteId,
         message: payload.message,
         status: payload.status,

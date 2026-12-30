@@ -1,8 +1,9 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
-import { firestore, getUserTier } from "./init";
+import { getUserTier } from "./init";
 import { resolveAccount, resolveAccountId } from "./team-access";
 import { assertCheckOwnership } from "./check-ownership";
+import { addLogNoteDoc, deleteLogNoteDoc, getLogNote, listLogNotes, updateLogNoteFields } from "./user-logs-repo";
 
 async function assertCommentsEntitled(uid: string): Promise<void> {
   const tier = await getUserTier(uid);
@@ -35,10 +36,9 @@ export const getLogNotes = onCall({ cors: true }, async (request) => {
 
   try {
     const logKey = getLogKey(String(websiteId), String(logId));
-    const notesRef = firestore.collection("users").doc(uid).collection("logNotes");
-    const snapshot = await notesRef.where("logKey", "==", logKey).get();
-    const notes = snapshot.docs.map((doc) => {
-      const data = doc.data() as {
+    const rows = await listLogNotes(uid, logKey);
+    const notes = rows.map((row) => {
+      const data = row.data as {
         logId: string;
         websiteId: string;
         message: string;
@@ -46,7 +46,7 @@ export const getLogNotes = onCall({ cors: true }, async (request) => {
         updatedAt: number;
       };
       return {
-        id: doc.id,
+        id: row.id,
         logId: data.logId,
         websiteId: data.websiteId,
         message: data.message,
@@ -85,8 +85,6 @@ export const addLogNote = onCall({ cors: true }, async (request) => {
   try {
     const now = Date.now();
     const logKey = getLogKey(String(websiteId), String(logId));
-    const notesRef = firestore.collection("users").doc(uid).collection("logNotes");
-    const docRef = notesRef.doc();
     const payload = {
       userId: uid,
       // The signed-in person who wrote it, which differs from userId for team members.
@@ -98,12 +96,12 @@ export const addLogNote = onCall({ cors: true }, async (request) => {
       createdAt: now,
       updatedAt: now,
     };
-    await docRef.set(payload);
+    const noteDocId = await addLogNoteDoc(uid, payload);
 
     return {
       success: true,
       data: {
-        id: docRef.id,
+        id: noteDocId,
         logId: payload.logId,
         websiteId: payload.websiteId,
         message: payload.message,
@@ -139,14 +137,13 @@ export const updateLogNote = onCall({ cors: true }, async (request) => {
 
   try {
     const logKey = getLogKey(String(websiteId), String(logId));
-    const notesRef = firestore.collection("users").doc(uid).collection("logNotes");
-    const docRef = notesRef.doc(String(noteId));
-    const snapshot = await docRef.get();
-    if (!snapshot.exists) {
+    const noteDocId = String(noteId);
+    const stored = await getLogNote(uid, noteDocId);
+    if (!stored) {
       throw new HttpsError("not-found", "Log note not found");
     }
 
-    const data = snapshot.data() as {
+    const data = stored as {
       userId: string;
       websiteId: string;
       logId: string;
@@ -159,12 +156,12 @@ export const updateLogNote = onCall({ cors: true }, async (request) => {
     }
 
     const updatedAt = Date.now();
-    await docRef.update({ message: trimmed, updatedAt });
+    await updateLogNoteFields(uid, noteDocId, { message: trimmed, updatedAt });
 
     return {
       success: true,
       data: {
-        id: docRef.id,
+        id: noteDocId,
         logId: data.logId,
         websiteId: data.websiteId,
         message: trimmed,
@@ -191,19 +188,18 @@ export const deleteLogNote = onCall({ cors: true }, async (request) => {
 
   try {
     const logKey = getLogKey(String(websiteId), String(logId));
-    const notesRef = firestore.collection("users").doc(uid).collection("logNotes");
-    const docRef = notesRef.doc(String(noteId));
-    const snapshot = await docRef.get();
-    if (!snapshot.exists) {
+    const noteDocId = String(noteId);
+    const stored = await getLogNote(uid, noteDocId);
+    if (!stored) {
       throw new HttpsError("not-found", "Log note not found");
     }
 
-    const data = snapshot.data() as { userId: string; logKey: string };
+    const data = stored as { userId: string; logKey: string };
     if (data.userId !== uid || data.logKey !== logKey) {
       throw new HttpsError("permission-denied", "Access denied");
     }
 
-    await docRef.delete();
+    await deleteLogNoteDoc(uid, noteDocId);
     return { success: true };
   } catch (error) {
     logger.error("Failed to delete log note:", error);
