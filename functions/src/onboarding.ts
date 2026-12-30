@@ -2,7 +2,7 @@ import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { createBigQuery } from "./bigquery-client";
 import { createClerkClient } from "@clerk/backend";
-import { firestore, getUserTier } from "./init";
+import { getUserTier } from "./init";
 import { fetchClerkEmails } from "./clerk-users";
 import {
   CLERK_SECRET_KEY_DEV,
@@ -15,6 +15,7 @@ import { triggerResendEvent } from "./resend-sync";
 import { buildPropertiesForUser, formatSignupDate } from "./contact-model";
 import { syncContactToProviders } from "./contact-sync";
 import { requireAdmin } from "./require-admin";
+import { getUserById, listUsersPage, mergeUserFields } from "./users-repo";
 
 const bigquery = createBigQuery();
 const DATASET_ID = "checks";
@@ -230,22 +231,16 @@ export const submitOnboardingResponse = onCall(
   // BigQuery is for analytics; an analytics-row failure must never re-show the
   // flow to a user who already completed it.
   try {
-    await firestore
-      .collection("users")
-      .doc(uid)
-      .set(
-        {
-          onboardingCompletedAt: submittedAt,
-          onboarding: {
-            sources,
-            useCases,
-            teamSize,
-            planChoice,
-            submittedAt,
-          },
-        },
-        { merge: true },
-      );
+    await mergeUserFields(uid, {
+      onboardingCompletedAt: submittedAt,
+      onboarding: {
+        sources,
+        useCases,
+        teamSize,
+        planChoice,
+        submittedAt,
+      },
+    });
   } catch (e) {
     logger.error("Failed to persist onboarding marker on user doc", {
       uid,
@@ -489,7 +484,7 @@ async function syncOnboardingToEmailProviders(
   if (Object.keys(stamps).length === 0) return;
 
   try {
-    await firestore.collection("users").doc(uid).set(stamps, { merge: true });
+    await mergeUserFields(uid, stamps);
   } catch (e) {
     logger.debug("Failed to stamp contact sync timestamps on onboarding submit", {
       uid,
@@ -598,8 +593,8 @@ export const getOnboardingStatus = onCall(
 
     let firestoreReadFailed = false;
     try {
-      const snap = await firestore.collection("users").doc(uid).get();
-      const completedAt = Number((snap.data() as { onboardingCompletedAt?: unknown } | undefined)?.onboardingCompletedAt) || 0;
+      const userDoc = await getUserById(uid);
+      const completedAt = Number((userDoc as { onboardingCompletedAt?: unknown } | null)?.onboardingCompletedAt) || 0;
       if (completedAt > 0) {
         return { completed: true, completedAt };
       }
@@ -637,10 +632,7 @@ export const getOnboardingStatus = onCall(
           // at this moment that could carry it instead (these users never
           // submit again). Best-effort: don't fail the response.
           try {
-            await firestore
-              .collection("users")
-              .doc(uid)
-              .set({ onboardingCompletedAt: firstTs }, { merge: true });
+            await mergeUserFields(uid, { onboardingCompletedAt: firstTs });
           } catch (e) {
             logger.warn("Failed to backfill onboardingCompletedAt from BigQuery", {
               uid,
@@ -740,17 +732,9 @@ export const backfillOnboardingMetadata = onCall(
     };
     const errors: Array<{ userId: string; error: string }> = [];
 
-    let query = firestore
-      .collection("users")
-      .orderBy("__name__")
-      .limit(batchSize);
-    if (startAfterId) {
-      query = query.startAfter(startAfterId);
-    }
-
-    let snapshot;
+    let users;
     try {
-      snapshot = await query.get();
+      users = await listUsersPage({ limit: batchSize, afterId: startAfterId });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       logger.error("backfillOnboardingMetadata: Firestore query failed", { error: message });
@@ -758,11 +742,11 @@ export const backfillOnboardingMetadata = onCall(
     }
 
     let lastId: string | null = null;
-    for (const doc of snapshot.docs) {
+    for (const doc of users) {
       stats.scanned++;
       lastId = doc.id;
 
-      const data = doc.data() ?? {};
+      const data = doc.data ?? {};
       const completedAt = Number(
         (data as { onboardingCompletedAt?: unknown }).onboardingCompletedAt,
       );
@@ -805,7 +789,7 @@ export const backfillOnboardingMetadata = onCall(
       }
     }
 
-    const done = snapshot.docs.length < batchSize;
+    const done = users.length < batchSize;
     const nextStartAfterId = done ? null : lastId;
 
     logger.info("backfillOnboardingMetadata batch completed", {
