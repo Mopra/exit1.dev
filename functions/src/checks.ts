@@ -28,6 +28,7 @@ import { applyPendingRetryFlags } from "./alert-retry-flags";
 import { abandonedAction, alertAnnounced, isBaselineSuperseded, toAlertedStateUpdate } from "./abandoned-invocation";
 import { INTERNAL_CHECK_FAILURE_TAG, announcedExceptionAction, endsInternalFailureStreak, internalFailureLogLine, type InternalFailureRecord, internalFailures, internalRecoveredLogLine, internalStuckLogLine, planCheckException, type CheckStage } from "./check-exception";
 import { isPostDeployBaseline as isPostDeployBaselineProbe } from "./deploy-baseline";
+import { heartbeatGraceMs, heartbeatIntervalMs, heartbeatLateAt, isHeartbeatLate, nextHeartbeatLookAt } from "./heartbeat-policy";
 import { attemptsForDown, isOldRecovery, pingMayBeLost, restartedStreak, serverResume, type ResumeRun } from "./server-resume";
 import { DOWN_REMINDER_INTERVALS_MINUTES, clearDownReminder, getLastDownEmail, isDownReminderDue, noteDownEmail, noteRemindersOff, normalizeDownReminderInterval, remindersKnownOff, resolveDownSince } from "./down-reminder";
 import { triggerDnsRecordAlert } from "./alert-dns";
@@ -1418,11 +1419,12 @@ async function runOneCheck(
     let checkResult;
     if (checkType === "heartbeat") {
       const lastPingAt = check.lastPingAt as number | null | undefined;
-      const checkFreqMs = (check.checkFrequency ?? 60) * 60 * 1000;
+      const checkFreqMs = heartbeatIntervalMs(check);
 
       if (lastPingAt == null) {
-        // Never pinged or post-restart: hold current status, don't change anything
-        const hbNextCheckAt = now + checkFreqMs;
+        // Never pinged or just resumed: hold the status. The first ping makes
+        // the check due by itself.
+        const hbNextCheckAt = nextHeartbeatLookAt(null, checkFreqMs, now);
         await addStatusUpdate(check.id, {
           lastChecked: now,
           updatedAt: now,
@@ -1432,20 +1434,23 @@ async function runOneCheck(
       }
 
       const elapsed = now - lastPingAt;
-      if (elapsed <= checkFreqMs) {
+      // Before "not late yet": a ping still in its grace period may be lost too,
+      // and the next look would call it missed.
+      if (pingMayBeLost(resumeRun, { status: check.status, lastPingAt, intervalMs: checkFreqMs, graceMs: heartbeatGraceMs(checkFreqMs) })) {
+        await addStatusUpdate(check.id, {
+          lastChecked: now,
+          updatedAt: now,
+          // As if the lost ping came just now: the next one gets its grace too.
+          nextCheckAt: heartbeatLateAt(now, checkFreqMs),
+        } as StatusUpdateData);
+        return { id: check.id, status: check.status ?? "unknown", skipped: true, reason: "heartbeat-ping-maybe-lost" };
+      } else if (!isHeartbeatLate(lastPingAt, checkFreqMs, now)) {
         checkResult = {
           status: "online" as const,
           detailedStatus: "UP" as const,
           responseTime: 0,
           statusCode: 0,
         };
-      } else if (pingMayBeLost(resumeRun, { status: check.status, lastPingAt, intervalMs: checkFreqMs })) {
-        await addStatusUpdate(check.id, {
-          lastChecked: now,
-          updatedAt: now,
-          nextCheckAt: now + checkFreqMs,
-        } as StatusUpdateData);
-        return { id: check.id, status: check.status ?? "unknown", skipped: true, reason: "heartbeat-ping-maybe-lost" };
       } else {
         checkResult = {
           status: "offline" as const,
@@ -1855,6 +1860,8 @@ async function runOneCheck(
       // for the self-offline reasons, where every check on the box fails and
       // quick rechecks would turn into a fleet-wide hot loop.
       nextCheckAt = now + CONFIG.IMMEDIATE_RECHECK_DELAY_MS;
+    } else if (checkType === "heartbeat") {
+      nextCheckAt = nextHeartbeatLookAt(check.lastPingAt, heartbeatIntervalMs(check), now);
     } else {
       nextCheckAt = CONFIG.getNextCheckAtMs(check.checkFrequency || CONFIG.CHECK_INTERVAL_MINUTES, now);
     }
@@ -3739,7 +3746,9 @@ export const manualCheck = onCall({
         targetAsn: checkResult.targetAsn,
         targetOrg: checkResult.targetOrg,
         targetIsp: checkResult.targetIsp,
-        nextCheckAt: CONFIG.getNextCheckAtMs(website.checkFrequency || CONFIG.CHECK_INTERVAL_MINUTES, now)
+        nextCheckAt: normalizeCheckType(website.type) === "heartbeat"
+          ? nextHeartbeatLookAt(website.lastPingAt, heartbeatIntervalMs(website), now)
+          : CONFIG.getNextCheckAtMs(website.checkFrequency || CONFIG.CHECK_INTERVAL_MINUTES, now)
       };
 
       if (typeof checkResult.targetMetadataLastChecked === "number") {

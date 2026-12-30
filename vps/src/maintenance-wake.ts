@@ -109,8 +109,9 @@ function wakeAtFor(c: Check, nextCheckAt: number, now: number, retryMs: number):
   if (!flagged && !c.maintenanceScheduledStart && !c.maintenanceRecurring) return nextCheckAt;
   if (nextCheckAt <= now || c.disabled === true) return nextCheckAt;
   // checks.ts returns early for domain checks and reschedules nothing.
-  // A heartbeat is judged on the time since its last ping, so waking it at
-  // another hour than usual could call a job late that runs a little later.
+  // A heartbeat is not woken for a window: its next look is aimed at the moment
+  // its next ping is late (functions/src/heartbeat-policy.ts), and a ping wakes
+  // it when it is not up (heartbeat-wake.ts).
   if (c.type === 'domain' || c.type === 'heartbeat') return nextCheckAt;
 
   if (flagged) {

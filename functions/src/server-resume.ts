@@ -21,8 +21,9 @@
  *   3. After a long absence a recovery is old news: it is stored, not sent.
  *      A DOWN is never old news, because it is confirmed by fresh probes and
  *      is true right now.
- *   4. A heartbeat ping that was due while we were away may have knocked on a
- *      closed door. The check waits one more interval before it can go down.
+ *   4. A heartbeat ping that was due while we were away, or within minutes of
+ *      it, may have knocked on a closed door. The check waits one more interval
+ *      before it can go down.
  *
  * Memory only, no Firestore. No firebase imports, so it can be unit-tested
  * and imported by vps/src/check-schedule.ts.
@@ -173,15 +174,25 @@ export function attemptsForDown(
 }
 
 /**
+ * How far from its due time a ping may have come and still count as lost while
+ * we were away. Much shorter than the grace period of a slow check: with 4.8
+ * hours of slack, a daily job that stopped would get an extra day of silence
+ * from any deploy in those hours.
+ */
+export const LOST_PING_SLACK_MS = 15 * 60 * 1000;
+
+/**
  * True when a heartbeat ping was due while the runner was away, so nobody can
- * say it was missed. A ping that was overdue before we left, or that became
- * due after we were back, counts as missed as usual.
+ * say it was missed. A ping can come a little early or late (never more than
+ * `graceMs`), so a due time just outside the absence counts too. Any other ping
+ * counts as missed as usual.
  */
 export function pingMayBeLost(
   run: ResumeRun,
-  check: { status?: string; lastPingAt: number; intervalMs: number },
+  check: { status?: string; lastPingAt: number; intervalMs: number; graceMs: number },
 ): boolean {
   if (!run.first || run.awayMs === null || check.status === 'offline') return false;
   const dueAt = check.lastPingAt + check.intervalMs;
-  return dueAt >= run.resumedAt - run.awayMs && dueAt <= run.resumedAt;
+  const slack = Math.min(check.graceMs, LOST_PING_SLACK_MS);
+  return dueAt + slack >= run.resumedAt - run.awayMs && dueAt - slack <= run.resumedAt;
 }

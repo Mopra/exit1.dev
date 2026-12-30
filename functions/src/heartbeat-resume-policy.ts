@@ -6,12 +6,18 @@
  * the public API and MCP, plan-cut-policy.ts, agent-signup.ts), and for the
  * ping the runner holds in memory (vps/src/heartbeat-reset.ts).
  */
+import { heartbeatIntervalMs } from "./heartbeat-policy";
 
-const DEFAULT_INTERVAL_MINUTES = 60;
-
-/** True when the next ping was already late at `at`. `checkFrequency` is in minutes. */
+/**
+ * True when the next ping was due before `at`. `checkFrequency` is in minutes.
+ *
+ * One plain interval, without the grace period of isHeartbeatLate, on purpose.
+ * That rule asks when to raise an alert. This one asks whether a ping from
+ * before the pause may still be judged after it, and keeping one that is in its
+ * grace period would alert minutes after the resume.
+ */
 export function pingIsOverdue(lastPingAt: unknown, checkFrequency: unknown, at: number): boolean {
-  return at - Number(lastPingAt ?? 0) > (Number(checkFrequency) || DEFAULT_INTERVAL_MINUTES) * 60_000;
+  return at - Number(lastPingAt ?? 0) > heartbeatIntervalMs({ checkFrequency });
 }
 
 /**

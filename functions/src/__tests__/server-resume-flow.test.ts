@@ -232,7 +232,8 @@ test("a heartbeat that was due while we were away gets one more interval", async
   restart(10 * MIN);
   const first = await probe(lost);
   assert.deepEqual([first.status, first.alerts], ["online", 0]);
-  assert.ok(Number(first.update?.nextCheckAt) - Date.now() > 59 * MIN);
+  assert.ok(Number(first.update?.nextCheckAt) - Date.now() > 71 * MIN, "an interval and its grace period");
+  lost.lastPingAt = Number(lost.lastPingAt) - 60 * MIN;
   assert.deepEqual(await probes(lost, 1), [["offline"], 1], "still no ping an interval later");
   assert.deepEqual(await probes(missed, 1), [["offline"], 1]);
 });

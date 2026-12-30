@@ -94,10 +94,23 @@ test("attemptsForDown: one failure is enough only when the other region saw it t
 
 test("pingMayBeLost: only a ping that was due while we were away", () => {
   const away = run({ awayMs: 10 * MIN });
-  const ping = (dueAt: number, status = "online") => ({ status, intervalMs: HOUR, lastPingAt: dueAt - HOUR });
+  const ping = (dueAt: number, status = "online") => ({ status, intervalMs: HOUR, graceMs: 0, lastPingAt: dueAt - HOUR });
   assert.equal(pingMayBeLost(away, ping(T0 - 5 * MIN)), true);
   assert.equal(pingMayBeLost(away, ping(T0 - 11 * MIN)), false, "overdue before we left");
   assert.equal(pingMayBeLost(away, ping(T0 + MIN)), false, "due after we were back");
   assert.equal(pingMayBeLost(away, ping(T0 - 5 * MIN, "offline")), false);
   assert.equal(pingMayBeLost({ ...away, first: false }, ping(T0 - 5 * MIN)), false);
+  const slack = (dueAt: number) => ({ ...ping(dueAt), graceMs: 12 * MIN });
+  assert.equal(pingMayBeLost(away, slack(T0 - 15 * MIN)), true, "still in its grace period when we left");
+  assert.equal(pingMayBeLost(away, slack(T0 - 23 * MIN)), false, "late before we left");
+  assert.equal(pingMayBeLost(away, slack(T0 + 11 * MIN)), true, "came a little early, into the pause");
+  assert.equal(pingMayBeLost(away, slack(T0 + 13 * MIN)), false);
+});
+
+test("pingMayBeLost: a daily job that stopped gets no extra day from a deploy hours later", () => {
+  const daily = (dueAt: number) => ({ status: "online", lastPingAt: dueAt - 24 * HOUR, intervalMs: 24 * HOUR, graceMs: 4.8 * HOUR });
+  const deploy = run({ awayMs: 2 * MIN });
+  assert.equal(pingMayBeLost(deploy, daily(T0 - 2 * HOUR)), false);
+  assert.equal(pingMayBeLost(deploy, daily(T0 - 10 * MIN)), true);
+  assert.equal(pingMayBeLost(deploy, daily(T0 + 20 * MIN)), false);
 });

@@ -65,6 +65,8 @@ const { CONFIG } = await import('../../functions/lib/config.js');
 // "Up or down" as the public status pages mean it: a refused probe is unknown.
 // @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
 const { publicCurrentStatus } = await import('../../functions/lib/public-monitor-blocked.js');
+// @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
+const { heartbeatIntervalMs, isHeartbeatLate } = await import('../../functions/lib/heartbeat-policy.js');
 import { CheckSchedule } from './check-schedule.js';
 import type { ScheduledCheck } from './check-types.js';
 import { InFlightGuard } from './in-flight-guard.js';
@@ -1038,8 +1040,7 @@ function evaluateHeartbeatManualCheck(website: Record<string, unknown>) {
   const memState = checkId ? heartbeatPingState.get(checkId) : undefined;
   const docLastPingAt = typeof website.lastPingAt === 'number' ? website.lastPingAt : null;
   const lastPingAt = memState?.lastPingAt ?? docLastPingAt;
-  const freqMinutes = typeof website.checkFrequency === 'number' ? website.checkFrequency : 60;
-  const checkFreqMs = freqMinutes * 60 * 1000;
+  const checkFreqMs = heartbeatIntervalMs(website) as number;
 
   if (lastPingAt == null) {
     return {
@@ -1051,8 +1052,9 @@ function evaluateHeartbeatManualCheck(website: Record<string, unknown>) {
     };
   }
 
-  const elapsed = Date.now() - lastPingAt;
-  if (elapsed <= checkFreqMs) {
+  const now = Date.now();
+  const elapsed = now - lastPingAt;
+  if (!isHeartbeatLate(lastPingAt, checkFreqMs, now)) {
     return {
       status: 'online' as const,
       detailedStatus: 'UP' as const,
