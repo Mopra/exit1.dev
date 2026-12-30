@@ -8,6 +8,7 @@ import CheckTable from '../components/check/CheckTable';
 import { StatusScreen } from '../components/check/StatusScreen';
 import LoadingSkeleton from '../components/layout/LoadingSkeleton';
 import { useChecks } from '../hooks/useChecks';
+import { useStableCallback } from '../hooks/useStableCallback';
 import { useCheckStream } from '../hooks/useCheckStream';
 import { WsConnectionIndicator, WsFallbackBanner } from '../components/WsConnectionStatus';
 import { useWebsiteUrl } from '../hooks/useWebsiteUrl';
@@ -595,6 +596,10 @@ const Checks: React.FC = () => {
     });
   };
 
+  // Same identity on every render, always the latest handleUpsert: the effect
+  // below can list it without running again on each render.
+  const upsertLatest = useStableCallback(handleUpsert);
+
   // Auto-create check if website URL is provided from marketing site
   React.useEffect(() => {
     if (websiteUrl && isValidUrl && hasProcessed && authReady && !hasAutoCreatedRef.current) {
@@ -608,7 +613,7 @@ const Checks: React.FC = () => {
         name: friendlyName,
         url: fullUrl,
         type: 'website' as const,
-        checkFrequency: 5, // 5 min — best interval the free tier allows
+        checkFrequency: 5, // 5 min: the best interval the free tier allows
         httpMethod: 'GET' as const,
         expectedStatusCodes: getDefaultExpectedStatusCodes('website'),
         requestHeaders: {},
@@ -620,8 +625,8 @@ const Checks: React.FC = () => {
       setPendingCheck({ name: friendlyName, url: fullUrl });
 
       // Call handleAdd directly
-      handleUpsert(checkData)
-        .then(() => setPendingCheck(null))
+      upsertLatest(checkData)
+        ?.then(() => setPendingCheck(null))
         .catch(() => setPendingCheck(null));
 
       // Clear the website URL
@@ -629,7 +634,7 @@ const Checks: React.FC = () => {
 
       // Note: handleAdd will show its own success toast, so we don't need this one
     }
-  }, [websiteUrl, isValidUrl, hasProcessed, authReady, clearWebsiteUrl]);
+  }, [websiteUrl, isValidUrl, hasProcessed, authReady, clearWebsiteUrl, upsertLatest]);
 
   // Pro+ CSV export. The modal collects columns / date-range / include-history,
   // then we call the backend and either download a single CSV (checks only) or

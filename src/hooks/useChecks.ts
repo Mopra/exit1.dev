@@ -270,7 +270,11 @@ export function useChecks(
         unsubscribeRef.current();
         unsubscribeRef.current = null;
       }
-      setLoading(false);
+      // A hidden tab has no listener, which is not the same as "no checks":
+      // loading only ends on a snapshot, an error or the signed-out case.
+      if (!hasLoadedOnceRef.current) {
+        setLoading(true);
+      }
       return;
     }
 
