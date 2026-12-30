@@ -31,10 +31,16 @@ export const WRITE_LIMIT = 60;
 // starts (measured over 8 calls). Two calls that start at least 90 s apart
 // (the 60 s window, the 22 s spread, some margin) cannot share a window.
 export const BURST_SPACING_SEC = 90;
-// What one firebase call costs, from 32 measured batches of 20.
-export const CALL_FIXED_SEC = 85;
-export const CALL_PER_FUNCTION_SEC = 0.5;
+// What one firebase call costs: 92 s plus 1.2 s per function. Measured on
+// 2026-12-30: 9 functions took 99 s and 106 s, 20 functions about 96 s (the
+// average of 32 older batches), 53 functions took 148, 157 and 164 s. The
+// model gives 103 s for 9, 116 s for 20 and 156 s for 53. The model before
+// this one (85 s plus 0.5 s) was fitted on batches of 20 only. It gave 112 s
+// for 53, so a healthy call of 157 s got a false quota warning.
+export const CALL_FIXED_SEC = 92;
+export const CALL_PER_FUNCTION_SEC = 1.2;
 // A call this much slower than the model has most likely waited on a 429.
+// All six measured calls above stay under the model plus this margin.
 export const SLOW_CALL_MARGIN_SEC = 40;
 
 /**
@@ -43,7 +49,7 @@ export const SLOW_CALL_MARGIN_SEC = 40;
  *   nextCount  functions in the batch about to start
  * Rule: the batches that started inside the last `spacingMs`, plus the next
  * one, may hold at most `limit` writes together. Otherwise wait until enough
- * of them are `spacingMs` old. A batch of 53 takes about 100 s, so two of them
+ * of them are `spacingMs` old. A batch of 53 takes about 156 s, so two of them
  * in a row need no wait. A batch that came back fast does.
  */
 export function waitBeforeBatchMs({
@@ -99,8 +105,8 @@ export const HEARTBEAT_MS = 20 * 1000;
 // recorded pid is the cmd.exe wrapper, which dies with the script while the
 // firebase process under it lives on. So a lock whose pids are gone may only
 // be taken over after it has been quiet for this long. A call of 53 takes
-// about 112 s by the model and the slowest measured call of 20 took 110 s:
-// 6 minutes is three times that. A call that keeps retrying after 429
+// about 156 s by the model and the slowest measured call of 53 took 164 s:
+// 6 minutes is more than twice that. A call that keeps retrying after 429
 // answers can run longer than this. Nothing here covers that.
 export const LOCK_QUIET_MS = 6 * 60 * 1000;
 // How long acquireLock keeps trying when other runs reach for the lock too.

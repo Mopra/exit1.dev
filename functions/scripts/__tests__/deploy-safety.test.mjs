@@ -89,11 +89,11 @@ function worstWindow(starts) {
   return worst;
 }
 
-test('runBatches: a full deploy of 159 at the measured 100 s per call never waits', async () => {
-  const { res, starts } = await paced([53, 53, 53], () => 100);
+test('runBatches: a full deploy of 159 at the measured 157 s per call never waits', async () => {
+  const { res, starts } = await paced([53, 53, 53], () => 157);
   assert.equal(res.status, 'done');
   assert.deepEqual(res.batchWaitSeconds, [0, 0, 0]);
-  assert.deepEqual(res.batchSeconds, [100, 100, 100]);
+  assert.deepEqual(res.batchSeconds, [157, 157, 157]);
   assert.ok(worstWindow(starts) <= 60);
 });
 
@@ -117,10 +117,24 @@ test('runBatches: calls that come back fast are held apart, so no 90 s holds mor
 });
 
 test('slowCallNote: only a call far over the model is flagged', () => {
-  assert.equal(safety.expectedCallSec(20), 95);
+  assert.deepEqual([9, 20, 53].map(safety.expectedCallSec), [103, 116, 156]);
   for (const sec of [89, 96, 110]) assert.equal(safety.slowCallNote(20, sec), null, `${sec}s was measured for 20 and is normal`);
   assert.equal(safety.slowCallNote(53, 120), null);
-  assert.match(safety.slowCallNote(53, 160), /160s is long for 53 functions[\s\S]*--chunk 20/);
+  // The line sits at the model plus the margin: 156 + 40 for a batch of 53.
+  assert.equal(safety.slowCallNote(53, 196), null);
+  assert.match(safety.slowCallNote(53, 197), /197s is long for 53 functions \(about 156s expected\)[\s\S]*--chunk 20/);
+  assert.match(safety.slowCallNote(20, 157), /157s is long for 20 functions \(about 116s expected\)/);
+});
+
+test('slowCallNote: the real calls of 2026-12-30 are not flagged, a clearly slow one is', () => {
+  // [functions, seconds]. The 96 s is the average of 32 older batches of 20.
+  const measured = [[9, 99], [9, 106], [20, 96], [53, 148], [53, 157], [53, 164]];
+  for (const [count, sec] of measured) {
+    assert.equal(safety.slowCallNote(count, sec), null, `${count} functions in ${sec}s is a healthy call`);
+    assert.ok(Math.abs(sec - safety.expectedCallSec(count)) <= 20, `the model is within 20 s of ${count} functions in ${sec}s`);
+  }
+  assert.match(safety.slowCallNote(53, 260), /260s is long for 53 functions \(about 156s expected\)/);
+  assert.match(safety.slowCallNote(9, 260), /260s is long for 9 functions \(about 103s expected\)/);
 });
 
 // ---- 2. the lock -----------------------------------------------------------
@@ -1084,8 +1098,8 @@ test('timingLines: total, gate and every batch', () => {
   });
   assert.match(ran, /^\nTiming\n {2}total: {4}367s\n {2}gate: {5}59s \(lint 6s, build 8s, tests 45s\)\n/);
   assert.match(ran, /batches: {2}263s in 3 call\(s\), plus 78s of waiting between them/);
-  assert.match(ran, /batch 1: 53 functions, 101s \(model 112s\)\n/);
-  assert.match(ran, /batch 3: 53 functions, 150s \(model 112s\), waited 78s first, quota$/);
+  assert.match(ran, /batch 1: 53 functions, 101s \(model 156s\)\n/);
+  assert.match(ran, /batch 3: 53 functions, 150s \(model 156s\), waited 78s first, quota$/);
 
   const reused = safety.timingLines({ totalSec: 110, gate: { mode: 'reused', passedAt: 'T' }, batches: [{ count: 4, sec: 90 }], planned: 2 });
   assert.match(reused, /gate: {5}0s \(stamp from T matches these files, tests not run again\)/);

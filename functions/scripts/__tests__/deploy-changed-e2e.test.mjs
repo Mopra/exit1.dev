@@ -213,7 +213,7 @@ e2eTest('deploy-changed with a fake firebase: gate once, stamp, lock, quota stop
   assert.match(run.text, /Gate: There is no gate stamp[\s\S]*Running lint, build and tests now\./);
   assert.match(run.text, /Gate passed\. Stamp written\./);
   assert.match(run.text, /Fake run finished: 5 functions in 3 batch\(es\)/);
-  assert.match(run.text, /Timing\n {2}total: {4}\d+s\n {2}gate: {5}\d+s \(lint \d+s, build \d+s, tests \d+s\)\n {2}batches: {2}\d+s in 3 call\(s\)\n {4}batch 1: 2 functions, \d+s \(model 86s\)\n {4}batch 2: 2 functions[^\n]*\n {4}batch 3: 1 functions/);
+  assert.match(run.text, /Timing\n {2}total: {4}\d+s\n {2}gate: {5}\d+s \(lint \d+s, build \d+s, tests \d+s\)\n {2}batches: {2}\d+s in 3 call\(s\)\n {4}batch 1: 2 functions, \d+s \(model 94s\)\n {4}batch 2: 2 functions[^\n]*\n {4}batch 3: 1 functions/);
   assert.deepEqual(fx.calls(), ['fnA+fnB', 'fnC+fnD', 'fnE']);
   assert.deepEqual([count('lint'), count('build'), count('tests')], [1, 1, 1], 'once per run, not once per call');
   assert.equal(existsSync(lockFile), false, 'lock released after a clean run');
@@ -290,7 +290,7 @@ e2eTest('deploy-changed with a fake firebase: gate once, stamp, lock, quota stop
   assert.match(run.text, /Not started:\n {4}batch 3 \(1\): fnE\n/);
   assert.match(run.text, /npm run deploy:changed -- --all --fake-firebase --chunk 20/);
   assert.match(run.text, /3 of 5 functions are live on the new code, 1 of 3 batch\(es\) finished/);
-  assert.match(run.text, /batch 2: 2 functions, \d+s \(model 86s\), quota\n {4}1 batch\(es\) not started/);
+  assert.match(run.text, /batch 2: 2 functions, \d+s \(model 94s\), quota\n {4}1 batch\(es\) not started/);
   assert.match(run.text, /NOT EVERYTHING IS LIVE: 2 function\(s\) are still not deployed[^\n]*\n {4}fnD, fnE\n {2}To finish them: npm run deploy:changed -- --resume --chunk 20/);
   assert.deepEqual(safety.readResume(resumeFile).remaining, ['fnD', 'fnE']);
   assert.equal(existsSync(path.join(dir, safety.RESUME_FILE)), false, 'no resume list a real run would read');
