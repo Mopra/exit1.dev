@@ -1,0 +1,291 @@
+// The Firestore reads of history.ts that go through checks-repo, users-repo and
+// check-ownership: the ownership read of each history callable, the batch
+// ownership query in chunks of 30, and the two reads of the nightly purge.
+// Runs against a small recording client. BigQuery is replaced by stubs on the
+// module's exports and Clerk by the in-process fake, so nothing leaves the box.
+import test, { beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { clerk, installFakeClerk, resetClerk } from "./fake-clerk";
+import { PLAN_HOLD_FIELD } from "../plan-hold-policy";
+
+installFakeClerk();
+
+/* eslint-disable @typescript-eslint/no-require-imports */
+const { firestore } = require("../init") as typeof import("../init");
+const bigquery = require("../bigquery") as Record<string, unknown>;
+const history = require("../history") as typeof import("../history");
+/* eslint-enable @typescript-eslint/no-require-imports */
+
+type Doc = Record<string, unknown>;
+type Filter = [string, string, unknown];
+type QueryState = { collection: string; filters: Filter[]; limit: number | null };
+
+const DAY = 24 * 60 * 60 * 1000;
+
+const store = new Map<string, Doc>();
+/** Every read and write, in order, as one line each. */
+const log: string[] = [];
+
+const put = (collection: string, id: string, doc: Doc) => store.set(`${collection}/${id}`, doc);
+
+const snapshotOf = (collection: string, id: string) => {
+  const doc = store.get(`${collection}/${id}`);
+  return {
+    id,
+    exists: !!doc,
+    data: () => (doc ? { ...doc } : undefined),
+    ref: { delete: async () => { log.push(`delete ${collection}/${id}`); } },
+  };
+};
+
+const docRef = (collection: string, id: string) => ({
+  id,
+  collection,
+  get: async () => {
+    log.push(`get ${collection}/${id}`);
+    return snapshotOf(collection, id);
+  },
+  set: async (data: Doc) => {
+    log.push(`set ${collection}/${id}`);
+    store.set(`${collection}/${id}`, data);
+  },
+});
+
+const matches = (id: string, doc: Doc, [field, op, value]: Filter): boolean => {
+  const stored = field === "__name__" ? id : doc[field];
+  if (op === "==") return stored === value;
+  if (op === "in") return (value as unknown[]).includes(stored);
+  throw new Error(`operator ${op} is not expected here`);
+};
+
+const query = (state: QueryState): Record<string, unknown> => ({
+  where: (field: string, op: string, value: unknown) => query({ ...state, filters: [...state.filters, [field, op, value]] }),
+  limit: (limit: number) => query({ ...state, limit }),
+  get: async () => {
+    const prefix = `${state.collection}/`;
+    let ids = [...store.keys()]
+      .filter((key) => key.startsWith(prefix))
+      .map((key) => key.slice(prefix.length))
+      .filter((id) => state.filters.every((filter) => matches(id, store.get(prefix + id)!, filter)));
+    if (state.limit !== null) ids = ids.slice(0, state.limit);
+    log.push(`query ${state.collection} ${JSON.stringify(state.filters)} limit=${state.limit} returned=${ids.length}`);
+    const docs = ids.map((id) => snapshotOf(state.collection, id));
+    return { docs, size: docs.length, empty: docs.length === 0 };
+  },
+});
+
+Object.assign(firestore, {
+  collection: (name: string) => ({
+    doc: (id: string) => docRef(name, id),
+    ...query({ collection: name, filters: [], limit: null }),
+  }),
+  // The tier lookup stores what it found. Not under test, but it must not reach a real project.
+  runTransaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
+    get: (ref: { get: () => Promise<unknown> }) => ref.get(),
+    set: (ref: { id: string; collection: string }) => { log.push(`tx.set ${ref.collection}/${ref.id}`); },
+    update: (ref: { id: string; collection: string }) => { log.push(`tx.update ${ref.collection}/${ref.id}`); },
+  }),
+  getAll: async (...args: unknown[]) => {
+    const last = args[args.length - 1] as { fieldMask?: string[] };
+    const options = last && Array.isArray(last.fieldMask) ? last : null;
+    const refs = (options ? args.slice(0, -1) : args) as Array<{ id: string; collection: string }>;
+    if (refs.length === 0) throw new Error("getAll needs at least one document");
+    log.push(`getAll ${refs[0].collection} x${refs.length} first=${refs[0].id} mask=${JSON.stringify(options?.fieldMask ?? null)}`);
+    return refs.map((ref) => {
+      const snap = snapshotOf(ref.collection, ref.id);
+      if (!options) return snap;
+      const full = snap.data();
+      const masked = full ? Object.fromEntries(Object.entries(full).filter(([key]) => options.fieldMask!.includes(key))) : undefined;
+      return { ...snap, data: () => masked };
+    });
+  },
+});
+
+/**
+ * BigQuery never runs here. Every function history.ts calls is replaced once,
+ * before the first call: the callables load the module with import(), which
+ * copies the exports the first time and keeps that copy. A test sets the
+ * answer; a call without one fails the test.
+ */
+const bigQueryCalls: Array<{ name: string; args: unknown[] }> = [];
+const answers = new Map<string, unknown>();
+for (const name of [
+  "getCheckHistory", "getUptimeFromDailySummaries", "getPreAggregatedDailySummary", "getReportMetricsCombined",
+  "getCheckHistoryForStats", "listAccountsWithOldHistory", "listAccountsWithOldSummaries", "purgeOldCheckHistory",
+  "purgeOldDailySummaries",
+]) {
+  assert.equal(typeof bigquery[name], "function", `bigquery.${name} exists`);
+  bigquery[name] = async (...args: unknown[]) => {
+    if (!answers.has(name)) throw new Error(`BigQuery ${name} was not expected`);
+    bigQueryCalls.push({ name, args });
+    return answers.get(name);
+  };
+}
+const stubBigQuery = (name: string, answer: unknown) => answers.set(name, answer);
+
+beforeEach(() => {
+  store.clear();
+  log.length = 0;
+  bigQueryCalls.length = 0;
+  answers.clear();
+  resetClerk();
+});
+
+type Callable = { run: (request: unknown) => Promise<unknown> };
+const call = (fn: unknown, uid: string, data: Doc) => (fn as Callable).run({ auth: { uid }, data });
+const checkReads = () => log.filter((line) => line.includes("checks"));
+
+const RANGE = { startDate: Date.now() - 7 * DAY, endDate: Date.now() };
+
+/** The five callables that read one check and compare its owner. */
+const single: Array<{ name: string; fn: unknown; coded: boolean; prefix: string }> = [
+  { name: "getCheckHistoryBigQuery", fn: history.getCheckHistoryBigQuery, coded: true, prefix: "" },
+  { name: "getCheckStatsBigQuery", fn: history.getCheckStatsBigQuery, coded: true, prefix: "" },
+  { name: "getCheckHistoryDailySummary", fn: history.getCheckHistoryDailySummary, coded: true, prefix: "" },
+  { name: "getCheckReportMetrics", fn: history.getCheckReportMetrics, coded: true, prefix: "" },
+  { name: "getCheckHistoryForStats", fn: history.getCheckHistoryForStats, coded: false, prefix: "Failed to get check history for stats: " },
+];
+
+for (const { name, fn, coded, prefix } of single) {
+  test(`${name}: a missing check is one read and "Website not found"`, async () => {
+    await assert.rejects(call(fn, `u-${name}`, { websiteId: "gone", ...RANGE }), (error: Error & { code?: string }) => {
+      assert.equal(error.message, `${prefix}Website not found`);
+      assert.equal(error.code, coded ? "not-found" : undefined);
+      return true;
+    });
+    assert.deepEqual(log, ["get checks/gone"]);
+    assert.equal(bigQueryCalls.length, 0);
+  });
+
+  test(`${name}: another account's check is one read and "Access denied"`, async () => {
+    put("checks", "c1", { userId: "someone-else", createdAt: 5 });
+    await assert.rejects(call(fn, `u-${name}`, { websiteId: "c1", ...RANGE }), (error: Error & { code?: string }) => {
+      assert.equal(error.message, `${prefix}Access denied`);
+      assert.equal(error.code, coded ? "permission-denied" : undefined);
+      return true;
+    });
+    assert.deepEqual(log, ["get checks/c1"]);
+    assert.equal(bigQueryCalls.length, 0);
+  });
+}
+
+test("getCheckHistoryBigQuery: the owner passes after one read and BigQuery gets the account id", async () => {
+  put("checks", "c1", { userId: "owner-a" });
+  stubBigQuery("getCheckHistory", []);
+  const result = await call(history.getCheckHistoryBigQuery, "owner-a", { websiteId: "c1" }) as { success: boolean };
+  assert.equal(result.success, true);
+  assert.deepEqual(log, ["get checks/c1"]);
+  assert.equal(bigQueryCalls.length, 1);
+  assert.deepEqual(bigQueryCalls[0].args.slice(0, 2), ["c1", "owner-a"]);
+});
+
+test("getCheckReportMetrics: the check's createdAt still bounds the start", async () => {
+  const createdAt = RANGE.endDate - 2 * DAY;
+  put("checks", "c1", { userId: "owner-b", createdAt });
+  stubBigQuery("getReportMetricsCombined", { incidents: [], responseTimeBuckets: [] });
+  await call(history.getCheckReportMetrics, "owner-b", { websiteId: "c1", ...RANGE });
+  assert.deepEqual(log, ["get checks/c1"]);
+  assert.equal(bigQueryCalls.length, 1);
+  assert.deepEqual(bigQueryCalls[0].args.slice(0, 4), ["c1", "owner-b", createdAt, RANGE.endDate]);
+});
+
+test("getCheckReportMetrics: a check without createdAt keeps the asked start", async () => {
+  put("checks", "c1", { userId: "owner-c" });
+  stubBigQuery("getReportMetricsCombined", { incidents: [], responseTimeBuckets: [] });
+  await call(history.getCheckReportMetrics, "owner-c", { websiteId: "c1", ...RANGE });
+  assert.deepEqual(bigQueryCalls[0].args.slice(0, 4), ["c1", "owner-c", RANGE.startDate, RANGE.endDate]);
+});
+
+test("getCheckStatsBigQuery: createdAt reaches the cache key, and the check is read once", async () => {
+  const createdAt = RANGE.endDate - 2 * DAY;
+  put("checks", "c1", { userId: "owner-d", createdAt });
+  stubBigQuery("getUptimeFromDailySummaries", [{ websiteId: "c1", uptimePercentage: 99 }]);
+  await call(history.getCheckStatsBigQuery, "owner-d", { websiteId: "c1", ...RANGE });
+  assert.deepEqual(checkReads(), ["get checks/c1"]);
+  assert.equal(log[0], "get checks/c1");
+  assert.equal(bigQueryCalls.length, 1);
+  assert.deepEqual(bigQueryCalls[0].args.slice(0, 3), [["c1"], "owner-d", createdAt]);
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  assert.ok(log.includes(`get stats_cache/owner-d_c1_${day(createdAt)}_${day(RANGE.endDate)}`));
+});
+
+test("getCheckHistoryForStats: the owner passes after one check read", async () => {
+  put("checks", "c1", { userId: "owner-e" });
+  stubBigQuery("getCheckHistoryForStats", []);
+  const result = await call(history.getCheckHistoryForStats, "owner-e", { websiteId: "c1", ...RANGE }) as { success: boolean };
+  assert.equal(result.success, true);
+  assert.deepEqual(checkReads(), ["get checks/c1"]);
+  assert.equal(log[0], "get checks/c1");
+  assert.deepEqual(bigQueryCalls[0].args.slice(0, 2), ["c1", "owner-e"]);
+});
+
+test("getCheckStatsBatchBigQuery: one ownership query per 30 ids, only owned ids go on", async () => {
+  const ids = Array.from({ length: 65 }, (_, n) => `c${String(n).padStart(2, "0")}`);
+  // Owned: one in each chunk. The rest belong to someone else or do not exist.
+  put("checks", "c64", { userId: "owner-f" });
+  put("checks", "c31", { userId: "owner-f" });
+  put("checks", "c02", { userId: "owner-f" });
+  put("checks", "c03", { userId: "someone-else" });
+  put("checks", "zz", { userId: "owner-f" });
+  stubBigQuery("getUptimeFromDailySummaries", []);
+
+  await call(history.getCheckStatsBatchBigQuery, "owner-f", { websiteIds: ids, ...RANGE });
+
+  const filters = (chunk: string[]) => JSON.stringify([["userId", "==", "owner-f"], ["__name__", "in", chunk]]);
+  assert.deepEqual(log.slice(0, 3), [
+    `query checks ${filters(ids.slice(0, 30))} limit=null returned=1`,
+    `query checks ${filters(ids.slice(30, 60))} limit=null returned=1`,
+    `query checks ${filters(ids.slice(60))} limit=null returned=1`,
+  ]);
+  assert.equal(checkReads().length, 3);
+  assert.equal(bigQueryCalls.length, 1);
+  // In chunk order, as the old loop pushed them.
+  assert.deepEqual(bigQueryCalls[0].args.slice(0, 2), [["c02", "c31", "c64"], "owner-f"]);
+});
+
+test("getCheckStatsBatchBigQuery: no owned id returns an empty list after the ownership query alone", async () => {
+  put("checks", "c1", { userId: "someone-else" });
+  const result = await call(history.getCheckStatsBatchBigQuery, "owner-g", { websiteIds: ["c1", "c2"], ...RANGE });
+  assert.deepEqual(result, { success: true, data: [] });
+  assert.deepEqual(log, [`query checks ${JSON.stringify([["userId", "==", "owner-g"], ["__name__", "in", ["c1", "c2"]]])} limit=null returned=0`]);
+  assert.equal(bigQueryCalls.length, 0);
+});
+
+test("the purge reads user docs in chunks of 300 with a field mask and asks for checks only without a user doc", async () => {
+  const now = Date.now();
+  const old = now - 1000 * DAY;
+  // 302 candidates: three with rows past any plan, the rest too fresh to be due.
+  const fillers = Array.from({ length: 299 }, (_, n) => `filler${n}`);
+  const candidates = ["paid", ...fillers, "ghost", "ghost-with-checks"];
+
+  put("users", "paid", { tier: "nano", email: "not-asked-for@example.com" });
+  for (const id of fillers) put("users", id, { tier: "free" });
+  put("checks", "k1", { userId: "ghost-with-checks" });
+  clerk.userList = ["paid"];
+
+  const rows = candidates.map((userId) => ({ userId, oldestMs: fillers.includes(userId) ? now - DAY : old }));
+  stubBigQuery("listAccountsWithOldHistory", rows);
+  stubBigQuery("listAccountsWithOldSummaries", []);
+  stubBigQuery("purgeOldCheckHistory", 7);
+  stubBigQuery("purgeOldDailySummaries", 0);
+
+  await history.runBigQueryHistoryPurge();
+
+  const mask = JSON.stringify(["tier", PLAN_HOLD_FIELD]);
+  assert.deepEqual(log.filter((line) => line.startsWith("getAll")), [
+    `getAll users x300 first=paid mask=${mask}`,
+    `getAll users x2 first=ghost mask=${mask}`,
+  ]);
+  // One existence query per account without a user doc, none for the others.
+  assert.deepEqual(checkReads().sort(), [
+    `query checks ${JSON.stringify([["userId", "==", "ghost"]])} limit=1 returned=0`,
+    `query checks ${JSON.stringify([["userId", "==", "ghost-with-checks"]])} limit=1 returned=1`,
+  ]);
+  assert.equal(log.length, 4);
+
+  // The stored tier was found under the id that was asked for: only "paid" is purged.
+  const deletes = bigQueryCalls.filter((c) => c.name === "purgeOldCheckHistory");
+  assert.equal(deletes.length, 1);
+  const request = deletes[0].args[0] as { groups: Array<{ tier: string; userIds: string[] }> };
+  assert.deepEqual(request.groups.map((g) => [g.tier, g.userIds]), [["nano", ["paid"]]]);
+});

@@ -4,7 +4,6 @@ import { createClerkClient } from "@clerk/backend";
 import { firestore, getUserTier, getUserTierDetailed, PLAN_KEY_TO_TIER } from "./init";
 import { CONFIG } from "./config";
 import { clampStatsRange } from "./stats-range";
-import { Website } from "./types";
 import {
   BigQueryCheckHistoryRow,
   listAccountsWithOldHistory,
@@ -20,6 +19,9 @@ import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { FixedWindowRateLimiter } from "./rate-limit";
 import { createHash } from "crypto";
 import { resolveAccountId } from "./team-access";
+import { assertCheckOwnership } from "./check-ownership";
+import { accountHasChecks, getCheckById, listOwnedCheckIds } from "./checks-repo";
+import { getUserFieldsByIds } from "./users-repo";
 
 // ── Stats cache ──────────────────────────────────────────────────────────────
 // Caches BigQuery stats results in Firestore to avoid re-scanning on repeated
@@ -255,19 +257,7 @@ export const getCheckHistoryBigQuery = onCall({
 
   try {
     // Verify the user owns this website
-    const websiteDoc = await firestore.collection("checks").doc(websiteId).get();
-    if (!websiteDoc.exists) {
-      throw new HttpsError("not-found", "Website not found");
-    }
-
-    const websiteData = websiteDoc.data() as Website;
-    if (!websiteData) {
-      logger.error(`Website document exists but data is null for ${websiteId}`);
-      throw new HttpsError("not-found", "Website data not found");
-    }
-    if (websiteData.userId !== uid) {
-      throw new HttpsError("permission-denied", "Access denied");
-    }
+    await assertCheckOwnership(uid, websiteId);
 
     enforceBigQueryHistoryRateLimit(uid, websiteId);
 
@@ -406,15 +396,9 @@ export const getCheckStatsBigQuery = onCall({
 
   try {
     // Verify the user owns this website
-    const websiteDoc = await firestore.collection("checks").doc(websiteId).get();
-    if (!websiteDoc.exists) {
-      throw new HttpsError("not-found", "Website not found");
-    }
-
-    const websiteData = websiteDoc.data() as Website;
+    const websiteData = await getCheckById(websiteId);
     if (!websiteData) {
-      logger.error(`Website document exists but data is null for ${websiteId}`);
-      throw new HttpsError("not-found", "Website data not found");
+      throw new HttpsError("not-found", "Website not found");
     }
     if (websiteData.userId !== uid) {
       throw new HttpsError("permission-denied", "Access denied");
@@ -496,14 +480,7 @@ export const getCheckStatsBatchBigQuery = onCall({
     const FIRESTORE_IN_LIMIT = 30;
     for (let i = 0; i < limitedIds.length; i += FIRESTORE_IN_LIMIT) {
       const chunk = limitedIds.slice(i, i + FIRESTORE_IN_LIMIT);
-      const batchQuery = firestore.collection("checks")
-        .where("userId", "==", uid)
-        .where("__name__", "in", chunk);
-      
-      const snapshot = await batchQuery.get();
-      snapshot.docs.forEach(doc => {
-        validIds.push(doc.id);
-      });
+      validIds.push(...(await listOwnedCheckIds(uid, chunk)));
     }
 
     if (validIds.length === 0) {
@@ -576,16 +553,10 @@ export const getCheckHistoryDailySummary = onCall({
 
   try {
     // Verify the user owns this website
-    const websiteDoc = await firestore.collection("checks").doc(websiteId).get();
-    if (!websiteDoc.exists) {
+    const websiteData = await getCheckById(websiteId);
+    if (!websiteData) {
       logger.warn(`[getCheckHistoryDailySummary] Website not found: ${websiteId}`);
       throw new HttpsError("not-found", "Website not found");
-    }
-
-    const websiteData = websiteDoc.data() as Website;
-    if (!websiteData) {
-      logger.error(`[getCheckHistoryDailySummary] Website document exists but data is null for ${websiteId}`);
-      throw new HttpsError("not-found", "Website data not found");
     }
     if (websiteData.userId !== uid) {
       logger.warn(`[getCheckHistoryDailySummary] Access denied: user ${uid} does not own website ${websiteId}`);
@@ -713,15 +684,9 @@ export const getCheckReportMetrics = onCall({
   enforceBigQueryStatsRateLimit(uid, websiteId);
 
   try {
-    const websiteDoc = await firestore.collection("checks").doc(websiteId).get();
-    if (!websiteDoc.exists) {
-      throw new HttpsError("not-found", "Website not found");
-    }
-
-    const websiteData = websiteDoc.data() as Website;
+    const websiteData = await getCheckById(websiteId);
     if (!websiteData) {
-      logger.error(`Website document exists but data is null for ${websiteId}`);
-      throw new HttpsError("not-found", "Website data not found");
+      throw new HttpsError("not-found", "Website not found");
     }
     if (websiteData.userId !== uid) {
       throw new HttpsError("permission-denied", "Access denied");
@@ -785,15 +750,9 @@ export const getCheckHistoryForStats = onCall({
 
   try {
     // Verify the user owns this website
-    const websiteDoc = await firestore.collection("checks").doc(websiteId).get();
-    if (!websiteDoc.exists) {
-      throw new Error("Website not found");
-    }
-
-    const websiteData = websiteDoc.data() as Website;
+    const websiteData = await getCheckById(websiteId);
     if (!websiteData) {
-      logger.error(`Website document exists but data is null for ${websiteId}`);
-      throw new Error("Website data not found");
+      throw new Error("Website not found");
     }
     if (websiteData.userId !== uid) {
       throw new Error("Access denied");
@@ -846,9 +805,11 @@ export const getCheckHistoryForStats = onCall({
 async function readStoredUsers(userIds: string[]): Promise<Map<string, StoredUser>> {
   const out = new Map<string, StoredUser>();
   for (let i = 0; i < userIds.length; i += 300) {
-    const refs = userIds.slice(i, i + 300).map((id) => firestore.collection('users').doc(id));
-    const snaps = await firestore.getAll(...refs, { fieldMask: ['tier', PLAN_HOLD_FIELD] });
-    for (const snap of snaps) if (snap.exists) out.set(snap.id, snap.data() ?? {});
+    const chunk = userIds.slice(i, i + 300);
+    const users = await getUserFieldsByIds(chunk, ['tier', PLAN_HOLD_FIELD]);
+    users.forEach((user, j) => {
+      if (user) out.set(chunk[j], user);
+    });
   }
   return out;
 }
@@ -905,8 +866,7 @@ export async function runBigQueryHistoryPurge(): Promise<void> {
           throw error;
         }
       },
-      ownsChecks: async (userId) =>
-        !(await firestore.collection('checks').where('userId', '==', userId).limit(1).get()).empty,
+      ownsChecks: (userId) => accountHasChecks(userId),
     });
 
     if (outcome.status === 'skipped') {
