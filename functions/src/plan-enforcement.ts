@@ -5,6 +5,7 @@ import type { UserTier } from "./init";
 import { CONFIG } from "./config";
 import { FieldValue } from "firebase-admin/firestore";
 import { notifySettingsEdit } from "./check-helpers";
+import { checkRef, listChecksForAccount, listEnabledChecksForAccount } from "./checks-repo";
 import { assertNotOnHold, PlanHoldError } from "./plan-hold-policy";
 import { createGuardedBatcher, PlanChangedError, requireStoredTier, runGuarded, type AccountGuard } from "./plan-batches";
 import { PLAN_CUT_TIER_FIELD, recordCut, stripPage, switchedOffByCut, type CutChange } from "./plan-cut-policy";
@@ -106,13 +107,13 @@ type EnforcementResult = {
  * Every upgrade comes through here, so this is also where a cut-back is undone.
  */
 export async function backfillCheckUserTier(userId: string, newTier: UserTier): Promise<number> {
-  const checksSnap = await firestore.collection('checks').where('userId', '==', userId).get();
+  const checks = await listChecksForAccount(userId);
   const batcher = createGuardedBatcher(requireStoredTier((stored) => stored === newTier));
   let updated = 0;
 
-  for (const doc of checksSnap.docs) {
-    if (doc.data().userTier === newTier) continue;
-    batcher.add(doc.ref, { userTier: newTier });
+  for (const check of checks) {
+    if (check.userTier === newTier) continue;
+    batcher.add(checkRef(check.id), { userTier: newTier });
     updated++;
   }
 
@@ -214,14 +215,11 @@ async function stripStatusPageBranding(userId: string, guard: AccountGuard): Pro
 async function pruneChecksToLimit(userId: string, newTier: UserTier, guard: AccountGuard): Promise<number> {
   const limits = CONFIG.getTierLimits(newTier);
   const maxAllowed = limits.maxChecks;
-  const enabledSnap = await firestore.collection('checks')
-    .where('userId', '==', userId)
-    .where('disabled', '==', false)
-    .get();
-  if (enabledSnap.size <= maxAllowed) return 0;
+  const enabledChecks = await listEnabledChecksForAccount(userId);
+  if (enabledChecks.length <= maxAllowed) return 0;
 
-  const sorted = enabledSnap.docs
-    .map((d) => ({ ref: d.ref, data: d.data(), createdAt: Number(d.data().createdAt) || 0 }))
+  const sorted = enabledChecks
+    .map((check) => ({ ref: checkRef(check.id), data: check, createdAt: Number(check.createdAt) || 0 }))
     .sort((a, b) => a.createdAt - b.createdAt); // oldest first
 
   const excess = sorted.slice(0, sorted.length - maxAllowed);
@@ -321,8 +319,8 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
   const freeLimits = CONFIG.getTierLimits('free');
 
   // Collect all queries in parallel
-  const [checksSnap, apiKeysSnap, webhooksSnap, statusPagesSnap, smsSettingsSnap] = await Promise.all([
-    firestore.collection("checks").where("userId", "==", userId).get(),
+  const [checks, apiKeysSnap, webhooksSnap, statusPagesSnap, smsSettingsSnap] = await Promise.all([
+    listChecksForAccount(userId),
     firestore.collection("apiKeys").where("userId", "==", userId).get(),
     firestore.collection("webhooks").where("userId", "==", userId).get(),
     firestore.collection("status_pages").where("userId", "==", userId).get(),
@@ -337,24 +335,23 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
   // Overflow is chosen oldest-first among checks that are *currently enabled*,
   // so re-running this after a partial failure can never cascade into disabling
   // more than the cap requires.
-  const enabledChecks = checksSnap.docs
-    .filter((d) => d.data().disabled !== true)
-    .map((d) => ({ doc: d, createdAt: Number(d.data().createdAt) || 0 }))
+  const enabledChecks = checks
+    .filter((check) => check.disabled !== true)
+    .map((check) => ({ id: check.id, createdAt: Number(check.createdAt) || 0 }))
     .sort((a, b) => a.createdAt - b.createdAt); // oldest first
   const overflowIds = new Set(
     enabledChecks
       .slice(0, Math.max(0, enabledChecks.length - freeLimits.maxChecks))
-      .map(({ doc }) => doc.id),
+      .map(({ id }) => id),
   );
 
   let checksDisabled = 0;
   let checksClamped = 0;
-  for (const doc of checksSnap.docs) {
-    const data = doc.data();
-    const updates = cutCheck(data, freeLimits, { pause: overflowIds.has(doc.id), schedule: true });
+  for (const data of checks) {
+    const updates = cutCheck(data, freeLimits, { pause: overflowIds.has(data.id), schedule: true });
 
     if (data.userTier !== "free") updates.userTier = "free";
-    if (overflowIds.has(doc.id)) checksDisabled++;
+    if (overflowIds.has(data.id)) checksDisabled++;
 
     // Clear maintenance mode (Free doesn't allow it)
     if (data.maintenanceMode) {
@@ -372,8 +369,8 @@ export async function handlePlanDowngrade(userId: string): Promise<EnforcementRe
     // The recurring schedule and domain monitoring went in cutCheck, with a record.
 
     if (Object.keys(updates).length > 0) {
-      batcher.addCheck(doc.ref, updates);
-      if (!overflowIds.has(doc.id)) checksClamped++;
+      batcher.addCheck(checkRef(data.id), updates);
+      if (!overflowIds.has(data.id)) checksClamped++;
     }
   }
 
@@ -565,12 +562,11 @@ export async function enforceTierCeiling(userId: string, newTier: UserTier): Pro
   const limits = CONFIG.getTierLimits(newTier);
 
   // 1. Clamp interval + denormalise tier + strip flag-gated per-check state.
-  const checksSnap = await firestore.collection('checks').where('userId', '==', userId).get();
+  const checks = await listChecksForAccount(userId);
   const clampBatcher = createGuardedBatcher(guard);
   let checksClamped = 0;
   let regionsReset = 0;
-  for (const doc of checksSnap.docs) {
-    const data = doc.data();
+  for (const data of checks) {
     const updates = cutCheck(data, limits, { pause: false });
     if (updates.checkRegion) regionsReset++;
 
@@ -583,7 +579,7 @@ export async function enforceTierCeiling(userId: string, newTier: UserTier): Pro
       updates.maintenanceReason = null;
     }
     if (Object.keys(updates).length > 0) {
-      clampBatcher.addCheck(doc.ref, updates);
+      clampBatcher.addCheck(checkRef(data.id), updates);
       checksClamped++;
     }
   }
