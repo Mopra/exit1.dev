@@ -3,10 +3,11 @@
  * Used by both callable functions (checks.ts) and public API (public-api.ts).
  */
 import * as crypto from "crypto";
-import { FieldPath, FieldValue, type DocumentReference, type Firestore } from "firebase-admin/firestore";
+import { FieldValue, type DocumentReference, type Firestore } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { firestore } from "./init";
-import { getCheckById, listCheckFieldsForAccount } from "./checks-repo";
+import { checkRef, countEnabledChecksForAccount, getCheckById, listCheckFieldsForAccount } from "./checks-repo";
+import { checkStatsRef, getCheckStatsDoc, mergeCheckStats, replaceUrlHashIndex } from "./check-stats-repo";
 import {
   decideEnable,
   isCompleteStats,
@@ -162,22 +163,19 @@ const buildUrlHashIndex = async (uid: string): Promise<Record<string, string>> =
 };
 
 export const getUserCheckStats = async (uid: string): Promise<UserCheckStats | null> => {
-  const ref = firestore.collection("user_check_stats").doc(uid);
-  const doc = await ref.get();
-  if (!doc.exists) return null;
-  const data = doc.data() as UserCheckStats & Record<string, unknown>;
+  const stored = await getCheckStatsDoc(uid);
+  if (stored === null) return null;
+  const data = stored as UserCheckStats & Record<string, unknown>;
 
   // One-time repair of a doc written by the old dotted-key writes: rebuild the
   // map from the user's checks and drop the literal fields.
   const legacyKeys = Object.keys(data).filter((k) => k.startsWith(LEGACY_URL_HASH_PREFIX));
   if (legacyKeys.length > 0) {
     const urlHashes = await buildUrlHashIndex(uid);
-    const moreFields: unknown[] = [];
     for (const key of legacyKeys) {
-      moreFields.push(new FieldPath(key), FieldValue.delete());
       delete data[key];
     }
-    await ref.update(new FieldPath("urlHashes"), urlHashes, ...moreFields);
+    await replaceUrlHashIndex(uid, urlHashes, legacyKeys);
     data.urlHashes = urlHashes;
   }
   // A partial doc counts as missing, so the caller rebuilds it.
@@ -198,7 +196,7 @@ export const findDuplicateCheckId = async (
   if (!checkId) return null;
   const check = await getCheckById(checkId);
   if (check !== null && check.userId === uid) return checkId;
-  await firestore.collection("user_check_stats").doc(uid).set(urlHashDelete(hash), { merge: true });
+  await mergeCheckStats(uid, urlHashDelete(hash));
   if (stats.urlHashes) delete stats.urlHashes[hash];
   return null;
 };
@@ -273,7 +271,7 @@ const recountStats = async (
 // doc already serializes them, and a transactional query would lock every
 // check of the account against the runner's status writes.
 
-const statsRefFor = (uid: string, db: Firestore) => db.collection("user_check_stats").doc(uid);
+const statsRefFor = (uid: string, db: Firestore) => checkStatsRef(uid, db);
 
 /** Rebuild the stats doc from the user's checks. */
 export const initializeUserCheckStats = (uid: string, db: Firestore = firestore): Promise<UserCheckStats> =>
@@ -419,7 +417,7 @@ const DELETE_CHUNK = 100;
 const deleteChunk = (uid: string, checkIds: string[], db: Firestore): Promise<Set<string>> =>
   withFirestoreRetry(() => db.runTransaction(async (tx) => {
     const ids = [...new Set(checkIds)];
-    const snaps = await tx.getAll(...ids.map((id) => db.collection("checks").doc(id)));
+    const snaps = await tx.getAll(...ids.map((id) => checkRef(id, db)));
     const deleted = new Set<string>();
     const freedHashes: Record<string, FieldValue> = {};
     for (const snap of snaps) {
@@ -508,7 +506,7 @@ const enableChunk = (
   withFirestoreRetry(() => db.runTransaction(async (tx) => {
     const ids = [...new Set(checkIds)];
     const statsRef = statsRefFor(uid, db);
-    const [, ...snaps] = await tx.getAll(statsRef, ...ids.map((id) => db.collection("checks").doc(id)));
+    const [, ...snaps] = await tx.getAll(statsRef, ...ids.map((id) => checkRef(id, db)));
     const results = new Map<string, EnableCheckResult>();
     const disabled = snaps.filter((snap) => {
       const check = snap.data();
@@ -520,12 +518,7 @@ const enableChunk = (
     });
     if (disabled.length === 0) return results;
 
-    const countSnap = await db.collection("checks")
-      .where("userId", "==", uid)
-      .where("disabled", "==", false)
-      .count()
-      .get();
-    const enabledBefore = countSnap.data().count;
+    const enabledBefore = await countEnabledChecksForAccount(uid, db);
     let enabledCount = enabledBefore;
     for (const snap of disabled) {
       const decision = decideEnable({ enabledCount, checkFrequency: snap.data()?.checkFrequency, ...limits });
