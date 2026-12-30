@@ -175,7 +175,7 @@ const Reports: React.FC = () => {
       return checks?.map((w) => w.id) ?? [];
     }
     return [websiteFilter];
-  }, [websiteFilter, selectedCheckIdsKey, checks]);
+  }, [websiteFilter, checks]);
 
   // Compute start/end timestamps from selected time range or calendar range
   const getStartEnd = React.useCallback((): { start: number; end: number } => {

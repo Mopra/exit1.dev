@@ -132,6 +132,8 @@ export function DateRangeCalendar({
     if (open && isMobile) {
       setPendingRange(dateRange)
     }
+    // Runs only when the drawer opens. Listing dateRange would overwrite the range the user is picking.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
   const maxSelectableDate = React.useMemo(() => {

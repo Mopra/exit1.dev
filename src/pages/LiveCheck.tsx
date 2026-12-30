@@ -21,6 +21,7 @@ import { MethodNotAcceptedBanner } from '../components/check/MethodNotAccepted';
 import { methodNotAccepted } from '../lib/method-not-accepted';
 import { computeRowTiers } from '../lib/probe-tiers';
 import type { Website } from '../types';
+import type { ChartPoint, StateSegment } from '../lib/ws-protocol';
 
 const BUFFER_OPTIONS = [
   { label: '1h', ms: 60 * 60 * 1000 },
@@ -42,6 +43,10 @@ const DEFAULT_BUFFER_MS = 60 * 60 * 1000; // 1 hour
 const DEFAULT_VISIBLE_WINDOW_MS = 60 * 1000; // 1 minute
 const MIN_VISIBLE_WINDOW_MS = 10 * 1000; // 10s — anything tighter and the brush snaps closed
 const LAST_CHECK_ID_STORAGE_KEY = 'exit1_last_check_id';
+// Shared fallbacks for a check with no buffer yet, so the hooks that depend
+// on points and segments see the same empty array on every render.
+const EMPTY_POINTS: ChartPoint[] = [];
+const EMPTY_SEGMENTS: StateSegment[] = [];
 
 // Pick a default visible window for the given check cadence. Sub-minute
 // cadences keep the tight 1-min "live ticker" feel; slower cadences scale
@@ -279,8 +284,8 @@ const LiveCheck: React.FC = () => {
     return () => unsubscribeHistory(id);
   }, [check?.id, unsubscribeHistory]);
 
-  const points = check ? historyByCheckId.get(check.id) ?? [] : [];
-  const segments = check ? segmentsByCheckId.get(check.id) ?? [] : [];
+  const points = check ? historyByCheckId.get(check.id) ?? EMPTY_POINTS : EMPTY_POINTS;
+  const segments = check ? segmentsByCheckId.get(check.id) ?? EMPTY_SEGMENTS : EMPTY_SEGMENTS;
 
   // Currently-selected probe timestamp (ms epoch). Bidirectional handle
   // between the chart marker and the table row highlight. Cleared when

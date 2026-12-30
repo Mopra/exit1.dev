@@ -478,6 +478,9 @@ export default function WebhookForm({
       checks.map((check) => check.id),
       { shouldDirty: false }
     );
+    // Keyed on the id, not the whole object, so a fresh copy of the same
+    // webhook never fills in the check list again while the user edits it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, editingWebhook?.id, checks, form]);
 
   const handleClose = () => {

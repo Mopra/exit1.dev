@@ -11,6 +11,7 @@ import type { CheckHistory } from '../api/types';
 import { apiClient } from '../api/client';
 import { useChecks } from '../hooks/useChecks';
 import { useHorizontalScroll } from '../hooks/useHorizontalScroll';
+import { useStableCallback } from '../hooks/useStableCallback';
 
 interface SuccessfulCheckData {
   id: string;
@@ -57,11 +58,15 @@ const SuccessfulChecks: React.FC = () => {
   const hourNumber = hour ? parseInt(hour, 10) : 0;
   const timestampNumber = timestamp ? parseInt(timestamp, 10) : 0;
 
+  // Stable identity that always calls the latest fetchSuccessfulChecks, so
+  // the effect below can list it without running more often.
+  const runFetchSuccessfulChecks = useStableCallback(() => fetchSuccessfulChecks());
+
   useEffect(() => {
     if (website && hourNumber >= 0 && hourNumber <= 23 && timestampNumber > 0) {
-      fetchSuccessfulChecks();
+      runFetchSuccessfulChecks();
     }
-  }, [website, hourNumber, timestampNumber]);
+  }, [website, hourNumber, timestampNumber, runFetchSuccessfulChecks]);
 
   // Background data fetching - doesn't show loading state
   const fetchDataInBackground = React.useCallback(async () => {
@@ -123,6 +128,8 @@ const SuccessfulChecks: React.FC = () => {
     } finally {
       setIsUpdating(false);
     }
+    // hourNumber is not read here, but a new hour in the URL gives a new callback, which restarts the polling effect below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [website, hourNumber, timestampNumber]);
 
   const fetchSuccessfulChecks = async () => {

@@ -272,14 +272,15 @@ export default function Sms() {
     });
   }, [smsRecipients, setSmsRecipients, whatsappRecipients, setWhatsappRecipients, setWhatsappOptIn]);
 
+  const { setSelectedChecks } = n;
   const handleSelect = useCallback((checkId: string, selected: boolean) => {
-    n.setSelectedChecks((prev) => {
+    setSelectedChecks((prev) => {
       const next = new Set(prev);
       if (selected) next.add(checkId);
       else next.delete(checkId);
       return next;
     });
-  }, [n.setSelectedChecks]);
+  }, [setSelectedChecks]);
 
   return (
     <PageContainer>

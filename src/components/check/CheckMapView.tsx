@@ -382,6 +382,8 @@ export default function CheckMapView({ checks, hideHeader = false, fill = false,
     const fitGeo = fitPolygonForChecks(mappableRef.current) ?? world;
     p.fitExtent([[pad, pad], [Math.max(pad + 1, size.width - pad), Math.max(pad + 1, size.height - pad)]], fitGeo);
     return p;
+    // geoKey is the trigger: the checks are read through mappableRef, so the fit is redone only when a location changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [geoKey, size.height, size.width, world]);
 
   const path = React.useMemo(() => (projection ? geoPath(projection) : null), [projection]);
@@ -407,6 +409,8 @@ export default function CheckMapView({ checks, hideHeader = false, fill = false,
       if (idx >= 0) map.set(c.id, idx);
     }
     return map;
+    // geoKey is the trigger: the checks are read through mappableRef, so the lookup is redone only when a location changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [geoKey, world]);
 
   const activeCountries = React.useMemo(() => new Set(countryOfCheck.values()), [countryOfCheck]);

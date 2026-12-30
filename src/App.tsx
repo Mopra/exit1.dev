@@ -174,6 +174,8 @@ function App() {
       isSignedIn,
       timestamp: new Date().toISOString()
     });
+    // Logs the sign-in state as it was at mount. Listing isSignedIn would log again on every auth change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   return (
