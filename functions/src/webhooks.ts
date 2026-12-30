@@ -1,8 +1,8 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { FixedWindowRateLimiter } from "./rate-limit";
 import * as logger from "firebase-functions/logger";
-import { firestore, getUserEmailFromClerk, getUserTierLive } from "./init";
-import { WebhookSettings, WebhookCheckFilter } from "./types";
+import { getUserEmailFromClerk, getUserTierLive } from "./init";
+import { WebhookCheckFilter } from "./types";
 import { normalizeEventList } from "./webhook-events";
 import { CONFIG } from "./config";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV, RESEND_API_KEY, TELEGRAM_BOT_TOKEN } from "./env";
@@ -23,6 +23,15 @@ import { triggerResendEvent } from "./resend-sync";
 import { notifySettingsEdit } from "./check-helpers";
 import { resolveAccountId } from "./team-access";
 import { guardedFetch } from "./guarded-fetch";
+import {
+  addWebhook,
+  deleteWebhookDoc,
+  getWebhookById,
+  listOwnedWebhookIds,
+  listWebhooksForAccount,
+  newWebhookBatch,
+  updateWebhookFields,
+} from "./webhooks-repo";
 
 // Callable function to save webhook settings
 export const saveWebhookSettings = onCall({
@@ -61,8 +70,8 @@ export const saveWebhookSettings = onCall({
 
   // Check user's current webhook count and duplicates in a single query
   // This reduces 2 Firestore reads to 1
-  const userWebhooks = await firestore.collection("webhooks").where("userId", "==", uid).get();
-  if (userWebhooks.size >= maxWebhooks) {
+  const userWebhooks = await listWebhooksForAccount(uid);
+  if (userWebhooks.length >= maxWebhooks) {
     // Name the real next tier and its real cap rather than hardcoding one —
     // the cheapest upgrade differs by tier and moves whenever we reprice.
     const nextTier = CONFIG.nextTierWithMore(userTier, 'maxWebhooks');
@@ -73,14 +82,14 @@ export const saveWebhookSettings = onCall({
   }
   
   // Check for duplicate URL in the same query results
-  const hasDuplicate = userWebhooks.docs.some(doc => doc.data().url === url);
+  const hasDuplicate = userWebhooks.some(row => row.data.url === url);
   if (hasDuplicate) {
     throw new Error("Webhook URL already exists in your list");
   }
 
   const now = Date.now();
-  const isFirstWebhook = userWebhooks.size === 0;
-  const docRef = await firestore.collection("webhooks").add({
+  const isFirstWebhook = userWebhooks.length === 0;
+  const webhookId = await addWebhook({
     url,
     name,
     userId: uid,
@@ -99,14 +108,14 @@ export const saveWebhookSettings = onCall({
   // the transition from "no alert channels" to "at least one connected".
   // Best-effort — Resend failures must not block the user's save.
   void fireResendWebhookEvents(uid, {
-    webhookId: docRef.id,
+    webhookId,
     webhookType: webhookType || 'generic',
     name,
     isFirstWebhook,
   });
 
   await notifySettingsEdit(uid);
-  return { id: docRef.id };
+  return { id: webhookId };
 });
 
 async function fireResendWebhookEvents(
@@ -159,11 +168,11 @@ export const updateWebhookSettings = onCall(async (request) => {
   }
 
   // Check if webhook exists and belongs to user
-  const webhookDoc = await firestore.collection("webhooks").doc(id).get();
-  if (!webhookDoc.exists) {
+  const webhookRow = await getWebhookById(id);
+  if (!webhookRow) {
     throw new Error("Webhook not found");
   }
-  const webhookData = webhookDoc.data();
+  const webhookData = webhookRow.data;
   if (webhookData?.userId !== uid) {
     throw new Error("Insufficient permissions");
   }
@@ -219,7 +228,7 @@ export const updateWebhookSettings = onCall(async (request) => {
   if (headers !== undefined) updateData.headers = headers || {};
   if (webhookType !== undefined) updateData.webhookType = webhookType;
 
-  await firestore.collection("webhooks").doc(id).update(updateData);
+  await updateWebhookFields(id, updateData);
   await notifySettingsEdit(uid);
   return { success: true };
 });
@@ -233,16 +242,16 @@ export const deleteWebhook = onCall(async (request) => {
   }
 
   // Check if webhook exists and belongs to user
-  const webhookDoc = await firestore.collection("webhooks").doc(id).get();
-  if (!webhookDoc.exists) {
+  const webhookRow = await getWebhookById(id);
+  if (!webhookRow) {
     throw new Error("Webhook not found");
   }
-  const webhookData = webhookDoc.data();
+  const webhookData = webhookRow.data;
   if (webhookData?.userId !== uid) {
     throw new Error("Insufficient permissions");
   }
 
-  await firestore.collection("webhooks").doc(id).delete();
+  await deleteWebhookDoc(id);
   await notifySettingsEdit(uid);
   return { success: true };
 });
@@ -259,11 +268,11 @@ export const testWebhook = onCall({ secrets: [TELEGRAM_BOT_TOKEN] }, async (requ
   }
 
   // Check if webhook exists and belongs to user
-  const webhookDoc = await firestore.collection("webhooks").doc(id).get();
-  if (!webhookDoc.exists) {
+  const webhookRow = await getWebhookById(id);
+  if (!webhookRow) {
     throw new Error("Webhook not found");
   }
-  const webhookData = webhookDoc.data() as WebhookSettings;
+  const webhookData = webhookRow.data;
   if (webhookData?.userId !== uid) {
     throw new Error("Insufficient permissions");
   }
@@ -532,13 +541,9 @@ export const bulkDeleteWebhooks = onCall(async (request) => {
   
   for (let i = 0; i < limitedIds.length; i += FIRESTORE_IN_LIMIT) {
     const chunk = limitedIds.slice(i, i + FIRESTORE_IN_LIMIT);
-    const batchQuery = firestore.collection("webhooks")
-      .where("userId", "==", uid)
-      .where("__name__", "in", chunk);
-    
-    const snapshot = await batchQuery.get();
-    snapshot.docs.forEach(doc => {
-      validIds.push(doc.id);
+    const ownedIds = await listOwnedWebhookIds(uid, chunk);
+    ownedIds.forEach(ownedId => {
+      validIds.push(ownedId);
     });
   }
 
@@ -547,9 +552,9 @@ export const bulkDeleteWebhooks = onCall(async (request) => {
   }
 
   // Batch delete all valid webhooks
-  const batch = firestore.batch();
+  const batch = newWebhookBatch();
   validIds.forEach(id => {
-    batch.delete(firestore.collection("webhooks").doc(id));
+    deleteWebhookDoc(id, batch);
   });
   await batch.commit();
 
@@ -578,13 +583,9 @@ export const bulkUpdateWebhookStatus = onCall(async (request) => {
   
   for (let i = 0; i < limitedIds.length; i += FIRESTORE_IN_LIMIT) {
     const chunk = limitedIds.slice(i, i + FIRESTORE_IN_LIMIT);
-    const batchQuery = firestore.collection("webhooks")
-      .where("userId", "==", uid)
-      .where("__name__", "in", chunk);
-    
-    const snapshot = await batchQuery.get();
-    snapshot.docs.forEach(doc => {
-      validIds.push(doc.id);
+    const ownedIds = await listOwnedWebhookIds(uid, chunk);
+    ownedIds.forEach(ownedId => {
+      validIds.push(ownedId);
     });
   }
 
@@ -593,13 +594,13 @@ export const bulkUpdateWebhookStatus = onCall(async (request) => {
   }
 
   // Batch update all valid webhooks
-  const batch = firestore.batch();
+  const batch = newWebhookBatch();
   const now = Date.now();
   validIds.forEach(id => {
-    batch.update(firestore.collection("webhooks").doc(id), {
+    updateWebhookFields(id, {
       enabled,
       updatedAt: now
-    });
+    }, batch);
   });
   await batch.commit();
 
