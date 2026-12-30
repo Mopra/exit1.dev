@@ -33,7 +33,7 @@ import {
 } from "./users-repo";
 import { deleteWebhookDoc, listWebhooksForAccount } from "./webhooks-repo";
 import { deleteEmailSettings, emailSettingsRef, getEmailSettings } from "./email-settings-repo";
-import { FixedWindowRateLimiter, getClientIp } from "./rate-limit";
+import { getClientIp } from "./rate-limit";
 import { DEFAULT_MCP_SCOPES } from "./mcp-oauth-policy";
 import { PUBLIC_API_BASE } from "./mcp-tools";
 import type { ApiScope } from "./api-scopes";
@@ -50,22 +50,43 @@ const clerkWebhook = (): typeof import("./clerk-webhook") => require("./clerk-we
 import {
   agentSignupExpiryAction,
   agentTokenAllowed,
-  baseMailbox,
   buildClaimEmail,
   buildSignupVolumeEmail,
-  emailDomain,
-  hasPlusTag,
   isUndeliverableAddress,
   maskAddressesIn,
-  MAX_SIGNUPS_PER_MAILBOX_PER_DAY,
-  MAX_TAGGED_SIGNUPS_PER_DOMAIN_PER_DAY,
   normalizeSignupEmail,
-  PERSON_SIGNUP_HINT,
   sanitizeAgentName,
   shouldSendSignupNotice,
   type AgentSignupState,
-  type SignupNoticeState,
 } from "./agent-signup-policy";
+import {
+  attemptCounters,
+  buildSignupCeilingEmail,
+  createCounters,
+  decideSignupLimit,
+  refusalStaysTrue,
+  shouldSendCeilingNotice,
+  SIGNUP_REFUSAL_WAY_OUT,
+  signupNetwork,
+  signupRefusal,
+  signupRefusalBody,
+  signupsDayCounterId,
+  utcDay,
+  withoutTrailingDot,
+  type CeilingNoticeState,
+  type SignupCounter,
+  type SignupGoAhead,
+  type SignupLimitDecision,
+  type SignupLimitLayer,
+  type SignupRefusal,
+} from "./agent-signup-limit-policy";
+import {
+  giveBackSystemCounters,
+  mergeSystemCounterFields,
+  readSystemCounters,
+  transactSystemCounters,
+  type CounterDoc,
+} from "./system-counters-repo";
 import { resumedPingFields } from "./heartbeat-resume-policy";
 import {
   CLERK_SECRET_KEY_PROD,
@@ -77,30 +98,22 @@ import {
 } from "./env";
 
 const APP_ORIGIN = "https://app.exit1.dev";
-const SIGNUP_VOLUME_NOTICE_TO = "morten@exit1.dev";
+const SIGNUP_NOTICE_TO = "morten@exit1.dev";
 export const AGENT_SIGNUP_CLIENT_ID = "agent-signup";
 // Matches the 7-day pause. After that the owner signs in with an email code
 // instead, and the app still routes an unclaimed account to /claim.
 const CLAIM_TICKET_TTL_SECONDS = 7 * 24 * 60 * 60;
 const PAUSED_REASON = "Unclaimed agent account: open the claim email to resume";
 
-// The per-IP limit is best effort. getClientIp (rate-limit.ts) no longer takes
-// the caller-supplied X-Forwarded-For entry, but a flood can still come from
-// many addresses, and the counter is per instance. The daily caps below don't
-// depend on the caller's address and are the real bound on how much mail a
-// flood can make exit1 send.
-const MAX_SIGNUPS_PER_IP_PER_HOUR = 3;
-const MAX_SIGNUPS_PER_DAY = 100;
-// Stops one company's inbox being targeted with claim emails.
-const MAX_SIGNUPS_PER_DOMAIN_PER_DAY = 20;
-// Account lookups (which answer "does this email have an account?") are
-// capped separately, so the 409 can't be used for unbounded enumeration.
-const MAX_LOOKUPS_PER_DAY = 1000;
-// One address may spend this much of the daily budgets above and no more, so a
-// single caller can't use them up and switch agent signup off for everyone.
-// Counted in Firestore, so it holds across instances and restarts.
-const MAX_ATTEMPTS_PER_IP_PER_DAY = 10;
-const signupLimiter = new FixedWindowRateLimiter({ windowMs: 60 * 60 * 1000, maxKeys: 10_000 });
+// How many networks one instance remembers a refusal for (see rememberRefusal).
+const REMEMBERED_NETWORKS_MAX = 10_000;
+// What a caller is told to wait when the counters or Clerk can't be reached.
+const UNAVAILABLE_RETRY_SECONDS = 60;
+// Tries at the counters before that answer, and the wait between them (grows, with jitter).
+const LIMIT_STORE_ATTEMPTS = 4;
+const LIMIT_STORE_BACKOFF_MS = 40;
+// How long a caller's answer may wait for the owner's email to be sent.
+const OWNER_NOTICE_WAIT_MS = 2000;
 
 type ClerkInstance = "prod" | "dev";
 
@@ -156,7 +169,10 @@ export async function checkAgentToken(uid: string): Promise<{ allowed: boolean; 
 // ── POST /oauth/agent-signup ──
 
 type HttpReq = { body?: unknown; headers?: Record<string, unknown>; ip?: unknown };
-type HttpRes = { status: (n: number) => { json: (b: unknown) => void } };
+type HttpRes = {
+  status: (n: number) => { json: (b: unknown) => void };
+  set: (name: string, value: string) => unknown;
+};
 
 type IssueTokens = (params: {
   userId: string;
@@ -170,57 +186,33 @@ function fail(res: HttpRes, status: number, error: string, description: string):
   res.status(status).json({ error, error_description: description });
 }
 
-function failLimit(res: HttpRes, description: string): void {
-  fail(res, 429, "temporarily_unavailable", `${description} ${PERSON_SIGNUP_HINT}`);
-}
-
-const utcDay = () => new Date().toISOString().slice(0, 10);
-const dailyCounterRef = (name: string, day: string) => firestore.collection("system_counters").doc(`${name}_${day}`);
-
-/**
- * Count one against a per-UTC-day cap kept in Firestore; false once the cap is
- * reached. `alsoSet` adds fields to the same write, decided from the new count
- * and what the counter already holds, so it costs nothing extra.
- */
-async function countAgainstDailyCap(
-  name: string,
-  day: string,
-  max: number,
-  alsoSet?: (count: number, stored: FirebaseFirestore.DocumentData) => Record<string, unknown>
-): Promise<boolean> {
-  const ref = dailyCounterRef(name, day);
-  return firestore.runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
-    const stored = (snap.exists && snap.data()) || {};
-    const count = (Number(stored.count) || 0) + 1;
-    if (count > max) return false;
-    const expiresAt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
-    tx.set(ref, { count, expiresAt, ...alsoSet?.(count, stored) }, { merge: true });
-    return true;
-  });
+/** 429 with Retry-After, and the same seconds and the way out in the body. */
+function refuse(res: HttpRes, refusal: { retryAfterSeconds: number; message: string }): void {
+  res.set("Retry-After", String(refusal.retryAfterSeconds));
+  res.status(429).json(signupRefusalBody(refusal));
 }
 
 /**
  * Count one against a per-UTC-day cap; false once the cap is reached. Shared
  * with the OAuth endpoints (mcp-oauth.ts), whose in-memory limits reset with
- * every instance.
+ * every instance. Costs one read, and one write unless the cap is reached.
  */
 export async function consumeSystemDailyCounter(name: string, max: number): Promise<boolean> {
-  return countAgainstDailyCap(name, utcDay(), max);
-}
-
-function consumeDailyCounter(key: string, max: number): Promise<boolean> {
-  return consumeSystemDailyCounter(`agent_signup_${key}`, max);
-}
-
-/** Doc-id-safe stand-in for something we count by but don't want to store. */
-function hashedCounterKey(value: string): string {
-  return createHash("sha256").update(value).digest("hex").slice(0, 24);
+  const now = Date.now();
+  const id = `${name}_${utcDay(now)}`;
+  return transactSystemCounters(
+    [id],
+    (stored) => {
+      const count = (Number(stored.get(id)?.count) || 0) + 1;
+      return count > max ? { result: false, writes: [] } : { result: true, writes: [{ id, fields: { count } }] };
+    },
+    now
+  );
 }
 
 /** Doc-id-safe stand-in for a caller's address. */
 export function ipCounterKey(ip: string): string {
-  return hashedCounterKey(ip);
+  return createHash("sha256").update(ip).digest("hex").slice(0, 24);
 }
 
 /** What went wrong, for the log. An Error's message is lost when the object itself is logged. */
@@ -229,7 +221,116 @@ function describeError(error: unknown): { message: string; code?: unknown; provi
   return { message: maskAddressesIn(error instanceof Error ? error.message : String(error)), code, provider };
 }
 
-const SIGNUPS_COUNTER = "agent_signup_signups";
+// ── The stored limits ──
+
+/** The two emails the owner of exit1 can get in a day, and the fields each keeps on the day's counter. */
+type OwnerNotice = "volume" | "ceiling";
+const NOTICE_FIELDS: Record<OwnerNotice, { claimedAt: string; sentAt: string }> = {
+  volume: { claimedAt: "noticeClaimedAt", sentAt: "noticeSentAt" },
+  ceiling: { claimedAt: "ceilingNoticeClaimedAt", sentAt: "ceilingNoticeSentAt" },
+};
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms).unref();
+  });
+
+/**
+ * Firestore already retries a transaction that lost a race. When it gives up,
+ * or a read fails, try a few more times with a short wait before the caller
+ * is told the route is unavailable: a burst of signups is exactly when the
+ * counters are contended.
+ */
+async function withStoreRetries<T>(run: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (error) {
+      if (attempt >= LIMIT_STORE_ATTEMPTS) throw error;
+      await sleep(LIMIT_STORE_BACKOFF_MS * attempt * (0.5 + Math.random()));
+    }
+  }
+}
+
+const storedCountIn = (stored: ReadonlyMap<string, CounterDoc>) => (id: string): number => Number(stored.get(id)?.count);
+
+/**
+ * Look at the counters without counting, so a try that would be refused is
+ * turned away before Clerk is asked about the address, and spends nothing.
+ * Also hands back what the day's counter says about the owner's email.
+ *
+ * Costs one read per counter: 9, or 10 with a plus tag.
+ */
+async function peekSignupLimits(
+  counters: SignupCounter[],
+  now: number
+): Promise<{ decision: SignupLimitDecision; dayState: CeilingNoticeState }> {
+  const stored = await withStoreRetries(() => readSystemCounters(counters.map((counter) => counter.id)));
+  return {
+    decision: decideSignupLimit(counters, storedCountIn(stored), now),
+    dayState: stored.get(signupsDayCounterId(now)) ?? {},
+  };
+}
+
+type CountOutcome = { decision: SignupLimitDecision; notice: OwnerNotice | null };
+
+/**
+ * Count one try: read its counters, let the rule decide, and store the new
+ * counts, all in one transaction, so two callers can never both take the last
+ * place. A refusal (someone else got there since the peek) writes nothing.
+ * When this account is the one that takes the day past the owner's threshold,
+ * that email is claimed in the same write.
+ *
+ * Costs, for an address that turns out to have an account: 3 reads and 3
+ * writes. For an account made: 9 reads, and 7 writes (9 when the domain
+ * already had an account today). One more of each with a plus tag. A refusal
+ * costs the reads only.
+ */
+async function countSignup(counters: SignupCounter[], now: number): Promise<CountOutcome> {
+  const dayId = signupsDayCounterId(now);
+  return withStoreRetries(() =>
+    transactSystemCounters<CountOutcome>(
+      counters.map((counter) => counter.id),
+      (stored) => {
+        const decision = decideSignupLimit(counters, storedCountIn(stored), now);
+        if (!decision.allowed) return { result: { decision, notice: null }, writes: [] };
+        const signupNumber = decision.counts[dayId];
+        const notice =
+          signupNumber !== undefined && shouldSendSignupNotice(signupNumber, stored.get(dayId) ?? {}, now)
+            ? "volume"
+            : null;
+        const writes = Object.entries(decision.counts).map(([id, count]) => ({
+          id,
+          fields: { count, ...(notice && id === dayId ? { [NOTICE_FIELDS.volume.claimedAt]: now } : {}) },
+        }));
+        return { result: { decision, notice }, writes };
+      },
+      now
+    )
+  );
+}
+
+/**
+ * Claim the day's ceiling email for this caller. True for exactly one caller
+ * until the claim runs out, however many are refused at the same moment.
+ * Never throws. Costs one read, and one write for the caller that gets it.
+ */
+async function claimCeilingNotice(layer: SignupLimitLayer, now: number): Promise<boolean> {
+  const dayId = signupsDayCounterId(now);
+  try {
+    return await transactSystemCounters<boolean>(
+      [dayId],
+      (stored) =>
+        shouldSendCeilingNotice(layer, stored.get(dayId) ?? {}, now)
+          ? { result: true, writes: [{ id: dayId, fields: { [NOTICE_FIELDS.ceiling.claimedAt]: now } }] }
+          : { result: false, writes: [] },
+      now
+    );
+  } catch (error) {
+    logger.warn("Agent signup: ceiling notice not claimed", { error: describeError(error) });
+    return false;
+  }
+}
 
 /**
  * Send the owner's email. The caller has claimed it on the day's counter, so
@@ -238,32 +339,153 @@ const SIGNUPS_COUNTER = "agent_signup_signups";
  *
  * Never throws: a failed notice must not cost anyone their signup.
  */
-async function sendSignupVolumeNotice(day: string): Promise<void> {
-  let outcome: SignupNoticeState = { noticeClaimedAt: 0 };
+async function sendOwnerNotice(notice: OwnerNotice, now: number): Promise<void> {
+  const day = utcDay(now);
+  const fields = NOTICE_FIELDS[notice];
+  let outcome: Record<string, number> = { [fields.claimedAt]: 0 };
   try {
     await emailSend().sendTransactionalEmail({
-      to: SIGNUP_VOLUME_NOTICE_TO,
-      ...buildSignupVolumeEmail(day),
-      idempotencyKey: `agent-signup-volume-${day}`,
+      to: SIGNUP_NOTICE_TO,
+      ...(notice === "volume" ? buildSignupVolumeEmail(day) : buildSignupCeilingEmail(day)),
+      idempotencyKey: `agent-signup-${notice}-${day}`,
       category: "internal",
     });
-    outcome = { noticeSentAt: Date.now() };
+    outcome = { [fields.sentAt]: now };
   } catch (error) {
-    logger.error("Agent signup: volume notice failed", { day, error: describeError(error) });
+    logger.warn("Agent signup: owner notice failed", { notice, day, error: describeError(error) });
   }
-  await dailyCounterRef(SIGNUPS_COUNTER, day)
-    .set(outcome, { merge: true })
-    .catch((error: unknown) => logger.warn("Agent signup: volume notice state not saved", { day, error: describeError(error) }));
+  await mergeSystemCounterFields(signupsDayCounterId(now), outcome).catch((error: unknown) =>
+    logger.warn("Agent signup: owner notice state not saved", { notice, day, error: describeError(error) })
+  );
 }
 
-export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens: IssueTokens): Promise<void> {
+/**
+ * The caller's answer waits for the owner's email only this long. A send that
+ * takes longer goes on by itself, and if the instance is stopped under it the
+ * claim runs out and the next refusal sends it with the same key.
+ */
+async function sendOwnerNoticeBriefly(notice: OwnerNotice, now: number): Promise<void> {
+  const sending = sendOwnerNotice(notice, now).catch((error: unknown) =>
+    logger.warn("Agent signup: owner notice failed", { notice, error: describeError(error) })
+  );
+  await Promise.race([sending, sleep(OWNER_NOTICE_WAIT_MS)]);
+}
+
+// ── What an instance may remember ──
+//
+// Without this every refused try reads 9 counters, and a flood of 100,000
+// tries reads 900,000. An instance remembers a refusal only when it came from
+// the store and can't stop being true before its window ends: the caller's
+// network is out of tries, or the day's lookups are used up. Those counts
+// never go down. A full ceiling is never remembered, because a place counted
+// for a signup that then fails is given back, and a remembered "full" would
+// outlive it.
+const networkRefusals = new Map<string, { layer: SignupLimitLayer; resetsAt: number }>();
+let lookupsRefusal: { layer: SignupLimitLayer; resetsAt: number } | null = null;
+
+export function forgetAgentSignupRefusalsForTests(): void {
+  networkRefusals.clear();
+  lookupsRefusal = null;
+}
+
+function rememberRefusal(refusal: SignupRefusal, network: string): void {
+  if (!refusalStaysTrue(refusal.layer)) return;
+  const entry = { layer: refusal.layer, resetsAt: refusal.resetsAt };
+  if (refusal.layer === "lookups") {
+    lookupsRefusal = entry;
+    return;
+  }
+  // Full: let the oldest go. It costs that network one more look at the store.
+  if (!networkRefusals.has(network) && networkRefusals.size >= REMEMBERED_NETWORKS_MAX) {
+    const oldest = networkRefusals.keys().next();
+    if (!oldest.done) networkRefusals.delete(oldest.value);
+  }
+  networkRefusals.set(network, entry);
+}
+
+/** The refusal this instance still knows to be true for the caller, with the wait left now. Costs nothing. */
+function rememberedRefusal(network: string, now: number): SignupRefusal | null {
+  if (lookupsRefusal && now >= lookupsRefusal.resetsAt) lookupsRefusal = null;
+  const forNetwork = networkRefusals.get(network);
+  if (forNetwork && now >= forNetwork.resetsAt) networkRefusals.delete(network);
+  const known = [lookupsRefusal, networkRefusals.get(network)].filter((one) => one !== null && one !== undefined);
+  if (known.length === 0) return null;
+  const last = known.reduce((a, b) => (b.resetsAt > a.resetsAt ? b : a));
+  return signupRefusal(last.layer, last.resetsAt, now);
+}
+
+/**
+ * Answer a refused caller, and tell the owner when a ceiling did it and
+ * nobody has yet today. `dayState` is what the day's counter said when it was
+ * last read, or null when it was not: then the store is asked.
+ */
+async function answerRefusal(
+  res: HttpRes,
+  refusal: SignupRefusal,
+  network: string,
+  now: number,
+  dayState: CeilingNoticeState | null
+): Promise<void> {
+  rememberRefusal(refusal, network);
+  logger.warn("Agent signup refused by a limit", { layer: refusal.layer, retryAfterSeconds: refusal.retryAfterSeconds });
+  if (shouldSendCeilingNotice(refusal.layer, dayState ?? {}, now) && (await claimCeilingNotice(refusal.layer, now))) {
+    await sendOwnerNoticeBriefly("ceiling", now);
+  }
+  refuse(res, refusal);
+}
+
+/**
+ * The counters can't be read or written, also after the retries: refuse with
+ * a 503. The signup could not finish anyway (the account and its tokens are
+ * stored in the same database a moment later), and the one store error a
+ * caller can provoke is contention from a flood, which is when the limit has
+ * to hold.
+ */
+function answerUnavailable(res: HttpRes, what: string, error: unknown): void {
+  logger.error(`Agent signup: ${what}, refusing`, { error: describeError(error) });
+  res.set("Retry-After", String(UNAVAILABLE_RETRY_SECONDS));
+  fail(res, 503, "temporarily_unavailable", `Signup is unavailable right now. Try again in a minute. ${SIGNUP_REFUSAL_WAY_OUT}`);
+}
+
+/**
+ * The places counted for an account that was then not made go back: the
+ * inbox, the domain and the route's ceilings. So a Clerk outage or an address
+ * Clerk won't take can't use them up. The caller's own tries do not go back
+ * (network, tag, lookup): a try is a try, and otherwise one line could try
+ * without end with addresses Clerk refuses.
+ * Never throws. Costs one read and one write per counter given back (4, or 6
+ * on a domain that already had an account today).
+ */
+async function giveBackPlaces(counted: SignupGoAhead, perAccount: SignupCounter[], now: number): Promise<void> {
+  const ids = perAccount.map((counter) => counter.id).filter((id) => id in counted.counts);
+  await withStoreRetries(() => giveBackSystemCounters(ids, now)).catch((error: unknown) =>
+    logger.warn("Agent signup: counted places not given back", { error: describeError(error) })
+  );
+}
+
+const ACCOUNT_EXISTS_TEXT =
+  "This email can't be used for agent signup. If it already has an exit1 account, connect to it with OAuth " +
+  `instead: add the MCP server ${APP_ORIGIN}/mcp/v1 to your client and sign in, or ask the owner for an API key.`;
+
+/**
+ * `clock` is for the tests. The answer to a signup that goes through is the
+ * wire contract of the published exit1-mcp package: add to it, never change it.
+ */
+export async function handleAgentSignup(
+  req: HttpReq,
+  res: HttpRes,
+  issueTokens: IssueTokens,
+  clock: () => number = Date.now
+): Promise<void> {
   // The address is checked before any limit, so a bad one doesn't use up a try.
   const body = (req.body || {}) as Record<string, unknown>;
-  const email = normalizeSignupEmail(body.email);
-  if (!email) {
+  const given = normalizeSignupEmail(body.email);
+  if (!given) {
     fail(res, 400, "invalid_request", "email is required and must be a valid address");
     return;
   }
+  // "jane@site.com." is jane@site.com: one account, one inbox, one count.
+  const email = withoutTrailingDot(given);
   if (isUndeliverableAddress(email)) {
     fail(
       res,
@@ -275,9 +497,12 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
     return;
   }
 
+  const now = clock();
   const ip = getClientIp(req);
-  if (!signupLimiter.consume(`signup:${ip}`, MAX_SIGNUPS_PER_IP_PER_HOUR).allowed) {
-    failLimit(res, "Too many signups from this address. Try again later.");
+  const network = signupNetwork(ip);
+  const remembered = rememberedRefusal(network, now);
+  if (remembered) {
+    refuse(res, remembered);
     return;
   }
   const agentName = sanitizeAgentName(body.agent_name);
@@ -290,27 +515,20 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
     return;
   }
 
-  // First of the stored limits: a script's tagged addresses are the bulk of
-  // what gets refused, and here that costs one read and spends no other budget.
-  if (
-    hasPlusTag(email) &&
-    !(await consumeDailyCounter(`tagged_${emailDomain(email)}`, MAX_TAGGED_SIGNUPS_PER_DOMAIN_PER_DAY))
-  ) {
-    failLimit(
-      res,
-      "Agent signups with a +tag in the address are at today's limit for this email domain. Use the address without the +tag."
-    );
+  const perTry = attemptCounters({ email, ip }, now);
+  const perAccount = createCounters({ email }, now);
+
+  // Before the lookup: whoever would be refused is refused here, whether the
+  // address has an account or not, and nothing is counted.
+  let peek: Awaited<ReturnType<typeof peekSignupLimits>>;
+  try {
+    peek = await peekSignupLimits([...perTry, ...perAccount], now);
+  } catch (error) {
+    answerUnavailable(res, "limit counters unavailable", error);
     return;
   }
-
-  // Before the shared budgets, so this caller runs out before they do.
-  if (!(await consumeDailyCounter(`ip_${ipCounterKey(ip)}`, MAX_ATTEMPTS_PER_IP_PER_DAY))) {
-    failLimit(res, "Too many signups from this address today. Try again tomorrow.");
-    return;
-  }
-
-  if (!(await consumeDailyCounter("lookups", MAX_LOOKUPS_PER_DAY))) {
-    failLimit(res, "Agent signups are at today's limit. Try again tomorrow.");
+  if (!peek.decision.allowed) {
+    await answerRefusal(res, peek.decision, network, now, peek.dayState);
     return;
   }
 
@@ -319,50 +537,52 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
   // a weaker test of who has an account.
   const suppressed = (await emailSuppression().getActiveSuppressions([email])).length > 0;
   const existing = suppressed ? null : await clerk.users.getUserList({ emailAddress: [email], limit: 1 });
-  if (suppressed || (existing && existing.data.length > 0)) {
-    fail(
-      res,
-      409,
-      "account_exists",
-      "This email can't be used for agent signup. If it already has an exit1 account, connect to it with OAuth " +
-        `instead: add the MCP server ${APP_ORIGIN}/mcp/v1 to your client and sign in, or ask the owner for an API key.`
-    );
+  const taken = suppressed || (existing !== null && existing.data.length > 0);
+
+  // Counted before the caller hears anything about the address: a try for an
+  // address that has an account, a place on every layer for one that is free.
+  let counted: CountOutcome;
+  try {
+    counted = await countSignup(taken ? perTry : [...perTry, ...perAccount], now);
+  } catch (error) {
+    answerUnavailable(res, "limit counters unavailable", error);
     return;
   }
-
-  // Before the shared budgets, so tagged copies of one address can't use them up.
-  if (!(await consumeDailyCounter(`mailbox_${hashedCounterKey(baseMailbox(email))}`, MAX_SIGNUPS_PER_MAILBOX_PER_DAY))) {
-    failLimit(
-      res,
-      `This mailbox already had ${MAX_SIGNUPS_PER_MAILBOX_PER_DAY} agent signups today, and an address with a +tag ` +
-        "counts as the same mailbox. Use the account you already made, or try again tomorrow."
-    );
+  if (!counted.decision.allowed) {
+    await answerRefusal(res, counted.decision, network, now, null);
     return;
   }
-
-  const day = utcDay();
-  let noticeIsOurs = false;
-  if (
-    !(await consumeDailyCounter(`domain_${emailDomain(email)}`, MAX_SIGNUPS_PER_DOMAIN_PER_DAY)) ||
-    !(await countAgainstDailyCap(SIGNUPS_COUNTER, day, MAX_SIGNUPS_PER_DAY, (count, stored) => {
-      // Set on every run: Firestore runs this again when two signups collide.
-      noticeIsOurs = shouldSendSignupNotice(count, stored, Date.now());
-      return noticeIsOurs ? { noticeClaimedAt: Date.now() } : {};
-    }))
-  ) {
-    failLimit(res, "Agent signups are at today's limit. Try again tomorrow.");
+  if (taken) {
+    fail(res, 409, "account_exists", ACCOUNT_EXISTS_TEXT);
     return;
   }
-  if (noticeIsOurs) await sendSignupVolumeNotice(day);
+  const places = counted.decision;
+  if (counted.notice) await sendOwnerNoticeBriefly(counted.notice, now);
 
-  const now = Date.now();
-  const user = await clerk.users.createUser({
-    emailAddress: [email],
-    skipPasswordRequirement: true,
-    // Terms are accepted by the owner on the claim page, not by the agent.
-    skipLegalChecks: true,
-    publicMetadata: { agentSignup: { status: "unclaimed" } },
-  });
+  let user: { id: string };
+  try {
+    user = await clerk.users.createUser({
+      emailAddress: [email],
+      skipPasswordRequirement: true,
+      // Terms are accepted by the owner on the claim page, not by the agent.
+      skipLegalChecks: true,
+      publicMetadata: { agentSignup: { status: "unclaimed" } },
+    });
+  } catch (error) {
+    // No account was made, so nobody's allowance is spent on it.
+    await giveBackPlaces(places, perAccount, now);
+    const { status, errors } = (error ?? {}) as { status?: number; errors?: Array<{ code?: string }> };
+    if (errors?.some((one) => one.code === "form_identifier_exists")) {
+      // Two signups for one new address at the same moment: the other one won.
+      fail(res, 409, "account_exists", ACCOUNT_EXISTS_TEXT);
+    } else if (status === 400 || status === 422) {
+      logger.warn("Agent signup: Clerk did not accept the address", { status, error: describeError(error) });
+      fail(res, 400, "invalid_request", "email was not accepted. Use the user's own address, written plainly.");
+    } else {
+      answerUnavailable(res, "Clerk could not create the user", error);
+    }
+    return;
+  }
   const uid = user.id;
 
   let tokens: { accessToken: string; refreshToken: string; expiresIn: number };
@@ -382,6 +602,7 @@ export async function handleAgentSignup(req: HttpReq, res: HttpRes, issueTokens:
     // app sends them to /claim, which finds nothing) and would block a retry
     // with a 409. Undo it.
     logger.error("Agent signup failed after creating the Clerk user, rolling back", { uid, error });
+    await giveBackPlaces(places, perAccount, now);
     await clerk.users.deleteUser(uid).catch((e: unknown) => logger.error("Agent signup rollback failed", { uid, e }));
     await deleteUserDoc(uid).catch(() => {});
     throw error;

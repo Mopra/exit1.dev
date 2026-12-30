@@ -48,6 +48,7 @@ type FakeBatch = {
 };
 type FakeTx = {
   get: (source: { collectionName: string; get: () => unknown }) => unknown;
+  getAll: (...sources: Array<{ collectionName: string; get: () => unknown }>) => unknown;
   set: FakeBatch["set"];
   update: FakeBatch["update"];
   delete: FakeBatch["delete"];
@@ -190,6 +191,15 @@ Object.assign(init.firestore, {
           const raw = (ref as { rawGet?: () => unknown }).rawGet;
           return tx.get(raw ? { collectionName: ref.collectionName, get: raw } : ref);
         },
+        getAll: (...refs) => {
+          for (const ref of refs) log.push(`tx.get ${at(ref as unknown as Ref)}`);
+          return tx.getAll(
+            ...refs.map((ref) => {
+              const raw = (ref as { rawGet?: () => unknown }).rawGet;
+              return raw ? { collectionName: ref.collectionName, get: raw } : ref;
+            })
+          );
+        },
         set: (ref, data, options) => {
           log.push(`tx.${setName(options)} ${at(ref)} ${show(data)}`);
           tx.set(ref, data, options);
@@ -317,7 +327,7 @@ test("signup writes the state with set and merge, once", async () => {
   let status = 0;
   await agentSignup.handleAgentSignup(
     signupReq("1"),
-    { status: (n) => ({ json: () => { status = n; } }) },
+    { status: (n) => ({ json: () => { status = n; } }), set: () => undefined },
     async () => ({ accessToken: "a", refreshToken: "r", expiresIn: 3600 })
   );
   assert.equal(status, 201);
@@ -332,7 +342,7 @@ test("signup that fails after the Clerk user rolls back: Clerk delete, then the 
   await assert.rejects(
     agentSignup.handleAgentSignup(
       signupReq("2"),
-      { status: () => ({ json: () => undefined }) },
+      { status: () => ({ json: () => undefined }), set: () => undefined },
       async () => { throw new Error("token store down"); }
     ),
     /token store down/
