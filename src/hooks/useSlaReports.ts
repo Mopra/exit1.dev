@@ -41,8 +41,14 @@ export function useSlaReports(accountId: string | null) {
   return { reports, loading, error };
 }
 
-/** Live single report. `undefined` while loading, `null` when it doesn't exist. */
-export function useSlaReport(reportId: string | undefined) {
+/**
+ * Live single report. `undefined` while loading, `null` when it doesn't exist.
+ *
+ * `paused` stops the listener and keeps the last value. Set it before deleting
+ * the report: the rules read `resource.data.userId`, so a listener on a deleted
+ * report ends with permission-denied.
+ */
+export function useSlaReport(reportId: string | undefined, paused = false) {
   const [report, setReport] = useState<SlaReport | null | undefined>(undefined);
 
   useEffect(() => {
@@ -50,7 +56,9 @@ export function useSlaReport(reportId: string | undefined) {
       setReport(null);
       return;
     }
-    setReport(undefined);
+    if (paused) return;
+    // Resuming after a failed delete keeps the report on screen.
+    setReport((prev) => (prev?.id === reportId ? prev : undefined));
     return onSnapshot(
       doc(db, REPORTS, reportId),
       (snap) => setReport(snap.exists() ? ({ id: snap.id, ...(snap.data() as Omit<SlaReport, 'id'>) }) : null),
@@ -59,7 +67,7 @@ export function useSlaReport(reportId: string | undefined) {
         setReport(null);
       },
     );
-  }, [reportId]);
+  }, [reportId, paused]);
 
   return report;
 }
@@ -70,14 +78,15 @@ export function useSlaReport(reportId: string | undefined) {
  *
  * The rules read `resource.data.userId`, so a missing doc answers with
  * permission-denied and Firestore ends the listener. Bump `nonce` after a
- * refresh to listen again.
+ * refresh to listen again. `paused` stops the listener and keeps the last value,
+ * see `useSlaReport`.
  */
-export function useSlaPeriod(reportId: string | undefined, period: string | null, nonce = 0) {
+export function useSlaPeriod(reportId: string | undefined, period: string | null, nonce = 0, paused = false) {
   const [state, setState] = useState<{ key: string; value: SlaPeriod | null } | null>(null);
   const key = reportId && period ? `${reportId}/${period}#${nonce}` : '';
 
   useEffect(() => {
-    if (!reportId || !period) return;
+    if (!reportId || !period || paused) return;
     const k = `${reportId}/${period}#${nonce}`;
     return onSnapshot(
       doc(db, REPORTS, reportId, PERIODS, period),
@@ -87,7 +96,7 @@ export function useSlaPeriod(reportId: string | undefined, period: string | null
         setState({ key: k, value: null });
       },
     );
-  }, [reportId, period, nonce]);
+  }, [reportId, period, nonce, paused]);
 
   if (!key) return null;
   // Ignore a stale value from the previous report or month while the new one loads.

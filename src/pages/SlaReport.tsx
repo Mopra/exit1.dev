@@ -34,7 +34,10 @@ export default function SlaReport() {
   const navigate = useNavigate();
   const account = useAccount();
   const { slaReporting } = usePlan();
-  const report = useSlaReport(reportId);
+  // True from the delete call until the page is left (or the delete fails), so
+  // no listener is open on a report that is going away.
+  const [deleting, setDeleting] = React.useState(false);
+  const report = useSlaReport(reportId, deleting);
 
   const tz = report?.timezone ?? 'UTC';
   const current = React.useMemo(() => currentPeriod(Date.now(), tz), [tz]);
@@ -44,7 +47,7 @@ export default function SlaReport() {
   const options = periods.includes(period) ? periods : [period, ...periods];
 
   const [nonce, setNonce] = React.useState(0);
-  const doc = useSlaPeriod(report ? report.id : undefined, report ? period : null, nonce);
+  const doc = useSlaPeriod(report ? report.id : undefined, report ? period : null, nonce, deleting);
   const stale = !!doc && !!report && doc.timezone !== report.timezone;
   const [computing, setComputing] = React.useState(false);
   const [computeError, setComputeError] = React.useState<string | null>(null);
@@ -70,7 +73,7 @@ export default function SlaReport() {
   // already computing the current month, so wait for it a little first.
   const needsCompute = !!report && (doc === null || stale);
   React.useEffect(() => {
-    if (!needsCompute || !report || !slaReporting) return;
+    if (!needsCompute || !report || !slaReporting || deleting) return;
     const key = `${report.id}/${period}/${report.timezone}`;
     if (attempted.current.has(key)) return;
     if (period === current && Date.now() - (report.updatedAt ?? 0) < CURRENT_WAIT_MS) {
@@ -80,7 +83,7 @@ export default function SlaReport() {
     attempted.current.add(key);
     setTriedKey(key);
     void compute(report, period);
-  }, [needsCompute, report, period, current, slaReporting, compute, nonce]);
+  }, [needsCompute, report, period, current, slaReporting, compute, nonce, deleting]);
 
   const setPeriod = (p: string) => {
     setComputeError(null);
@@ -100,13 +103,15 @@ export default function SlaReport() {
   };
 
   const remove = async () => {
-    if (!report) return;
+    if (!report || deleting) return;
     setConfirmDelete(false);
+    setDeleting(true);
     const res = await apiClient.deleteSlaReport(report.id);
     if (res.success) {
       toast.success('SLA report deleted');
       navigate('/sla');
     } else {
+      setDeleting(false);
       toast.error(res.error ?? 'Could not delete the report');
     }
   };
@@ -166,6 +171,7 @@ export default function SlaReport() {
           variant="ghost"
           className="h-8 px-2 cursor-pointer text-muted-foreground hover:text-destructive"
           onClick={() => setConfirmDelete(true)}
+          disabled={deleting}
           aria-label="Delete report"
         >
           <Trash2 className="size-4" />
