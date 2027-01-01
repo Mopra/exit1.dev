@@ -12,6 +12,23 @@ interface ReleaseNote {
 const releaseNotes: ReleaseNote[] = [
   {
     date: '2027-01-01',
+    title: 'New Reports Page',
+    summary:
+      'Reports now opens with an answer: which monitors had a clean month, which did not, and for how long they were down.',
+    items: [
+      'All monitors on one page, or one folder, or one monitor',
+      '7, 30 or 90 days, or your own dates, compared with the same number of days before when there is enough history',
+      'Every day of every monitor: no outage, down, maintenance, blocked or no data. Click a day to see what happened',
+      'Outages that started within 5 minutes of each other are shown together, and each one can be replayed',
+      'Certificates and domains that expire soon',
+      'Days follow your own time zone, and a link to the page keeps the monitor and the period',
+      'Copy summary puts the answer on your clipboard as plain text',
+      'Uptime in percent for each monitor, next to its down time. Maintenance, blocked time and missing data are left out',
+      'Response time is on the page of each check for now',
+    ],
+  },
+  {
+    date: '2027-01-01',
     title: 'Client Reports',
     summary:
       'A branded monthly email that shows a client what they got, without an SLA target. SLA reports moved to the same page. Included in Pro.',

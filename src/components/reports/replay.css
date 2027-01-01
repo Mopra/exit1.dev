@@ -1,0 +1,649 @@
+/* Outages and Coming up on the Reports page. The black glass is that of the
+   Live page (.screen in style.css), without its coloured drop shadow.
+   The card itself (rp-card) is in reports.css, and everything here follows its
+   width, not that of the window. */
+
+/* ── The list of events ─────────────────────────────────────────────── */
+.ev {
+  border-top: 1px solid var(--border);
+  scroll-margin-top: 16px;
+}
+.ev-row {
+  display: grid;
+  grid-template-columns: 118px minmax(0, 1fr) auto 16px;
+  gap: 24px;
+  align-items: center;
+  width: 100%;
+  min-height: 68px;
+  padding: 12px 0;
+  text-align: left;
+  cursor: pointer;
+}
+.ev-row:hover .ev-title {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.ev-when,
+.ev-length {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ev-when {
+  font-size: 14px;
+}
+.ev-when > span {
+  color: var(--muted-foreground);
+}
+.ev-what > span {
+  display: block;
+}
+.ev-title {
+  font-size: 15px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.ev-detail {
+  font-size: 13px;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+.ev-ongoing {
+  color: var(--destructive);
+}
+.ev-length {
+  font-size: 15px;
+  font-weight: 600;
+}
+.ev-chevron {
+  color: var(--muted-foreground);
+}
+.ev-row[aria-expanded="true"] > .ev-chevron {
+  rotate: 180deg;
+}
+.ev-body {
+  padding: 4px 0 28px;
+}
+
+/* ── The screen ─────────────────────────────────────────────────────── */
+.ot {
+  --lane-name: 190px;
+  font-size: 14px;
+}
+.ot-screen {
+  background: var(--screen);
+  color: var(--screen-foreground);
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 oklch(1 0 0 / 0.07), 0 0 0 1px oklch(1 0 0 / 0.08);
+  padding: 24px 28px 20px;
+}
+.ot-head {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  min-height: 60px;
+  margin-bottom: 22px;
+}
+.ot-clock {
+  min-width: 180px;
+}
+.ot-digits {
+  display: flex;
+  align-items: center;
+  font: 800 60px/1 var(--font-lcd);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  white-space: pre;
+  text-shadow: 0 0 8px color-mix(in oklab, currentColor 55%, transparent);
+}
+/* Doto's own colon is as wide as a digit. */
+.ot-digits i {
+  width: 22px;
+  height: 30px;
+  margin: 0 2px;
+  background: radial-gradient(circle, currentColor 0 3.5px, transparent 4px) 50% 0 / 22px 15px;
+}
+.ot-date {
+  display: block;
+  margin-top: 6px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.ot-tone-bad {
+  color: var(--destructive);
+}
+.ot-tone-ok {
+  color: var(--success);
+}
+.ot-tone-none {
+  color: oklch(0.75 0.01 250);
+}
+.ot-now {
+  flex: 1;
+  min-width: 0;
+}
+.ot-now b {
+  display: block;
+  font-size: 16px;
+  font-weight: 600;
+}
+.ot-now span {
+  color: oklch(0.75 0.01 250);
+  font-size: 13.5px;
+}
+.ot-play {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 14px 0 12px;
+  border-radius: 6px;
+  background: oklch(1 0 0 / 0.1);
+  font-weight: 500;
+  cursor: pointer;
+}
+.ot-play:hover {
+  background: oklch(1 0 0 / 0.17);
+}
+
+/* ── Lanes ──────────────────────────────────────────────────────────── */
+.ot-lanes {
+  position: relative;
+}
+.ot-joint {
+  margin-top: 28px;
+}
+.ot-lane {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--lane-name) minmax(0, 1fr);
+  align-items: center;
+  width: 100%;
+  height: 40px;
+  text-align: left;
+}
+button.ot-lane {
+  cursor: pointer;
+}
+.ot-name {
+  z-index: 2;
+  padding-right: 14px;
+  font-size: 13px;
+  line-height: 1.25;
+}
+.ot-name,
+.ot-name > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ot-name > span,
+.ot-name small {
+  display: block;
+}
+.ot-name small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: oklch(0.72 0.01 250);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+button.ot-lane:hover .ot-name > span {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+button.ot-lane[aria-pressed="true"] .ot-name > span {
+  font-weight: 600;
+}
+button.ot-lane[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: -12px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--screen-foreground);
+}
+.ot-track {
+  position: relative;
+  display: block;
+  height: 16px;
+}
+.ot-seg {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.ot-up {
+  background: color-mix(in oklab, var(--success) 50%, var(--screen));
+  border-radius: 2px;
+}
+.ot-gap {
+  background: repeating-linear-gradient(135deg, oklch(1 0 0 / 0.34) 0 1.5px, transparent 1.5px 5px);
+}
+.ot-down {
+  top: -4px;
+  bottom: -4px;
+  min-width: 4px;
+  background: var(--destructive);
+  border-radius: 3px;
+}
+.ot-maintenance {
+  --up: color-mix(in oklab, var(--success) 50%, var(--screen));
+  border: solid var(--up);
+  border-width: 2px 0;
+  background: repeating-linear-gradient(135deg, var(--up) 0 2px, transparent 2px 5px);
+}
+.ot-none {
+  top: 7.5px;
+  bottom: 7.5px;
+  background: oklch(1 0 0 / 0.2);
+}
+.ot-mark {
+  position: absolute;
+  top: 2px;
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  rotate: 45deg;
+  background: var(--destructive);
+  box-shadow: 0 0 0 2px var(--screen);
+}
+.ot-mark-label {
+  position: absolute;
+  top: -1px;
+  padding-left: 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ot-length {
+  position: absolute;
+  top: -1px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  white-space: nowrap;
+  color: #000;
+}
+.ot-over {
+  position: absolute;
+  inset: 0 0 0 var(--lane-name);
+  pointer-events: none;
+}
+.ot-hand {
+  position: absolute;
+  top: -6px;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--screen-foreground);
+}
+.ot-hand::before {
+  content: "";
+  position: absolute;
+  top: -4px;
+  left: -4px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: inherit;
+}
+.ot-veil {
+  position: absolute;
+  top: -6px;
+  right: 0;
+  bottom: 0;
+  background: color-mix(in oklab, var(--screen) 78%, transparent);
+}
+.ot-band {
+  position: absolute;
+  top: -26px;
+  bottom: 0;
+  border: solid color-mix(in oklab, var(--destructive) 75%, transparent);
+  border-width: 0 1px;
+  background: color-mix(in oklab, var(--destructive) 17%, transparent);
+}
+.ot-band span {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  translate: -50% 0;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ot-axis {
+  position: relative;
+  height: 20px;
+  margin: 8px 0 0 var(--lane-name);
+  border-top: 1px solid oklch(1 0 0 / 0.14);
+  color: oklch(0.72 0.01 250);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.ot-axis span {
+  position: absolute;
+  top: 5px;
+  translate: -50% 0;
+  white-space: nowrap;
+}
+.ot-axis-narrow {
+  display: none;
+}
+
+/* ── Steps and words under the screen ───────────────────────────────── */
+.ot-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0 24px;
+  margin-top: 18px;
+}
+.ot-steps button {
+  width: 100%;
+  height: 100%;
+  padding: 12px 0 4px;
+  border-top: 2px solid var(--input);
+  text-align: left;
+  vertical-align: top;
+  cursor: pointer;
+}
+.ot-steps button:hover {
+  border-color: var(--muted-foreground);
+}
+.ot-steps button[aria-current="step"] {
+  border-color: var(--foreground);
+}
+.ot-steps button > * {
+  display: block;
+}
+.ot-steps b {
+  font-weight: 600;
+}
+.ot-time,
+.ot-text {
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+.ot-time {
+  font-variant-numeric: tabular-nums;
+}
+.ot-text {
+  margin-top: 4px;
+  text-wrap: pretty;
+}
+.ot-title {
+  margin: 28px 0 12px;
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.ot-share {
+  max-width: 46em;
+  margin-top: 18px;
+  font-size: 15px;
+  text-wrap: pretty;
+}
+.ot-note,
+.ot-hidden {
+  max-width: 62em;
+  margin-top: 16px;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+  text-wrap: pretty;
+}
+.ot-note-close {
+  margin-top: 4px;
+}
+.ot-hidden {
+  color: var(--foreground);
+  font-size: 14px;
+}
+
+@container rp-card (max-width: 640px) {
+  .ev-row {
+    grid-template-columns: minmax(0, 1fr) auto 16px;
+    gap: 2px 12px;
+    padding: 14px 0;
+  }
+  .ev-when {
+    grid-column: 1 / -1;
+    font-size: 13px;
+  }
+  /* Title, length and chevron share a line, the rest gets the full width. */
+  .ev-what {
+    display: contents;
+  }
+  .ev-title {
+    grid-area: 2 / 1;
+  }
+  .ev-length {
+    grid-area: 2 / 2;
+  }
+  .ev-chevron {
+    grid-area: 2 / 3;
+  }
+  .ev-detail {
+    grid-column: 1 / -1;
+  }
+  .ev-length,
+  .ev-chevron {
+    align-self: start;
+  }
+  .ev-chevron {
+    margin-top: 3px;
+  }
+  .ot {
+    --lane-name: 0px;
+  }
+  .ot-screen {
+    margin: 0 -8px;
+    padding: 18px 16px 16px;
+  }
+  .ot-head {
+    flex-wrap: wrap;
+    gap: 10px 16px;
+  }
+  .ot-clock {
+    flex: 1;
+    min-width: 138px;
+  }
+  .ot-digits {
+    font-size: 46px;
+  }
+  .ot-digits i {
+    width: 16px;
+    height: 24px;
+    background-size: 16px 12px;
+  }
+  .ot-now {
+    order: 3;
+    flex: 1 0 100%;
+    min-height: 62px;
+  }
+  .ot-lane {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    padding-bottom: 14px;
+  }
+  .ot-name {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+    padding: 0 0 7px;
+  }
+  .ot-name small {
+    flex: none;
+  }
+  /* Here the names stand above the bars, so no line may run through them. */
+  .ot-hand {
+    top: 18px;
+  }
+  .ot-band {
+    border-color: transparent;
+  }
+  button.ot-lane[aria-pressed="true"]::after {
+    top: 0;
+    bottom: 12px;
+    left: -10px;
+  }
+  .ot-wide-only,
+  .ot-axis-wide {
+    display: none;
+  }
+  .ot-axis-narrow {
+    display: block;
+  }
+  .ot-steps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ot-steps button {
+    display: grid;
+    grid-template-columns: 84px minmax(0, 1fr);
+    gap: 0 12px;
+    padding: 12px 0;
+    border-top-width: 1px;
+  }
+  .ot-steps button[aria-current="step"] {
+    padding-top: 11px;
+    border-top-width: 2px;
+  }
+  .ot-time {
+    grid-row: 1 / 3;
+  }
+  .ot-text {
+    grid-column: 2;
+  }
+}
+
+/* ── Coming up ──────────────────────────────────────────────────────── */
+.up {
+  display: grid;
+  grid-template-columns: 272px minmax(0, 1fr) 120px;
+  grid-template-areas: "name line left" "date line left";
+  gap: 0 24px;
+  align-items: center;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  outline: none;
+}
+.up-name {
+  grid-area: name;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.up-date {
+  grid-area: date;
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+.up-left {
+  grid-area: left;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: flex-end;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.up-urgent svg {
+  color: var(--warning);
+}
+.up-expired .up-left {
+  color: var(--destructive);
+}
+.up-line {
+  grid-area: line;
+  position: relative;
+  height: 10px;
+  margin: 0 5px;
+}
+.up-line::before {
+  content: "";
+  position: absolute;
+  top: 4.5px;
+  right: -5px;
+  left: -5px;
+  height: 1px;
+  background: var(--accent);
+}
+.up-line i {
+  position: absolute;
+  top: 0;
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  border-radius: 50%;
+  background: var(--muted-foreground);
+  box-shadow: 0 0 0 2px var(--card);
+}
+:is(.up-urgent, .up-expired) .up-line i {
+  rotate: 45deg;
+  border-radius: 1px;
+  background: var(--warning);
+}
+.up-expired .up-line i {
+  background: var(--destructive);
+}
+.up-scale > div {
+  display: flex;
+  justify-content: space-between;
+  margin: 0 144px 0 296px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.up-none {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  font-size: 14px;
+}
+
+@container rp-card (max-width: 270px) {
+  .ot-head {
+    column-gap: 8px;
+  }
+  .ot-clock {
+    min-width: 0;
+  }
+  .ot-digits {
+    font-size: 40px;
+  }
+  .ot-digits i {
+    width: 12px;
+  }
+}
+
+@container rp-card (max-width: 700px) {
+  .up {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "name left" "date date" "line line";
+    gap: 0 12px;
+  }
+  .up-left {
+    align-self: start;
+  }
+  .up-line {
+    margin-top: 8px;
+  }
+  .up-scale > div {
+    margin: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ev-chevron {
+    transition: rotate 180ms;
+  }
+}
+@media (forced-colors: active) {
+  .ot-seg,
+  .ot-mark,
+  .up-line i {
+    forced-color-adjust: none;
+  }
+}

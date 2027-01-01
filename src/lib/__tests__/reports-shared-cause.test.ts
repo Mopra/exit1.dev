@@ -1,0 +1,77 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import type { OutageFacts } from "../../api/account-report";
+import type { Website } from "../../types";
+import type { OutageEvent } from "../reports/model-types";
+import { reportFixtures } from "../reports/__fixtures__/reports.ts";
+import { sameSightSentence, sharedSentence } from "../reports/shared-cause.ts";
+import { makeCheck } from "./reports-kit.ts";
+
+type Member = Partial<OutageFacts> | null;
+/** Monitors a, b, c ... that went down together. Null: no facts for it. */
+function joint(members: Member[], more: Partial<Website>[] = [], hidden = 0): [OutageEvent, Map<string, Website>] {
+  const ids = members.map((_, i) => `m${i}`);
+  const outages = members.map((m, i) => ({
+    id: `${ids[i]}:1`, checkId: ids[i], startMs: 1, endMs: 2, ongoing: false,
+    ...(m ? { facts: { start: 1, firstFailure: null, cause: "timeout" as const, statusCode: null, region: null, peer: null, alertSent: null, ips: [], org: null, cdn: null, ...m } } : {}),
+  }));
+  return [{ id: outages[0].id, startMs: 1, outages, hidden, longestMs: 1 }, new Map(ids.map((id, i) => [id, makeCheck(id, more[i])]))];
+}
+const say = (...a: Parameters<typeof joint>): string | null => sharedSentence(...joint(...a));
+const at = (ip: string, org: string | null = "Example Hosting", cdn: string | null = null): Member => ({ ips: [ip], org, cdn });
+
+test("one server address", () => {
+  assert.equal(say([at("1.1.1.1"), at("1.1.1.1"), at("1.1.1.1")]), "All three use the same server address, 1.1.1.1 at Example Hosting. Look there first.");
+  assert.equal(say([at("1.1.1.1", null), at("1.1.1.1", null)]), "Both use the same server address, 1.1.1.1. Look there first.");
+  assert.equal(say([at("1.1.1.1", "A"), at("1.1.1.1", "B")]), "Both use the same server address, 1.1.1.1. Look there first.", "never a name that is not true for all");
+  assert.equal(say([{ ips: ["2.2.2.2", "1.1.1.1"] }, { ips: ["1.1.1.1", "3.3.3.3"] }]), "Both use the same server address, 1.1.1.1. Look there first.");
+});
+
+test("an address of a service in front is not a server to look at", () => {
+  assert.equal(say([at("1.1.1.1", null, "cloudflare"), at("1.1.1.1", null, "cloudflare")]), "Both go through Cloudflare.");
+  assert.equal(say([at("1.1.1.1", "Cloudflare, Inc."), at("1.1.1.1", "Cloudflare, Inc.", "cloudflare")]), "Both go through Cloudflare.", "a timeout has no headers that say so");
+  assert.equal(say([at("1.1.1.1", null, "cloudflare"), at("1.1.1.1", null)]), null);
+});
+
+test("one provider", () => {
+  assert.equal(say([at("1.1.1.1"), at("2.2.2.2"), at("3.3.3.3")]), "All three are at Example Hosting, on different addresses.");
+  assert.equal(say([at("1.1.1.1"), at("1.1.1.1"), at("3.3.3.3")]), "All three are at Example Hosting.", "two of them do share an address");
+  assert.equal(say([{ org: "X" }, { org: "x " }]), "Both are at X.");
+});
+
+test("one host", () => {
+  const url = (u: string, type: Website["type"] = "website"): Partial<Website> => ({ url: u, type });
+  assert.equal(say([at("1.1.1.1"), at("1.1.1.1")], [url("https://a.example/x"), url("a.example:993", "tcp")]), "Both watch the same host, a.example.");
+  assert.equal(say([null, null], [url("https://a.example"), url("https://a.example/2")]), null, "no R2 data, so the text of R1");
+});
+
+test("chance is only named when everything is known and nothing is shared", () => {
+  const chance = "We see no server address or provider they share, so it may be chance.";
+  assert.equal(say([at("1.1.1.1", "A"), at("2.2.2.2", "B")]), chance);
+  assert.equal(say([at("1.1.1.1", "A"), at("2.2.2.2", null)]), null);
+  assert.equal(say([at("1.1.1.1", "A"), { org: "B" }]), null);
+  assert.equal(say([at("1.1.1.1", "A"), null]), null);
+  assert.equal(say([at("1.1.1.1", "A"), at("2.2.2.2", "A"), at("3.3.3.3", "B")]), null, "two of the three share a provider");
+  assert.equal(say([at("1.1.1.1", "A")], [], 2), null, "the others are outside the filter");
+});
+
+test("the same sight", () => {
+  assert.equal(sameSightSentence(joint([{}, {}, {}])[0]), "We saw the same on all three: no answer in time.");
+  assert.equal(sameSightSentence(joint([{}, {}])[0]), "We saw the same on both: no answer in time.");
+  assert.equal(sameSightSentence(joint([{}, null])[0]), null);
+  assert.equal(sameSightSentence(joint([{}, { cause: "dns" }])[0]), null);
+  assert.equal(sameSightSentence(joint(Array.from({ length: 12 }, () => ({})))[0]), "We saw the same on all 12: no answer in time.");
+});
+
+test("the joint outages of the fixtures", () => {
+  const lines = [reportFixtures.sixR2, reportFixtures.fiftyR2, reportFixtures.oddR2].flatMap((f) => {
+    const checks = new Map(f.checks.map((c) => [c.id, c]));
+    return f.model.events.filter((e) => e.outages.length > 1).map((e) => sharedSentence(e, checks));
+  });
+  assert.deepEqual(lines, [
+    "All three use the same server address, 203.0.113.24 at Example Hosting. Look there first.",
+    "All three use the same server address, 198.51.100.17 at Example Hosting. Look there first.",
+    "Both are at Sample Cloud, on different addresses.",
+    "Both use the same server address, 203.0.113.61 at Example Hosting. Look there first.",
+  ]);
+});

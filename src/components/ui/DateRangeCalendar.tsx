@@ -33,6 +33,10 @@ interface DateRangeCalendarProps {
    * the marked today follow the UTC date, and later days can't be picked.
    */
   dayZone?: DayZone
+  /** Replaces the button that opens the calendar. */
+  trigger?: React.ReactElement
+  /** The last day that can be picked. */
+  lastDay?: Date
 }
 
 export function DateRangeCalendar({
@@ -41,7 +45,9 @@ export function DateRangeCalendar({
   className,
   placeholder = "Pick a date range",
   maxRangeDays,
-  dayZone = "local"
+  dayZone = "local",
+  trigger,
+  lastDay = dayZone === "utc" ? calendarToday(dayZone) : undefined
 }: DateRangeCalendarProps) {
   const isMobile = useMobile(768)
   const [open, setOpen] = React.useState(false)
@@ -66,7 +72,7 @@ export function DateRangeCalendar({
   const limits = endDayLimits(draft, maxRangeDays)
   const disabledDays = [
     ...(limits ? [{ before: limits.first }, { after: limits.last }] : []),
-    ...(dayZone === "utc" ? [{ after: today }] : []),
+    ...(lastDay ? [{ after: lastDay }] : []),
   ]
 
   const handleOpenChange = (next: boolean) => {
@@ -134,7 +140,7 @@ export function DateRangeCalendar({
     </p>
   )
 
-  const triggerButton = (
+  const triggerButton = trigger ?? (
     <Button
       id="date"
       variant="outline"

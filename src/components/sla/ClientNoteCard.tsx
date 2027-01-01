@@ -23,8 +23,8 @@ export function ClientNoteCard({
 }: {
   report: SlaReport;
   period: string;
-  /** When this month's email went out, if it did. */
-  sentAt?: number | null;
+  /** When this month's email went out, null when it did not, undefined while that loads. */
+  sentAt: number | null | undefined;
   canEdit: boolean;
   /** False off Pro: no emails go out, so nothing is said about when. */
   sends: boolean;
@@ -39,9 +39,10 @@ export function ClientNoteCard({
   const value = drafts.textFor(period) ?? saved;
   const text = value.trim();
   const dirty = drafts.unsaved.includes(period);
-  const delivery = sends
-    ? noteDeliveryText(noteDelivery(report, period, sentAt, Date.now()), period, report.timezone, canEdit)
-    : null;
+  // While it loads the line stays blank but keeps its place, so nothing jumps.
+  const delivery = !sends ? null : sentAt === undefined
+    ? '\u00a0'
+    : noteDeliveryText(noteDelivery(report, period, sentAt, Date.now()), period, report.timezone, canEdit);
 
   const save = async () => {
     setSaving(true);

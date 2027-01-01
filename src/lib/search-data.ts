@@ -113,10 +113,10 @@ export const pageItems: SearchItem[] = [
   {
     id: 'page-reports',
     name: 'Reports',
-    description: 'Uptime reports and analytics',
+    description: 'What happened on your monitors, day by day',
     path: '/reports',
     iconName: 'BarChart3',
-    keywords: ['analytics', 'uptime', 'statistics', 'charts'],
+    keywords: ['analytics', 'uptime', 'statistics', 'outages', 'downtime', 'incidents', 'history', 'calendar', 'summary'],
     category: 'page',
   },
   {

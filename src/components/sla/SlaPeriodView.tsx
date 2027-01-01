@@ -47,21 +47,12 @@ import type { SlaCheckResult, SlaPeriod, SlaReport } from '@/types';
 const cardClass = 'bg-card border-0 shadow-lg';
 
 /**
- * One month of a report: headline, stats, daily chart, checks, incidents,
- * exclusions. A client report has no target, so everything about meeting one
- * is left out. `note` sits under the stats.
+ * The top of one month: headline and stats. A client report has no target, so
+ * everything about meeting one is left out. The page puts the client note
+ * between this and SlaPeriodDetails, so the note stays mounted while the
+ * numbers come and go.
  */
-export function SlaPeriodView({
-  report,
-  period,
-  isCurrent,
-  note,
-}: {
-  report: SlaReport;
-  period: SlaPeriod;
-  isCurrent: boolean;
-  note?: React.ReactNode;
-}) {
+export function SlaPeriodSummary({ report, period }: { report: SlaReport; period: SlaPeriod }) {
   const isClient = reportKind(report) === 'client';
   const percent = isClient ? formatClientPercent : formatAvailability;
   const tz = period.timezone;
@@ -73,7 +64,6 @@ export function SlaPeriodView({
   const exhaustedDay = open && !isClient ? budgetExhaustedDay(period) : null;
   const delta = o.availability === null ? null : o.availability * 100 - target;
   const longest = period.checks.reduce((m, c) => Math.max(m, c.longestIncidentMs || 0), 0);
-  const names = React.useMemo(() => new Map(period.checks.map((c) => [c.checkId, c.name])), [period.checks]);
   const budgetLeft = Math.max(0, o.projectedBudgetMs - o.downMs);
 
   return (
@@ -201,9 +191,17 @@ export function SlaPeriodView({
           </TooltipContent>
         </Tooltip>
       </div>
+    </div>
+  );
+}
 
-      {note}
+/** The rest of one month: daily chart, checks, incidents and exclusions. */
+export function SlaPeriodDetails({ report, period, isCurrent }: { report: SlaReport; period: SlaPeriod; isCurrent: boolean }) {
+  const isClient = reportKind(report) === 'client';
+  const names = React.useMemo(() => new Map(period.checks.map((c) => [c.checkId, c.name])), [period.checks]);
 
+  return (
+    <div className="space-y-6">
       <DailyChart period={period} isCurrent={isCurrent} />
 
       {isClient ? <ClientChecksTable period={period} /> : <ChecksTable period={period} />}

@@ -1,0 +1,457 @@
+/* The Reports page: day by day, calendar, legend, folds and the side panel.
+   The replay screen has its own file, replay.css.
+
+   Free to use in every card of the page:
+     rp-card, rp-card-head   the card and its title, text and right side
+     rp-button, rp-link      a small outlined button, an underlined text button
+     rp-muted, rp-red, rp-amber
+
+   The layout follows the width of the card, not of the window, so it also
+   holds beside an open sidebar. rp-wide and rp-narrow mark what only one of
+   the two layouts shows. Class names avoid "flex", "grid" and "gradient":
+   style.css has global rules for names with those words in them. */
+
+.rp-card,
+.rp-sheet,
+.rp-tip {
+  --rp-clean: color-mix(in oklab, var(--success) 54%, var(--card));
+  --rp-hatch: color-mix(in oklab, var(--muted-foreground) 55%, transparent);
+  --rp-blocked: color-mix(in oklab, var(--muted-foreground) 62%, transparent);
+}
+
+.rp-card {
+  container: rp-card / inline-size;
+  padding: 1.75rem 2rem 2rem;
+  border-radius: calc(var(--radius) + 4px);
+  background: var(--card);
+  box-shadow: var(--shadow-lg);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+.rp-card button,
+.rp-sheet button { text-align: left; }
+.rp-card :is(button, [tabindex]):focus-visible,
+.rp-sheet-body :focus-visible,
+.rp-sheet-foot :focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.rp-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem 2rem;
+  margin-bottom: 1.5rem;
+}
+.rp-card-head h3 { font-size: 1.25rem; line-height: 1.3; font-weight: 600; letter-spacing: -0.02em; }
+.rp-card-head p { margin-top: 0.25rem; max-width: 60em; color: var(--muted-foreground); text-wrap: pretty; }
+
+.rp-muted { color: var(--muted-foreground); }
+.rp-red { color: var(--destructive); }
+.rp-amber { color: var(--warning); }
+.rp-narrow { display: none !important; }
+
+.rp-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  height: 2.25rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--input);
+  border-radius: calc(var(--radius) - 2px);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.rp-button:hover { background: var(--muted); }
+.rp-button[aria-disabled="true"] { opacity: 0.4; cursor: default; background: none; }
+.rp-button svg { width: 1rem; height: 1rem; }
+.rp-link {
+  font-size: 0.8125rem;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--rp-hatch);
+}
+.rp-link:hover { text-decoration-color: currentColor; }
+
+/* ── One day ──────────────────────────────────────────────────────────
+   Clean days join into a run. Every other state has a shape of its own, so
+   the picture still reads without colour:
+     down         a red column that stands on the floor, taller is longer
+     maintenance  the run goes on, hatched between two rails
+     blocked      two thin lines through the middle
+     no data      one short dash
+     today        an open box, filled as far as the day has come */
+.rp-day {
+  position: relative;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+}
+.rp-day::before { content: ""; position: absolute; inset: 0; }
+.rp-day.is-c::before { right: -1.2px; background: var(--rp-clean); }
+.rp-day.is-m::before {
+  border: solid var(--rp-clean);
+  border-width: 2px 0;
+  background: repeating-linear-gradient(135deg, var(--rp-clean) 0 2px, transparent 2px 5px);
+}
+.rp-day.is-last::before { right: 0; border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
+.rp-day.is-first::before { border-top-left-radius: 6px; border-bottom-left-radius: 6px; }
+.rp-day.is-m.is-first::before { border-left-width: 2px; }
+.rp-day.is-m.is-last::before { border-right-width: 2px; }
+.rp-day.is-x::before {
+  inset: auto max(1px, 18%) 0;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--destructive);
+}
+.rp-day.is-x.is-h1::before { height: 45%; }
+.rp-day.is-x.is-h2::before { height: 72%; }
+.rp-day.is-b::before {
+  inset: calc(50% - 5px) 1px;
+  border: solid var(--rp-blocked);
+  border-width: 3.5px 0;
+}
+.rp-day.is-o::before { inset: calc(50% - 1px) 30%; border-radius: 1px; background: var(--rp-hatch); }
+
+.rp-day.is-today { border-radius: 0 6px 6px 0; box-shadow: inset 0 0 0 1px var(--rp-hatch); }
+.rp-day.is-today.is-first { border-radius: 6px; }
+.rp-day.is-today:is(.is-c, .is-m)::before {
+  right: auto;
+  width: calc(var(--share, 0.5) * 100%);
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right-width: 0;
+}
+
+.rp-day:hover::before,
+.rp-day:focus-visible::before { filter: brightness(1.35); }
+.rp-card .rp-day:focus-visible { z-index: 3; outline-color: var(--foreground); outline-offset: 1px; }
+
+/* ── Ribbon ───────────────────────────────────────────────────────── */
+.rp-ribbon {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(var(--days), minmax(0, 1fr));
+  grid-auto-rows: 26px;
+  row-gap: 5px;
+}
+.rp-run {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.75rem;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.rp-row {
+  display: grid;
+  grid-template-columns: 17rem minmax(0, 1fr) 7.5rem;
+  gap: 0.25rem 1.5rem;
+  align-items: center;
+  min-height: 3.5rem;
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--border);
+}
+.rp-name { min-width: 0; }
+.rp-name button {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.rp-name button:hover,
+.rp-quiet-row > button:hover { text-decoration: underline; text-underline-offset: 3px; }
+.rp-name p { font-size: 0.78rem; line-height: 1.35; color: var(--muted-foreground); text-wrap: pretty; }
+.rp-host { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rp-down { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+.rp-down small,
+.rp-table small { display: block; font-size: 0.78rem; line-height: 1.35; color: var(--muted-foreground); }
+
+.rp-axis { min-height: 0; padding: 0 0 0.5rem; border: 0; font-size: 0.75rem; color: var(--muted-foreground); }
+.rp-axis > div { position: relative; height: 1.125rem; }
+.rp-axis > div > span { position: absolute; white-space: nowrap; }
+
+/* A quiet monitor, drawn as one picture. Same shapes, half the height. */
+.rp-thin { position: relative; height: 12px; }
+.rp-thin svg { display: block; width: 100%; height: 100%; overflow: hidden; }
+.rp-thin.is-first svg { border-top-left-radius: 4px; border-bottom-left-radius: 4px; }
+.rp-thin.is-last:not(.is-today) svg { border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
+.rp-thin path { fill: var(--rp-clean); }
+.rp-thin path.is-x { fill: var(--destructive); }
+.rp-thin path.is-b { fill: var(--rp-blocked); }
+.rp-thin path.is-o { fill: var(--rp-hatch); }
+.rp-thin.is-today::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: calc(100% / var(--days));
+  border: 1px solid var(--rp-hatch);
+  border-radius: 4px;
+  pointer-events: none;
+}
+.rp-thin.is-today.is-last::after { width: calc(100% / var(--days) * (1 - var(--share))); border-left: 0; border-radius: 0 4px 4px 0; }
+/* Taller than the drawing, so a finger or a mouse can hit it. */
+.rp-thin::before { content: ""; position: absolute; inset: -9px 0; }
+.rp-cursor { position: absolute; top: 0; height: 100%; min-width: 4px; }
+.rp-card .rp-cursor:focus-visible { z-index: 3; outline-color: var(--foreground); outline-offset: 2px; border-radius: 2px; }
+
+/* ── Folds ────────────────────────────────────────────────────────── */
+.rp-fold { border-top: 1px solid var(--border); }
+.rp-fold-head {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: 3.5rem;
+  font-weight: 500;
+}
+.rp-fold-head:hover .rp-fold-title { text-decoration: underline; text-underline-offset: 3px; }
+.rp-fold-head > svg { flex: none; width: 1rem; height: 1rem; color: var(--muted-foreground); transition: rotate 0.18s; }
+.rp-fold-head[aria-expanded="true"] > svg { rotate: 180deg; }
+.rp-fold-title { flex: none; }
+.rp-fold-names {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-size: 0.8125rem;
+  font-weight: 400;
+  color: var(--muted-foreground);
+}
+.rp-ticks { display: flex; justify-content: flex-end; flex: 1; min-width: 0; gap: 3px; overflow: hidden; }
+.rp-ticks i { flex: none; width: 5px; height: 16px; border-radius: 1.5px; background: var(--rp-clean); }
+.rp-ticks .is-o { align-self: center; height: 2px; background: var(--rp-hatch); }
+.rp-fold-body { padding: 0.5rem 0 1.25rem; }
+.rp-folder + .rp-folder { margin-top: 1.25rem; }
+.rp-folder h4 {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.375rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+.rp-folder h4 svg { flex: none; width: 1rem; height: 1rem; }
+.rp-quiet { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 3rem; }
+.rp-quiet-row {
+  display: grid;
+  grid-template-columns: 10.5rem minmax(0, 1fr);
+  gap: 1rem;
+  align-items: center;
+  height: 2.125rem;
+}
+.rp-quiet-row > button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8125rem; }
+/* Rows outside the screen cost nothing. The margin keeps their focus rings whole. */
+.rp-fold-body :is(.rp-row:not(.rp-axis), .rp-quiet-row) { content-visibility: auto; contain-intrinsic-height: auto 3.5rem; overflow-clip-margin: 6px; }
+.rp-fold-body .rp-quiet-row { contain-intrinsic-height: auto 2.125rem; }
+.rp-more { display: flex; align-items: center; gap: 0.75rem; padding-top: 1rem; font-size: 0.8125rem; color: var(--muted-foreground); }
+.rp-more .rp-button { color: var(--foreground); }
+
+/* ── Legend ───────────────────────────────────────────────────────── */
+.rp-legend { display: flex; flex-wrap: wrap; gap: 0.5rem 1.125rem; padding-top: 0.25rem; font-size: 0.75rem; color: var(--muted-foreground); }
+.rp-legend li { display: inline-flex; align-items: center; gap: 0.45rem; }
+.rp-key { position: relative; display: block; width: 22px; height: 12px; }
+.rp-key .rp-day { pointer-events: none; }
+.rp-key .rp-day::before { border-radius: 4px; }
+.rp-key .rp-day.is-today::before { border-radius: 3px 0 0 3px; }
+.rp-key .rp-day.is-today { border-radius: 3px; }
+
+/* ── One monitor: calendar, streak and facts ──────────────────────── */
+.rp-solo { display: grid; grid-template-columns: minmax(0, 1fr) 18.75rem; gap: 3.5rem; }
+.rp-months { display: grid; gap: 1.75rem 2rem; align-items: start; }
+.rp-months h4 { margin-bottom: 0.5rem; font-weight: 500; }
+.rp-month:not(.rp-legend) { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px 0; }
+.rp-weekday { padding: 0 0 2px 10px; font-size: 0.75rem; color: var(--muted-foreground); }
+.rp-date { position: relative; height: 54px; }
+.rp-num,
+.rp-note { position: absolute; left: 10px; font-size: 0.75rem; font-weight: 500; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.rp-num { top: 6px; }
+.rp-note { bottom: 6px; }
+.rp-note.is-strong { bottom: 9px; font-weight: 600; }
+
+.rp-month .rp-day.is-x::before {
+  inset: 0 3px;
+  height: 100%;
+  border-radius: 6px;
+  border-bottom: 5px solid var(--destructive);
+  background: color-mix(in oklab, var(--destructive) 24%, var(--card));
+}
+.rp-month .rp-day.is-first::before { left: 3px; border-top-left-radius: 10px; border-bottom-left-radius: 10px; }
+.rp-month .rp-day.is-last::before { right: 3px; border-top-right-radius: 10px; border-bottom-right-radius: 10px; }
+.rp-month .rp-day.is-b::before {
+  inset: 0 3px;
+  border: 0;
+  border-radius: 6px;
+  background: linear-gradient(var(--rp-blocked), var(--rp-blocked)) center / 100% 2px no-repeat var(--muted);
+}
+.rp-month .rp-day.is-o::before { inset: 0 3px; border: 1px dashed var(--rp-hatch); border-radius: 6px; background: none; }
+.rp-month .rp-day.is-m .rp-num,
+.is-many .rp-month .rp-day.is-b .rp-num { left: 6px; padding: 0 4px; border-radius: 3px; background: var(--card); }
+.rp-month .rp-day.is-today { box-shadow: none; }
+.rp-month .rp-day.is-today::after {
+  content: "";
+  position: absolute;
+  inset: 0 3px 0 calc(var(--share, 0.5) * 100%);
+  border: 1px solid var(--rp-hatch);
+  border-left-width: 0;
+  border-radius: 0 10px 10px 0;
+  pointer-events: none;
+}
+.rp-month .rp-day.is-today:not(.is-c, .is-m)::after { left: 3px; border-left-width: 1px; border-radius: 6px; }
+.rp-month .rp-day.is-today:is(.is-c, .is-m)::before { right: auto; border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.rp-legend.rp-month .rp-day::before { border-radius: 3px; }
+.rp-legend.rp-month .rp-day.is-x::before { border-bottom-width: 3px; }
+.rp-legend.rp-month .rp-day.is-today::after { border-radius: 0 3px 3px 0; }
+
+.rp-months.is-many { grid-template-columns: repeat(var(--months), minmax(0, 1fr)); }
+.is-many .rp-month { gap: 4px 0; }
+.is-many .rp-weekday { padding: 0; text-align: center; }
+.is-many .rp-date { height: 38px; }
+.is-many .rp-note { display: none; }
+.is-many .rp-month .rp-day .rp-num { top: 50%; left: 50%; padding: 0 3px; translate: -50% -50%; }
+.is-many .rp-month .rp-day.is-x::before { inset-inline: 2px; border-bottom-width: 4px; }
+
+.rp-streak b { display: block; font-size: 4.75rem; line-height: 0.95; font-weight: 600; letter-spacing: -0.05em; font-variant-numeric: tabular-nums; }
+.rp-streak > span { display: block; margin-top: 0.625rem; font-size: 1.125rem; line-height: 1.3; font-weight: 500; }
+.rp-streak p { margin-top: 0.375rem; color: var(--muted-foreground); }
+.rp-streak + .rp-facts { margin-top: 1.5rem; }
+.rp-facts > * { display: flex; justify-content: space-between; gap: 1rem; width: 100%; padding: 0.7rem 0; border-top: 1px solid var(--border); }
+.rp-facts span:first-child { color: var(--muted-foreground); }
+.rp-facts span:last-child { text-align: right; }
+.rp-facts .rp-uptime { align-items: baseline; }
+.rp-facts .rp-uptime span:last-child { font-size: 1.125rem; line-height: 1.3; font-weight: 600; font-variant-numeric: tabular-nums; }
+.rp-facts button span:last-child { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--rp-hatch); }
+.rp-facts button:hover span:last-child { text-decoration-color: currentColor; }
+
+/* ── Tooltip ──────────────────────────────────────────────────────── */
+.rp-tip {
+  position: fixed;
+  z-index: 40;
+  max-width: 16rem;
+  padding: 7px 10px;
+  border: 1px solid var(--input);
+  border-radius: calc(var(--radius) - 2px);
+  background: var(--popover);
+  color: var(--foreground);
+  box-shadow: var(--shadow-lg);
+  font-size: 0.78rem;
+  line-height: 1.4;
+  pointer-events: none;
+}
+.rp-tip b { display: block; font-weight: 600; }
+
+/* ── Side panel ───────────────────────────────────────────────────── */
+.rp-sheet { font-size: 0.875rem; line-height: 1.5; }
+.rp-sheet-head { padding: 1.5rem 3.5rem 1rem 1.75rem; }
+.rp-sheet-head h2 { font-size: 1.25rem; line-height: 1.3; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+.rp-sheet-head p { margin-top: 0.25rem; overflow-wrap: anywhere; }
+.rp-sheet-body { flex: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 0.125rem 1.75rem 1.5rem; }
+.rp-sheet-body h4 { margin: 1.75rem 0 0.375rem; font-weight: 500; }
+.rp-sheet-body h4:first-child { margin-top: 0.5rem; }
+.rp-sheet-foot { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.875rem 1.75rem; border-top: 1px solid var(--border); }
+.rp-item { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: 0.625rem 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.rp-item p { font-size: 0.8125rem; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.rp-item > :last-child:not(:only-child) { flex: none; max-width: 55%; text-align: right; }
+.rp-sheet-more,
+.rp-rest { margin-top: 0.875rem; }
+.rp-rule { margin-top: 1.75rem; padding: 0.875rem 1rem; border-radius: var(--radius); background: var(--card); font-size: 0.8125rem; color: var(--muted-foreground); }
+.rp-rule b { display: block; font-weight: 500; color: var(--foreground); }
+
+.rp-table { display: table; width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.rp-table :is(th, td) { padding: 0.55rem 0 0.55rem 0.75rem; border-top: 1px solid var(--border); text-align: right; font-weight: 400; white-space: nowrap; }
+.rp-table :is(th, td):first-child { padding-left: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.rp-table thead th { border-top: 0; font-size: 0.78rem; font-weight: 500; color: var(--muted-foreground); }
+.rp-table tfoot :is(th, td) { border-top-color: var(--muted-foreground); font-weight: 600; }
+
+/* One day from midnight to midnight, in the same shapes as the ribbon. */
+.rp-hours { position: relative; height: 26px; margin-top: 0.5rem; overflow: hidden; border-radius: 6px; background: var(--rp-clean); }
+.rp-hours i { position: absolute; top: 0; bottom: 0; }
+.rp-hours .is-d { z-index: 1; min-width: 3px; background: var(--destructive); box-shadow: 0 0 0 2px var(--background); }
+.rp-hours .is-m { background: repeating-linear-gradient(135deg, var(--rp-clean) 0 2px, var(--background) 2px 5px); }
+.rp-hours .is-b { background: repeating-linear-gradient(0deg, var(--rp-hatch) 0 2px, var(--background) 2px 6px); }
+.rp-hours :is(.is-n, .is-fresh, .is-later) { background: var(--background); box-shadow: inset 0 0 0 1px var(--rp-hatch); }
+.rp-hours :is(.is-n, .is-fresh)::after { content: ""; position: absolute; inset: calc(50% - 1px) 30%; border-radius: 1px; background: var(--rp-hatch); }
+.rp-hour-marks { position: relative; height: 1.25rem; margin-top: 5px; font-size: 0.75rem; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.rp-hour-marks span { position: absolute; translate: -50% 0; }
+.rp-hour-marks span:first-child { translate: 0 0; }
+.rp-hour-marks span:last-child { translate: -100% 0; }
+
+/* ── Narrower cards ───────────────────────────────────────────────── */
+@container rp-card (max-width: 60rem) {
+  .rp-solo { grid-template-columns: minmax(0, 1fr); gap: 2rem; }
+  .rp-row { grid-template-columns: 11.875rem minmax(0, 1fr) 6.875rem; gap: 0.25rem 1rem; }
+  .rp-quiet-row { grid-template-columns: 8.5rem minmax(0, 1fr); }
+  .rp-quiet { gap: 0 2rem; }
+}
+@container rp-card (max-width: 42rem) {
+  .rp-wide { display: none !important; }
+  .rp-narrow { display: inline !important; }
+  div.rp-narrow { display: block !important; }
+  .rp-run.rp-narrow { display: flex !important; }
+
+  .rp-ribbon { grid-template-columns: repeat(var(--per-line), minmax(0, 1fr)); }
+  .rp-row { grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem 0.75rem; align-items: start; padding: 0.75rem 0 0.875rem; }
+  .rp-row > .rp-ribbon { grid-column: 1 / -1; grid-row: 2; }
+  .rp-axis { padding: 0 0 0.375rem; }
+  .rp-axis > div { grid-column: 1 / -1; }
+  .rp-name button { max-width: 100%; }
+
+  .rp-fold-title { flex: 1; min-width: 0; }
+  .rp-fold-names,
+  .rp-ticks { display: none; }
+  .rp-quiet { grid-template-columns: minmax(0, 1fr); }
+  .rp-quiet-row { grid-template-columns: 8.125rem minmax(0, 1fr); height: 2.5rem; }
+  .rp-thin::before { inset: -14px 0; }
+
+  .rp-solo > :last-child { order: -1; }
+  .rp-streak b { font-size: 4rem; }
+  .rp-date { height: 46px; }
+  .rp-weekday { padding-left: 7px; }
+  .rp-num { top: 4px; left: 7px; }
+  .rp-note { left: 6px; font-size: 0.6875rem; }
+  .rp-months.is-many { grid-template-columns: minmax(0, 1fr); }
+  .is-many .rp-date { height: 40px; }
+}
+@media (max-width: 640px) {
+  .rp-card { padding: 1.25rem 1rem 1.5rem; }
+  .rp-card-head { margin-bottom: 1.125rem; }
+  .rp-sheet-head { padding: 1.25rem 3rem 0.875rem 1rem; }
+  .rp-sheet-body { padding-inline: 1rem; }
+  .rp-sheet-foot { padding: 0.75rem 1rem; }
+  .rp-sheet-foot .rp-button { height: 2.75rem; }
+}
+
+/* The days are drawn from left to right once, when they arrive. */
+@media (prefers-reduced-motion: no-preference) {
+  .rp-ribbon,
+  .rp-thin svg,
+  .rp-months { animation: rp-draw 0.7s cubic-bezier(0.3, 0.7, 0.2, 1) backwards; }
+}
+@keyframes rp-draw {
+  from { clip-path: inset(-6px 100% -6px -6px); }
+  to { clip-path: inset(-6px -6px -6px -6px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rp-fold-head > svg { transition: none; }
+  .rp-sheet { animation: none !important; }
+}
+@media (forced-colors: active) {
+  .rp-day::before,
+  .rp-thin path,
+  .rp-hours i { forced-color-adjust: none; }
+}

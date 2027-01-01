@@ -25,7 +25,7 @@ import { useSlaPeriod, useSlaReport } from '@/hooks/useSlaReports';
 import { SlaReportSheet } from '@/components/sla/SlaReportSheet';
 import { useNoteDrafts } from '@/components/sla/useNoteDrafts';
 import { ClientNoteCard } from '@/components/sla/ClientNoteCard';
-import { SlaPeriodView } from '@/components/sla/SlaPeriodView';
+import { SlaPeriodDetails, SlaPeriodSummary } from '@/components/sla/SlaPeriodView';
 import { currentPeriod, formatTarget, isValidPeriod, periodLabel, recentPeriods, reportKind, warnsAboutNotes } from '@/lib/sla';
 import type { SlaReport as SlaReportDoc } from '@/types';
 
@@ -171,6 +171,7 @@ export default function SlaReport() {
 
   const canWrite = account.canWrite;
   const computeKey = report ? `${report.id}/${period}/${report.timezone}` : '';
+  const loading = report === undefined || doc === undefined;
   const view = doc && !stale ? doc : null;
   const isClient = !!report && reportKind(report) === 'client';
 
@@ -179,7 +180,7 @@ export default function SlaReport() {
       key={`${report.id}/${period}`}
       report={report}
       period={period}
-      sentAt={doc?.sentRecord?.sentAt}
+      sentAt={doc === undefined ? undefined : doc?.sentRecord?.sentAt ?? null}
       canEdit={canWrite && slaReporting}
       sends={slaReporting}
       drafts={noteDrafts}
@@ -270,40 +271,46 @@ export default function SlaReport() {
             </Card>
           )}
 
-          {report === undefined || doc === undefined ? (
-            <LoadingBody />
-          ) : !view ? (
-            <>
-              <Card className={cardClass}>
-                <CardContent className="p-6 sm:p-8">
-                  {computing || (needsCompute && slaReporting && !computeError && triedKey !== computeKey) ? (
-                    <div className="flex items-center gap-3 text-sm text-muted-foreground">
-                      <Loader2 className="size-4 animate-spin shrink-0" />
-                      Computing {periodLabel(period)}{stale ? ` in ${report.timezone}` : ''}. This takes a few seconds.
-                    </div>
-                  ) : computeError ? (
-                    <div className="space-y-3">
-                      <p className="text-sm text-destructive">{computeError}</p>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="gap-2 cursor-pointer"
-                        onClick={() => void compute(report, period)}
-                      >
-                        <RefreshCw className="size-4" />
-                        Try again
-                      </Button>
-                    </div>
-                  ) : (
-                    <p className="text-sm text-muted-foreground">No numbers for {periodLabel(period)}.</p>
-                  )}
-                </CardContent>
-              </Card>
-              {note}
-            </>
+          {/* The note keeps its own place between the two parts. Inside either of
+              them it would be remounted when the numbers arrive, and lose an open
+              preview and the cursor. */}
+          {loading ? (
+            <LoadingSummary />
+          ) : view ? (
+            <SlaPeriodSummary report={report} period={view} />
           ) : (
-            <SlaPeriodView report={report} period={view} isCurrent={period === current} note={note} />
+            <Card className={cardClass}>
+              <CardContent className="p-6 sm:p-8">
+                {computing || (needsCompute && slaReporting && !computeError && triedKey !== computeKey) ? (
+                  <div className="flex items-center gap-3 text-sm text-muted-foreground">
+                    <Loader2 className="size-4 animate-spin shrink-0" />
+                    Computing {periodLabel(period)}{stale ? ` in ${report.timezone}` : ''}. This takes a few seconds.
+                  </div>
+                ) : computeError ? (
+                  <div className="space-y-3">
+                    <p className="text-sm text-destructive">{computeError}</p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="gap-2 cursor-pointer"
+                      onClick={() => void compute(report, period)}
+                    >
+                      <RefreshCw className="size-4" />
+                      Try again
+                    </Button>
+                  </div>
+                ) : (
+                  <p className="text-sm text-muted-foreground">No numbers for {periodLabel(period)}.</p>
+                )}
+              </CardContent>
+            </Card>
           )}
+          {note}
+          {loading ? (
+            <LoadingDetails />
+          ) : view ? (
+            <SlaPeriodDetails report={report} period={view} isCurrent={period === current} />
+          ) : null}
         </div>
       </div>
 
@@ -323,14 +330,19 @@ export default function SlaReport() {
   );
 }
 
-function LoadingBody() {
+function LoadingSummary() {
+  return (
+    <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
+      {[0, 1, 2, 3].map((i) => (
+        <Skeleton key={i} className="h-32 rounded-xl" />
+      ))}
+    </div>
+  );
+}
+
+function LoadingDetails() {
   return (
     <div className="space-y-6">
-      <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
-        {[0, 1, 2, 3].map((i) => (
-          <Skeleton key={i} className="h-32 rounded-xl" />
-        ))}
-      </div>
       <Skeleton className="h-64 rounded-xl" />
       <Skeleton className="h-64 rounded-xl" />
     </div>

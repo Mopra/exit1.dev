@@ -1,0 +1,294 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { BarChart3, CircleAlert, Clock, List, Plus, RotateCw } from 'lucide-react';
+import { toast } from 'sonner';
+import { useAccount } from '@/AccountProvider';
+import { PageContainer, PageHeader } from '@/components/layout';
+import { Button } from '@/components/ui/Button';
+import { CopyGlyph, useCopiedKey } from '@/components/ui/CopyGlyph';
+import EmptyState from '@/components/ui/EmptyState';
+import { useAccountReport } from '@/hooks/useAccountReport';
+import { useChecks } from '@/hooks/useChecks';
+import { usePlan } from '@/hooks/usePlan';
+import { folderHasPrefix } from '@/lib/folder-utils';
+import { fitToPlan, historyFor, wantedHistory, type LoadedReport } from '@/lib/report-request';
+import { countedUpTo, periodDates, reportSummary } from '@/lib/report-summary';
+import { addDays, MAX_REPORT_DAYS, readReportChoice, writeReportChoice, type ReportChoice } from '@/lib/report-url';
+import { dayKeyAt, formatDate, formatDateTime } from '@/lib/reports/format';
+import { buildReportModel } from '@/lib/reports/model';
+import type { ReportAction, ReportModel, Scope, SheetKey } from '@/lib/reports/model-types';
+import { cn } from '@/lib/utils';
+import type { AccountReport } from '@/api/account-report';
+import type { Website } from '@/types';
+import { ComingUpCard } from './ComingUpCard';
+import { HistoryLimit } from './HistoryLimit';
+import { OutagesCard } from './OutagesCard';
+import { RecordCard } from './RecordCard';
+import { ReportFilters } from './ReportFilters';
+import { ReportSheet } from './ReportSheet';
+import { ReportSkeleton } from './ReportSkeleton';
+import { VerdictCard } from './VerdictCard';
+import './reports.css';
+
+const LATE_MS = 12 * 60 * 60 * 1000;
+const noLog = () => {};
+
+/** A reload starts the page over, because useChecks reads the monitors once. */
+export function ReportsPage() {
+  const [attempt, setAttempt] = useState(0);
+  return <Reports key={attempt} onReload={() => setAttempt((n) => n + 1)} />;
+}
+
+interface Shown {
+  model: ReportModel;
+  loaded: LoadedReport;
+}
+
+function Reports({ onReload }: { onReload: () => void }) {
+  const { accountId, isMember, canWrite } = useAccount();
+  const plan = usePlan();
+  const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+  const { checks, loading: checksLoading, error: checksError } = useChecks(accountId, noLog, { realtime: false });
+  const timeZone = useMemo(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', []);
+  const today = dayKeyAt(Date.now(), timeZone);
+
+  const choice = useMemo(() => readReportChoice(params, today), [params, today]);
+  const missing = choice.scope.kind === 'check' && checks.length > 0 && !checks.some((c) => c.id === (choice.scope as { id: string }).id);
+  const scope = useMemo<Scope>(() => (missing ? { kind: 'all' } : choice.scope), [missing, choice]);
+  const inScope = useMemo(() => checks.filter((c) => isInScope(c, scope)), [checks, scope]);
+
+  const { find, planDays, loading, waitSeconds, error, retry } = useAccountReport(timeZone, (days) =>
+    wantedHistory(fitToPlan(choice.period, days, today).period, today, inScope.length === 1, days));
+  const { period, limited } = useMemo(() => fitToPlan(choice.period, planDays, today), [choice, planDays, today]);
+
+  const loaded = find(historyFor(period, today));
+  const current = useMemo<Shown | null>(() => {
+    if (!loaded || inScope.length === 0 || loaded.report.days.length === 0) return null;
+    return { loaded, model: buildReportModel({ report: loaded.report, checks, period, scope, nowMs: loaded.atMs }) };
+  }, [loaded, inScope, checks, period, scope]);
+
+  // While another period is on its way, the last one stays, dimmed.
+  const last = useRef<Shown | null>(null);
+  useEffect(() => {
+    if (current) last.current = current;
+  }, [current]);
+  const waiting = loading && !current;
+  const shown = current ?? (waiting && inScope.length > 0 ? last.current : null);
+
+  const top = useRef<HTMLDivElement>(null);
+  const [sheet, setSheet] = useState<{ key: SheetKey; report: AccountReport } | null>(null);
+  const [openEvent, setOpenEvent] = useState<{ id: string; nonce: number } | null>(null);
+  const [lockedAsked, setLockedAsked] = useState(false);
+  const [copied, markCopied] = useCopiedKey();
+
+  const choose = (next: ReportChoice) => {
+    setSheet(null);
+    setOpenEvent(null);
+    setLockedAsked(false);
+    setParams((now) => writeReportChoice(now, next));
+  };
+
+  const openOutage = (id: string) => {
+    if (!shown) return;
+    const here = shown.model.events.some((e) => e.id === id || e.outages.some((o) => o.id === id));
+    if (!here) {
+      // An outage from before this period: show as far back as one report goes.
+      const reach = Math.min(MAX_REPORT_DAYS, shown.loaded.report.planDays);
+      choose({ scope, period: reach === 90 ? { days: 90 } : { from: addDays(today, 1 - reach), to: today } });
+    }
+    setSheet(null);
+    setOpenEvent((before) => ({ id, nonce: (before?.nonce ?? 0) + 1 }));
+  };
+
+  const act = (action: ReportAction) => {
+    if (!shown) return;
+    switch (action.type) {
+      case 'goto':
+        scrollToElement(document.getElementById(action.card));
+        break;
+      case 'event':
+        openOutage(action.id);
+        break;
+      case 'scope':
+        choose({ scope: action.scope, period });
+        scrollToElement(top.current);
+        break;
+      case 'sheet':
+        setSheet({ key: action.sheet, report: shown.loaded.report });
+        break;
+      case 'speed':
+        break; // No speed card in this release.
+    }
+  };
+
+  const copy = async () => {
+    if (!shown) return;
+    try {
+      await navigator.clipboard.writeText(reportSummary(shown.model, shown.loaded.report));
+      markCopied('summary');
+      toast.success('Summary copied');
+    } catch {
+      toast.error('Your browser did not allow copying');
+    }
+  };
+
+  const header = (
+    <PageHeader
+      title="Reports"
+      description="What happened, and what changed"
+      icon={BarChart3}
+      actions={(checksLoading || checks.length > 0) && (
+        <Button variant="outline" size="sm" className="gap-2" disabled={!current} onClick={() => void copy()}>
+          <CopyGlyph copied={copied === 'summary'} className="size-4" />
+          Copy summary
+        </Button>
+      )}
+    />
+  );
+
+  if (!checksLoading && !checksError && checks.length === 0) {
+    return (
+      <PageContainer>
+        {header}
+        <EmptyState
+          icon={List}
+          title="No monitors yet"
+          description="Add a website or an endpoint, and its report starts with the first check."
+          action={canWrite ? { label: 'Create your first check', onClick: () => navigate('/checks'), icon: Plus } : undefined}
+        />
+      </PageContainer>
+    );
+  }
+
+  // The tier is only a guess until the report says what the account really keeps.
+  const knownPlanDays = planDays ?? (isMember || plan.isLoading ? null : plan.retentionDays);
+  const failed = checksError !== null || (error !== null && !current);
+
+  return (
+    <PageContainer>
+      {header}
+      <div ref={top} tabIndex={-1} className="mx-auto w-full max-w-7xl scroll-mt-4 space-y-6 px-4 pb-10 outline-none sm:px-6 lg:px-8">
+        {!checksError && (
+          <ReportFilters
+            checks={checks}
+            choice={{ scope, period }}
+            onChoice={choose}
+            planDays={knownPlanDays}
+            onLocked={() => setLockedAsked(true)}
+            today={today}
+            dates={shown && periodDates(shown.model, shown.loaded.report)}
+          />
+        )}
+        {(limited || lockedAsked) && knownPlanDays !== null && <HistoryLimit planDays={knownPlanDays} canUpgrade={!isMember} tier={plan.tier} />}
+        {missing && <Notice>That monitor is no longer in this account.</Notice>}
+        {waitSeconds !== null && <Notice icon={<Clock />}>Many reports at once. Trying again in {waitSeconds} seconds.</Notice>}
+        {shown && endsNow(shown) && shown.loaded.atMs - shown.loaded.report.dataThroughMs > LATE_MS && (
+          <Notice icon={<Clock />}>
+            Our numbers are delayed. Counted up to {formatDateTime(shown.loaded.report.dataThroughMs, shown.loaded.report.timeZone)}.
+          </Notice>
+        )}
+        {error && current && (
+          <Notice action={<RetryButton onClick={retry} />}>We could not load the older history, so this shows less of it.</Notice>
+        )}
+
+        {failed ? (
+          <Panel action={<RetryButton onClick={checksError ? onReload : retry} />}>We could not load your report.</Panel>
+        ) : !checksLoading && inScope.length === 0 ? (
+          <Panel>No monitors in this folder.</Panel>
+        ) : shown ? (
+          <div
+            aria-busy={waiting}
+            className={cn('space-y-6 transition-opacity motion-reduce:transition-none', waiting && 'pointer-events-none opacity-50')}
+          >
+            <VerdictCard model={shown.model} onAction={act} />
+            <CardSlot id="record"><RecordCard model={shown.model} report={shown.loaded.report} onAction={act} /></CardSlot>
+            <CardSlot id="outages">
+              <OutagesCard model={shown.model} report={shown.loaded.report} onAction={act} openEvent={current && openEvent} />
+            </CardSlot>
+            <CardSlot id="soon"><ComingUpCard model={shown.model} report={shown.loaded.report} onAction={act} /></CardSlot>
+            <Footnote {...shown} />
+            <ReportSheet
+              model={shown.model}
+              report={shown.loaded.report}
+              onAction={act}
+              sheet={sheet && moveSheet(sheet.key, sheet.report, shown.loaded.report)}
+              onClose={() => setSheet(null)}
+            />
+          </div>
+        ) : loaded && !checksLoading ? (
+          <Panel>We have no history for these dates.</Panel>
+        ) : (
+          <ReportSkeleton solo={!checksLoading && inScope.length === 1} rows={checksLoading ? 6 : Math.min(inScope.length, 6)} />
+        )}
+      </div>
+    </PageContainer>
+  );
+}
+
+function isInScope(check: Website, scope: Scope): boolean {
+  if (scope.kind === 'check') return check.id === scope.id;
+  return scope.kind === 'all' || folderHasPrefix(check.folder, scope.path);
+}
+
+/** A longer history shifts the day indexes, so an open day keeps its date. */
+function moveSheet(key: SheetKey, from: AccountReport, to: AccountReport): SheetKey | null {
+  if (key.kind !== 'day' || from === to) return key;
+  const index = to.days.indexOf(from.days[key.index]);
+  return index < 0 ? null : { ...key, index };
+}
+
+function scrollToElement(element: HTMLElement | null) {
+  if (!element) return;
+  const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  element.scrollIntoView({ behavior: calm ? 'auto' : 'smooth', block: 'start' });
+  element.focus({ preventScroll: true });
+}
+
+/** Where links on the page scroll to. Gone when its card shows nothing. */
+function CardSlot({ id, children }: { id: string; children: ReactNode }) {
+  return <div id={id} tabIndex={-1} className="scroll-mt-4 outline-none empty:hidden">{children}</div>;
+}
+
+/** False for a range that ended before the newest numbers. */
+const endsNow = ({ model, loaded }: Shown): boolean => model.period.toMs >= loaded.report.dataThroughMs;
+
+function Footnote(shown: Shown) {
+  const { model, loaded } = shown;
+  const { report, atMs } = loaded;
+  // The end of the last whole day is the start of the next: one ms earlier names the day it belongs to.
+  const end = endsNow(shown) ? countedUpTo(report.dataThroughMs, atMs, report.timeZone) : `the end of ${formatDate(model.period.toMs - 1, report.timeZone)}`;
+  return (
+    <p className="max-w-[70em] text-xs text-pretty text-muted-foreground">
+      Counted from the checks we ran up to {end}. Maintenance, blocked time and time without data never count as up or down.
+    </p>
+  );
+}
+
+function RetryButton({ onClick }: { onClick: () => void }) {
+  return (
+    <Button variant="outline" size="sm" className="gap-2" onClick={onClick}>
+      <RotateCw className="size-4" />
+      Try again
+    </Button>
+  );
+}
+
+function Notice({ icon = <CircleAlert />, action, children }: { icon?: ReactNode; action?: ReactNode; children: ReactNode }) {
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg bg-card px-4 py-3 text-sm [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-muted-foreground">
+      {icon}
+      <p className="min-w-0 flex-1">{children}</p>
+      {action}
+    </div>
+  );
+}
+
+function Panel({ action, children }: { action?: ReactNode; children: ReactNode }) {
+  return (
+    <div role="status" className="rp-card flex min-h-64 flex-col items-center justify-center gap-4 text-center">
+      <p className="text-base font-medium">{children}</p>
+      {action}
+    </div>
+  );
+}

@@ -78,6 +78,8 @@ export function useChecks(
 
   const [checks, setChecks] = useState<Website[]>([]);
   const [loading, setLoading] = useState(true);
+  // Why the one-time fetch failed (realtime: false). Without it a failed read looks like "no checks".
+  const [error, setError] = useState<string | null>(null);
   const [firebaseUid, setFirebaseUid] = useState<string | null>(null);
   const [isVisible, setIsVisible] = useState<boolean>(() => {
     if (typeof document === 'undefined') return true;
@@ -141,10 +143,12 @@ export function useChecks(
 
       hasLoadedOnceRef.current = true;
       setChecks(docs);
+      setError(null);
       setLoading(false);
     } catch (error) {
       console.error('[useChecks] Failed to fetch checks:', error);
       logRef.current('Failed to fetch checks: ' + (error as Error).message);
+      setError((error as Error).message || 'Failed to fetch checks');
       setLoading(false);
     }
   }, [firebaseUid, userId]);
@@ -1619,6 +1623,7 @@ export function useChecks(
   return {
     checks,
     loading,
+    error, // Only set with realtime: false
     updateCheck,
     deleteCheck,
     bulkDeleteChecks,
