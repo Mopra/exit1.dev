@@ -51,7 +51,7 @@ export function describeMonitors(checkCount: number, hostnames: string[]): strin
 }
 
 const SIGN_OFF = ["Morten", "exit1.dev"];
-const OPT_OUT = "PS: If you would rather not get emails like this, reply \"stop\" and I will not send more.";
+export const OPT_OUT = "PS: If you would rather not get emails like this, reply \"stop\" and I will not send more.";
 
 /** Day 3: what they have, what Indie and Nano add, the trial, and an invitation to reply. */
 export function buildTrialInvite1(opts: {

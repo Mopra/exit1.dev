@@ -29,7 +29,8 @@ import {
 import { buildReverseTrialEnded, type DowngradeChanges, type TrialUsage } from "./reverse-trial-email";
 import { hostnameOf, TRIAL_INVITE_FROM, TRIAL_INVITE_REPLY_TO } from "./trial-invite-email";
 import { sendTransactionalEmail, isTransactionalEmailConfigured } from "./email-send";
-import { getClerkSecretKey } from "./env";
+import { getClerkSecretKey, getDay3ApiKey } from "./env";
+import { getDay3Contact } from "./day3-sync";
 import { fetchClerkUserFacts, isEligibleForCardTrial } from "./clerk-users";
 import { getActiveSuppressions } from "./email-suppression";
 import { listCheckFieldsForAccount } from "./checks-repo";
@@ -135,6 +136,20 @@ export interface ReverseTrialExpiryResult {
   endedEmailsFailed: number;
 }
 
+/**
+ * Did this person ask for no sales mail? A "stop" is stored as unsubscribed on
+ * the Day3 contact. No clear answer counts as yes: they then miss an offer, not
+ * the notice. One Day3 request per trial that ends, about 1.5 a day.
+ */
+async function hasOptedOut(email: string): Promise<boolean> {
+  const day3Key = getDay3ApiKey();
+  if (!day3Key) return false;
+  const { ok, contact, error } = await getDay3Contact(day3Key, email);
+  if (ok) return contact?.status === "unsubscribed";
+  const code = String(error ?? "").toLowerCase();
+  return !code.includes("not_found") && code !== "http_404";
+}
+
 async function sendEndedEmail(uid: string, changes: DowngradeChanges): Promise<"sent" | "skipped" | "failed"> {
   const secretKey = getClerkSecretKey();
   if (!secretKey || !isTransactionalEmailConfigured()) {
@@ -145,12 +160,13 @@ async function sendEndedEmail(uid: string, changes: DowngradeChanges): Promise<"
   if (!facts) return "failed";
   if (!facts.email) return "skipped";
   // A hard-bounced or complained address gets nothing. This is an account
-  // notice (the plan changed), so a marketing opt-out does not stop it.
+  // notice (the plan changed), so a marketing opt-out does not stop it. It only
+  // takes the offer out.
   const suppressed = await getActiveSuppressions([facts.email]);
   if (suppressed.length > 0) return "skipped";
 
   const cardTrial = await isEligibleForCardTrial(uid, secretKey, "reverse-trial");
-  const body = buildReverseTrialEnded({ firstName: facts.firstName, changes, cardTrial });
+  const body = buildReverseTrialEnded({ firstName: facts.firstName, changes, cardTrial, optedOut: await hasOptedOut(facts.email) });
   // Through the seam, so the provider flag decides (Day3 normally, Resend as
   // the fallback). Only a successful return counts as sent.
   try {

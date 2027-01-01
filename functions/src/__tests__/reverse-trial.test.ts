@@ -292,6 +292,22 @@ test("card trial copy: silent when Clerk said no or the lookup failed, but still
   }
 });
 
+test("both mails say how to opt out", () => {
+  const [reminder, ended] = bothMails(true);
+  // The notice at the end still comes, so the reminder does not promise silence.
+  assert.match(reminder.text, /reply "stop"\. After that I only write about your account itself, like when the trial ends\.$/);
+  assert.match(ended.text, /reply "stop" and I will not send more\.$/);
+});
+
+test("ended copy after an opt-out: the notice without the offer", () => {
+  const e = buildReverseTrialEnded({
+    firstName: "A", changes: { slowedChecks: 1, pausedChecks: 0, domainIntelOff: 0, regionsReset: 0, freeMaxChecks: 50 }, cardTrial: true, optedOut: true,
+  });
+  assert.match(e.text, /on the Free plan now/);
+  assert.match(e.text, /1 monitor now checks every 5 minutes/);
+  assert.doesNotMatch(e.text, /\$|billing|Nano back|7-day trial at checkout|stop/);
+});
+
 test("no em dashes, en dashes or double hyphens in the copy", () => {
   const all = [...bothMails(true), ...bothMails(false)];
   for (const e of all) {

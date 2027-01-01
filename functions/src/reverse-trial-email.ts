@@ -6,7 +6,7 @@
  * Pure and firestore-free so the copy is unit-tested
  * (__tests__/reverse-trial.test.ts).
  */
-import { describeMonitors } from "./trial-invite-email";
+import { describeMonitors, OPT_OUT } from "./trial-invite-email";
 
 // Same deep link as the in-app ReverseTrialBanner: straight to the plan grid
 // with Nano annual preselected, not the Billing overview.
@@ -53,6 +53,9 @@ const greeting = (firstName: string | null) => {
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 const SIGN_OFF = ["Morten", "exit1.dev"];
+
+/** In the reminder: the "trial ended" notice still comes after a "stop", without the offer. */
+const REMINDER_OPT_OUT = "PS: If you would rather not get emails like this, reply \"stop\". After that I only write about your account itself, like when the trial ends.";
 
 /**
  * The offer above the link. Clerk's checkout gives these accounts a 7-day card
@@ -113,6 +116,8 @@ export function buildReverseTrialReminder(opts: {
     "If something is missing or in your way, just reply. This comes straight to me.",
     "",
     ...SIGN_OFF,
+    "",
+    REMINDER_OPT_OUT,
   ].join("\n");
   return { subject, text };
 }
@@ -141,6 +146,8 @@ export function buildReverseTrialEnded(opts: {
   changes: DowngradeChanges;
   /** Clerk said this account gets the 7-day card trial. False when unknown. */
   cardTrial: boolean;
+  /** They asked for no sales mail: the notice goes out without the offer. */
+  optedOut?: boolean;
 }): ReverseTrialEmail {
   const subject = "Your Nano trial has ended";
   const changed = changeLines(opts.changes);
@@ -154,11 +161,11 @@ export function buildReverseTrialEnded(opts: {
       : ["Your monitors already fit within Free, so nothing about them changed.", ""]),
     "Your monitors, settings and history are all still there. Nothing was deleted.",
     "",
-    ...nanoOfferLines("If you want Nano back", opts.cardTrial),
-    "",
+    ...(opts.optedOut ? [] : [...nanoOfferLines("If you want Nano back", opts.cardTrial), ""]),
     "Questions, or something that did not work for you? Reply and tell me.",
     "",
     ...SIGN_OFF,
+    ...(opts.optedOut ? [] : ["", OPT_OUT]),
   ].join("\n");
   return { subject, text };
 }
