@@ -132,7 +132,10 @@ function readTitles([line, ...rows]: string[], monitorsOnly: boolean): ((row: st
       if (type !== 'HTTP' && !(type === 'WEBSOCKET' && /^wss?:/i.test(cell) && !hasOtherPort(cell, cells[port] ?? ''))) {
         // With more cells than titles, any of them can be in the wrong column. So all of them are shown.
         if (cells.slice(titles.length).some(Boolean)) return readMonitor({ type, host: cells.filter(Boolean).join(', '), port: '', name: '' });
-        const read = readMonitor({ type, host: oneHost(cells.filter((_, i) => isHost(i))), port: cells[port] ?? '', name: cells[name] ?? '' });
+        const host = oneHost(cells.filter((_, i) => isHost(i)));
+        // A line that is no row of this sheet, as an address on its own. It keeps its text.
+        if (type === 'UNKNOWN' && !host && !cells[name]) return notRead(row, mentionsAddress(row) ? NOT_CERTAIN : NO_ADDRESS);
+        const read = readMonitor({ type, host, port: cells[port] ?? '', name: cells[name] ?? '' });
         const unused = read.sites.length > 0 ? cells.filter((other, i) => !isHost(i) && i !== name && mentionsAddress(other)) : [];
         return { ...read, wrong: [...read.wrong, ...unused.map((other) => ({ address: other, reason: NOT_CERTAIN }))] };
       }

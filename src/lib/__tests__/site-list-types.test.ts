@@ -312,6 +312,12 @@ test("a row without an address never gets its name for one", () => {
   assert.deepEqual([again.sites, again.wrong], [[], first.wrong])
 })
 
+test("an address alone under the titles keeps its text", () => {
+  const first = show("Type,URL/IP,Name\nPing,s.acme.dk,Server\nacme.dk\nhello")
+  assert.deepEqual(first, ["ping ping://s.acme.dk (Server)", "not read: acme.dk", "not read: hello"])
+  assert.deepEqual(show("acme.dk\nhello"), ["website https://acme.dk (acme.dk)", "not read: hello"])
+})
+
 test("the title Friendly name or URL/IP needs a type of monitor under it", () => {
   for (const title of ["URL", "URL/IP"]) {
     assert.deepEqual(show(`Type,${title},Friendly name\nShop,acme.dk,A\nBlog,beta.dk,B\nWebsite,gamma.dk,C`),
