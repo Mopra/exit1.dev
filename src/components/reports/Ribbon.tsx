@@ -22,7 +22,7 @@ export function Ribbon({ row, period, report, onOpenDay }: RibbonProps) {
   return (
     <DayGroup
       cells={cells}
-      label={ribbonSummary(row, report)}
+      label={ribbonSummary(row)}
       className="rp-ribbon"
       style={{ "--days": cells.length, "--per-line": perLine } as CSSProperties}
       onOpen={(index) => onOpenDay(row.check.id, index)}

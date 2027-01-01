@@ -117,15 +117,15 @@ export function useChecks(
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, []);
 
-  // Fetch checks once (non-realtime mode)
-  const fetchChecksOnce = useCallback(async () => {
+  // Fetch checks once (non-realtime mode). False when it failed, and the checks stay as they were.
+  const fetchChecksOnce = useCallback(async (): Promise<boolean> => {
     // Query by the account id the caller passed (the owner's uid while a
     // teammate is inside a team account), once Firebase auth is ready.
     const uid = firebaseUid ? userId : null;
     if (!uid) {
       setChecks([]);
       setLoading(false);
-      return;
+      return false;
     }
 
     try {
@@ -145,11 +145,13 @@ export function useChecks(
       setChecks(docs);
       setError(null);
       setLoading(false);
+      return true;
     } catch (error) {
       console.error('[useChecks] Failed to fetch checks:', error);
       logRef.current('Failed to fetch checks: ' + (error as Error).message);
       setError((error as Error).message || 'Failed to fetch checks');
       setLoading(false);
+      return false;
     }
   }, [firebaseUid, userId]);
 
@@ -1614,11 +1616,12 @@ export function useChecks(
     }
   }, [userId, checks, invalidateCache, log]);
 
-  // Manual refresh function - call this after adding/updating checks to update the UI immediately
-  const refresh = useCallback(() => {
-    // No-op with realtime subscription, kept for API compatibility
+  // Reads the checks again with realtime: false, and says if that worked.
+  // With a realtime subscription they are already up to date.
+  const refresh = useCallback(async (): Promise<boolean> => {
     invalidateCache();
-  }, [invalidateCache]);
+    return realtime ? true : fetchChecksOnce();
+  }, [invalidateCache, realtime, fetchChecksOnce]);
 
   return {
     checks,

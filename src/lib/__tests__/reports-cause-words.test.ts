@@ -11,7 +11,7 @@ const outage = (f?: Partial<OutageFacts>): Outage => ({ id: "a:1", checkId: "a",
 const ERROR = { cause: "server_error", statusCode: 500 } as const;
 
 const ALL: CauseCode[] = ["timeout", "server_error", "gateway", "origin_unreachable", "refused", "reset", "dns", "cert_expired", "cert_invalid", "not_found",
-  "denied", "rate_limited", "content", "unexpected_status", "ping", "heartbeat"];
+  "denied", "rate_limited", "content", "unexpected_status", "ping", "heartbeat", "unreachable", "too_slow"];
 
 test("every code has a title and a sentence that reads well, with and without a city", () => {
   for (const cause of ALL) {
@@ -44,6 +44,21 @@ test("the sentences", () => {
   assert.equal(sawSentence(facts({ cause: "gateway", statusCode: 502 })), "Frankfurt got an error back: bad gateway (502).");
   assert.equal(sawSentence(facts({ cause: "refused", region: null })), "Our connection was refused.");
   assert.equal(sawSentence(facts({ cause: "origin_unreachable", statusCode: 522 })), "Frankfurt reached the service in front, but that could not reach the server behind it (522).");
+});
+
+test("a host without a route, and an answer over the limit", () => {
+  assert.equal(causeTitle("unreachable", null), "No route to the host");
+  assert.equal(causeTitle("too_slow", 200), "Slower than your limit", "a good status would only confuse here");
+  assert.equal(sawSentence(facts({ cause: "unreachable" })), "Frankfurt could not reach the host: the network had no route to it.");
+  assert.equal(sawSentence(facts({ cause: "too_slow", statusCode: 200 })), "Frankfurt got a full answer, but slower than the limit set on this monitor.");
+});
+
+test("a code this tab does not know acts like other", () => {
+  const cause = "from_the_future" as CauseCode;
+  assert.equal(sawSentence(facts({ cause })), null);
+  assert.equal(commonCause([outage({ cause }), outage({ cause })]), undefined);
+  assert.equal(sameCause([outage({ cause }), outage({ cause })]), null);
+  assert.equal(commonCause([outage(ERROR), outage({ cause })]), undefined, "it counts against the others");
 });
 
 test("the second region and the alert: unknown says nothing", () => {

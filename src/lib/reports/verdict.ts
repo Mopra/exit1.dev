@@ -15,8 +15,6 @@ const JOINT_SHARE = 0.6;
 export interface VerdictRow {
   row: MonitorRow;
   bornMs: number;
-  /** One of its counted outages was cut short by the end of the loaded days, so its down time is a lower limit. */
-  cut: boolean;
   downNow: boolean;
   paused: boolean;
   blocksNow: boolean;
@@ -24,14 +22,10 @@ export interface VerdictRow {
   livedMs: number;
   blockedMs: number;
   noDataMs: number;
-  /** When an outage from before the period ended. */
-  ranInUntilMs: number | null;
-  /**
-   * It was also down in the days before in a way the comparison leaves out:
-   * later in the day than the cut, or from an outage that began even earlier.
-   * "No outage in the 30 days before" would then not be true.
-   */
-  downBeforeUncounted: boolean;
+  /** Down from the first to the last moment of it. */
+  wholePeriod: boolean;
+  /** Down at the last moment of the period. */
+  onAtEnd: boolean;
 }
 
 export interface VerdictInput {
@@ -41,6 +35,12 @@ export interface VerdictInput {
   previous: Period | null;
   /** The period runs up to now. */
   live: boolean;
+  /** When we last counted: "14:10". */
+  countedTo: string;
+  /** Monitors left out because they were added after the period. */
+  addedLater?: number;
+  /** We did not see this outage begin or end. */
+  isLowerLimit: (outage: OutageEvent["outages"][number]) => boolean;
   /** As in the model: sorted, filtered. */
   events: readonly OutageEvent[];
   timeZone: string;
@@ -52,14 +52,42 @@ export interface Verdict { headline: VerdictPart[]; sub: VerdictPart[] }
 const measuredMs = (r: VerdictRow): number => r.livedMs - r.blockedMs - r.noDataMs;
 const barelyMeasured = (r: VerdictRow): boolean => (r.blockedMs + r.noDataMs) * 10 > r.livedMs;
 const nothingMeasured = (r: VerdictRow): boolean => r.row.status !== "down" && r.row.measuredDays === 0;
+/** Some of it is missing, more than a check or two. */
+const notAll = (r: VerdictRow): boolean => r.row.measuredDays < r.row.cells.length || (r.blockedMs + r.noDataMs) * 100 > r.livedMs;
 const plain = (text: string): Sentence => [{ text }];
+interface Lines { headline: Sentence[]; sub: Sentence[] }
 
 export function buildVerdict(i: VerdictInput): Verdict {
   if (!i.rows.length) return { headline: plain(emptyText(i.domainOnly ?? 0)), sub: [] };
-  if (i.rows.every(nothingMeasured)) return nothing(i);
-  const { headline, sub } = i.rows.length === 1 ? one(i, i.rows[0]) : many(i);
-  return { headline: joinSentences(headline), sub: joinSentences(sub) };
+  if (i.period.n === 0) return noDays(i);
+  const later = laterNote(i);
+  const { headline, sub } = i.rows.every(nothingMeasured) ? withFailed(nothing(i), i) : i.rows.length === 1 ? one(i, i.rows[0]) : many(i);
+  return { headline: joinSentences(headline), sub: joinSentences([...sub, later]) };
 }
+
+/** Nothing of the chosen days is counted: today just after midnight, or days from before the history. */
+function noDays({ rows, live, countedTo }: VerdictInput): Verdict {
+  if (!live) return { headline: plain("We have no history for these days."), sub: [] };
+  const now = rows.filter((r) => r.downNow);
+  const sub = now.length ? plain(`${now.length === 1 ? `${nameOf(now[0].row.check)} is` : `${formatNumber(now.length)} monitors are`} down right now.`) : [];
+  return { headline: plain("Nothing is counted for this day yet."), sub: joinSentences([plain(`We have counted up to ${countedTo}.`), sub]) };
+}
+
+/** "Our checks of Acme failed after 14:10, not counted yet." It does not say why: an outage and a block look the same here. */
+function failedNote({ rows, noun, countedTo }: VerdictInput): Sentence {
+  const failed = rows.filter((r) => r.row.uncounted === "failed");
+  if (!failed.length) return [];
+  const whose = rows.length === 1 ? "" : ` of ${failed.length === 1 ? nameOf(failed[0].row.check) : formatCount(failed.length, noun)}`;
+  return plain(`Our checks${whose} ${rows.length === 1 && rows[0].row.downMs ? "also " : ""}failed after ${countedTo}, not counted yet.`);
+}
+
+const withFailed = ({ headline, sub }: Lines, i: VerdictInput): Lines => ({ headline, sub: [...sub, failedNote(i)] });
+
+/** " up to 14:10" when our checks failed after that, so "clean" claims nothing about later. */
+const upToCount = (rows: readonly VerdictRow[], countedTo: string): string => (rows.some((r) => r.row.uncounted === "failed") ? ` up to ${countedTo}` : "");
+
+const laterNote = ({ addedLater = 0, noun }: VerdictInput): Sentence =>
+  addedLater ? plain(`${formatCount(addedLater, `other ${noun}`)} ${addedLater === 1 ? "was" : "were"} added later.`) : [];
 
 function emptyText(domainOnly: number): string {
   if (!domainOnly) return "There are no monitors here.";
@@ -68,12 +96,12 @@ function emptyText(domainOnly: number): string {
 
 // ---------------------------------------------------------------- no measured day
 
-function nothing({ rows, noun, period, live }: VerdictInput): Verdict {
+function nothing({ rows, noun, period, live }: VerdictInput): Lines {
   const { n } = period;
   const solo = rows.length === 1;
   const who = solo ? nameOf(rows[0].row.check) : allOf(rows.length, noun);
   const them = solo ? who : theseMonitors(rows.length, noun);
-  const say = (text: string, sub = ""): Verdict => ({ headline: plain(text), sub: sub ? plain(sub) : [] });
+  const say = (text: string, sub = ""): Lines => ({ headline: [plain(text)], sub: sub ? [plain(sub)] : [] });
 
   if (rows.every((r) => r.livedMs <= 0)) {
     return say(live ? `${who} ${solo ? "is" : "are"} new, so there is nothing to report yet.` : `We were not watching ${them} yet at that time.`);
@@ -91,48 +119,54 @@ function nothing({ rows, noun, period, live }: VerdictInput): Verdict {
 
 // ---------------------------------------------------------------- one monitor
 
-interface Lines { headline: Sentence[]; sub: Sentence[] }
+/** ", in 2 outages." One that ran in is told apart, because the list of outages does not have it. */
+function inOutages(row: MonitorRow, timeZone: string): string {
+  const own = row.outages.length;
+  if (row.carried) return own ? `, in ${formatCount(own, "outage")} and one that began earlier.` : ", in an outage that began earlier.";
+  return own > 1 ? `, in ${formatCount(own, "outage")}.` : ` on ${formatDate(row.outages[0].startMs, timeZone)}.`;
+}
+
+/** How the last outage ended, when that leaves something open. */
+function endNote(i: VerdictInput, r: VerdictRow): Sentence {
+  const { row } = r;
+  if (r.onAtEnd) return plain(i.live ? `It was still down at ${i.countedTo}, when we last counted.` : `It was still down when ${i.period.n === 1 ? "this day" : "these days"} ended.`);
+  if (row.downAtLeast) return plain("We did not see all of it, so it may have been longer.");
+  return row.carried?.untilMs && !row.outages.length ? plain(`It ended on ${formatDate(row.carried.untilMs, i.timeZone)}.`) : [];
+}
 
 function one(i: VerdictInput, r: VerdictRow): Lines {
   const { period: { n, toMs }, timeZone } = i;
   const { row } = r;
   const name = nameOf(row.check);
-  const total: VerdictPart = { text: roughly(row.downMs, r.cut), action: { type: "goto", card: "outages" } };
+  // An outage that only ran in is not in the list of outages.
+  const total: VerdictPart = { text: roughly(row.downMs, row.downAtLeast), action: { type: "goto", card: row.outages.length ? "outages" : "record" } };
   const before = row.previousDownMs;
   const comparison = (): Sentence[] => {
-    if (before === null || (before === 0 && r.downBeforeUncounted)) return [];
-    if (before === 0) return [plain(`There was no outage ${inDaysBefore(n)}.`)];
-    return canCompare(row.downMs, before, r.cut) ? [[{ text: "That is " }, ...compared(row.downMs, before, n, r.cut), { text: "." }]] : [];
+    if (before === null || row.noOutageBefore === null) return [];
+    if (row.noOutageBefore) return [plain(`There was no outage ${inDaysBefore(n)}.`)];
+    if (!before || !canCompare(row.downMs, before, row.downAtLeast, row.previousAtLeast)) return [];
+    return [[{ text: "That is " }, ...compared(row.downMs, before, n, row.downAtLeast || row.previousAtLeast), { text: "." }]];
   };
-  const earlier = r.ranInUntilMs !== null && r.ranInUntilMs < toMs
-    ? plain(`An outage that began earlier and ended on ${formatDate(r.ranInUntilMs, timeZone)} is not counted here.`) : [];
   const gaps = barelyMeasured(r) ? plain("We could not measure it all the time.") : [];
+  const again = failedNote(i);
+  const until = upToCount([r], i.countedTo);
 
   if (r.downNow) {
     const headline = [plain(`${name} is down right now.`)];
-    if (row.outages.length) {
-      const counted: Sentence = [
-        { text: `Down time counted so far ${inThese(n)} is ` }, total,
-        { text: row.outages.length > 1 ? `, in ${formatCount(row.outages.length, "outage")}.` : "." },
-      ];
-      return { headline, sub: [counted, ...comparison(), earlier, gaps] };
+    if (r.wholePeriod) return { headline, sub: [plain(`It was down for all of ${n === 1 ? "this day" : `these ${n} days`}.`)] };
+    if (row.downMs) {
+      const counted: Sentence = [{ text: `Down time counted so far ${inThese(n)} is ` }, total, { text: row.carried || row.outages.length > 1 ? inOutages(row, timeZone) : "." }];
+      return { headline, sub: [counted, ...comparison(), gaps] };
     }
-    return { headline, sub: r.ranInUntilMs === null ? [plain(`We saw no other outage ${inThese(n)}.`), gaps] : [] };
+    return { headline, sub: [plain(`We saw no other outage ${inThese(n)}.`), gaps] };
   }
 
-  if (row.outages.length) {
-    return {
-      headline: [[
-        { text: `${name} was down for ` }, total,
-        { text: row.outages.length > 1 ? `, in ${formatCount(row.outages.length, "outage")}.` : ` on ${formatDate(row.outages[0].startMs, timeZone)}.` },
-      ]],
-      sub: [...comparison(), earlier, gaps],
-    };
+  if (r.wholePeriod) {
+    const began = row.carried ? ", in an outage that began earlier" : "";
+    return { headline: [plain(`${name} was down for all of ${n === 1 ? "this day" : `these ${n} days`}${began}.`)], sub: [endNote(i, r), again] };
   }
-
-  if (r.ranInUntilMs !== null) {
-    if (r.ranInUntilMs >= toMs) return { headline: [plain(`${name} was down for all of ${n === 1 ? "this day" : `these ${n} days`}, in an outage that began earlier.`)], sub: [] };
-    return { headline: [plain(`${name} had no new outage ${inThese(n)}.`), plain(`One that began earlier ended on ${formatDate(r.ranInUntilMs, timeZone)}.`)], sub: [gaps] };
+  if (row.downMs) {
+    return { headline: [[{ text: `${name} was down for ` }, total, { text: inOutages(row, timeZone) }]], sub: [endNote(i, r), again, ...comparison(), gaps] };
   }
 
   if (row.status === "unmeasured") {
@@ -141,7 +175,7 @@ function one(i: VerdictInput, r: VerdictRow): Lines {
     const headline: Sentence = missed > 0
       ? [{ text: `We could not measure ${name} on ` }, { text: `${missed} of ${n} days`, action: { type: "goto", card: "record" } }, { text: "." }]
       : plain(`We could measure ${name} only part of the time ${inThese(n)}.`);
-    return { headline: [headline], sub: [plain(`We saw no outage in ${missed > 0 ? "the rest of the time" : "that time"}.`), blocks] };
+    return { headline: [headline], sub: [plain(`We saw no outage in ${missed > 0 ? "the rest of the time" : "that time"}.`), again, blocks] };
   }
 
   const clean = openSheet("clean");
@@ -149,14 +183,24 @@ function one(i: VerdictInput, r: VerdictRow): Lines {
     const age = Math.floor((toMs - r.bornMs) / DAY);
     const has = i.live ? "has had" : "had";
     const since = i.live && age >= 2 ? ` in the ${age} days we have watched it.` : ` ${i.live ? "since" : "after"} we started watching it on ${formatDate(r.bornMs, timeZone)}.`;
-    return { headline: [[{ text: `${name} ${has} ` }, { text: "no outage", action: clean }, { text: since }]], sub: [gaps] };
+    return { headline: [[{ text: `${name} ${has} ` }, { text: "no outage", action: clean }, { text: `${until}${since}` }]], sub: [again, gaps] };
   }
-  const sub: Sentence[] = before === null || r.downBeforeUncounted ? []
-    : before === 0 ? [plain(`Not one outage, same as ${daysBefore(n)}.`)]
-      : [plain("Not one outage."), [
-        { text: `${capital(daysBefore(n))} had ` }, { text: formatAbout(before), action: openSheet("compare") }, { text: " of down time." },
-      ]];
-  return { headline: [[{ text: `${name} ` }, { text: good(n), action: clean }, { text: "." }]], sub };
+  return { headline: [[{ text: `${name} ` }, { text: good(n), action: clean }, { text: `${until}.` }]], sub: [...(until ? [again] : sameBefore(r, n)), ...howMuch(r, n)] };
+}
+
+/** "Not one outage" is only for a monitor we watched all the time. */
+function sameBefore(r: VerdictRow, n: number): Sentence[] {
+  const { previousDownMs: before, previousAtLeast, noOutageBefore } = r.row;
+  const none = notAll(r) ? "We saw no outage" : "Not one outage";
+  if (noOutageBefore) return [plain(`${none}, same as ${notAll(r) ? inDaysBefore(n) : daysBefore(n)}.`)];
+  const had: Sentence = [{ text: `${capital(daysBefore(n))} had ` }, { text: roughly(before ?? 0, previousAtLeast), action: openSheet("compare") }, { text: " of down time." }];
+  return before ? [plain(`${none}.`), had] : notAll(r) ? [plain(`${none}.`)] : [];
+}
+
+/** "28 of 30 days were measured." */
+function howMuch(r: VerdictRow, n: number): Sentence[] {
+  if (r.row.measuredDays < n) return [plain(`${r.row.measuredDays} of ${n} days ${r.row.measuredDays === 1 ? "was" : "were"} measured.`)];
+  return notAll(r) ? [plain("We could not measure it all the time.")] : [];
 }
 
 const capital = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
@@ -165,7 +209,7 @@ const capital = (text: string): string => text.charAt(0).toUpperCase() + text.sl
 
 function many(i: VerdictInput): Lines {
   const { rows, noun } = i;
-  const down = rows.filter((r) => r.row.outages.length).sort((a, b) => b.row.downMs - a.row.downMs);
+  const down = rows.filter((r) => r.row.downMs).sort((a, b) => b.row.downMs - a.row.downMs);
   const downNow = rows.filter((r) => r.downNow);
   const sub: Sentence[] = [];
   const headline: Sentence[] = [];
@@ -183,10 +227,11 @@ function many(i: VerdictInput): Lines {
 }
 
 /** "47 of 50 sites had a clean month." */
-function cleanLine({ rows, noun, period: { n } }: VerdictInput): Sentence {
-  const clean = rows.filter((r) => r.row.status === "clean").length;
+function cleanLine({ rows, noun, period: { n }, countedTo }: VerdictInput): Sentence {
+  const cleanRows = rows.filter((r) => r.row.status === "clean");
+  const clean = cleanRows.length;
   const action = openSheet("clean");
-  if (clean) return [{ text: someOf(clean, rows.length, noun), action }, { text: ` ${good(n)}.` }];
+  if (clean) return [{ text: someOf(clean, rows.length, noun), action }, { text: ` ${good(n)}${upToCount(cleanRows, countedTo)}.` }];
   if (rows.some((r) => r.row.status === "down")) return [{ text: someOf(0, rows.length, noun), action }, { text: ` ${goodAfterNone(n)}.` }];
   // Nobody went down. "None had a clean month" would sound as if they did.
   if (rows.every((r) => r.row.status === "new")) {
@@ -198,28 +243,32 @@ function cleanLine({ rows, noun, period: { n } }: VerdictInput): Sentence {
 /** "A, B and C went down together on 11 Dec, for up to 1 h 35 min." Says nothing about why. */
 function jointLine(i: VerdictInput, worst: VerdictRow): Sentence | null {
   const event = i.events.find((e) => e.outages.length > 1);
-  if (!event || event.longestMs < worst.row.downMs * JOINT_SHARE) return null;
+  if (!event) return null;
+  // Only the part inside these days, like every other time in these lines.
+  const { toMs } = i.period;
+  const longestMs = Math.max(...event.outages.map((o) => Math.min(o.endMs, toMs) - o.startMs));
+  if (longestMs < worst.row.downMs * JOINT_SHARE) return null;
   const nameById = new Map(i.rows.map((r) => [r.row.check.id, nameOf(r.row.check)]));
-  const cut = event.outages.some((o) => i.rows.some((r) => r.cut && r.row.check.id === o.checkId && r.row.outages[r.row.outages.length - 1].id === o.id));
+  const cut = event.outages.some((o) => o.endMs > toMs || i.isLowerLimit(o));
   const names = event.outages.map((o) => nameById.get(o.checkId) ?? "");
   return [
     { text: `${joinNames(names, MAX_NAMES)} went down together on ${formatDate(event.startMs, i.timeZone)}, for ` },
-    { text: cut ? atLeast(event.longestMs) : upTo(event.longestMs), action: { type: "event", id: event.id } }, { text: "." },
+    { text: cut ? atLeast(longestMs) : upTo(longestMs), action: { type: "event", id: event.id } }, { text: "." },
   ];
 }
 
 /** "Shop was down longest, about 48 min." `down` is sorted, most first. */
-function worstLine({ noun }: VerdictInput, down: readonly VerdictRow[]): Sentence {
+function worstLine({ noun, rows }: VerdictInput, down: readonly VerdictRow[]): Sentence {
   const worst = down[0].row;
   const time = formatDuration(worst.downMs);
-  const anyCut = down.some((r) => r.cut);
+  const anyCut = down.some((r) => r.row.downAtLeast);
   const tied = anyCut ? [down[0]] : down.filter((r) => formatDuration(r.row.downMs) === time);
   // Somebody else may have been down longer than we can see.
-  const longest = down.length > 1 && (!anyCut || down[0].cut && down.filter((r) => r.cut).length === 1);
+  const longest = down.length > 1 && !rows.some((r) => r !== down[0] && (r.row.downAtLeast || r.row.uncounted === "down"));
   if (tied.length === 1) {
     return [
       { text: `${nameOf(worst.check)} was down ${longest ? "longest, " : "for "}` },
-      { text: roughly(worst.downMs, down[0].cut), action: { type: "scope", scope: { kind: "check", id: worst.check.id } } }, { text: "." },
+      { text: roughly(worst.downMs, worst.downAtLeast), action: { type: "scope", scope: { kind: "check", id: worst.check.id } } }, { text: "." },
     ];
   }
   const names = joinNames(tied.map((r) => nameOf(r.row.check)), MAX_NAMES);
@@ -229,30 +278,32 @@ function worstLine({ noun }: VerdictInput, down: readonly VerdictRow[]): Sentenc
   return [{ text: `${who} were each down for ` }, about, { text: "." }];
 }
 
-function totals({ rows, period: { n }, previous }: VerdictInput, down: readonly VerdictRow[], downNow: boolean): Sentence[] {
+function totals({ rows, period: { n }, previous, countedTo }: VerdictInput, down: readonly VerdictRow[], downNow: boolean): Sentence[] {
   const now = down.reduce((sum, r) => sum + r.row.downMs, 0);
   const before = previous ? rows.reduce((sum, r) => sum + (r.row.previousDownMs ?? 0), 0) : null;
   const compare = openSheet("compare");
-  const cut = down.some((r) => r.cut);
-  const uncounted = rows.some((r) => r.downBeforeUncounted);
+  const cut = rows.some((r) => r.row.downAtLeast || r.row.uncounted === "down");
+  const beforeCut = rows.some((r) => r.row.previousAtLeast);
+  const noneBefore = before !== null && rows.every((r) => r.row.noOutageBefore);
   if (!down.length) {
-    if (before === null || uncounted || rows.some((r) => r.row.status === "down")) return [];
-    return before === 0 ? [plain(`There was no outage ${inDaysBefore(n)} either.`)]
-      : [[{ text: `${capital(daysBefore(n))} had ` }, { text: formatAbout(before), action: compare }, { text: " of down time." }]];
+    if (before === null || rows.some((r) => r.row.status === "down")) return [];
+    if (noneBefore) return [plain(`There was no outage ${inDaysBefore(n)}${upToCount(rows, countedTo) ? "" : " either"}.`)];
+    return before ? [[{ text: `${capital(daysBefore(n))} had ` }, { text: roughly(before, beforeCut), action: compare }, { text: " of down time." }]] : [];
   }
-  const noneBefore = before === 0 && !uncounted ? [plain(`There was no outage ${inDaysBefore(n)}.`)] : [];
+  const none = noneBefore ? [plain(`There was no outage ${inDaysBefore(n)}.`)] : [];
+  const comparison = before && canCompare(now, before, cut, beforeCut) ? compared(now, before, n, cut || beforeCut) : null;
   // The headline has named the only one already, with its time.
-  const comparison = before && canCompare(now, before, cut) ? compared(now, before, n, cut) : null;
-  if (down.length === 1 && !downNow) return comparison ? [[{ text: "In all, that is " }, ...comparison, { text: "." }]] : noneBefore;
+  if (down.length === 1 && !downNow) return comparison ? [[{ text: "In all, that is " }, ...comparison, { text: "." }]] : none;
   const sum: Sentence = [{ text: "All down time added up is " }, { text: roughly(now, cut), action: compare }];
-  return [[...sum, ...(comparison ? [{ text: ", " }, ...comparison] : []), { text: "." }], ...noneBefore];
+  return [[...sum, ...(comparison ? [{ text: ", " }, ...comparison] : []), { text: "." }], ...none];
 }
 
 /** What the count of clean monitors leaves open. */
-function footnotes({ rows, noun, period, timeZone }: VerdictInput): Sentence[] {
-  const out: Sentence[] = [];
+function footnotes(i: VerdictInput): Sentence[] {
+  const { rows, noun, period, timeZone } = i;
+  const out: Sentence[] = [failedNote(i)];
   const clean = openSheet("clean");
-  const ranIn = rows.filter((r) => r.ranInUntilMs !== null && !r.row.outages.length && !r.downNow);
+  const ranIn = rows.filter((r) => r.row.carried && !r.row.outages.length && !r.downNow);
   if (ranIn.length) {
     out.push(plain(ranIn.length === 1
       ? `${nameOf(ranIn[0].row.check)} was still down on ${formatDate(period.fromMs, timeZone)}, from an outage that began earlier.`

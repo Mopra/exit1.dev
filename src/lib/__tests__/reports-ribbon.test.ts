@@ -6,7 +6,7 @@ import type { AccountReport } from "../../api/account-report";
 import type { Website } from "../../types";
 import type { DayCell, MonitorRow } from "../reports/model-types";
 import {
-  axisTicks, countedShare, daysPerLine, daySegments, dayWords, downHeight, downTimeWords, groupByFolder, hourMarks, lastOutage,
+  axisTicks, countedShare, daysPerLine, daySegments, dayWords, downHeight, downTimeWords, groupByFolder, hourMarks, lastOutage, outageWords,
   monthBlocks, nextDay, outageTimes, partOfDay, ribbonSummary, runLabel, runsInFromBefore, shortDown, thinPaths, weekdayLead,
 } from "../reports-ribbon.ts";
 
@@ -82,20 +82,25 @@ test("words for a day", () => {
 });
 
 test("the last column never calls an unmeasured monitor clean", () => {
-  const { model, report } = oddMonitors();
-  assert.deepEqual(downTimeWords(rowOf(model.rows, "blog"), report), { text: "Not measured", quiet: true });
-  assert.deepEqual(downTimeWords(rowOf(model.rows, "partner"), report), { text: "Partly measured", quiet: true });
-  assert.deepEqual(downTimeWords(rowOf(model.rows, "store"), report), { text: "about 55 min", quiet: false });
+  const { model } = oddMonitors();
+  assert.deepEqual(downTimeWords(rowOf(model.rows, "blog")), { text: "Not measured", quiet: true });
+  assert.deepEqual(downTimeWords(rowOf(model.rows, "partner")), { text: "Partly measured", quiet: true });
+  assert.deepEqual(downTimeWords(rowOf(model.rows, "store")), { text: "about 55 min", quiet: false });
   const justBlocked = { ...rowOf(model.rows, "partner"), status: "clean" } as MonitorRow; // under 10% of a long period
-  assert.equal(downTimeWords(justBlocked, report).text, "Partly measured");
-  const carried = { ...rowOf(model.rows, "store"), downMs: 0, outages: [], status: "down" } as MonitorRow;
-  assert.equal(downTimeWords(carried, report).text, "Counted before");
+  assert.equal(downTimeWords(justBlocked).text, "Partly measured");
+  const store = rowOf(model.rows, "store");
+  const carried: MonitorRow = { ...store, outages: [], carried: { untilMs: null }, downAtLeast: true };
+  assert.equal(downTimeWords(carried).text, "at least 55 min", "the same time the days show");
+  assert.equal(outageWords(carried), "An outage that began earlier");
+  assert.equal(outageWords({ ...store, carried: { untilMs: null } }), "1 outage and one that began earlier");
+  assert.equal(outageWords({ ...store, outages: [] }), null);
+  assert.equal(downTimeWords({ ...store, downMs: 0, outages: [], uncounted: "down" }).text, "Not counted yet");
 });
 
 test("one line for a screen reader", () => {
-  const { model, report } = sixMonitors();
-  assert.equal(ribbonSummary(rowOf(model.rows, "shop"), report), "Shop, 30 days: 2 outages, down about 48 min. Arrow keys move between the days.");
-  assert.equal(ribbonSummary(rowOf(model.rows, "mail"), report), "Mail server, 30 days: no outage, no data on 2 days. Arrow keys move between the days.");
+  const { model } = sixMonitors();
+  assert.equal(ribbonSummary(rowOf(model.rows, "shop")), "Shop, 30 days: 2 outages, down about 48 min. Arrow keys move between the days.");
+  assert.equal(ribbonSummary(rowOf(model.rows, "mail")), "Mail server, 30 days: no outage, no data on 2 days. Arrow keys move between the days.");
 });
 
 test("a thin ribbon: one bar per run, and a shape per state", () => {
@@ -146,7 +151,7 @@ test("one day is cut out of the spans", () => {
   const today = report.days.length - 1;
   const now = daySegments(report, check("checkout"), today);
   assert.deepEqual(now.map((s) => s.state), ["d", "later"]);
-  assert.equal(outageTimes(now[0], report, today), "Since 13:32, about 38 min so far");
+  assert.equal(outageTimes(now[0], report, today), "Since 13:32, at least 38 min. Still down at 14:10");
 
   // Before it was added is not "no data".
   const first = daySegments(report, check("campaign"), dayOf("2026-12-26"));
@@ -168,9 +173,13 @@ test("hour marks on the days the clocks change", () => {
 });
 
 test("the last outage may be from before the period", () => {
-  const { report } = oneMonitor({ days: 7 });
-  assert.deepEqual(lastOutage(report, "bakery"), { startMs: Date.UTC(2026, 10, 18, 6, 40), text: "18 Nov, about 15 min" });
-  assert.equal(lastOutage(report, "nobody"), null);
+  const { model, report } = oneMonitor({ days: 7 });
+  const [row] = model.rows;
+  assert.deepEqual(lastOutage(row, model.period, report), { startMs: Date.UTC(2026, 10, 18, 6, 40), label: "Last outage", text: "18 Nov, about 15 min" });
+  assert.equal(lastOutage(row, model.period, { ...report, checks: {} }).text, "None seen in the last 60 days");
+  const failed = lastOutage({ ...row, uncounted: "failed" }, model.period, report);
+  assert.deepEqual(failed, { ...lastOutage(row, model.period, report), label: "Last outage up to 14:10" });
+  assert.equal(lastOutage({ ...row, uncounted: "down" }, model.period, report).text, "Down now, not counted yet");
 });
 
 /** The report of a chosen range that ended with 17 December: every span is cut there. */
@@ -190,17 +199,17 @@ test("an outage cut by the end of a range never gets a final length", () => {
   const index = cut.days.length - 1;
   const shop = checks.find((c) => c.id === "shop")!;
   const endMs = cut.dayStartsMs[index + 1];
-  const row: MonitorRow = { ...rowOf(model.rows, "shop"), downMs: endMs - startMs, outages: [{ id: "x", checkId: "shop", startMs, endMs, ongoing: false }] };
-  assert.equal(downTimeWords(row, cut).text, "at least 4 h");
-  assert.match(ribbonSummary(row, cut), /down at least 4 h/);
-  assert.equal(lastOutage(cut, "shop")?.text, "17 Dec, at least 4 h");
+  const row: MonitorRow = { ...rowOf(model.rows, "shop"), downMs: endMs - startMs, downAtLeast: true, outages: [{ id: "x", checkId: "shop", startMs, endMs, ongoing: false }] };
+  assert.equal(downTimeWords(row).text, "at least 4 h");
+  assert.match(ribbonSummary(row), /down at least 4 h/);
+  assert.equal(lastOutage(row, { ...model.period, to: index + 1, toMs: endMs }, cut).text, "17 Dec, at least 4 h");
   assert.equal(outageTimes(daySegments(cut, shop, index)[0], cut, index), "Since 20:00, at least 4 h");
 });
 
 test("an outage that was on before the first loaded day has no length either", () => {
-  const { report, checks } = sixMonitors();
+  const { model, report, checks } = sixMonitors();
   const shop = checks.find((c) => c.id === "shop")!;
   const early: AccountReport = { ...report, checks: { shop: { spans: [["d", 0, 2 * HOUR]] } } };
   assert.equal(outageTimes(daySegments(early, shop, 0)[0], early, 0), "Until 02:00. It began before the first day we have");
-  assert.deepEqual(lastOutage(early, "shop"), { startMs: null, text: "Until 31 Oct" });
+  assert.equal(lastOutage(rowOf(model.rows, "shop"), model.period, early).text, "Began before 31 Oct");
 });

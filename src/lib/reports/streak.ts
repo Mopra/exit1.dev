@@ -19,11 +19,11 @@ export function bestStreak(cells: readonly DayCell[], olderThanHistory: boolean)
   return best;
 }
 
-/** The run up to now, over all loaded days. Today adds nothing yet, but an outage today ends it. */
-export function currentStreak(cells: readonly DayCell[], olderThanHistory: boolean, downNow = false): Streak {
+/** The run up to now, over all loaded days. Today adds nothing yet, but an outage today ends it. `ended`: it does not reach now. */
+export function currentStreak(cells: readonly DayCell[], olderThanHistory: boolean, ended = false): Streak {
   const last = cells[cells.length - 1];
   const none: Streak = { days: 0, fromIndex: last?.index ?? 0, open: false };
-  if (!last || downNow || last.state === "x") return none;
+  if (!last || ended || last.state === "x") return none;
   let i = last.partial ? cells.length - 2 : cells.length - 1;
   let days = 0;
   for (; i >= 0 && runs(cells[i]); i--) days++;

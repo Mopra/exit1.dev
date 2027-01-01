@@ -1,17 +1,13 @@
 // Made up accounts for tests and local preview. Never import this from page code.
 //
-// The lists are those of docs/design/reports-prototype.html. The report and the
-// model are both counted from the same list, so they always agree. The counting
-// here is a stand-in for src/lib/reports/model.ts, not a source for it.
+// The lists are those of docs/design/reports-prototype.html. The model is the real
+// one; what it must say is written out in the tests.
 
 import type { AccountReport, CauseCode, OutageFacts, ReportCheckData, ReportSpan, SpanState } from "../../../api/account-report";
 import type { Website } from "../../../types";
-import type {
-  AttentionReason, ComingUpItem, DayCell, MonitorRow, Outage, OutageEvent, Period, ReportAction, ReportModel, Scope, Streak, VerdictPart,
-} from "../model-types";
-import {
-  dayKeyAt, formatAbout, formatCount, formatDate, formatDuration, formatNumber, formatResponseTime, formatTime, joinNames,
-} from "../format.ts";
+import type { ReportModel, Scope } from "../model-types";
+import { dayKeyAt, formatTime } from "../format.ts";
+import { buildReportModel } from "../model.ts";
 
 const MIN = 60_000;
 const DAY = 86_400_000;
@@ -245,13 +241,13 @@ function buildReport(a: Account, history: "short" | "long", timeZone: string, r2
   };
 }
 
-const CAUSES: Record<Cause, { code: CauseCode; status: number | null; words: string }> = {
-  timeout: { code: "timeout", status: null, words: "No answer in time" },
-  http500: { code: "server_error", status: 500, words: "Server error (500)" },
-  http502: { code: "gateway", status: 502, words: "Bad gateway (502)" },
-  refused: { code: "refused", status: null, words: "Connection refused" },
-  dns: { code: "dns", status: null, words: "Name lookup failed" },
-  cert: { code: "cert_expired", status: null, words: "Certificate expired" },
+const CAUSES: Record<Cause, { code: CauseCode; status: number | null }> = {
+  timeout: { code: "timeout", status: null },
+  http500: { code: "server_error", status: 500 },
+  http502: { code: "gateway", status: 502 },
+  refused: { code: "refused", status: null },
+  dns: { code: "dns", status: null },
+  cert: { code: "cert_expired", status: null },
 };
 const REGIONS = { eu: "vps-eu-1", us: "vps-us-1" };
 
@@ -318,282 +314,13 @@ function buildChecks(a: Account): Website[] {
   });
 }
 
-// ------------------------------------------------------------------- model
-
-type Draft = Omit<ReportModel, "headline" | "sub">;
-interface Words { headline: VerdictPart[]; sub: VerdictPart[] }
-
-const total = (list: readonly { startMs: number; endMs: number }[]): number => list.reduce((sum, o) => sum + o.endMs - o.startMs, 0);
-const median = (list: readonly (number | null)[]): number | null => {
-  const s = list.filter((v): v is number => v !== null).sort((a, b) => a - b);
-  return s.length ? (s[(s.length - 1) >> 1] + s[s.length >> 1]) / 2 : null;
-};
-
-function outagesOf(report: AccountReport, checkId: string): Outage[] {
-  const data = report.checks[checkId];
-  return (data?.spans ?? []).filter((s) => s[0] === "d").map(([, from, to]): Outage => {
-    const startMs = report.historyStartMs + from;
-    const endMs = report.historyStartMs + to;
-    const facts = data.outages?.find((f) => f.start === from);
-    return { id: `${checkId}:${startMs}`, checkId, startMs, endMs, ongoing: endMs === report.dataThroughMs, ...(facts ? { facts } : {}) };
-  });
-}
-
-function cellsOf(report: AccountReport, check: Website): DayCell[] {
-  const data = report.checks[check.id];
-  return report.days.map((day, index): DayCell => {
-    const from = Math.max(report.dayStartsMs[index], check.createdAt ?? 0);
-    const to = Math.min(report.dayStartsMs[index + 1], report.dataThroughMs);
-    const length = to - from;
-    const partial = report.dayStartsMs[index + 1] > report.dataThroughMs;
-    if (length <= 0) return { index, day, state: "o", downMs: 0, fresh: true, partial };
-    const time = { d: 0, m: 0, b: 0, n: data ? 0 : length };
-    for (const [state, a, b] of data?.spans ?? []) time[state] += overlap(a + report.historyStartMs, b + report.historyStartMs, from, to);
-    const state = time.d > 0 ? "x" : time.b >= length / 2 ? "b" : time.n >= length / 2 ? "o" : time.m > 0 ? "m" : "c";
-    return { index, day, state, downMs: time.d, fresh: false, partial };
-  });
-}
-
-const flows = (c: DayCell): boolean => c.state === "c" || c.state === "m";
-
-function longestRun(cells: DayCell[]): Streak {
-  let best: Streak = { days: 0, fromIndex: cells[0].index, open: false };
-  let length = 0;
-  for (const c of cells) {
-    length = flows(c) && !c.partial ? length + 1 : 0;
-    if (length > best.days) best = { days: length, fromIndex: c.index - length + 1, open: c.index - length + 1 === 0 };
-  }
-  return best;
-}
-
-function runUntilNow(cells: DayCell[]): Streak {
-  const last = cells[cells.length - 1];
-  const none: Streak = { days: 0, fromIndex: last.index, open: false };
-  if (last.partial && last.state === "x") return none;
-  let i = last.partial ? cells.length - 2 : cells.length - 1;
-  let length = 0;
-  for (; i >= 0 && flows(cells[i]); i--) length++;
-  return length ? { days: length, fromIndex: i + 1, open: i + 1 === 0 } : none;
-}
-
-function groupEvents(all: Outage[], scope: Set<string>): OutageEvent[] {
-  const left = [...all].sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
-  const events: OutageEvent[] = [];
-  while (left.length) {
-    const group = [left.shift()!];
-    for (let i = 0; i < left.length && left[i].startMs - group[0].startMs <= 5 * MIN;) {
-      const o = left[i];
-      const joins = group.every((g) => g.checkId !== o.checkId) && group.some((g) => g.endMs > o.startMs);
-      if (joins) group.push(...left.splice(i, 1));
-      else i++;
-    }
-    const outages = group.filter((o) => scope.has(o.checkId)).sort((a, b) => total([b]) - total([a]));
-    if (outages.length) events.push({ id: group[0].id, startMs: Math.min(...outages.map((o) => o.startMs)), outages, hidden: group.length - outages.length, longestMs: total([outages[0]]) });
-  }
-  return events.sort((a, b) => total(b.outages) - total(a.outages) || b.startMs - a.startMs);
-}
-
-const utcMidnight = (ms: number, timeZone: string): number => Date.parse(`${dayKeyAt(ms, timeZone)}T00:00:00Z`);
-
-/** Days on the reader's calendar: 0 is today, below 0 is expired. */
-function comingUp(checks: Website[], timeZone: string): ComingUpItem[] {
-  return checks.flatMap((c): ComingUpItem[] => {
-    const item = (kind: ComingUpItem["kind"], expiresMs: number | undefined, show: number, urgent: number): ComingUpItem[] => {
-      if (!expiresMs) return [];
-      const left = expiresMs - FIXTURE_NOW_MS;
-      const calendar = Math.round((utcMidnight(expiresMs, timeZone) - utcMidnight(FIXTURE_NOW_MS, timeZone)) / DAY);
-      const days = left <= 0 ? Math.min(-1, calendar) : calendar;
-      return left <= show * DAY ? [{ checkId: c.id, name: c.name, kind, expiresMs, days, urgent: left <= urgent * DAY }] : [];
-    };
-    return [...item("certificate", c.sslCertificate?.validTo, 30, 14), ...item("domain", c.domainExpiry?.expiryDate, 60, 14)];
-  }).sort((a, b) => a.expiresMs - b.expiresMs);
-}
-
-function slowdown(m: Monitor, data: ReportCheckData | undefined, n: number): { now: number; was: number } | null {
-  const values = data?.speed?.typicalMs;
-  if (!values || !m.shift) return null;
-  const now = median(values.slice(-7));
-  const was = median(values.slice(-2 * n, -n));
-  return now !== null && was !== null && now - was >= Math.max(100, was * 0.3) ? { now, was } : null;
-}
-
-const scopeTo = (id: string): ReportAction => ({ type: "scope", scope: { kind: "check", id } });
-
-function buildModel(a: Account, report: AccountReport, checks: Website[], n: number, scope: Scope): ReportModel {
-  const tz = report.timeZone;
-  const r2 = report.factsThroughMs !== undefined;
-  const from = report.days.length - n;
-  const period: Period = { n, from, to: report.days.length, fromMs: report.dayStartsMs[from], toMs: report.dataThroughMs };
-  const inScope = checks.filter((c) => scope.kind === "all" || (scope.kind === "check" ? c.id === scope.id : c.folder === scope.path));
-  const ids = new Set(inScope.map((c) => c.id));
-  const cut = report.dataThroughMs - report.dayStartsMs[report.days.length - 1];
-  const loaded = from - n >= 0;
-  const old = loaded ? inScope.filter((c) => (c.createdAt ?? 0) <= report.dayStartsMs[from - n]).length : 0;
-  const previous: Period | null = loaded && old >= inScope.length * 0.9
-    ? { n, from: from - n, to: from, fromMs: report.dayStartsMs[from - n], toMs: report.dayStartsMs[from - 1] + cut } : null;
-  const startedIn = (o: Outage, p: Period): boolean => o.startMs >= p.fromMs && o.startMs < p.toMs;
-
-  const events = groupEvents(checks.flatMap((c) => outagesOf(report, c.id)).filter((o) => startedIn(o, period)), ids);
-  const joint = new Set(events.filter((e) => e.outages.length + e.hidden > 1).flatMap((e) => e.outages.map((o) => o.id)));
-  const soon = comingUp(inScope, tz);
-
-  const rows = inScope.map((check): MonitorRow => {
-    const m = a.monitors.find((x) => x.id === check.id)!;
-    const data = report.checks[check.id];
-    const loadedCells = cellsOf(report, check);
-    const cells = loadedCells.slice(from);
-    const every = outagesOf(report, check.id);
-    const outages = every.filter((o) => startedIn(o, period));
-    const since = Math.max(period.fromMs, check.createdAt ?? 0);
-    const gone = data ? data.spans.filter((s) => s[0] === "b" || s[0] === "n")
-      .reduce((sum, s) => sum + overlap(s[1] + report.historyStartMs, s[2] + report.historyStartMs, since, period.toMs), 0) : period.toMs - since;
-    const inState = (state: string): number => (data?.spans ?? []).filter((s) => s[0] === state)
-      .reduce((sum, s) => sum + overlap(s[1] + report.historyStartMs, s[2] + report.historyStartMs, since, period.toMs), 0);
-    const measured = period.toMs - since - gone - inState("m");
-    const attention: AttentionReason[] = [];
-    const blocked = data?.spans.find((s) => s[0] === "b" && s[2] + report.historyStartMs === report.dataThroughMs);
-    if (check.status === "offline" && !blocked && !check.disabled) attention.push({ rank: 0, tone: "red", text: `Down now, since ${formatTime(check.lastStatusChange!, tz)}` });
-    for (const s of soon.filter((x) => x.checkId === check.id && x.urgent)) {
-      const what = s.kind === "certificate" ? "Certificate" : "Domain";
-      const day = formatDate(s.expiresMs, tz);
-      attention.push({ rank: 1, tone: "amber", text: s.expiresMs < FIXTURE_NOW_MS ? `${what} expired on ${day}` : `${what} expires in ${formatCount(s.days, "day")}, on ${day}` });
-    }
-    if (blocked) attention.push({ rank: 2, tone: "muted", text: `Has blocked our checks since ${formatDate(blocked[1] + report.historyStartMs, tz)}, so we cannot say if it was up` });
-    const own = outages.filter((o) => !joint.has(o.id));
-    const words = own.length && r2 ? CAUSES[a.outages.find((o) => o[0] === check.id && at(o[1]) === own[0].startMs)![3]].words : null;
-    // One outage without facts is enough to not speak for all of them.
-    const cause = words && own.some((o) => !o.facts) ? `mostly ${words.toLowerCase()}` : words;
-    if (own.length >= Math.max(3, Math.ceil(n / 15))) attention.push({ rank: 3, tone: "red", text: `Went down ${own.length} times${cause ? `: ${cause.toLowerCase()}` : ""}` });
-    else if (total(own) >= Math.max(60, 2 * n) * MIN) {
-      const day = formatDate(own[0].startMs, tz);
-      attention.push({ rank: 3, tone: "red", text: `Down ${formatAbout(total(own))} ${own.length > 1 ? `in ${own.length} outages` : `on ${day}`}${cause ? `: ${cause.toLowerCase()}` : ""}` });
-    }
-    if (slowdown(m, data, n)) attention.push({ rank: 4, tone: "muted", text: `Slower since about ${formatDate(at(m.shift![0]) + DAY / 2, tz)}` });
-    return {
-      check, cells, outages, downMs: total(outages), previousDownMs: previous && total(every.filter((o) => startedIn(o, previous))),
-      status: cells.some((c) => c.state === "x") ? "down" : period.toMs - since < DAY ? "new" : gone > (period.toMs - since) * 0.1 ? "unmeasured" : "clean",
-      measuredDays: cells.filter((c) => c.state !== "b" && c.state !== "o").length,
-      uptime: measured > 0 ? (measured - inState("d")) / measured : null, best: longestRun(cells), current: runUntilNow(loadedCells), attention,
-    };
-  });
-  const rank = (r: MonitorRow): number => r.attention[0]?.rank ?? (r.outages.length ? 5 : 6);
-  rows.sort((x, y) => rank(x) - rank(y) || y.downMs - x.downMs || x.check.name.localeCompare(y.check.name));
-  const attention = rows.filter((r) => r.attention.length).slice(0, 5);
-  const middle = rows.filter((r) => !attention.includes(r) && (r.outages.length || r.attention.length));
-  const quiet = rows.filter((r) => !attention.includes(r) && !middle.includes(r));
-  const solo = inScope.length === 1;
-
-  const worthKnowing: ReportModel["worthKnowing"] = [];
-  if (!solo) {
-    for (const s of soon.filter((x) => x.urgent)) {
-      worthKnowing.push({ icon: "shield-alert", tone: "amber", action: { type: "goto", card: "soon" },
-        text: s.expiresMs < FIXTURE_NOW_MS ? `${s.name}: ${s.kind} has expired` : `${s.name}: ${s.kind} expires in ${formatCount(s.days, "day")}` });
-    }
-    for (const r of rows.filter((x) => x.attention.some((w) => w.rank === 2))) {
-      worthKnowing.push({ icon: "ban", tone: "muted", text: `${r.check.name} blocks our checks`, action: scopeTo(r.check.id) });
-    }
-  }
-  for (const r of rows) {
-    const s = slowdown(a.monitors.find((x) => x.id === r.check.id)!, report.checks[r.check.id], n);
-    if (s) worthKnowing.push({ icon: "trending-up", tone: "muted", text: `${r.check.name} got slower: ${formatResponseTime(s.now)}, was ${formatResponseTime(s.was)}`, action: { type: "speed", checkId: r.check.id } });
-  }
-  const held = inScope.flatMap((c) => report.checks[c.id]?.held ?? []).filter((t) => t + report.historyStartMs >= period.fromMs).length;
-  if (!solo && held) {
-    worthKnowing.push({ icon: "shield-check", tone: "green", action: { type: "sheet", sheet: { kind: "held" } },
-      text: `${formatCount(held, "false alarm")} held back. No alert was sent for ${held === 1 ? "it" : "them"}.` });
-  }
-  const noun = inScope.every((c) => c.type === "website") ? "site" : "monitor";
-  const draft: Draft = { period, previous, solo, noun, rows, attention, middle, quiet, events, comingUp: soon, worthKnowing: worthKnowing.slice(0, 4) };
-  return { ...draft, ...(solo ? soloWords(draft, report) : manyWords(draft, report)) };
-}
-
-// ------------------------------------------------------------------- words
-
-const good = (n: number): string => (n === 7 ? "had a clean week" : n === 30 ? "had a clean month" : `had no outage in ${n} days`);
-
-function compared(nowMs: number, wasMs: number, n: number): VerdictPart[] {
-  const before = `the ${n} days before`;
-  const diff = nowMs - wasMs;
-  if (Math.abs(diff) < 2 * MIN) return [{ text: `about the same as in ${before}` }];
-  return [{ text: `${formatDuration(Math.abs(diff))} ${diff < 0 ? "less" : "more"}`, action: { type: "sheet", sheet: { kind: "compare" } } }, { text: ` than in ${before}` }];
-}
-
-function soloWords(d: Draft, report: AccountReport): Words {
-  const r = d.rows[0];
-  const name = r.check.name;
-  const n = d.period.n;
-  if (r.outages.length) {
-    return {
-      headline: [
-        { text: `${name} was down for ` }, { text: formatAbout(r.downMs), action: { type: "goto", card: "outages" } },
-        { text: r.outages.length > 1 ? `, in ${r.outages.length} outages.` : ` on ${formatDate(r.outages[0].startMs, report.timeZone)}.` },
-      ],
-      sub: r.previousDownMs === null ? []
-        : r.previousDownMs === 0 ? [{ text: `There was no outage in the ${n} days before.` }]
-          : [{ text: "That is " }, ...compared(r.downMs, r.previousDownMs, n), { text: "." }],
-    };
-  }
-  return {
-    headline: [{ text: `${name} ` }, { text: good(n), action: { type: "sheet", sheet: { kind: "clean" } } }, { text: "." }],
-    sub: r.previousDownMs === null ? []
-      : r.previousDownMs === 0 ? [{ text: `Not one outage, same as the ${n} days before.` }]
-        : [{ text: `Not one outage. The ${n} days before had ` }, { text: formatAbout(r.previousDownMs), action: { type: "sheet", sheet: { kind: "compare" } } }, { text: " of down time." }],
-  };
-}
-
-function manyWords(d: Draft, report: AccountReport): Words {
-  const n = d.period.n;
-  const clean = d.rows.filter((r) => r.status === "clean").length;
-  const unmeasured = d.rows.filter((r) => r.status === "unmeasured").length;
-  const downMs = total(d.rows.flatMap((r) => r.outages));
-  const cleanPart: VerdictPart = {
-    text: clean === d.rows.length ? `All ${formatNumber(clean)} ${d.noun}s` : `${clean ? formatNumber(clean) : "None"} of ${formatNumber(d.rows.length)} ${d.noun}s`,
-    action: { type: "sheet", sheet: { kind: "clean" } },
-  };
-  const cleanLine: VerdictPart[] = [cleanPart, { text: ` ${good(n)}.` }];
-  const downNow = d.rows.filter((r) => r.attention[0]?.rank === 0);
-  const down = d.rows.filter((r) => r.outages.length).sort((a, b) => b.downMs - a.downMs);
-  const headline: VerdictPart[] = [];
-  const sub: VerdictPart[] = [];
-  if (downNow.length) {
-    headline.push({ text: downNow.length === 1 ? downNow[0].check.name : `${downNow.length} of ${formatNumber(d.rows.length)} ${d.noun}s`, action: scopeTo(downNow[0].check.id) },
-      { text: ` ${downNow.length === 1 ? "is" : "are"} down right now.` });
-    sub.push(...cleanLine, { text: " " });
-  } else {
-    headline.push(...cleanLine);
-    const event = d.events.find((e) => e.outages.length > 1);
-    if (event && event.longestMs >= down[0].downMs * 0.6) {
-      const names = event.outages.map((o) => d.rows.find((r) => r.check.id === o.checkId)!.check.name);
-      headline.push({ text: ` ${joinNames(names, 3)} went down together on ${formatDate(event.startMs, report.timeZone)}, for ` },
-        { text: `up to ${formatDuration(event.longestMs)}`, action: { type: "event", id: event.id } }, { text: "." });
-    } else if (down.length) {
-      headline.push({ text: ` ${down[0].check.name} was down ${down.length > 1 ? "longest, " : "for "}` },
-        { text: formatAbout(down[0].downMs), action: scopeTo(down[0].check.id) }, { text: "." });
-    }
-  }
-  if (downMs) {
-    sub.push({ text: "All down time added up is " }, { text: formatAbout(downMs), action: { type: "sheet", sheet: { kind: "compare" } } });
-    if (d.previous) sub.push({ text: ", " }, ...compared(downMs, d.rows.reduce((s, r) => s + (r.previousDownMs ?? 0), 0), n));
-    sub.push({ text: "." });
-  }
-  const count = (k: number, words: string): void => {
-    if (k) sub.push({ text: " " }, { text: formatCount(k, d.noun), action: { type: "sheet", sheet: { kind: "clean" } } }, { text: ` ${words}` });
-  };
-  const fresh = d.rows.filter((r) => r.status === "new").length;
-  const young = d.rows.filter((r) => r.status === "clean" && r.cells[0].fresh).length;
-  count(unmeasured, "could not be measured fully.");
-  count(fresh, `${fresh === 1 ? "is" : "are"} less than a day old, too new to judge.`);
-  count(young, young === 1 ? "was added in that time and counts from then." : "were added in that time and count from then.");
-  return { headline, sub };
-}
-
 // ---------------------------------------------------------------- fixtures
 
 function fixture(a: Account, { days = 30, r2 = false, scope = { kind: "all" }, timeZone = "UTC" }: FixtureOptions): ReportFixture {
   const solo = scope.kind === "check" || a.monitors.length === 1;
   const report = buildReport(a, days > 31 || (solo && a.planDays > 62) ? "long" : "short", timeZone, r2);
   const checks = buildChecks(a);
-  return { report, checks, model: buildModel(a, report, checks, Math.min(days, report.days.length), scope), nowMs: FIXTURE_NOW_MS };
+  return { report, checks, model: buildReportModel({ report, checks, period: { days }, scope, nowMs: FIXTURE_NOW_MS }), nowMs: FIXTURE_NOW_MS };
 }
 
 const FIFTY = fiftyAccount();

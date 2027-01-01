@@ -22,15 +22,22 @@ const at = (ip: string, org: string | null = "Example Hosting", cdn: string | nu
 
 test("one server address", () => {
   assert.equal(say([at("1.1.1.1"), at("1.1.1.1"), at("1.1.1.1")]), "All three use the same server address, 1.1.1.1 at Example Hosting. Look there first.");
-  assert.equal(say([at("1.1.1.1", null), at("1.1.1.1", null)]), "Both use the same server address, 1.1.1.1. Look there first.");
   assert.equal(say([at("1.1.1.1", "A"), at("1.1.1.1", "B")]), "Both use the same server address, 1.1.1.1. Look there first.", "never a name that is not true for all");
-  assert.equal(say([{ ips: ["2.2.2.2", "1.1.1.1"] }, { ips: ["1.1.1.1", "3.3.3.3"] }]), "Both use the same server address, 1.1.1.1. Look there first.");
+  assert.equal(say([{ ips: ["2.2.2.2", "1.1.1.1"], org: "A" }, { ips: ["1.1.1.1", "3.3.3.3"], org: "A" }]), "Both use the same server address, 1.1.1.1 at A. Look there first.");
 });
 
 test("an address of a service in front is not a server to look at", () => {
   assert.equal(say([at("1.1.1.1", null, "cloudflare"), at("1.1.1.1", null, "cloudflare")]), "Both go through Cloudflare.");
   assert.equal(say([at("1.1.1.1", "Cloudflare, Inc."), at("1.1.1.1", "Cloudflare, Inc.", "cloudflare")]), "Both go through Cloudflare.", "a timeout has no headers that say so");
   assert.equal(say([at("1.1.1.1", null, "cloudflare"), at("1.1.1.1", null)]), null);
+});
+
+test("a shared address is no lead when we do not know whose it is", () => {
+  assert.equal(say([at("104.16.1.1", null), at("104.16.1.1", null)]), null, "a timeout at a CDN, and the owner was not found");
+  assert.equal(say([at("104.16.1.1", " "), at("104.16.1.1", " ")]), null);
+  assert.equal(say([at("1.1.1.1"), at("1.1.1.1"), at("1.1.1.1", null)]), null, "one unknown is enough");
+  assert.equal(say([at("1.1.1.1"), at("1.1.1.1", "Cloudflare, Inc.")]), null, "one of them is a CDN");
+  assert.equal(say([at("1.1.1.1", "Amazon.com, Inc."), at("1.1.1.1", "Amazon.com, Inc.")]), "Both are at Amazon.com, Inc.", "a server or CloudFront, we cannot tell");
 });
 
 test("one provider", () => {

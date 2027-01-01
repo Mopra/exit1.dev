@@ -62,6 +62,27 @@ function hostOf(check: Website): string | null {
   }
 }
 
+/**
+ * How many monitors have a certificate or domain date that we have not been able
+ * to look up lately. It is left out of the list, so the list must say so.
+ */
+export function unknownExpiries(checks: readonly Website[], nowMs: number): number {
+  const lookups = newestLookups(checks);
+  const old = (expiresAt: number | undefined, seenAt: number | undefined): boolean => !!expiresAt && knownExpiry(expiresAt, seenAt, nowMs) === null;
+  return checks.filter((c) => {
+    const lookup = c.domainExpiry?.enabled ? lookups.get(c.domainExpiry.domain.toLowerCase()) : undefined;
+    return old(c.sslCertificate?.validTo, c.sslCertificate?.lastChecked) || old(lookup?.expiryDate, lookup?.lastCheckedAt);
+  }).length;
+}
+
+/** "We have no recent date for 2 monitors, so something may expire soon without showing here." Null when there is none. */
+export const unknownExpiryText = (count: number): string | null =>
+  count ? `We have no recent date for ${formatCount(count, "monitor")}, so something may expire soon without showing here.` : null;
+
+/** What an empty list says. */
+export const noneComingUpText = (count: number): string =>
+  count ? `Nothing we looked up lately expires soon. ${unknownExpiryText(count)}` : "No certificate or domain we know of expires soon.";
+
 /** Every monitor with a date in its window, soonest first. */
 export function expiringOf(checks: readonly Website[], nowMs: number, timeZone: string): Expiring[] {
   const out: Expiring[] = [];

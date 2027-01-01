@@ -94,7 +94,7 @@ export function JointOutage({ event, checks, report, noun, selectedId, onSelect,
 export function GapNote() {
   return (
     <p className="ot-note">
-      The striped parts are the gap between two checks. The real start and end lie somewhere inside them, which is why we say about.
+      The striped parts are the gap between two checks. The real end lies inside one, and the real start inside one or a little earlier, which is why we say about.
     </p>
   );
 }

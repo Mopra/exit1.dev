@@ -86,7 +86,7 @@ test("still running: no end, nothing drawn after the last count", () => {
   assert.deepEqual(segments.map((s) => s.kind), ["up", "gap", "down", "none"]);
   assert.equal(t.steps[1].title, "Still down");
   assert.equal(toneAt(t, t.steps[1].atMs), "bad");
-  assert.equal(outageLength(o, r), "about 38 min so far");
+  assert.equal(outageLength(o, r), "at least 38 min");
   assert.equal(outageUntil(o, r), "Still down at 21 Dec, 00:00");
 });
 
@@ -106,7 +106,7 @@ test("still down when a past range ends: never back up, and at least that long",
   const other = outage("b", 10 * DAY - 2 * HOUR, 10 * DAY - HOUR);
   assert.equal(eventLength(event(o, other), r), "at least 2 h");
   const j = jointTimeline(event(o, other), new Map(), r);
-  assert.equal(j.lanes[0].when, "22:00, still down");
+  assert.equal(j.lanes[0].when, "22:00, still down when this period ends");
   for (const lane of j.lanes) assert.equal(lane.segments.at(-1)?.kind, "none", "nothing is known after the range");
   assert.equal(outageLength(other, r), "about 1 h");
 });
@@ -218,8 +218,8 @@ test("one of several still running", () => {
   const spans = { a: [["d", THROUGH - HOUR, THROUGH]], b: [["d", THROUGH - HOUR, THROUGH - 40 * MIN]] } as Record<string, ReportSpan[]>;
   const list = Object.entries(spans).map(([id, [[, from, to]]]) => outage(id, from, to));
   const j = jointTimeline(event(...list), new Map(), report(spans));
-  assert.equal(j.lanes[0].when, "23:00, still down");
-  assert.equal(eventLength(event(...list), report(spans)), "up to 1 h so far");
+  assert.equal(j.lanes[0].when, "23:00, still down at 21 Dec, 00:00");
+  assert.equal(eventLength(event(...list), report(spans)), "at least 1 h");
 });
 
 test("count words", () => {

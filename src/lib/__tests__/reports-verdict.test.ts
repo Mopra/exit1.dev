@@ -81,9 +81,9 @@ grid("one down now, since the last count", (i) => (i === 0 ? { spans: [], more: 
   (c) => ["Acme is down right now.", c === 1 ? "We saw no other outage in these 30 days." : `${some(c - 1, c)} had a clean month.`]);
 
 grid("one down now, and counted", (i) => (i === 0 ? { spans: [down(BEFORE, 75), down("2026-12-08 09:31", 6), down("2026-12-31 13:32", 99)], more: { status: "offline" } } : null),
-  (c, before) => ["Acme is down right now.", c === 1
-    ? `Down time counted so far in these 30 days is about 44 min, in 2 outages.${before ? " That is 31 min less than in the 30 days before." : ""}`
-    : `${some(c - 1, c)} had a clean month. All down time added up is about 44 min${before ? ", 31 min less than in the 30 days before" : ""}.`]);
+  (c) => ["Acme is down right now.", c === 1 // it may be more or less than before, so no comparison
+    ? `Down time counted so far in these 30 days is at least 44 min, in 2 outages.`
+    : `${some(c - 1, c)} had a clean month. All down time added up is at least 44 min.`]);
 
 grid("three down now", (i) => (i < 3 ? { spans: [], more: { status: "offline" } } : null),
   (c) => [c === 1 ? "Acme is down right now." : `${some(Math.min(3, c), c)} are down right now.`,
@@ -123,19 +123,19 @@ grid("everybody down, equally long, at other times", (i) => ({ spans: [down(STAR
   });
 
 grid("an outage that began before the period", (i) => (i === 0 ? { spans: [["d", START - HOUR, START + 3 * HOUR]] } : null),
-  (c) => [c === 1 ? "Acme had no new outage in these 30 days. One that began earlier ended on 2 Dec." : `${some(c - 1, c)} had a clean month.`,
-    c === 1 ? "" : `Acme was still down on 2 Dec, from an outage that began earlier.`]);
+  (c) => [c === 1 ? "Acme was down for about 3 h, in an outage that began earlier." : `${some(c - 1, c)} had a clean month. Acme was down for about 3 h.`,
+    c === 1 ? "It ended on 2 Dec." : `Acme was still down on 2 Dec, from an outage that began earlier.`]);
 
 // ------------------------------------------------------------------ no outage
 
 grid("one not measured fully", (i) => (i === 0 ? { spans: [["n", utc("2026-12-05"), utc("2026-12-14")]] } : null),
   (c, before) => [c === 1 ? "We could not measure Acme on 9 of 30 days." : `${some(c - 1, c)} had a clean month.`,
-    c === 1 ? "We saw no outage in the rest of the time." : `${before ? "There was no outage in the 30 days before either. " : ""}1 site could not be measured fully.`]);
+    c === 1 ? "We saw no outage in the rest of the time." : `${before && c > 2 ? "There was no outage in the 30 days before either. " : ""}1 site could not be measured fully.`]);
 
 grid("nobody measured fully", () => ({ spans: [["n", utc("2026-12-05"), utc("2026-12-14")]] }),
-  (c, before) => (c === 1 ? ["We could not measure Acme on 9 of 30 days.", "We saw no outage in the rest of the time."]
+  (c) => (c === 1 ? ["We could not measure Acme on 9 of 30 days.", "We saw no outage in the rest of the time."]
     : [`We saw no outage in these 30 days, but we have too little data to call ${c === 2 ? "either" : "any"} of these ${n(c)} sites clean.`,
-      `${before ? "There was no outage in the 30 days before either. " : ""}${n(c)} sites could not be measured fully.`]));
+      `${n(c)} sites could not be measured fully.`]));
 
 const BORN = utc("2026-12-26 10:00");
 grid("everything added five days ago", () => ({ spans: [["n", 0, BORN]], more: { createdAt: BORN } }),
@@ -214,7 +214,7 @@ test("one monitor: gaps, blocks and earlier outages are told", () => {
   assert.equal(sub([["b", utc("2026-12-22"), THROUGH]], { status: "offline", lastError: FIREWALL }).sub,
     "We saw no outage in the rest of the time. It blocks our checks. Once it lets our addresses through, we can measure it again.");
   assert.equal(sub([["n", utc("2026-12-05"), utc("2026-12-14")], down("2026-12-20", 15)]).sub, "We could not measure it all the time.");
-  assert.equal(sub([["d", START - HOUR, START + HOUR], down("2026-12-20", 15)]).sub, "An outage that began earlier and ended on 2 Dec is not counted here.");
+  assert.equal(sub([["d", START - HOUR, START + HOUR], down("2026-12-20", 15)]).headline, "Acme was down for about 1 h 15 min, in 1 outage and one that began earlier.");
   assert.equal(sub([["d", 0, THROUGH]]).headline, "Acme was down for all of these 30 days, in an outage that began earlier.");
   const nights = Array.from({ length: 30 }, (_, d): AbsoluteSpan => ["n", START + d * DAY, START + d * DAY + 6 * HOUR]);
   assert.equal(sub(nights).headline, "We could measure Acme only part of the time in these 30 days.");
@@ -241,12 +241,12 @@ test("an outage cut by the end of a past range is 'at least', never a final leng
   };
   const long = down("2026-09-10 20:00", 600);
   const before = (minutes: number) => down("2026-08-30 08:00", minutes);
-  assert.deepEqual(past({ Acme: [long] }).line, ["Acme was down for at least 4 h on 10 Sep.", "There was no outage in the 7 days before."]);
+  assert.deepEqual(past({ Acme: [long] }).line, ["Acme was down for at least 4 h on 10 Sep.", "It was still down when these days ended. There was no outage in the 7 days before."]);
   assert.equal(past({ Acme: [long] }).m.rows[0].attention[0].text, "Down at least 4 h on 10 Sep");
   assert.equal(past({ Acme: [long] }).m.rows[0].outages[0].ongoing, false, "we do not know that it is still down");
-  assert.equal(past({ Acme: [long, before(60)] }).line[1], "That is at least 3 h more than in the 7 days before.");
-  assert.equal(past({ Acme: [long, before(300)] }).line[1], "", "it may be more or less");
-  assert.equal(past({ Acme: [long] }, null).line[0], "Acme was down for about 10 h on 10 Sep.", "loaded days that go on show the real end");
+  assert.equal(past({ Acme: [long, before(60)] }).line[1], "It was still down when these days ended. That is at least 3 h more than in the 7 days before.");
+  assert.equal(past({ Acme: [long, before(300)] }).line[1], "It was still down when these days ended.", "it may be more or less");
+  assert.equal(past({ Acme: [long] }, null).line[0], "Acme was down for at least 4 h on 10 Sep.", "the same answer when the days after it are loaded");
 
   const two = past({ Acme: [long], Shop: [down("2026-09-06 08:00", 30)], Blog: [] }).line;
   assert.deepEqual(two, ["1 of 3 sites had a clean week. Acme was down longest, at least 4 h.", "All down time added up is at least 4 h 30 min. There was no outage in the 7 days before."]);

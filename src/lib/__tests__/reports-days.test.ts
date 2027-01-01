@@ -69,17 +69,17 @@ test("down time from before createdAt is not lost", () => {
 
 const one = (spans: AbsoluteSpan[] | null, more = {}) => model({ through: THROUGH, spans: { a: spans }, more: { a: more } }).rows[0];
 
-test("an outage belongs to the period it started in, with its full length", () => {
+test("an outage is counted where it began, and its down time where it was down", () => {
   const first = utc("2026-12-02");
   const inside = one([["d", first, first + 2 * HOUR]]);
   assert.deepEqual([inside.outages.length, inside.downMs, inside.outages[0].id], [1, 2 * HOUR, `a:${first}`]);
   const early = one([["d", first - 1, first + 2 * HOUR]]);
-  assert.deepEqual([early.outages.length, early.downMs, early.status, early.cells[0].state], [0, 0, "down", "x"]);
+  assert.deepEqual([early.outages.length, early.downMs, early.status, early.cells[0].state], [0, 2 * HOUR, "down", "x"]);
   assert.equal(early.previousDownMs, 0, "the days before are cut at 14:10 on their last day");
   const counted = one([["d", utc("2026-12-01 14:09"), first + 2 * HOUR]]);
-  assert.equal(counted.previousDownMs, 11 * HOUR + 51 * MIN);
+  assert.equal(counted.previousDownMs, MIN, "only the minute before the cut");
   const late = model({ through: THROUGH, spans: { a: [["d", utc("2026-12-10 23:00"), utc("2026-12-11 02:00")]] }, period: { from: "2026-12-04", to: "2026-12-10" } });
-  assert.equal(late.rows[0].downMs, 3 * HOUR);
+  assert.deepEqual([late.rows[0].downMs, late.rows[0].downAtLeast], [HOUR, true], "the two hours after midnight are not in the period");
 });
 
 test("ongoing means it runs to the end of the data", () => {

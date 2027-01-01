@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, ShieldAlert } from 'lucide-react';
 import type { AccountReport } from '@/api/account-report';
+import { noneComingUpText, unknownExpiryText } from '@/lib/reports/coming-up';
 import { formatCount, formatDate } from '@/lib/reports/format';
 import type { ComingUpItem, ReportAction, ReportModel } from '@/lib/reports/model-types';
 import './reports.css';
@@ -19,8 +20,8 @@ interface ComingUpCardProps {
 
 /** Certificates and domains that run out soon, the first one on top. */
 export function ComingUpCard({ model, report }: ComingUpCardProps) {
-  const { comingUp, solo } = model;
-  const [nowMs] = useState(() => Date.now()); // only to tell "expires today" from "expired today"
+  const { comingUp, solo, expiryUnknown } = model;
+  const unknown = unknownExpiryText(expiryUnknown);
   const [limit, setLimit] = useState(FIRST);
   const [focusIndex, setFocusIndex] = useState<number | null>(null);
   const list = useRef<HTMLUListElement>(null);
@@ -39,7 +40,7 @@ export function ComingUpCard({ model, report }: ComingUpCardProps) {
         {comingUp.length ? (
           <>
             <ul ref={list}>
-              {shown.map((item) => <ExpiryRow key={`${item.checkId}:${item.kind}`} item={item} solo={solo} nowMs={nowMs} timeZone={report.timeZone} />)}
+              {shown.map((item) => <ExpiryRow key={`${item.checkId}:${item.kind}`} item={item} solo={solo} timeZone={report.timeZone} />)}
             </ul>
             <div className="up-scale" aria-hidden="true"><div><span>Today</span><span>{LINE_DAYS} days</span></div></div>
             {left > 0 && (
@@ -47,17 +48,18 @@ export function ComingUpCard({ model, report }: ComingUpCardProps) {
                 Show {Math.min(left, MORE)} more
               </button>
             )}
+            {unknown && <p className="mt-4 text-sm text-muted-foreground">{unknown}</p>}
           </>
         ) : (
-          <p className="up-none"><Check className="size-4 text-success" aria-hidden="true" />No certificate or domain we know of expires soon.</p>
+          <p className="up-none">{expiryUnknown === 0 && <Check className="size-4 text-success" aria-hidden="true" />}{noneComingUpText(expiryUnknown)}</p>
         )}
     </section>
   );
 }
 
-function ExpiryRow({ item, solo, nowMs, timeZone }: { item: ComingUpItem; solo: boolean; nowMs: number; timeZone: string }) {
+function ExpiryRow({ item, solo, timeZone }: { item: ComingUpItem; solo: boolean; timeZone: string }) {
   const kind = item.kind === 'certificate' ? 'Certificate' : 'Domain';
-  const expired = item.expiresMs <= nowMs;
+  const expired = item.days < 0;
   const verb = expired ? 'expired' : 'expires';
   const tone = expired ? 'up-expired' : item.urgent ? 'up-urgent' : '';
   const left = expired ? 'Expired' : item.days <= 0 ? 'today' : item.days === 1 ? 'tomorrow' : `in ${formatCount(item.days, 'day')}`;

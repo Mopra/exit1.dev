@@ -7,7 +7,7 @@ import { buildReportModel } from "../reports/model.ts";
 import { bornMs } from "../reports/spans.ts";
 import { uptimeLines } from "../report-summary.ts";
 import { downTimeWords, uptimeText } from "../reports-ribbon.ts";
-import { type AbsoluteSpan, DAY, HOUR, makeReport, MIN, model, randomAccount, utc, ZONES } from "./reports-kit.ts";
+import { type AbsoluteSpan, DAY, HOUR, MIN, model, randomAccount, utc, ZONES } from "./reports-kit.ts";
 
 // The real counting of the client reports, not a copy. functions/src writes its
 // imports without an extension, which plain node needs.
@@ -103,17 +103,16 @@ test("a younger monitor is measured from the day it was added", () => {
   assert.equal(r.uptime, 0.9);
 });
 
-test("an outage over the edge counts in part, while its down time belongs to the days it started in", () => {
+test("an outage over the edge counts in part, in the uptime and in the down time", () => {
   const first = utc("2026-12-02");
   const r = one([["d", first - HOUR, first + HOUR]]);
-  const report = makeReport({ through: THROUGH, spans: { a: [["d", first - HOUR, first + HOUR]] } });
-  assert.deepEqual([r.downMs, r.uptime, downTimeWords(r, report).text], [0, 1 - HOUR / (THROUGH - first), "Counted before"]);
+  assert.deepEqual([r.downMs, r.uptime, downTimeWords(r).text], [HOUR, 1 - HOUR / (THROUGH - first), "about 1 h"]);
 });
 
 test("down since the last count is not called none", () => {
   const spans = { a: [] };
   const [r] = model({ through: THROUGH, spans, more: { a: { status: "offline", lastStatusChange: THROUGH + 5 * MIN } } }).rows;
-  assert.equal(downTimeWords(r, makeReport({ through: THROUGH, spans })).text, "Not counted yet");
+  assert.equal(downTimeWords(r).text, "Not counted yet");
 });
 
 test("the copied text says it per monitor, never for all together", () => {

@@ -5,8 +5,8 @@ import type { MonitorRow, ReportAction, ReportModel, SheetKey } from "@/lib/repo
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { formatCount, formatDay, formatDayLong, formatDuration, formatNumber } from "@/lib/reports/format";
 import { nameOf } from "@/lib/reports/spans";
-import { atLeast, good, roughly } from "@/lib/reports/words";
-import { daySegments, dayWords, hourMarks, isLowerLimit, outageTimes, partOfDay, uptimeText, type DaySegment } from "@/lib/reports-ribbon";
+import { atLeast, good } from "@/lib/reports/words";
+import { daySegments, dayWords, downTimeWords, hourMarks, outageTimes, partOfDay, uptimeText, type DaySegment } from "@/lib/reports-ribbon";
 import "./reports.css";
 
 interface ReportSheetProps {
@@ -196,10 +196,11 @@ function comparePage(model: ReportModel, report: AccountReport): SheetPage {
 
 function CompareBody({ model, report }: { model: ReportModel; report: AccountReport }) {
   const before = !!model.previous;
-  const list = model.rows.filter((r) => r.downMs || r.previousDownMs)
+  const list = model.rows.filter((r) => !r.noOutage || r.noOutageBefore === false)
     .sort((a, b) => b.downMs - a.downMs || (b.previousDownMs ?? 0) - (a.previousDownMs ?? 0));
   const { shown, more } = useSteps(list);
-  const time = (ms: number, cut = false): ReactNode => (ms ? (cut ? atLeast(ms) : formatDuration(ms)) : <span className="rp-muted">none</span>);
+  const time = (ms: number, cut: boolean, zero = "none"): ReactNode => (ms ? (cut ? atLeast(ms) : formatDuration(ms)) : <span className="rp-muted">{zero}</span>);
+  const now = (r: MonitorRow): ReactNode => time(r.downMs, r.downAtLeast, r.noOutage ? undefined : downTimeWords(r).text);
   const sum = (of: (r: MonitorRow) => number): number => list.reduce((total, r) => total + of(r), 0);
   const rest = model.rows.length - list.length;
   const today = report.dayStartsMs[model.period.to] > report.dataThroughMs;
@@ -209,19 +210,19 @@ function CompareBody({ model, report }: { model: ReportModel; report: AccountRep
         <table className="rp-table">
           <thead><tr><th scope="col">{capital(model.noun)}</th>{before && <th scope="col">Before</th>}<th scope="col">Now</th></tr></thead>
           <tbody>
-            {shown.map((r) => <tr key={r.check.id}><th scope="row">{nameOf(r.check)}</th>{before && <td className="rp-muted">{time(r.previousDownMs ?? 0)}</td>}<td>{time(r.downMs, isLowerLimit(r, report))}{r.uptime !== null && <small>{uptimeText(r)} up</small>}</td></tr>)}
+            {shown.map((r) => <tr key={r.check.id}><th scope="row">{nameOf(r.check)}</th>{before && <td className="rp-muted">{time(r.previousDownMs ?? 0, r.previousAtLeast, r.noOutageBefore === false ? "not counted" : undefined)}</td>}<td>{now(r)}{r.uptime !== null && <small>{uptimeText(r)} up</small>}</td></tr>)}
           </tbody>
           {list.length > 1 && (
-            <tfoot><tr><th scope="row">Total</th>{before && <td>{time(sum((r) => r.previousDownMs ?? 0))}</td>}<td>{time(sum((r) => r.downMs), list.some((r) => isLowerLimit(r, report)))}</td></tr></tfoot>
+            <tfoot><tr><th scope="row">Total</th>{before && <td>{time(sum((r) => r.previousDownMs ?? 0), list.some((r) => r.previousAtLeast))}</td>}<td>{time(sum((r) => r.downMs), list.some((r) => r.downAtLeast))}</td></tr></tfoot>
           )}
         </table>
       )}
       {more}
-      {rest > 0 && <p className="rp-rest">{list.length ? `The other ${rest === 1 ? "one" : formatNumber(rest)}` : capital(model.solo ? "this " + model.noun : `all ${formatCount(rest, model.noun)}`)} had no outage in {before ? "either" : "this"} period.</p>}
+      {rest > 0 && <p className="rp-rest">We saw no outage on {list.length ? `the other ${rest === 1 ? "one" : formatNumber(rest)}` : model.solo ? `this ${model.noun}` : `any of the ${formatCount(rest, model.noun)}`} in {before ? "either" : "this"} period.</p>}
       <Rule>
-        An outage runs from its first failed check to its first good one. When two go down at the same time, both count. An outage belongs to the period it started in.
+        An outage runs from the check that confirmed it was down to the first good one. When two go down at the same time, both count. Only the time within each period counts.
         {before && today && " The period before is cut at the same time of day as today, so both are equally long."}
-        {list.some((r) => isLowerLimit(r, report)) && " One outage was still going on when this period ended, so its full length is not known here."}
+        {list.some((r) => r.downAtLeast || r.previousAtLeast) && " At least means that we did not see the whole outage."}
         {list.some((r) => r.uptime !== null) && " Uptime is the time up divided by the time measured within these days. Maintenance, blocked time and missing data are left out of both."}
       </Rule>
     </>
@@ -232,19 +233,21 @@ function CompareBody({ model, report }: { model: ReportModel; report: AccountRep
 
 function cleanPage(model: ReportModel, report: AccountReport): SheetPage {
   const { period, rows, solo } = model;
-  return { title: solo ? nameOf(rows[0].check) : `Who ${good(period.n)}`, text: daysOf(report, period.from, period.to), body: <CleanBody model={model} report={report} /> };
+  return { title: solo ? nameOf(rows[0].check) : `Who ${good(period.n)}`, text: daysOf(report, period.from, period.to), body: <CleanBody model={model} /> };
 }
 
-function CleanBody({ model, report }: { model: ReportModel; report: AccountReport }) {
-  const { rows, period } = model;
+function CleanBody({ model }: { model: ReportModel }) {
+  const { rows, period, addedLater } = model;
   const measured = (r: MonitorRow): string => `${r.measuredDays} of ${period.n} days measured`;
   const of = (status: MonitorRow["status"]): MonitorRow[] => rows.filter((r) => r.status === status);
   return (
     <>
-      <CleanList title="Had an outage" rows={of("down").sort((a, b) => b.downMs - a.downMs)} say={(r) => (r.downMs ? roughly(r.downMs, isLowerLimit(r, report)) : "One from before ran in")} />
+      <CleanList title="Had an outage" rows={of("down").sort((a, b) => b.downMs - a.downMs)} say={(r) => downTimeWords(r).text} />
       <CleanList title="Could not be measured fully" rows={of("unmeasured")} say={measured} />
       <CleanList title="Added less than a day ago" rows={of("new")} say={() => "No outage so far"} />
+      <CleanList title="Added after these days" rows={of("later")} say={() => "Not monitored yet"} />
       <CleanList title="Clean" rows={of("clean")} say={(r) => (r.measuredDays < period.n ? measured(r) : "No outage")} />
+      {addedLater > 0 && <p className="rp-rest">{formatCount(addedLater, model.noun)} added after these days {addedLater === 1 ? "is" : "are"} left out.</p>}
       <Rule>Clean means no confirmed outage, and measured at least 90% of the time. A monitor added during the period is judged from the day it was added.</Rule>
     </>
   );

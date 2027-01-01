@@ -15,6 +15,7 @@ export function formatDayRange(from: string, to: string): string {
 }
 
 export function periodDates(model: ReportModel, report: AccountReport): string {
+  if (!model.period.n) return ""; // nothing of the chosen days is counted
   return formatDayRange(report.days[model.period.from], report.days[model.period.to - 1]);
 }
 

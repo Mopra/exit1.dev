@@ -1,26 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { ReportModel, VerdictPart } from "../reports/model-types";
-import { manyMonitors, reportFixtures, sixMonitors } from "../reports/__fixtures__/reports.ts";
+import { manyMonitors, reportFixtures } from "../reports/__fixtures__/reports.ts";
 import { formatAbout } from "../reports/format.ts";
+import { atLeast, roughly } from "../reports/words.ts";
 import { buildReportModel } from "../reports/model.ts";
 import { type AbsoluteSpan, DAY, HOUR, makeCheck, makeReport, MIN, randomAccount, text, utc, ZONES } from "./reports-kit.ts";
 
 // ------------------------------------------------------------------ fixtures
-
-/** The texts are compared on their own: the parts they are cut in differ. */
-const comparable = (m: ReportModel): unknown => JSON.parse(JSON.stringify({ ...m, headline: text(m.headline), sub: text(m.sub) }));
-
-test("the model says what the fixtures promise the cards", () => {
-  for (const f of Object.values(reportFixtures)) {
-    const m = buildReportModel({ report: f.report, checks: f.checks, nowMs: f.nowMs, period: { days: 30 }, scope: { kind: "all" } });
-    assert.deepEqual(comparable(m), comparable(f.model));
-  }
-  const scope = { kind: "check", id: "shop" } as const;
-  const shop = sixMonitors({ scope });
-  const m = buildReportModel({ report: shop.report, checks: shop.checks, nowMs: shop.nowMs, period: { days: 30 }, scope });
-  assert.deepEqual(comparable(m), comparable(shop.model));
-});
 
 test("facts of R2 travel with their outage", () => {
   const { sixR2: f } = reportFixtures;
@@ -107,20 +94,19 @@ test("random accounts: rows, events, day cells and the headline agree", () => {
         }
       }
 
-      const eventMs = sum(m.events.flatMap((e) => e.outages.map((o) => o.endMs - o.startMs)));
       const rowMs = sum(m.rows.map((r) => r.downMs));
-      assert.equal(eventMs, rowMs, where);
 
       for (const r of m.rows) {
         assert.equal(r.cells.length, n, where);
-        assert.equal(r.downMs, sum(r.outages.map((o) => o.endMs - o.startMs)), where);
-        // The days hold what lies in the period: without the tail after it, with what ran in from before.
+        // One rule for the whole page: the down time inside the period. Days, row and uptime say the same.
         const spans = (report.checks[r.check.id]?.spans ?? []).filter((s) => s[0] === "d").map(([, a, b]) => [a + report.historyStartMs, b + report.historyStartMs]);
         const inside = sum(spans.map(([a, b]) => Math.max(0, Math.min(b, toMs) - Math.max(a, fromMs))));
         assert.equal(sum(r.cells.map((c) => c.downMs)), inside, where);
-        const tail = sum(r.outages.map((o) => Math.max(0, o.endMs - toMs)));
-        const ranIn = sum(spans.filter(([a]) => a < fromMs || a === report.historyStartMs).map(([, b]) => Math.max(0, Math.min(b, toMs) - fromMs)));
-        assert.equal(inside, r.downMs - tail + ranIn, where);
+        assert.equal(r.downMs, inside, where);
+        if (r.uptime !== null) assert.equal(r.uptime < 1, r.downMs > 0, where);
+        assert.equal(r.noOutage, r.status !== "down", where);
+        if (r.noOutage) assert.equal(r.downMs, 0, where);
+        if (m.period.toMs < report.dataThroughMs) assert.equal(r.current.days, 0, where);
         assert.equal(r.status === "clean" && r.cells.some((c) => c.state === "x"), false, where);
         assert.equal(r.measuredDays, r.cells.filter((c) => c.state !== "b" && c.state !== "o").length, where);
         assert.ok(r.best.days <= n && r.best.fromIndex >= m.period.from, where);
@@ -132,8 +118,8 @@ test("random accounts: rows, events, day cells and the headline agree", () => {
       const parts = [...m.headline, ...m.sub];
       const line = text(parts);
       assert.doesNotMatch(line, /\b0 of\b|undefined|NaN| {2}|\u2013|\u2014|--|\b[Aa]ll [12] |\b1 (sites|monitors|outages|days)\b|None of 2\b/, `${where}: ${line}`);
-      if (/All down time added up/.test(line)) assert.ok(inMenu(parts, formatAbout(rowMs)), where);
-      if (m.solo && m.rows[0].outages.length) assert.ok(inMenu(parts, formatAbout(rowMs)), `${where}: ${line}`);
+      if (/All down time added up/.test(line)) assert.ok(inMenu(parts, formatAbout(rowMs)) || inMenu(parts, atLeast(rowMs)), where);
+      if (m.solo && m.rows[0].outages.length && !/down for all of/.test(line)) assert.ok(inMenu(parts, roughly(rowMs, m.rows[0].downAtLeast)), `${where}: ${line}`);
       const cleanCount = m.rows.filter((r) => r.status === "clean").length;
       if (!m.solo && cleanCount) assert.match(line, cleanCount === m.rows.length ? /\b(All|Both) / : new RegExp(`\\b${cleanCount} of ${m.rows.length} `), where);
       if (/before/.test(line)) assert.ok(m.previous, `${where}: ${line}`);

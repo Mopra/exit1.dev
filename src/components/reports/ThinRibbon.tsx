@@ -26,7 +26,7 @@ export function ThinRibbon({ row, period, report, onOpenDay }: ThinRibbonProps) 
   return (
     <DayGroup
       cells={cells}
-      label={ribbonSummary(row, report)}
+      label={ribbonSummary(row)}
       className={className}
       style={{ "--days": cells.length, "--share": share } as CSSProperties}
       drawn

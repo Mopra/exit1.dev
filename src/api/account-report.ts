@@ -50,7 +50,7 @@ export interface OutageFacts {
 }
 export type CauseCode = "timeout" | "server_error" | "gateway" | "origin_unreachable" | "refused"
   | "reset" | "dns" | "cert_expired" | "cert_invalid" | "not_found" | "denied" | "rate_limited"
-  | "content" | "unexpected_status" | "ping" | "heartbeat" | "other";
+  | "content" | "unexpected_status" | "ping" | "heartbeat" | "unreachable" | "too_slow" | "other";
 
 export interface AccountReportResponse {
   success: true;

@@ -2,9 +2,9 @@ import { Fragment, type CSSProperties } from "react";
 import { MAX_REPORT_DAYS } from "@/lib/report-url";
 import type { AccountReport } from "@/api/account-report";
 import type { DayCell, MonitorRow, Period, ReportAction, ReportModel } from "@/lib/reports/model-types";
-import { formatCount, formatDay, formatDuration, monthName, weekdayShort } from "@/lib/reports/format";
-import { bornMs } from "@/lib/reports/spans";
-import { countedShare, lastOutage, monthBlocks, ribbonSummary, runsInFromBefore, shortDown, uptimeText, weekdayLead } from "@/lib/reports-ribbon";
+import { formatDay, formatDuration, monthName, weekdayShort } from "@/lib/reports/format";
+import { DAY } from "@/lib/reports/spans";
+import { countedShare, lastOutage, monthBlocks, ribbonSummary, runsInFromBefore, shortDown, streakWords, uptimeText, weekdayLead } from "@/lib/reports-ribbon";
 import { Day, DayGroup } from "./DayGroup";
 
 interface MonthCalendarProps {
@@ -32,7 +32,7 @@ export function MonthCalendar({ model, report, onAction, onOpenDay }: MonthCalen
       <DayGroup
         key={`${period.from}-${period.to}`}
         cells={cells}
-        label={`Calendar. ${ribbonSummary(row, report)}`}
+        label={`Calendar. ${ribbonSummary(row)}`}
         className={many ? "rp-months is-many" : "rp-months"}
         style={{ "--months": blocks.length } as CSSProperties}
         week={7}
@@ -85,40 +85,37 @@ function DateText({ cell, withMonth }: { cell: DayCell; withMonth: boolean }) {
 }
 
 function Streak({ row, period, report }: { row: MonitorRow; period: Period; report: AccountReport }) {
-  const running = row.current.days > 0;
-  const streak = running ? row.current : row.best;
-  if (!streak.days) return null;
-  const began = formatDay(report.days[streak.fromIndex]);
+  const words = streakWords(row, period, report);
+  if (!words) return null;
   return (
     <div className="rp-streak">
-      <b>{streak.days}{streak.open ? "+" : ""}</b>
-      <span>{streak.days === 1 ? "whole day" : "days"} without an outage</span>
-      <p>
-        {!running ? `The longest run in these ${period.n} days. It began on ${began}.`
-          : streak.open ? "Longer than the history shown here."
-            : `Still running. It began on ${began}.`}
-      </p>
+      <b>{words.days}</b>
+      <span>{words.label}</span>
+      <p>{words.text}</p>
     </div>
   );
 }
 
+/**
+ * The page can only go back from today, as far as its longest period. Two days
+ * less, so the link never leads to days that do not hold the outage.
+ */
+function canShow(startMs: number, period: Period, report: AccountReport): boolean {
+  if (startMs >= period.fromMs && startMs < period.toMs) return true;
+  return startMs >= report.dataThroughMs - (Math.min(MAX_REPORT_DAYS, report.planDays) - 2) * DAY;
+}
+
 function Facts({ model, row, report, onAction }: { model: ReportModel; row: MonitorRow; report: AccountReport; onAction: (action: ReportAction) => void }) {
-  const last = lastOutage(report, row.check.id);
-  const event = last && model.events.find((e) => e.outages.some((o) => o.checkId === row.check.id && o.startMs === last.startMs));
-  // The page can show it when it lies in the longest period, and goes there when asked for an outage it does not show.
-  const reach = report.days.length - Math.min(MAX_REPORT_DAYS, report.planDays);
-  const startMs = last?.startMs ?? null;
-  const canOpen = startMs !== null && startMs >= report.dayStartsMs[Math.max(0, reach)];
-  const since = bornMs(report, row.check);
+  const { period } = model;
+  const { startMs, label, text } = lastOutage(row, period, report);
   const uptime = uptimeText(row);
-  const seen = report.days.filter((_, i) => report.dayStartsMs[i + 1] > since).length;
   return (
     <div className="rp-facts">
-      {uptime && <div className="rp-uptime"><span>Uptime, {model.period.n === 1 ? "1 day" : `${model.period.n} days`}</span><span>{uptime}</span></div>}
-      {canOpen
-        ? <button type="button" onClick={() => onAction({ type: "event", id: event?.id ?? `${row.check.id}:${startMs}` })}><span>Last outage</span><span>{last?.text}</span></button>
-        : <div><span>Last outage</span><span>{last?.text ?? `None seen in the last ${formatCount(seen, "day")}`}</span></div>}
-      {row.measuredDays < model.period.n && <div><span>Days measured</span><span>{row.measuredDays} of {model.period.n}</span></div>}
+      {uptime && <div className="rp-uptime"><span>Uptime, {period.n === 1 ? "1 day" : `${period.n} days`}</span><span>{uptime}</span></div>}
+      {startMs !== null && canShow(startMs, period, report)
+        ? <button type="button" onClick={() => onAction({ type: "event", id: `${row.check.id}:${startMs}` })}><span>{label}</span><span>{text}</span></button>
+        : <div><span>{label}</span><span>{text}</span></div>}
+      {row.measuredDays < period.n && <div><span>Days measured</span><span>{row.measuredDays} of {period.n}</span></div>}
     </div>
   );
 }

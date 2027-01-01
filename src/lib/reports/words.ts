@@ -51,8 +51,11 @@ export const roughly = (ms: number, cut: boolean): string => (cut ? atLeast(ms) 
 /** After "for". Under a minute is a limit already, so it gets no "up to". */
 export const upTo = (ms: number): string => (ms < MINUTE ? formatDuration(ms) : `up to ${formatDuration(ms)}`);
 
-/** Whether the difference can be told. With a lower limit only "more" is certain. */
-export const canCompare = (nowMs: number, beforeMs: number, cut: boolean): boolean => !cut || nowMs - beforeMs >= 2 * MINUTE;
+/** Whether the difference can be told. With a lower limit now only "more" is certain, with one before only "less". */
+export function canCompare(nowMs: number, beforeMs: number, cut: boolean, beforeCut = false): boolean {
+  const more = nowMs - beforeMs;
+  return !(cut && beforeCut) && (!cut || more >= 2 * MINUTE) && (!beforeCut || more <= -2 * MINUTE);
+}
 
 /** "39 min more than in the 30 days before". Under 2 minutes is no difference worth a word. */
 export function compared(nowMs: number, beforeMs: number, n: number, cut = false): Sentence {

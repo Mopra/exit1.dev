@@ -4,7 +4,7 @@ import type { Website } from "../../types";
 import { expiryText, type Expiring } from "./coming-up.ts";
 import { dayKeyAt, formatCount, formatDate, formatDateTime, formatTime } from "./format.ts";
 import type { AttentionReason, ComingUpItem, MonitorRow, Outage } from "./model-types";
-import { MINUTE, totalMs } from "./spans.ts";
+import { MINUTE, nameOf, type DownTime } from "./spans.ts";
 import { roughly } from "./words.ts";
 
 export const MAX_ATTENTION = 5;
@@ -28,7 +28,7 @@ export interface BlockedSpan {
 }
 
 /** The checker reached a firewall, not the site. The texts come from describeWafBlock in functions/src/waf-block.ts. */
-const isFirewallError = (error: string | null | undefined): boolean => /^(.+ challenge page|Blocked by .+ firewall)/.test(error ?? "");
+export const isFirewallError = (error: string | null | undefined): boolean => /^(.+ challenge page|Blocked by .+ firewall)/.test(error ?? "");
 
 export const isDownNow = (check: Website): boolean =>
   check.status === "offline" && !check.disabled && !check.maintenanceMode && !isFirewallError(check.lastError);
@@ -50,13 +50,14 @@ function blockedText(b: BlockedSpan, timeZone: string): string {
 }
 
 /** Many outages, or much down time, for the length of the period. */
-function outageText(own: readonly Outage[], n: number, cut: boolean, cause: string | undefined, timeZone: string): string | null {
+function outageText(own: readonly Outage[], down: DownTime, n: number, cause: string | undefined, timeZone: string): string | null {
   const tail = cause ? `: ${cause.charAt(0).toLowerCase()}${cause.slice(1)}` : "";
   if (own.length >= Math.max(3, Math.ceil(n / 15))) return `Went down ${own.length} times${tail}`;
-  const downMs = totalMs(own);
-  if (!own.length || downMs < Math.max(60, 2 * n) * MINUTE) return null;
-  const where = own.length === 1 ? `on ${formatDate(own[0].startMs, timeZone)}` : `in ${formatCount(own.length, "outage")}`;
-  return `Down ${roughly(downMs, cut)} ${where}${tail}`;
+  if (!down.ms || down.ms < Math.max(60, 2 * n) * MINUTE) return null;
+  const time = `Down ${roughly(down.ms, down.atLeast)}`;
+  // The cause is known for the outages of these days only.
+  if (down.carried) return `${time}, ${own.length ? `in ${formatCount(own.length, "outage")} and one that began earlier` : "in an outage that began earlier"}`;
+  return `${time} ${own.length === 1 ? `on ${formatDate(own[0].startMs, timeZone)}` : `in ${formatCount(own.length, "outage")}`}${tail}`;
 }
 
 export interface AttentionInput {
@@ -69,8 +70,10 @@ export interface AttentionInput {
   blocked: BlockedSpan | null;
   /** Outages that are no part of a joint event. */
   own: readonly Outage[];
-  /** One of those was cut short by the end of the loaded days. */
-  ownCut: boolean;
+  /** Down time in the period without the joint events. */
+  ownDown: DownTime;
+  /** "14:10" when our checks failed after that, the last count, and it is fine again. */
+  failedAfter: string | null;
   extras: RowExtras;
 }
 
@@ -81,7 +84,8 @@ export function attentionReasons(i: AttentionInput): AttentionReason[] {
     if (item.urgent) out.push({ rank: 1, tone: "amber", text: `${item.kind === "certificate" ? "Certificate" : "Domain"} ${expiryText(item, i.nowMs, i.timeZone, true)}` });
   }
   if (i.blocked) out.push({ rank: 2, tone: "muted", text: blockedText(i.blocked, i.timeZone) });
-  const outages = outageText(i.own, i.n, i.ownCut, i.extras.cause, i.timeZone);
+  if (i.failedAfter) out.push({ rank: 3, tone: "amber", text: `Our checks failed after ${i.failedAfter}, not counted yet` });
+  const outages = outageText(i.own, i.ownDown, i.n, i.extras.cause, i.timeZone);
   if (outages) out.push({ rank: 3, tone: "red", text: outages });
   if (i.extras.slower) out.push({ rank: 4, tone: "muted", text: `Slower since about ${formatDate(i.extras.slower.sinceMs, i.timeZone)}` });
   return out;
@@ -92,7 +96,7 @@ const names = new Intl.Collator("en", { numeric: true });
 /** Most urgent first, then most down time, then by name. */
 export function sortRows(rows: readonly MonitorRow[]): MonitorRow[] {
   const rank = (r: MonitorRow): number => r.attention[0]?.rank ?? (r.status === "down" ? 5 : 6);
-  return [...rows].sort((a, b) => rank(a) - rank(b) || b.downMs - a.downMs || names.compare(a.check.name, b.check.name) || (a.check.id < b.check.id ? -1 : 1));
+  return [...rows].sort((a, b) => rank(a) - rank(b) || b.downMs - a.downMs || names.compare(nameOf(a.check), nameOf(b.check)) || (a.check.id < b.check.id ? -1 : 1));
 }
 
 export interface FoldInput {

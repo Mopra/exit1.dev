@@ -3,8 +3,9 @@
 import type { AccountReport, SpanState } from "../api/account-report";
 import type { Website } from "../types";
 import type { DayCell, MonitorRow, Period, Streak } from "./reports/model-types";
-import { dayKeyAt, formatAbout, formatCount, formatDate, formatDuration, formatTime } from "./reports/format.ts";
-import { bornMs, isCutShort, outagesOf, ranInUntil } from "./reports/spans.ts";
+import { dayKeyAt, formatAbout, formatCount, formatDate, formatDay, formatDuration, formatNumber, formatTime } from "./reports/format.ts";
+import { bornMs, edgesOf, isLowerLimit, lengthOf, nameOf, outagesOf } from "./reports/spans.ts";
+import { lowerFirst } from "./reports/cause-words.ts";
 import { atLeast, roughly } from "./reports/words.ts";
 import { formatClientPercent } from "./sla.ts";
 
@@ -104,31 +105,35 @@ export function dayWords(cell: DayCell): string {
   }
 }
 
-/** True when a chosen range ends in the middle of one of the outages: the down time is then a lower limit. */
-export const isLowerLimit = (row: MonitorRow, report: AccountReport): boolean => row.outages.some((o) => isCutShort(report, o.endMs));
-
-/** What the last column says. An outage from before the period colours the days but is not counted in it. */
-export function downTimeWords(row: MonitorRow, report: AccountReport): { text: string; quiet: boolean } {
-  if (row.downMs > 0) return { text: roughly(row.downMs, isLowerLimit(row, report)), quiet: false };
+/** What the last column says: the down time inside the period, the same that the days add up to. */
+export function downTimeWords(row: MonitorRow): { text: string; quiet: boolean } {
+  if (row.downMs > 0) return { text: roughly(row.downMs, row.downAtLeast), quiet: false };
+  if (row.uncounted === "down") return { text: "Not counted yet", quiet: true };
+  if (row.status === "later") return { text: "Added later", quiet: true };
   // Blocked right now: the line under the name says we cannot tell, so this one may not say "None".
   if (row.status === "unmeasured" || row.attention.some((a) => a.rank === 2)) return { text: row.measuredDays ? "Partly measured" : "Not measured", quiet: true };
-  if (row.cells.some((c) => c.state === "x")) return { text: "Counted before", quiet: true };
-  if (row.status === "down") return { text: "Not counted yet", quiet: true }; // went down after the last count
-  return { text: "None", quiet: true };
+  return { text: row.uncounted ? "None counted" : "None", quiet: true };
+}
+
+/** "2 outages", "1 outage and one that began earlier". Null when there is none to count. */
+export function outageWords(row: MonitorRow): string | null {
+  const own = row.outages.length ? formatCount(row.outages.length, "outage") : null;
+  if (!row.carried) return own;
+  return own ? `${own} and one that began earlier` : "An outage that began earlier";
 }
 
 /** "99.98%", cut as in the client reports, so "100%" is only said when there was no down time. Null when there is nothing to say. */
 export const uptimeText = (row: MonitorRow): string | null => (row.uptime === null ? null : formatClientPercent(row.uptime));
 
 /** One line for a screen reader, so nobody has to walk through 30 days to learn that nothing happened. */
-export function ribbonSummary(row: MonitorRow, report: AccountReport): string {
+export function ribbonSummary(row: MonitorRow): string {
   const count = (state: DayCell["state"]): number => row.cells.filter((c) => c.state === state && !c.fresh).length;
   const parts = [
-    row.outages.length ? `${formatCount(row.outages.length, "outage")}, down ${roughly(row.downMs, isLowerLimit(row, report))}` : count("x") ? "an outage from before ran in" : "no outage",
+    row.downMs ? `${lowerFirst(outageWords(row) ?? "")}, down ${roughly(row.downMs, row.downAtLeast)}` : row.uncounted === "down" ? "an outage that is not counted yet" : row.uncounted ? "no outage counted" : "no outage",
     count("b") ? `blocked on ${formatCount(count("b"), "day")}` : "",
     count("o") ? `no data on ${formatCount(count("o"), "day")}` : "",
   ].filter(Boolean);
-  return `${row.check.name}, ${formatCount(row.cells.length, "day")}: ${parts.join(", ")}. Arrow keys move between the days.`;
+  return `${nameOf(row.check)}, ${formatCount(row.cells.length, "day")}: ${parts.join(", ")}. Arrow keys move between the days.`;
 }
 
 /** Short enough for a calendar day on a phone: "42 min", "1.6 h", "24 h". */
@@ -197,6 +202,7 @@ export function groupByFolder(rows: MonitorRow[], limit: number): { folder: stri
 // --------------------------------------------------------------- one day
 
 export interface DaySegment {
+  checkId: string;
   /** "fresh": not monitored yet. "later": the part of today that is not counted yet. */
   state: SpanState | "fresh" | "later";
   /** Cut to the day. */
@@ -217,7 +223,7 @@ export function daySegments(report: AccountReport, check: Website, index: number
   const add = (state: DaySegment["state"], from: number, to: number, lo: number, hi: number): void => {
     const startMs = Math.max(from, lo);
     const endMs = Math.min(to, hi);
-    if (endMs > startMs) out.push({ state, startMs, endMs, spanStartMs: from, spanEndMs: to });
+    if (endMs > startMs) out.push({ checkId: check.id, state, startMs, endMs, spanStartMs: from, spanEndMs: to });
   };
   add("fresh", dayStart, born, dayStart, counted);
   const data = report.checks[check.id];
@@ -242,12 +248,13 @@ export function partOfDay(s: DaySegment, report: AccountReport, index: number): 
 export function outageTimes(s: DaySegment, report: AccountReport, index: number): string {
   const tz = report.timeZone;
   const say = (ms: number): string => (dayKeyAt(ms, tz) === report.days[index] ? formatTime(ms, tz) : `${formatDate(ms, tz)}, ${formatTime(ms, tz)}`);
-  // Cut by the first or the last day we have: say what is known, not a length.
-  if (s.spanStartMs === report.historyStartMs) return s.spanEndMs === report.dataThroughMs ? "Since before the first day we have" : `Until ${say(s.spanEndMs)}. It began before the first day we have`;
-  if (isCutShort(report, s.spanEndMs)) return `Since ${say(s.spanStartMs)}, ${atLeast(s.spanEndMs - s.spanStartMs)}`;
-  const length = formatAbout(s.spanEndMs - s.spanStartMs);
-  if (s.spanEndMs === report.dataThroughMs) return `Since ${say(s.spanStartMs)}, ${length} so far`;
-  return `${say(s.spanStartMs)} to ${say(s.spanEndMs)}, ${length}`;
+  const length = s.spanEndMs - s.spanStartMs;
+  const { start, end } = edgesOf(report, { checkId: s.checkId, startMs: s.spanStartMs, endMs: s.spanEndMs });
+  const open = end === "ongoing" || end === "cut";
+  // Begun before the first day we have: say what is known, not a length.
+  if (s.spanStartMs === report.historyStartMs) return open ? "Since before the first day we have" : `Until ${say(s.spanEndMs)}. It began before the first day we have`;
+  if (open) return `Since ${say(s.spanStartMs)}, ${atLeast(length)}${end === "ongoing" ? `. Still down at ${say(s.spanEndMs)}` : ""}`;
+  return `${say(s.spanStartMs)} to ${say(s.spanEndMs)}, ${roughly(length, start === "unknown" || end === "blocked" || end === "unmeasured")}`;
 }
 
 /** 00:00, 06:00, 12:00, 18:00 and 24:00 as shares of the day. On a day the clocks change they are not a quarter apart. */
@@ -260,11 +267,35 @@ export function hourMarks(startMs: number, endMs: number, timeZone: string): { l
   return [{ label: "00:00", share: 0 }, ...inner, { label: "24:00", share: 1 }];
 }
 
-/** The newest outage in everything loaded, also from before the period. Null when there was none. */
-export function lastOutage(report: AccountReport, checkId: string): { startMs: number | null; text: string } | null {
+/** The newest outage up to the end of the period, also from before it. Always says how far it looked. */
+export function lastOutage(row: MonitorRow, period: Period, report: AccountReport): { startMs: number | null; label: string; text: string } {
   const tz = report.timeZone;
-  const last = outagesOf(report, checkId).pop();
-  if (last) return { startMs: last.startMs, text: `${formatDate(last.startMs, tz)}, ${roughly(last.endMs - last.startMs, isCutShort(report, last.endMs))}` };
-  const until = ranInUntil(report, checkId, report.historyStartMs);
-  return until === null ? null : { startMs: null, text: `Until ${formatDate(until, tz)}` };
+  const live = period.toMs === report.dataThroughMs;
+  const label = live ? (row.uncounted === "failed" ? `Last outage up to ${formatTime(period.toMs, tz)}` : "Last outage") : `Last outage up to ${formatDate(period.toMs - 1, tz)}`;
+  if (row.uncounted === "down") return { startMs: null, label, text: "Down now, not counted yet" };
+  const last = outagesOf(report, row.check.id).filter((o) => o.startMs < period.toMs).pop();
+  if (last) return { startMs: last.startMs, label, text: `${formatDate(last.startMs, tz)}, ${roughly(lengthOf(last), isLowerLimit(report, last))}` };
+  // One from before the history has no start, so the page cannot open it.
+  const first = report.checks[row.check.id]?.spans[0];
+  if (first?.[0] === "d" && first[1] === 0) return { startMs: null, label, text: `Began before ${formatDate(report.historyStartMs, tz)}` };
+  const since = Math.max(bornMs(report, row.check), report.historyStartMs);
+  const seen = report.days.filter((_, i) => i < period.to && report.dayStartsMs[i + 1] > since).length;
+  return { startMs: null, label, text: live ? `None seen in the last ${formatCount(seen, "day")}` : `None seen since ${formatDate(since, tz)}` };
+}
+
+/** The long run without an outage beside the calendar. "Still running" only when it reaches now. Null when there is no whole day. */
+export function streakWords(row: MonitorRow, period: Period, report: AccountReport): { days: string; label: string; text: string } | null {
+  const running = row.current.days > 0;
+  const streak = running ? row.current : row.best;
+  if (!streak.days) return null;
+  const began = formatDay(report.days[streak.fromIndex]);
+  const these = period.n === 1 ? "this day" : `these ${period.n} days`;
+  const fromBefore = streak.fromIndex === period.from && runsInFromBefore(row, period, report);
+  return {
+    days: `${formatNumber(streak.days)}${streak.open ? "+" : ""}`,
+    label: `${streak.days === 1 ? "whole day" : "days"} without an outage`,
+    text: running
+      ? `Still running. It began ${streak.open ? `before ${began}, the first day we have` : `on ${began}`}.`
+      : `The longest run in ${these}. It began ${streak.open || fromBefore ? "before them" : `on ${began}`}.`.replace("this day. It began before them", "this day. It began before it"),
+  };
 }

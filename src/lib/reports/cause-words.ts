@@ -24,6 +24,8 @@ const WORDS: Record<Exclude<CauseCode, "other">, Words> = {
     title: "Own server not reached",
     saw: (who, title) => `${who ?? "We"} reached the service in front, but that could not reach the server behind it${title.match(/ \(\d+\)$/)?.[0] ?? ""}.`,
   },
+  unreachable: { title: "No route to the host", saw: got("could not reach the host: the network had no route to it") },
+  too_slow: { title: "Slower than your limit", saw: got("got a full answer, but slower than the limit set on this monitor") },
   refused: { title: "Connection refused", saw: connection("was refused") },
   reset: { title: "Connection dropped", saw: connection("was dropped before an answer came") },
   dns: { title: "Name lookup failed", saw: got("could not look up the address (DNS)") },

@@ -84,7 +84,7 @@ test("outages in a joint event are not the monitor's own", () => {
 test("R2 has its places: a cause behind the text, and slower last", () => {
   const own = [{ id: "a:1", checkId: "a", startMs: utc("2026-12-10"), endMs: utc("2026-12-10 03:10"), ongoing: false }];
   const r = attentionReasons({
-    n: 30, timeZone: "UTC", nowMs: NOW, downNow: null, expiring: [], blocked: null, own, ownCut: false,
+    n: 30, timeZone: "UTC", nowMs: NOW, downNow: null, expiring: [], blocked: null, own, ownDown: { ms: 190 * 60_000, atLeast: false, carried: null }, failedAfter: null,
     extras: { cause: "Certificate expired", slower: { sinceMs: utc("2026-12-10"), nowMs: 1480, wasMs: 610 } },
   });
   assert.deepEqual(r.map((x) => x.text), ["Down about 3 h 10 min on 10 Dec: certificate expired", "Slower since about 10 Dec"]);

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { AccountReport } from "../../api/account-report.ts";
 import {
-  findLoaded, fitToPlan, historyFor, NO_REPORT, reportReducer, retryWaitSeconds, satisfies, wantedHistory,
+  failureOf, findLoaded, fitToPlan, historyFor, isCovered, NO_REPORT, reportReducer, retryWaitSeconds, satisfies, shouldUpdate, wantedHistory,
   type LoadedReport, type ReportEvent, type ReportNeed, type ReportState,
 } from "../report-request.ts";
 
@@ -26,8 +26,12 @@ test("history for own dates reaches back over the period before", () => {
   assert.deepEqual(historyFor({ from: "2026-03-01", to: "2026-04-30" }, TODAY), { history: "long", endDay: "2026-04-30" });
 });
 
-test("one monitor gets the long history once the plan is known to keep it", () => {
-  assert.deepEqual(wantedHistory({ days: 30 }, TODAY, true, null), SHORT);
+test("one monitor gets the long history in one call, and waits until that is known", () => {
+  assert.equal(wantedHistory({ days: 30 }, TODAY, true, null), null);
+  assert.equal(wantedHistory({ days: 30 }, TODAY, null, 365), null);
+  assert.deepEqual(wantedHistory({ days: 30 }, TODAY, null, 60), SHORT); // the number of monitors makes no difference
+  assert.deepEqual(wantedHistory({ days: 30 }, TODAY, false, null), SHORT);
+  assert.deepEqual(wantedHistory({ days: 90 }, TODAY, null, null), LONG);
   assert.deepEqual(wantedHistory({ days: 30 }, TODAY, true, 60), SHORT);
   assert.deepEqual(wantedHistory({ days: 30 }, TODAY, true, 365), LONG);
   assert.deepEqual(wantedHistory({ days: 30 }, TODAY, false, 365), SHORT);
@@ -61,7 +65,7 @@ test("short then long: the long answer takes over", () => {
 test("an answer that comes too late is ignored", () => {
   const state = run({ type: "ask", id: 1 }, { type: "ask", id: 2 }, { type: "answer", id: 2, loaded: answer(LONG, 2) });
   assert.equal(reportReducer(state, { type: "answer", id: 1, loaded: answer(SHORT, 1) }), state);
-  assert.equal(reportReducer(state, { type: "fail", id: 1, error: "late" }), state);
+  assert.equal(reportReducer(state, { type: "fail", id: 1, error: { reason: "late" } }), state);
 });
 
 test("going back to what is loaded drops the call and its late answer", () => {
@@ -88,8 +92,44 @@ test("an older period is kept beside the current one", () => {
 });
 
 test("a failure keeps what was loaded, and a new call clears it", () => {
-  const failed = run({ type: "ask", id: 1 }, { type: "answer", id: 1, loaded: answer(SHORT) }, { type: "ask", id: 2 }, { type: "fail", id: 2, error: "no" });
-  assert.equal(failed.error, "no");
+  const failed = run({ type: "ask", id: 1 }, { type: "answer", id: 1, loaded: answer(SHORT) }, { type: "ask", id: 2 }, { type: "fail", id: 2, error: { reason: null } });
+  assert.deepEqual(failed.error, { reason: null });
   assert.ok(findLoaded(failed, SHORT));
   assert.equal(reportReducer(failed, { type: "ask", id: 3 }).error, null);
+});
+
+test("a stale answer stays in view until the new one is there", () => {
+  const stale = run({ type: "ask", id: 1 }, { type: "answer", id: 1, loaded: answer(LONG, 1) }, { type: "stale" });
+  assert.equal(findLoaded(stale, SHORT)?.atMs, 1);
+  assert.equal(isCovered(stale, SHORT), false);
+  const asked = reportReducer(stale, { type: "ask", id: 2 });
+  assert.equal(findLoaded(reportReducer(asked, { type: "fail", id: 2, error: { reason: null } }), LONG)?.atMs, 1);
+  const fresh = reportReducer(asked, { type: "answer", id: 2, loaded: answer(LONG, 2) });
+  assert.equal(isCovered(fresh, LONG), true);
+  assert.equal(findLoaded(fresh, LONG)?.atMs, 2);
+});
+
+test("an open tab asks again after half an hour, once at a time", () => {
+  const MIN = 60_000;
+  const ask = (o: Partial<Parameters<typeof shouldUpdate>[0]>) =>
+    shouldUpdate({ loaded: answer(SHORT, 0), visible: true, updating: false, lastTryMs: 0, nowMs: 31 * MIN, ...o });
+  assert.equal(ask({}), true);
+  assert.equal(ask({ nowMs: 30 * MIN }), false);
+  assert.equal(ask({ visible: false }), false);
+  assert.equal(ask({ updating: true }), false);
+  assert.equal(ask({ loaded: null }), false);
+  assert.equal(ask({ lastTryMs: 20 * MIN }), false); // the last try failed: wait as long again
+  assert.equal(ask({ lastTryMs: 20 * MIN, nowMs: 51 * MIN }), true);
+  assert.equal(ask({ loaded: answer({ history: "short", endDay: "2026-03-31" }, 0) }), false);
+});
+
+test("a used up limit keeps the server's words, any other failure has none", () => {
+  const code = "functions/resource-exhausted";
+  const text = "This account has loaded too many reports. Try again in 40 minutes.";
+  assert.equal(failureOf({ code, message: text }).reason, text);
+  assert.match(failureOf({ code, message: "Too many", details: { retryAfterSeconds: 9 } }).reason!, /9s/);
+  assert.equal(failureOf({ code, message: "resource-exhausted" }).reason, null); // the platform, not our limit
+  assert.equal(failureOf({ code: "functions/unavailable", message: "Down" }).reason, null);
+  assert.equal(failureOf(new Error("offline")).reason, null);
+  assert.equal(failureOf(null).reason, null);
 });

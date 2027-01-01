@@ -5,16 +5,17 @@ import type { AccountReport } from "../../api/account-report";
 import type { Website } from "../../types";
 import { folderHasPrefix } from "../folder-utils.ts";
 import { SLA_EXCLUDED_CHECK_TYPES } from "../sla.ts";
-import { attentionReasons, foldShared, isDownNow, sortRows, splitRows, type BlockedSpan, type RowExtras } from "./attention.ts";
+import { attentionReasons, foldShared, isDownNow, isFirewallError, sortRows, splitRows, type BlockedSpan, type RowExtras } from "./attention.ts";
 import { commonCause } from "./cause-words.ts";
-import { expiringOf, mergeShared, type Expiring } from "./coming-up.ts";
+import { expiringOf, mergeShared, unknownExpiries, type Expiring } from "./coming-up.ts";
 import { dayCells, isMeasured } from "./days.ts";
 import { groupOutages, isCalm, toEvents } from "./events.ts";
+import { dayKeyAt, formatDateTime, formatTime } from "./format.ts";
 import { heldIn, heldItem } from "./held.ts";
 import type { BuildReportModelInput, DayCell, MonitorRow, Outage, Period, ReportModel, Scope } from "./model-types";
 import { choosePeriod, isComparable, periodBefore } from "./period.ts";
 import { speedOf } from "./speed.ts";
-import { bornMs, DAY, isCutShort, outagesOf, ranInUntil, startedIn, timeIn, totalMs, uptimeIn } from "./spans.ts";
+import { bornMs, DAY, downIn, isCutShort, isLowerLimit, outagesOf, startedIn, timeIn, uptimeIn } from "./spans.ts";
 import { bestStreak, currentStreak } from "./streak.ts";
 import { buildVerdict, type VerdictRow } from "./verdict.ts";
 import { worthKnowing } from "./worth-knowing.ts";
@@ -29,6 +30,8 @@ interface RowContext {
   previous: Period | null;
   live: boolean;
   nowMs: number;
+  /** When we last counted, in words. */
+  countedTo: string;
   /** Ids of outages in a joint event. */
   joint: ReadonlySet<string>;
   expiring: ReadonlyMap<string, Expiring[]>;
@@ -59,16 +62,26 @@ function blockedAtEnd(report: AccountReport, check: Website, toMs: number): Bloc
   };
 }
 
-/** Down time between the start of the days before and the start of the period that no counted outage of those days explains. */
-function hasUncounted(report: AccountReport, checkId: string, previous: Period, untilMs: number): boolean {
-  return (report.checks[checkId]?.spans ?? []).some(([state, from, to]) => {
-    const startMs = from + report.historyStartMs;
-    return state === "d" && to + report.historyStartMs > previous.fromMs && startMs < untilMs && !(from > 0 && startedIn({ startMs }, previous));
-  });
+/**
+ * True when our checks failed after the last count, and the monitor is fine again.
+ *
+ * `lastDowntime` is the time of the last failed check that was written as down
+ * (functions/src/checks.ts). One failed check that still waits for confirmation,
+ * or that the second region did not see, does not set it. It moves on while an
+ * outage lasts, so it says nothing new when the monitor was down at the last
+ * count. A block by a firewall sets it too, and the next good check clears the
+ * error that told them apart. So this is never called an outage, and a monitor
+ * that was blocked before is left out.
+ */
+function failedSince(report: AccountReport, check: Website): boolean {
+  if (!check.lastDowntime || check.lastDowntime <= report.dataThroughMs || isFirewallError(check.lastError)) return false;
+  const spans = report.checks[check.id]?.spans ?? [];
+  return !spans.some(([state, , to]) => state === "b" || (state === "d" && to + report.historyStartMs >= report.dataThroughMs));
 }
 
-function statusOf(cells: readonly DayCell[], downNow: boolean, ageMs: number, livedMs: number, goneMs: number): MonitorRow["status"] {
-  if (downNow || cells.some((c) => c.state === "x")) return "down";
+function statusOf(down: boolean, ageMs: number, livedMs: number, goneMs: number, live: boolean): MonitorRow["status"] {
+  if (down) return "down";
+  if (!live && ageMs <= 0) return "later";
   if (ageMs < DAY) return "new";
   return goneMs * 10 > livedMs ? "unmeasured" : "clean";
 }
@@ -82,46 +95,72 @@ function buildRow({ check, bornMs: born, outages: loaded }: Loaded, c: RowContex
   const livedMs = Math.max(0, period.toMs - sinceMs);
   const blockedMs = timeIn(report, check.id, ["b"], sinceMs, period.toMs);
   const noDataMs = timeIn(report, check.id, ["n"], sinceMs, period.toMs);
+  const down = downIn(report, check.id, period, true);
+  const before = previous && downIn(report, check.id, previous, false);
+  // Later in the day than the cut, so it is in neither of the two sums.
+  const betweenMs = previous ? timeIn(report, check.id, ["d"], previous.toMs, period.fromMs) : 0;
   const downNow = live && isDownNow(check);
+  const onAtEnd = endsDown(report, check.id, period.toMs);
+  const uncounted = downNow ? (onAtEnd ? null : "down") : live && failedSince(report, check) ? "failed" : null;
+  const isDown = downNow || down.ms > 0;
   const blocked = blockedAtEnd(report, check, period.toMs);
   const own = outages.filter((o) => !c.joint.has(o.id));
+  const ownDown = own.length === outages.length ? down
+    : downIn(report, check.id, period, true, (startMs) => c.joint.has(`${check.id}:${startMs}`));
   const extras = extrasOf(report, check.id, period, own);
   const older = born < report.historyStartMs;
   const row: MonitorRow = {
-    check, cells, outages, downMs: totalMs(outages),
-    previousDownMs: previous && totalMs(loaded.filter((o) => startedIn(o, previous))),
-    status: statusOf(cells, downNow, period.toMs - born, livedMs, blockedMs + noDataMs),
+    check, cells, outages, downMs: down.ms, downAtLeast: down.atLeast, carried: down.carried, uncounted,
+    previousDownMs: before && before.ms, previousAtLeast: !!before?.atLeast,
+    noOutage: !isDown, noOutageBefore: before && before.ms === 0 && betweenMs === 0,
+    status: statusOf(isDown, period.toMs - born, livedMs, blockedMs + noDataMs, live),
     measuredDays: cells.filter(isMeasured).length,
     uptime: SLA_EXCLUDED_CHECK_TYPES.includes(check.type ?? "website") ? null : uptimeIn(report, check.id, sinceMs, period.toMs),
     best: bestStreak(cells, older),
-    current: currentStreak(loadedCells, older, downNow),
+    current: currentStreak(loadedCells, older, !live || downNow || uncounted !== null || !!check.disabled || notMeasuredToday(report, loadedCells)),
     attention: attentionReasons({
       n: period.n, timeZone: report.timeZone, nowMs: c.nowMs, blocked, extras,
       downNow: downNow ? { sinceMs: check.lastStatusChange ?? outages.find((o) => o.ongoing)?.startMs } : null,
       expiring: (c.expiring.get(check.id) ?? []).map((e) => e.item),
-      own, ownCut: own.some((o) => isCutShort(report, o.endMs)),
+      own, ownDown, failedAfter: uncounted === "failed" ? c.countedTo : null,
     }),
   };
   return {
-    row, extras, cut: outages.some((o) => isCutShort(report, o.endMs)), bornMs: born, downNow, paused: !!check.disabled, blocksNow: !!blocked?.still,
-    livedMs, blockedMs, noDataMs, ranInUntilMs: ranInUntil(report, check.id, period.fromMs),
-    downBeforeUncounted: !!previous && hasUncounted(report, check.id, previous, period.fromMs),
+    row, extras, bornMs: born, downNow, paused: !!check.disabled, blocksNow: !!blocked?.still, livedMs, blockedMs, noDataMs,
+    wholePeriod: livedMs > 0 && down.ms >= livedMs, onAtEnd,
   };
+}
+
+/** A part of today is counted, but not for this monitor. We cannot say that a run without an outage goes on. */
+function notMeasuredToday(report: AccountReport, cells: readonly DayCell[]): boolean {
+  const last = cells[cells.length - 1];
+  return !!last && !isMeasured(last) && report.dataThroughMs > report.dayStartsMs[last.index];
+}
+
+/** Down at the very end of the period. */
+function endsDown(report: AccountReport, checkId: string, toMs: number): boolean {
+  const at = toMs - report.historyStartMs;
+  return !!report.checks[checkId]?.spans.some(([state, from, to]) => state === "d" && from < at && to >= at);
 }
 
 /** The period before, or null when comparing with it would be unfair. */
 function comparablePeriod(report: AccountReport, period: Period, monitors: readonly Loaded[]): Period | null {
   const before = periodBefore(report, period);
   if (!before) return null;
-  const fair = isComparable(before, monitors.map((m) => {
-    const since = (p: Period): number => Math.max(p.fromMs, m.bornMs);
-    const gone = (p: Period): number => timeIn(report, m.check.id, ["b", "n"], since(p), p.toMs);
-    return {
-      bornMs: m.bornMs, hasOutage: m.outages.some((o) => startedIn(o, period)), beforeGoneMs: gone(before),
-      measured: [before, period].some((p) => p.toMs - since(p) > gone(p)),
-    };
+  const fair = isComparable(before, period, monitors.map((m) => {
+    const look = (p: Period): { goneMs: number; downMs: number } => ({
+      goneMs: timeIn(report, m.check.id, ["b", "n"], Math.max(p.fromMs, m.bornMs), p.toMs),
+      downMs: timeIn(report, m.check.id, ["d"], p.fromMs, p.toMs),
+    });
+    return { bornMs: m.bornMs, now: look(period), before: look(before) };
   }));
   return fair ? before : null;
+}
+
+/** "14:10", or "30 Dec, 20:10" when the last count was on another day. */
+function countedTo(report: AccountReport, nowMs: number): string {
+  const { dataThroughMs: ms, timeZone } = report;
+  return dayKeyAt(ms, timeZone) === dayKeyAt(nowMs, timeZone) ? formatTime(ms, timeZone) : formatDateTime(ms, timeZone);
 }
 
 export function buildReportModel({ report, checks, period: choice, scope, nowMs }: BuildReportModelInput): ReportModel {
@@ -129,15 +168,19 @@ export function buildReportModel({ report, checks, period: choice, scope, nowMs 
   // A domain monitor only knows when the domain expires. It is never up or down.
   const watched = scoped.filter((c) => c.type !== "domain");
   const outagesById = new Map(checks.map((c) => [c.id, outagesOf(report, c.id)]));
-  const monitors = watched.map((check): Loaded => ({ check, bornMs: bornMs(report, check), outages: outagesById.get(check.id) ?? [] }));
+  const loaded = watched.map((check): Loaded => ({ check, bornMs: bornMs(report, check), outages: outagesById.get(check.id) ?? [] }));
 
-  const period = choosePeriod(report, choice, monitors.map((m) => m.bornMs));
-  const previous = comparablePeriod(report, period, monitors);
+  const period = choosePeriod(report, choice, loaded.map((m) => m.bornMs));
   const live = period.toMs === report.dataThroughMs;
+  // One added after these days has nothing to say about them. Unless there is nothing else.
+  const inTime = live ? loaded : loaded.filter((m) => m.bornMs < period.toMs);
+  const monitors = inTime.length ? inTime : loaded;
+  const previous = comparablePeriod(report, period, monitors);
+  const counted = countedTo(report, nowMs);
 
   const calm = new Set([...outagesById].filter(([, list]) => isCalm(list, period.toMs)).map(([id]) => id));
   const groups = groupOutages([...outagesById.values()].flat().filter((o) => startedIn(o, period)), (id) => calm.has(id));
-  const shown = new Set(watched.map((c) => c.id));
+  const shown = new Set(monitors.map((m) => m.check.id));
   const events = toEvents(groups, (id) => shown.has(id));
   const joint = new Set(groups.filter((g) => g.length > 1).flat().map((o) => o.id));
 
@@ -146,14 +189,15 @@ export function buildReportModel({ report, checks, period: choice, scope, nowMs 
   const expiring = new Map<string, Expiring[]>();
   for (const e of each) expiring.set(e.item.checkId, [...(expiring.get(e.item.checkId) ?? []), e]);
 
-  const built = new Map(monitors.map((m) => [m.check.id, buildRow(m, { report, period, previous, live, nowMs, joint, expiring })]));
+  const built = new Map(monitors.map((m) => [m.check.id, buildRow(m, { report, period, previous, live, nowMs, countedTo: counted, joint, expiring })]));
   const { rows, folded } = foldShared({ rows: sortRows([...built.values()].map((b) => b.row)), expiring, nowMs, timeZone: report.timeZone });
   const sorted = rows.map((r) => built.get(r.check.id)!);
   const solo = rows.length === 1;
   const noun = watched.every((c) => (c.type ?? "website") === "website") ? "site" : "monitor";
+  const addedLater = loaded.length - monitors.length;
   return {
-    period, previous, solo, noun, rows, ...splitRows(rows, folded), events, comingUp: soon,
-    ...buildVerdict({ rows: sorted, noun, period, previous, live, events, timeZone: report.timeZone, domainOnly: scoped.length - watched.length }),
-    worthKnowing: worthKnowing({ solo, nowMs, timeZone: report.timeZone, comingUp: soon, rows: sorted, held: heldItem(heldIn(report, watched, period).length) }),
+    period, addedLater, expiryUnknown: unknownExpiries(scoped, nowMs), previous, solo, noun, rows, ...splitRows(rows, folded), events, comingUp: soon,
+    ...buildVerdict({ rows: sorted, noun, period, previous, live, events, isLowerLimit: (o) => isLowerLimit(report, o), timeZone: report.timeZone, countedTo: counted, addedLater, domainOnly: scoped.length - watched.length }),
+    worthKnowing: worthKnowing({ solo, nowMs, timeZone: report.timeZone, comingUp: soon, rows: sorted, held: heldItem(heldIn(report, monitors.map((m) => m.check), period).length) }),
   };
 }

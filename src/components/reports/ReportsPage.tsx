@@ -11,14 +11,13 @@ import { useAccountReport } from '@/hooks/useAccountReport';
 import { useChecks } from '@/hooks/useChecks';
 import { usePlan } from '@/hooks/usePlan';
 import { folderHasPrefix } from '@/lib/folder-utils';
-import { fitToPlan, historyFor, wantedHistory, type LoadedReport } from '@/lib/report-request';
+import { fitToPlan, historyFor, shouldUpdate, wantedHistory, type LoadedReport } from '@/lib/report-request';
 import { countedUpTo, periodDates, reportSummary } from '@/lib/report-summary';
 import { addDays, MAX_REPORT_DAYS, readReportChoice, writeReportChoice, type ReportChoice } from '@/lib/report-url';
 import { dayKeyAt, formatDate, formatDateTime } from '@/lib/reports/format';
 import { buildReportModel } from '@/lib/reports/model';
 import type { ReportAction, ReportModel, Scope, SheetKey } from '@/lib/reports/model-types';
 import { cn } from '@/lib/utils';
-import type { AccountReport } from '@/api/account-report';
 import type { Website } from '@/types';
 import { ComingUpCard } from './ComingUpCard';
 import { HistoryLimit } from './HistoryLimit';
@@ -31,12 +30,15 @@ import { VerdictCard } from './VerdictCard';
 import './reports.css';
 
 const LATE_MS = 12 * 60 * 60 * 1000;
+/** How often a visible tab looks at the clock. Only an answer over half an hour old makes a call. */
+const CLOCK_MS = 60 * 1000;
 const noLog = () => {};
 
-/** A reload starts the page over, because useChecks reads the monitors once. */
+/** Another account starts the page over, so it never shows the numbers of the one before. So does a retry after the monitors failed to load. */
 export function ReportsPage() {
+  const { accountId } = useAccount();
   const [attempt, setAttempt] = useState(0);
-  return <Reports key={attempt} onReload={() => setAttempt((n) => n + 1)} />;
+  return <Reports key={`${accountId}:${attempt}`} onReload={() => setAttempt((n) => n + 1)} />;
 }
 
 interface Shown {
@@ -49,24 +51,73 @@ function Reports({ onReload }: { onReload: () => void }) {
   const plan = usePlan();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
-  const { checks, loading: checksLoading, error: checksError } = useChecks(accountId, noLog, { realtime: false });
+  const { checks: newestChecks, loading: checksLoading, error: checksFailure, refresh: reloadChecks } = useChecks(accountId, noLog, { realtime: false });
+  const [checks, setChecks] = useState(newestChecks);
+  // A failed reload keeps the monitors we have.
+  const checksError = checksFailure !== null && newestChecks.length === 0;
   const timeZone = useMemo(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', []);
-  const today = dayKeyAt(Date.now(), timeZone);
+  const [now, setNow] = useState(() => Date.now());
+  const today = dayKeyAt(now, timeZone);
 
   const choice = useMemo(() => readReportChoice(params, today), [params, today]);
   const missing = choice.scope.kind === 'check' && checks.length > 0 && !checks.some((c) => c.id === (choice.scope as { id: string }).id);
   const scope = useMemo<Scope>(() => (missing ? { kind: 'all' } : choice.scope), [missing, choice]);
   const inScope = useMemo(() => checks.filter((c) => isInScope(c, scope)), [checks, scope]);
 
-  const { find, planDays, loading, waitSeconds, error, retry } = useAccountReport(timeZone, (days) =>
-    wantedHistory(fitToPlan(choice.period, days, today).period, today, inScope.length === 1, days));
+  // The tier says what the account keeps until the report does. A member works in an account on Pro.
+  const tierDays = plan.isLoading && !isMember ? null : plan.retentionDays;
+  const solo = choice.scope.kind === 'check' ? !missing : checksLoading ? null : inScope.length === 1;
+  const { find, planDays, loading, waitSeconds, error, retry, reload } = useAccountReport(timeZone, (days) =>
+    wantedHistory(fitToPlan(choice.period, days, today).period, today, solo, days ?? tierDays));
   const { period, limited } = useMemo(() => fitToPlan(choice.period, planDays, today), [choice, planDays, today]);
 
   const loaded = find(historyFor(period, today));
   const current = useMemo<Shown | null>(() => {
     if (!loaded || inScope.length === 0 || loaded.report.days.length === 0) return null;
-    return { loaded, model: buildReportModel({ report: loaded.report, checks, period, scope, nowMs: loaded.atMs }) };
-  }, [loaded, inScope, checks, period, scope]);
+    return { loaded, model: buildReportModel({ report: loaded.report, checks, period, scope, nowMs: Math.max(now, loaded.atMs) }) };
+  }, [loaded, inScope, checks, period, scope, now]);
+
+  // An update loads the monitors, then the report. Both are shown at once when both are there.
+  const [checksUpdate, setChecksUpdate] = useState<'idle' | 'busy' | 'failed'>('idle');
+  if (checks !== newestChecks && checksUpdate !== 'busy' && !loaded?.stale) setChecks(newestChecks);
+  const updateFailed = checksUpdate === 'failed' || (!!loaded?.stale && error !== null);
+  const updating = checksUpdate === 'busy' || (!!loaded?.stale && !updateFailed);
+  const lastTry = useRef(0);
+  const update = async () => {
+    lastTry.current = Date.now(); // at once, so two events in a row start one update
+    setChecksUpdate('busy');
+    const ok = await reloadChecks();
+    setNow(Date.now());
+    setChecksUpdate(ok ? 'idle' : 'failed');
+    if (ok) reload();
+  };
+  const updateIfOld = useRef(() => {});
+  useEffect(() => {
+    updateIfOld.current = () => {
+      const visible = document.visibilityState === 'visible';
+      if (shouldUpdate({ loaded, visible, updating, lastTryMs: lastTry.current, nowMs: Date.now() })) void update();
+    };
+  });
+  // The timer is for a screen that nobody touches. It only runs while the tab is visible.
+  useEffect(() => {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const check = () => updateIfOld.current();
+    const onVisibility = () => {
+      clearInterval(timer);
+      if (document.visibilityState !== 'visible') return;
+      timer = setInterval(check, CLOCK_MS);
+      setNow(Date.now());
+      check();
+    };
+    if (document.visibilityState === 'visible') timer = setInterval(check, CLOCK_MS);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', check);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', check);
+    };
+  }, []);
 
   // While another period is on its way, the last one stays, dimmed.
   const last = useRef<Shown | null>(null);
@@ -77,13 +128,16 @@ function Reports({ onReload }: { onReload: () => void }) {
   const shown = current ?? (waiting && inScope.length > 0 ? last.current : null);
 
   const top = useRef<HTMLDivElement>(null);
-  const [sheet, setSheet] = useState<{ key: SheetKey; report: AccountReport } | null>(null);
+  // The side panel keeps the numbers it was opened with, so an update never moves what is being read.
+  const [sheet, setSheet] = useState<(Shown & { key: SheetKey; open: boolean }) | null>(null);
+  const closeSheet = () => setSheet((s) => s && { ...s, open: false });
   const [openEvent, setOpenEvent] = useState<{ id: string; nonce: number } | null>(null);
   const [lockedAsked, setLockedAsked] = useState(false);
   const [copied, markCopied] = useCopiedKey();
 
   const choose = (next: ReportChoice) => {
-    setSheet(null);
+    closeSheet();
+    setNow(Date.now());
     setOpenEvent(null);
     setLockedAsked(false);
     setParams((now) => writeReportChoice(now, next));
@@ -97,7 +151,7 @@ function Reports({ onReload }: { onReload: () => void }) {
       const reach = Math.min(MAX_REPORT_DAYS, shown.loaded.report.planDays);
       choose({ scope, period: reach === 90 ? { days: 90 } : { from: addDays(today, 1 - reach), to: today } });
     }
-    setSheet(null);
+    closeSheet();
     setOpenEvent((before) => ({ id, nonce: (before?.nonce ?? 0) + 1 }));
   };
 
@@ -115,7 +169,7 @@ function Reports({ onReload }: { onReload: () => void }) {
         scrollToElement(top.current);
         break;
       case 'sheet':
-        setSheet({ key: action.sheet, report: shown.loaded.report });
+        setSheet((s) => ({ ...(s?.open ? s : shown), key: action.sheet, open: true }));
         break;
       case 'speed':
         break; // No speed card in this release.
@@ -147,7 +201,7 @@ function Reports({ onReload }: { onReload: () => void }) {
     />
   );
 
-  if (!checksLoading && !checksError && checks.length === 0) {
+  if (!checksLoading && !checksError && newestChecks.length === 0) {
     return (
       <PageContainer>
         {header}
@@ -161,9 +215,9 @@ function Reports({ onReload }: { onReload: () => void }) {
     );
   }
 
-  // The tier is only a guess until the report says what the account really keeps.
-  const knownPlanDays = planDays ?? (isMember || plan.isLoading ? null : plan.retentionDays);
-  const failed = checksError !== null || (error !== null && !current);
+  const knownPlanDays = planDays ?? (isMember ? null : tierDays);
+  const failed = checksError || (error !== null && !current);
+  const late = shown !== null && endsNow(shown) && Math.max(now, shown.loaded.atMs) - shown.loaded.report.dataThroughMs > LATE_MS;
 
   return (
     <PageContainer>
@@ -183,17 +237,21 @@ function Reports({ onReload }: { onReload: () => void }) {
         {(limited || lockedAsked) && knownPlanDays !== null && <HistoryLimit planDays={knownPlanDays} canUpgrade={!isMember} tier={plan.tier} />}
         {missing && <Notice>That monitor is no longer in this account.</Notice>}
         {waitSeconds !== null && <Notice icon={<Clock />}>Many reports at once. Trying again in {waitSeconds} seconds.</Notice>}
-        {shown && endsNow(shown) && shown.loaded.atMs - shown.loaded.report.dataThroughMs > LATE_MS && (
+        {shown && late && !updating && !updateFailed && (
           <Notice icon={<Clock />}>
             Our numbers are delayed. Counted up to {formatDateTime(shown.loaded.report.dataThroughMs, shown.loaded.report.timeZone)}.
           </Notice>
         )}
-        {error && current && (
-          <Notice action={<RetryButton onClick={retry} />}>We could not load the older history, so this shows less of it.</Notice>
+        {updateFailed && current ? (
+          <Notice action={!error?.reason && <RetryButton onClick={() => void update()} />}>
+            We could not update this report. It shows how things were on {formatDateTime(current.loaded.atMs, timeZone)}. {error?.reason}
+          </Notice>
+        ) : error && current && (
+          <Notice action={!error.reason && <RetryButton onClick={retry} />}>We could not load the older history, so this shows less of it. {error.reason}</Notice>
         )}
 
         {failed ? (
-          <Panel action={<RetryButton onClick={checksError ? onReload : retry} />}>We could not load your report.</Panel>
+          <Panel action={!error?.reason && <RetryButton onClick={checksError ? onReload : retry} />}>{error?.reason ?? 'We could not load your report.'}</Panel>
         ) : !checksLoading && inScope.length === 0 ? (
           <Panel>No monitors in this folder.</Panel>
         ) : shown ? (
@@ -202,24 +260,25 @@ function Reports({ onReload }: { onReload: () => void }) {
             className={cn('space-y-6 transition-opacity motion-reduce:transition-none', waiting && 'pointer-events-none opacity-50')}
           >
             <VerdictCard model={shown.model} onAction={act} />
-            <CardSlot id="record"><RecordCard model={shown.model} report={shown.loaded.report} onAction={act} /></CardSlot>
-            <CardSlot id="outages">
-              <OutagesCard model={shown.model} report={shown.loaded.report} onAction={act} openEvent={current && openEvent} />
-            </CardSlot>
+            {/* Today alone has no days until something of it is counted. */}
+            {shown.model.period.n > 0 && (
+              <>
+                <CardSlot id="record"><RecordCard model={shown.model} report={shown.loaded.report} onAction={act} /></CardSlot>
+                <CardSlot id="outages">
+                  <OutagesCard model={shown.model} report={shown.loaded.report} onAction={act} openEvent={current && openEvent} />
+                </CardSlot>
+              </>
+            )}
             <CardSlot id="soon"><ComingUpCard model={shown.model} report={shown.loaded.report} onAction={act} /></CardSlot>
-            <Footnote {...shown} />
-            <ReportSheet
-              model={shown.model}
-              report={shown.loaded.report}
-              onAction={act}
-              sheet={sheet && moveSheet(sheet.key, sheet.report, shown.loaded.report)}
-              onClose={() => setSheet(null)}
-            />
+            <Footnote {...shown} nowMs={Math.max(now, shown.loaded.atMs)} />
           </div>
         ) : loaded && !checksLoading ? (
           <Panel>We have no history for these dates.</Panel>
         ) : (
           <ReportSkeleton solo={!checksLoading && inScope.length === 1} rows={checksLoading ? 6 : Math.min(inScope.length, 6)} />
+        )}
+        {sheet && (
+          <ReportSheet model={sheet.model} report={sheet.loaded.report} onAction={act} sheet={sheet.open ? sheet.key : null} onClose={closeSheet} />
         )}
       </div>
     </PageContainer>
@@ -229,13 +288,6 @@ function Reports({ onReload }: { onReload: () => void }) {
 function isInScope(check: Website, scope: Scope): boolean {
   if (scope.kind === 'check') return check.id === scope.id;
   return scope.kind === 'all' || folderHasPrefix(check.folder, scope.path);
-}
-
-/** A longer history shifts the day indexes, so an open day keeps its date. */
-function moveSheet(key: SheetKey, from: AccountReport, to: AccountReport): SheetKey | null {
-  if (key.kind !== 'day' || from === to) return key;
-  const index = to.days.indexOf(from.days[key.index]);
-  return index < 0 ? null : { ...key, index };
 }
 
 function scrollToElement(element: HTMLElement | null) {
@@ -251,13 +303,12 @@ function CardSlot({ id, children }: { id: string; children: ReactNode }) {
 }
 
 /** False for a range that ended before the newest numbers. */
-const endsNow = ({ model, loaded }: Shown): boolean => model.period.toMs >= loaded.report.dataThroughMs;
+const endsNow = ({ model, loaded }: Shown): boolean => model.period.n === 0 || model.period.toMs >= loaded.report.dataThroughMs;
 
-function Footnote(shown: Shown) {
-  const { model, loaded } = shown;
-  const { report, atMs } = loaded;
+function Footnote({ nowMs, ...shown }: Shown & { nowMs: number }) {
+  const { model, loaded: { report } } = shown;
   // The end of the last whole day is the start of the next: one ms earlier names the day it belongs to.
-  const end = endsNow(shown) ? countedUpTo(report.dataThroughMs, atMs, report.timeZone) : `the end of ${formatDate(model.period.toMs - 1, report.timeZone)}`;
+  const end = endsNow(shown) ? countedUpTo(report.dataThroughMs, nowMs, report.timeZone) : `the end of ${formatDate(model.period.toMs - 1, report.timeZone)}`;
   return (
     <p className="max-w-[70em] text-xs text-pretty text-muted-foreground">
       Counted from the checks we ran up to {end}. Maintenance, blocked time and time without data never count as up or down.

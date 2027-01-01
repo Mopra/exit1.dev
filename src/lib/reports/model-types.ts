@@ -18,8 +18,29 @@ export interface Period { n: number; from: number; to: number; fromMs: number; t
 export interface DayCell { index: number; day: string; state: "c"|"m"|"b"|"o"|"x"; downMs: number; fresh: boolean; partial: boolean }
 export interface Outage { id: string; checkId: string; startMs: number; endMs: number; ongoing: boolean; facts?: OutageFacts }
 export interface OutageEvent { id: string; startMs: number; outages: Outage[]; hidden: number; longestMs: number }
-export interface MonitorRow { check: Website; cells: DayCell[]; outages: Outage[]; downMs: number; previousDownMs: number | null;
-  status: "clean" | "down" | "unmeasured" | "new"; measuredDays: number;
+export interface MonitorRow { check: Website; cells: DayCell[];
+  /** Those that began in the period. Only the count goes by that. */
+  outages: Outage[];
+  /** Down time inside the period: always the sum of the days. */
+  downMs: number;
+  /** We did not see all of it, so `downMs` is a lower limit. */
+  downAtLeast: boolean;
+  /** An outage from before the period ran in. `untilMs` is null when we did not see it end in the period. */
+  carried: { untilMs: number | null } | null;
+  /**
+   * After the last count, so nothing of it is in `downMs`. "down": it is down now. "failed": our checks
+   * failed and it is fine again. That can have been a block by a firewall, so it is not called an outage.
+   */
+  uncounted: "down" | "failed" | null;
+  /** Down time inside the period before. Null without a comparison. */
+  previousDownMs: number | null;
+  previousAtLeast: boolean;
+  /** We know of no outage at all: not in the period and not now. */
+  noOutage: boolean;
+  /** The same for the days before. Null without a comparison. */
+  noOutageBefore: boolean | null;
+  /** "down": an outage in any of those ways. "later": added after the period. */
+  status: "clean" | "down" | "unmeasured" | "new" | "later"; measuredDays: number;
   /** Time up divided by time measured inside the period, 0 to 1. Null when nothing was measured, or when this kind of check has no uptime. */
   uptime: number | null;
   best: Streak; current: Streak; attention: AttentionReason[] }
@@ -30,6 +51,13 @@ export interface VerdictPart { text: string; action?: ReportAction }
 export type ReportAction = { type: "goto"; card: "record"|"outages"|"speed"|"soon" } | { type: "event"; id: string }
   | { type: "scope"; scope: Scope } | { type: "sheet"; sheet: SheetKey } | { type: "speed"; checkId: string };
 export type SheetKey = { kind: "compare"|"clean"|"held" } | { kind: "day"; checkId: string; index: number } | { kind: "slower"; checkId: string };
-export interface ReportModel { period: Period; previous: Period | null; solo: boolean; noun: "site"|"monitor"; rows: MonitorRow[];
+export interface ReportModel {
+  /** `n` is 0 when nothing of the chosen days is counted. Then there are no cells, and no day to show. */
+  period: Period;
+  /** Monitors left out because they were added after the period. */
+  addedLater: number;
+  /** Monitors with an expiry date too old to trust. */
+  expiryUnknown: number;
+  previous: Period | null; solo: boolean; noun: "site"|"monitor"; rows: MonitorRow[];
   attention: MonitorRow[]; middle: MonitorRow[]; quiet: MonitorRow[]; events: OutageEvent[]; comingUp: ComingUpItem[];
   headline: VerdictPart[]; sub: VerdictPart[]; worthKnowing: { icon: string; tone: string; text: string; action: ReportAction }[] }

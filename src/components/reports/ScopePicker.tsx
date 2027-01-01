@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/Button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { folderHasPrefix, getAncestorPaths, normalizeFolder } from '@/lib/folder-utils';
 import { formatNumber } from '@/lib/reports/format';
+import { nameOf } from '@/lib/reports/spans';
 import type { Scope } from '@/lib/reports/model-types';
 import { allOf } from '@/lib/reports/words';
 import type { Website } from '@/types';
@@ -35,7 +36,7 @@ export function ScopePicker({ checks, scope, onScope }: ScopePickerProps) {
   const words = search.trim().toLowerCase();
   const foundFolders = folders.filter((f) => f.path.toLowerCase().includes(words));
   // A heartbeat's address is its secret ping token, so only its name is searched.
-  const foundChecks = checks.filter((c) => `${c.name} ${c.type === 'heartbeat' ? '' : c.url}`.toLowerCase().includes(words));
+  const foundChecks = checks.filter((c) => `${nameOf(c)} ${c.type === 'heartbeat' ? '' : c.url}`.toLowerCase().includes(words));
 
   const handleOpen = (next: boolean) => {
     setOpen(next);
@@ -46,7 +47,8 @@ export function ScopePicker({ checks, scope, onScope }: ScopePickerProps) {
     onScope(next);
   };
 
-  const label = scope.kind === 'all' ? all : scope.kind === 'folder' ? scope.path : checks.find((c) => c.id === scope.id)?.name ?? all;
+  const picked = scope.kind === 'check' ? checks.find((c) => c.id === scope.id) : undefined;
+  const label = scope.kind === 'all' ? all : scope.kind === 'folder' ? scope.path : picked ? nameOf(picked) : all;
   const Icon = scope.kind === 'all' ? Layers : scope.kind === 'folder' ? Folder : Globe;
 
   return (
@@ -84,7 +86,7 @@ export function ScopePicker({ checks, scope, onScope }: ScopePickerProps) {
           {foundChecks.length > 0 && <Heading>{noun === 'site' ? 'Sites' : 'Monitors'}</Heading>}
           {foundChecks.slice(0, MOST_MATCHES).map((check) => (
             <Option key={check.id} icon={Globe} selected={scope.kind === 'check' && scope.id === check.id} onClick={() => choose({ kind: 'check', id: check.id })}>
-              {check.name}
+              {nameOf(check)}
             </Option>
           ))}
           {foundChecks.length > MOST_MATCHES && (

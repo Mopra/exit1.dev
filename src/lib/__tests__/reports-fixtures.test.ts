@@ -31,7 +31,7 @@ function assertConsistent(name: string, { report, checks, model }: ReportFixture
   for (const r of model.rows) {
     assert.equal(r.cells.length, model.period.n, name);
     assert.equal(r.cells[0].index, model.period.from, name);
-    assert.equal(r.downMs, r.outages.reduce((s, o) => s + o.endMs - o.startMs, 0), name);
+    assert.equal(r.downMs, r.cells.reduce((s, c) => s + c.downMs, 0), name);
   }
 }
 
@@ -50,6 +50,27 @@ test("the three prototype states keep the prototype's numbers", () => {
   assert.equal(text(six.model.headline), "3 of 6 monitors had a clean month. Shop, Website and API went down together on 17 Dec, for up to 42 min.");
   assert.equal(text(six.model.sub), "All down time added up is about 2 h 6 min, 39 min more than in the 30 days before.");
   assert.equal(text(fifty.model.headline), "42 of 50 sites had a clean month. Fjord Kitchens was down longest, about 3 h 10 min.");
+});
+
+test("what the fixtures promise the cards", () => {
+  const { oneR2, sixR2, fiftyR2, odd } = reportFixtures;
+  const look = (f: ReportFixture) => f.model.attention.map((r) => `${r.check.name}: ${r.attention.map((a) => a.text).join(", ")}`);
+  const know = (f: ReportFixture) => f.model.worthKnowing.map((w) => w.text);
+  assert.deepEqual([look(oneR2), know(oneR2)], [[], []]);
+  assert.deepEqual(look(sixR2), ["Customer portal: Certificate expires in 9 days, on 9 Jan, Slower since about 14 Dec"]);
+  assert.deepEqual(know(sixR2), [
+    "Customer portal: certificate expires in 9 days", "Customer portal got slower: 765 ms, was 419 ms", "4 false alarms held back. No alert was sent for them.",
+  ]);
+  assert.deepEqual(look(fiftyR2), [
+    "Ridge Outdoor: Certificate expires in 6 days, on 6 Jan",
+    "Northgate Vets: Has blocked our checks since 22 Dec, so we cannot say if it was up",
+    "Fjord Kitchens: Down about 3 h 10 min on 19 Dec: certificate expired",
+    "Lakeside Dental: Went down 6 times: mostly server error (500)",
+    "Copper Lane Jewelry: Slower since about 10 Dec",
+  ]);
+  assert.equal(text(odd.model.headline), "Checkout is down right now.");
+  assert.equal(odd.model.attention[0].attention[0].text, "Down now, since 13:32");
+  assert.deepEqual([fiftyR2.model.attention.length, fiftyR2.model.middle.length, fiftyR2.model.quiet.length], [5, 5, 40]);
 });
 
 test("R2 only adds: without its fields the report is the same", () => {

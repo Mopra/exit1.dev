@@ -5,11 +5,14 @@ import { formatTime } from "./format.ts";
 import type { Period, PeriodChoice } from "./model-types";
 import { MINUTE } from "./spans.ts";
 
-/** The last n local days, or the chosen ones, as far as they are loaded. Starts no earlier than the oldest monitor. */
+/**
+ * The last n local days, or the chosen ones, as far as they are loaded. Starts no
+ * earlier than the oldest monitor. Chosen days of which nothing is loaded give an
+ * empty period (n is 0), never a neighbour that was not asked for.
+ */
 export function choosePeriod(report: AccountReport, choice: PeriodChoice, births: readonly number[]): Period {
   const { days, dayStartsMs, dataThroughMs } = report;
-  const last = days.length - 1;
-  if (last < 0) return { n: 0, from: 0, to: 0, fromMs: dataThroughMs, toMs: dataThroughMs };
+  if (!days.length) return { n: 0, from: 0, to: 0, fromMs: dataThroughMs, toMs: dataThroughMs };
   let from: number;
   let to: number;
   if ("days" in choice) {
@@ -18,8 +21,13 @@ export function choosePeriod(report: AccountReport, choice: PeriodChoice, births
   } else {
     const [first, final] = choice.from <= choice.to ? [choice.from, choice.to] : [choice.to, choice.from];
     const begin = days.findIndex((d) => d >= first);
-    from = begin < 0 ? last : begin;
-    to = Math.max(from + 1, days.filter((d) => d <= final).length);
+    from = begin < 0 ? days.length : begin;
+    to = days.filter((d) => d <= final).length;
+    // Today, just after midnight: the last count was yesterday.
+    if (from >= to || dayStartsMs[from] >= dataThroughMs) {
+      const atMs = final < days[0] ? dayStartsMs[0] : dataThroughMs;
+      return { n: 0, from, to: from, fromMs: atMs, toMs: atMs };
+    }
   }
   const oldest = births.reduce((min, ms) => Math.min(min, ms), Infinity);
   if (births.length) while (from < to - 1 && dayStartsMs[from + 1] <= oldest) from++;
@@ -52,25 +60,29 @@ export function periodBefore(report: AccountReport, period: Period): Period | nu
 
 export interface ComparableMonitor {
   bornMs: number;
-  /** It has an outage in the period itself. */
-  hasOutage: boolean;
-  /** Measured at all, in this period or the one before. */
-  measured: boolean;
-  /** Blocked time plus time without data in the period before. */
-  beforeGoneMs: number;
+  /** How much of each period we could not measure, and the down time in it. */
+  now: { goneMs: number; downMs: number };
+  before: { goneMs: number; downMs: number };
 }
 
+/** Nine tenths of the time it existed in the period was measured. */
+const wellMeasured = (goneMs: number, livedMs: number): boolean => goneMs * 10 <= livedMs;
+
 /**
- * Whether both periods saw about the same monitors, and the first one was really
- * measured. A monitor we measured in neither, such as a paused one, adds nothing
- * to either side and has no say.
+ * Whether both periods saw about the same monitors, and both were really
+ * measured. A monitor with down time in one of them must be measured in the
+ * other too, or "less" could mean "we did not look". One we measured in neither,
+ * such as a paused one, adds nothing to either side and has no say.
  */
-export function isComparable(before: Period, all: readonly ComparableMonitor[]): boolean {
-  const monitors = all.filter((m) => m.measured);
+export function isComparable(before: Period, now: Period, all: readonly ComparableMonitor[]): boolean {
+  const lived = (m: ComparableMonitor, p: Period): number => Math.max(0, p.toMs - Math.max(p.fromMs, m.bornMs));
+  const monitors = all.filter((m) => lived(m, before) > m.before.goneMs || lived(m, now) > m.now.goneMs);
   const existed = monitors.filter((m) => m.bornMs <= before.fromMs).length;
   if (!monitors.length || existed * 10 < monitors.length * 9) return false;
-  if (monitors.some((m) => m.hasOutage && m.bornMs > before.fromMs)) return false;
-  const lived = monitors.reduce((sum, m) => sum + Math.max(0, before.toMs - Math.max(before.fromMs, m.bornMs)), 0);
-  const gone = monitors.reduce((sum, m) => sum + m.beforeGoneMs, 0);
-  return gone * 10 <= lived;
+  for (const m of monitors) {
+    if (m.now.downMs && (m.bornMs > before.fromMs || !wellMeasured(m.before.goneMs, lived(m, before)))) return false;
+    if (m.before.downMs && !wellMeasured(m.now.goneMs, lived(m, now))) return false;
+  }
+  const sum = (of: (m: ComparableMonitor) => number): number => monitors.reduce((total, m) => total + of(m), 0);
+  return wellMeasured(sum((m) => m.before.goneMs), sum((m) => lived(m, before))) && wellMeasured(sum((m) => m.now.goneMs), sum((m) => lived(m, now)));
 }

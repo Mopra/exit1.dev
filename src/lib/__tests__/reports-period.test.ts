@@ -24,8 +24,8 @@ test("chosen dates: whole days, both included, in either order, never outside wh
   assert.deepEqual(choosePeriod(report, { from: "2026-12-10", to: "2026-12-01" }, OLD), p);
   assert.equal(choosePeriod(report, { from: "2026-12-30", to: "2027-02-01" }, OLD).toMs, THROUGH);
   assert.equal(choosePeriod(report, { from: "2020-01-01", to: "2026-12-31" }, OLD).n, 181);
-  assert.equal(choosePeriod(report, { from: "2020-01-01", to: "2020-01-02" }, OLD).n, 1);
-  assert.equal(choosePeriod(report, { from: "2030-01-01", to: "2030-01-02" }, OLD).n, 1);
+  assert.equal(choosePeriod(report, { from: "2020-01-01", to: "2020-01-02" }, OLD).n, 0, "never another day than the one asked for");
+  assert.equal(choosePeriod(report, { from: "2030-01-01", to: "2030-01-02" }, OLD).n, 0);
 });
 
 test("a young account starts at its oldest monitor", () => {
@@ -76,22 +76,29 @@ test("the cut keeps the clock time when one of the days has 23 or 25 hours", () 
   assert.equal(cut(utc("2026-10-11 03:30"), "Australia/Lord_Howe"), "4 Oct, 14:30");
 });
 
-test("comparable: nine in ten existed, none of the new ones went down, nine tenths measured", () => {
+test("comparable: nine in ten existed, and nine tenths of both periods measured", () => {
   const before = { n: 10, from: 0, to: 10, fromMs: 0, toMs: 10 * DAY };
-  const m = (bornMs = -1, hasOutage = false, beforeGoneMs = 0, measured = true) => ({ bornMs, hasOutage, beforeGoneMs, measured });
+  const now = { n: 10, from: 10, to: 20, fromMs: 10 * DAY, toMs: 20 * DAY };
+  const m = (bornMs = -1, before = { goneMs: 0, downMs: 0 }, now = { goneMs: 0, downMs: 0 }) => ({ bornMs, before, now });
+  const gone = (goneMs: number, downMs = 0) => ({ goneMs, downMs });
   const many = (n: number, one = m()) => Array.from({ length: n }, () => one);
-  assert.equal(isComparable(before, []), false);
-  assert.equal(isComparable(before, [m(0)]), true);
-  assert.equal(isComparable(before, [m(1)]), false);
-  assert.equal(isComparable(before, [...many(9), m(5 * DAY)]), true, "90%");
-  assert.equal(isComparable(before, [...many(8), m(5 * DAY)]), false, "under 90%");
-  assert.equal(isComparable(before, [...many(9), m(5 * DAY, true)]), false, "the new one has an outage");
-  assert.equal(isComparable(before, [m(-1, true, DAY)]), true, "90% measured");
-  assert.equal(isComparable(before, [m(-1, true, DAY + 1)]), false);
-  const paused = m(-1, false, 10 * DAY, false);
-  assert.equal(isComparable(before, [m(), paused, paused]), true, "never measured, so no say");
-  assert.equal(isComparable(before, [m(), m(5 * DAY, false, 0, false)]), true, "nor in who existed");
-  assert.equal(isComparable(before, [paused]), false);
+  const fair = (...all: ReturnType<typeof m>[]) => isComparable(before, now, all);
+  assert.equal(fair(), false);
+  assert.equal(fair(m(0)), true);
+  assert.equal(fair(m(1)), false);
+  assert.equal(fair(...many(9), m(5 * DAY)), true, "90%");
+  assert.equal(fair(...many(8), m(5 * DAY)), false, "under 90%");
+  assert.equal(fair(...many(9), m(5 * DAY, gone(0), gone(0, MIN))), false, "the new one has an outage");
+  assert.equal(fair(m(-1, gone(DAY))), true, "90% measured");
+  assert.equal(fair(m(-1, gone(DAY + 1))), false);
+  assert.equal(fair(m(-1, gone(0), gone(DAY))), true, "the same for the period itself");
+  assert.equal(fair(m(-1, gone(0), gone(DAY + 1))), false);
+  const paused = m(-1, gone(10 * DAY), gone(10 * DAY));
+  assert.equal(fair(m(), paused, paused), true, "never measured, so no say");
+  assert.equal(fair(paused), false);
+  assert.equal(fair(...many(50), m(-1, gone(0), gone(5 * DAY))), true, "one in many that had no outage");
+  assert.equal(fair(...many(50), m(-1, gone(0, MIN), gone(5 * DAY))), false, "it was down before, and now we hardly looked");
+  assert.equal(fair(...many(50), m(-1, gone(5 * DAY), gone(0, MIN))), false, "and the other way around");
 });
 
 test("a monitor paused all along keeps the comparison, one paused for only the first period does not", () => {

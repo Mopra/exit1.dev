@@ -1,9 +1,9 @@
 import { Fragment, memo } from "react";
 import type { AccountReport } from "@/api/account-report";
 import type { MonitorRow, Period, ReportAction } from "@/lib/reports/model-types";
-import { formatCount, formatDay } from "@/lib/reports/format";
-import { nameOf } from "@/lib/reports/spans";
-import { axisTicks, daysPerLine, downTimeWords, uptimeText } from "@/lib/reports-ribbon";
+import { formatDay } from "@/lib/reports/format";
+import { addressOf, nameOf } from "@/lib/reports/spans";
+import { axisTicks, daysPerLine, downTimeWords, outageWords, uptimeText } from "@/lib/reports-ribbon";
 import { Ribbon } from "./Ribbon";
 
 interface RibbonRowProps {
@@ -15,8 +15,8 @@ interface RibbonRowProps {
 }
 
 export const RibbonRow = memo(function RibbonRow({ row, period, report, onAction, onOpenDay }: RibbonRowProps) {
-  const { check, attention, outages } = row;
-  const down = downTimeWords(row, report);
+  const { check, attention } = row;
+  const down = downTimeWords(row);
   const uptime = uptimeText(row);
   return (
     <div className="rp-row">
@@ -27,7 +27,7 @@ export const RibbonRow = memo(function RibbonRow({ row, period, report, onAction
             ? attention.slice(0, 2).map((reason, i) => (
               <Fragment key={reason.text}>{i > 0 && ". "}<span className={`rp-${reason.tone}`}>{reason.text}</span></Fragment>
             ))
-            : outages.length ? formatCount(outages.length, "outage") : <span className="rp-host">{check.url.replace(/^https?:\/\//, "").replace(/\/$/, "")}</span>}
+            : outageWords(row) ?? <span className="rp-host">{addressOf(check) ?? "Heartbeat"}</span>}
         </p>
       </div>
       <Ribbon key={`${period.from}-${period.to}`} row={row} period={period} report={report} onOpenDay={onOpenDay} />

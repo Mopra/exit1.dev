@@ -5,12 +5,12 @@
 // two steps. When an outage has facts, more lanes and steps can be added here
 // without touching the drawing or the motion.
 
-import type { AccountReport, ReportCheckData } from "../api/account-report";
+import type { AccountReport } from "../api/account-report";
 import type { Website } from "../types";
 import type { Outage, OutageEvent } from "./reports/model-types";
 import { formatIntervalLabel } from "./check-intervals.ts";
 import { dayKeyAt, formatDate, formatDateTime, formatDuration, formatTime } from "./reports/format.ts";
-import { isCutShort, lengthOf, MINUTE, nameOf } from "./reports/spans.ts";
+import { edgesOf as endsOf, isLowerLimit, lengthOf, MINUTE, nameOf, type OutageEnd, type OutageStart } from "./reports/spans.ts";
 import { atLeast, roughly, upTo } from "./reports/words.ts";
 
 const DAY_MINUTES = 1440;
@@ -42,25 +42,17 @@ export interface ReplayTimeline extends View {
 
 // ----------------------------------------------------- where an outage begins and ends
 
-type Start = "seen" | "maintenance" | "unknown";
-type End = "up" | "ongoing" | "cut" | "maintenance" | "blocked" | "unmeasured";
-interface Edges { start: Start; end: End; startGapMs: number; endGapMs: number }
+interface Edges { start: OutageStart; end: OutageEnd; startGapMs: number; endGapMs: number }
 
 /**
  * What came right before and right after. An outage that touches time we did
  * not measure has no known start, or never came "back up" as far as we saw.
  */
 function edgesOf(outage: Outage, check: Website | undefined, report: AccountReport): Edges {
-  const data: ReportCheckData | undefined = report.checks[outage.checkId];
   const from = outage.startMs - report.historyStartMs;
   const to = outage.endMs - report.historyStartMs;
-  const spans = data?.spans ?? [];
-  const before = spans.find((s) => s[2] === from)?.[0];
-  const after = spans.find((s) => s[1] === to)?.[0];
-  const start: Start = from <= (data?.truncatedBefore ?? 0) || before === "n" || before === "b" ? "unknown"
-    : before === "m" ? "maintenance" : "seen";
-  const end: End = outage.ongoing ? "ongoing" : isCutShort(report, outage.endMs) ? "cut"
-    : after === "m" ? "maintenance" : after === "b" ? "blocked" : after === "n" ? "unmeasured" : "up";
+  const spans = report.checks[outage.checkId]?.spans ?? [];
+  const { start, end } = endsOf(report, outage);
   const interval = (check?.checkFrequency ?? 0) * MINUTE; // today's interval, the best we know
   const upSince = Math.max(0, ...spans.filter((s) => s[2] <= from).map((s) => s[2]));
   return {
@@ -160,20 +152,14 @@ function timeBeside(ms: number, besideMs: number, timeZone: string): string {
   return sameDay(ms, besideMs, timeZone) ? formatTime(ms, timeZone) : formatDateTime(ms, timeZone);
 }
 
-/** "about 42 min", "about 38 min so far", and "at least 2 h" when we did not see all of it. */
-export function outageLength(outage: Outage, report: AccountReport): string {
-  const { start, end } = edgesOf(outage, undefined, report);
-  const length = roughly(lengthOf(outage), start === "unknown" || end === "cut");
-  return outage.ongoing ? `${length} so far` : length;
-}
+/** "about 42 min", and "at least 2 h" when we did not see all of it. */
+export const outageLength = (outage: Outage, report: AccountReport): string => roughly(lengthOf(outage), isLowerLimit(report, outage));
 
-/** The length of its one outage. For several "up to 42 min", or "at least" when one of them was cut short. */
+/** The length of its one outage. For several "up to 42 min", or "at least" when we did not see all of one. */
 export function eventLength(event: OutageEvent, report: AccountReport): string {
   const longest = byLength(event.outages)[0];
   if (event.outages.length === 1) return outageLength(longest, report);
-  const cut = event.outages.some((o) => isCutShort(report, o.endMs));
-  const length = (cut ? atLeast : upTo)(lengthOf(longest));
-  return longest.ongoing ? `${length} so far` : length;
+  return (event.outages.some((o) => isLowerLimit(report, o)) ? atLeast : upTo)(lengthOf(longest));
 }
 
 /** "Down until 06:55", for the line under an outage's name. */
@@ -201,7 +187,7 @@ function endStep(outage: Outage, edges: Edges, heartbeat: boolean, report: Accou
   const step = { key: "end", atMs: outage.endMs };
   const length = outageLength(outage, report);
   switch (edges.end) {
-    case "ongoing": return { ...step, tone: "bad", title: "Still down", text: "This is as far as we have counted. It was not back up yet." };
+    case "ongoing": return { ...step, tone: "bad", title: "Still down", text: "This is as far as we have counted. We do not know yet when it came back." };
     case "cut": return { ...step, tone: "bad", title: "Still down", text: "Not back up by the end of this period." };
     case "maintenance": return { ...step, tone: "none", title: "Maintenance began", text: "From here on it does not count as down time." };
     case "blocked": return { ...step, tone: "none", title: "Blocked our checks", text: "From here on we cannot say if it was up." };
@@ -218,7 +204,7 @@ export function replayTimeline(outage: Outage, check: Website | undefined, repor
   const interval = check?.checkFrequency ? formatIntervalLabel(Math.round(check.checkFrequency * 60)).replace(/^1 /, "") : null;
   return {
     ...view,
-    ...(edges.start === "seen" ? { before: { title: "Up", text: heartbeat ? "The pings came in on time." : "Our checks got through fine." } } : {}),
+    ...(edges.start === "seen" ? { before: { title: "Up", text: "No outage was confirmed up to here." } } : {}),
     steps: [startStep(outage, edges, heartbeat), endStep(outage, edges, heartbeat, report)],
     lanes: [{
       key: "checks", label: heartbeat ? "Its pings" : "Our checks",
@@ -234,6 +220,14 @@ export function replayTimeline(outage: Outage, check: Website | undefined, repor
 
 export interface JointLane { outage: Outage; name: string; when: string; length: string; segments: Segment[]; solid: View }
 export interface JointTimeline extends View { lanes: JointLane[]; band: (View & { label: string }) | null; hasGap: boolean }
+
+/** How a lane says that we did not see it come back. */
+const LANE_END: Partial<Record<OutageEnd, (at: string) => string>> = {
+  ongoing: (at) => `, still down at ${at}`,
+  cut: () => ", still down when this period ends",
+  blocked: (at) => ` to ${at}, then blocked`,
+  unmeasured: (at) => ` to ${at}, then no data`,
+};
 
 const NUMBERS = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
 
@@ -277,12 +271,13 @@ export function jointTimeline(event: OutageEvent, checks: ReadonlyMap<string, We
   const gapMs = Math.max(...list.map(({ edges }) => Math.max(edges.startGapMs, edges.endGapMs)));
   const view = viewOf(event.outages, gapMs);
   const lanes = list.map(({ outage, edges }): JointLane => {
-    const end = timeBeside(outage.endMs, outage.startMs, tz);
+    const at = timeBeside(outage.endMs, outage.startMs, tz);
+    const length = lengthOf(outage);
     return {
       outage,
       name: nameIn(checks, outage),
-      when: edges.end === "ongoing" || edges.end === "cut" ? `${formatTime(outage.startMs, tz)}, still down` : `${formatTime(outage.startMs, tz)} to ${end}`,
-      length: formatDuration(lengthOf(outage)),
+      when: `${formatTime(outage.startMs, tz)}${LANE_END[edges.end]?.(at) ?? ` to ${at}`}`,
+      length: isLowerLimit(report, outage) ? atLeast(length) : formatDuration(length),
       segments: segmentsOf(outage, edges, view, report),
       solid: { fromMs: outage.startMs, toMs: outage.endMs - edges.endGapMs },
     };
