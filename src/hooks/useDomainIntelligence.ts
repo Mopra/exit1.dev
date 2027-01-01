@@ -3,7 +3,7 @@ import { db, auth } from '../firebase';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { apiClient } from '../api/client';
-import type { Website, DomainIntelligenceItem, DomainExpiryStatus } from '../types';
+import type { Website, DomainIntelligenceItem } from '../types';
 
 export interface UseDomainIntelligenceOptions {
   /** If false, fetches data once instead of subscribing to real-time updates. Default: true */
@@ -334,42 +334,4 @@ export function useDomainIntelligence(
     // State tracking
     refreshInProgress: refreshingIds,
   };
-}
-
-/**
- * Get status badge info based on days until expiry
- */
-export function getDomainStatusBadge(
-  status: DomainExpiryStatus,
-  daysUntilExpiry?: number,
-  opts?: { lastCheckedAt?: number; lastError?: string }
-): { label: string; variant: 'default' | 'secondary' | 'warning' | 'destructive' | 'outline' } {
-  if (status === 'error') {
-    return { label: 'Error', variant: 'outline' };
-  }
-
-  if (daysUntilExpiry === undefined) {
-    if (opts?.lastCheckedAt && !opts?.lastError) {
-      return { label: 'Monitored', variant: 'secondary' };
-    }
-    return { label: 'Unknown', variant: 'outline' };
-  }
-
-  if (daysUntilExpiry <= 0) {
-    return { label: 'Expired', variant: 'destructive' };
-  }
-
-  if (daysUntilExpiry <= 7) {
-    return { label: `${daysUntilExpiry}d`, variant: 'destructive' };
-  }
-
-  if (daysUntilExpiry <= 30) {
-    return { label: `${daysUntilExpiry}d`, variant: 'warning' };
-  }
-
-  if (daysUntilExpiry <= 90) {
-    return { label: `${daysUntilExpiry}d`, variant: 'secondary' };
-  }
-
-  return { label: `${daysUntilExpiry}d`, variant: 'default' };
 }

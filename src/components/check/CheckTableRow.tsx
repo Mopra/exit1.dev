@@ -30,7 +30,7 @@ import { CheckCountdown } from './CheckCountdown';
 import { useLazyRow } from '../../hooks/useLazyRow';
 import { getFolderBadgeClasses } from '../../lib/folder-utils';
 import { getRegionLabel, getTypeIcon, getTypeLabel, getSSLCertificateStatus, formatRecurringSummary, formatMaintenanceDuration, isDomainOnlyCheck } from '../../lib/check-utils';
-import { getDomainStatusBadge } from '../../hooks/useDomainIntelligence';
+import { getDomainStatusBadge } from '../../lib/domain-expiry-view';
 import { SeverityBadge } from './SeverityBadge';
 import { SilentCheckLabel } from './SilentCheckLabel';
 import { MethodNotAcceptedLabel } from './MethodNotAccepted';

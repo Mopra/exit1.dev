@@ -47,7 +47,7 @@ import {
 import type { Website } from '../../types';
 import { cn } from "../../lib/utils";
 import { getRegionLabel, getTypeIcon, getTypeLabel, getSSLCertificateStatus, formatRecurringSummary, formatMaintenanceDuration, isDomainOnlyCheck } from '../../lib/check-utils';
-import { getDomainStatusBadge } from '../../hooks/useDomainIntelligence';
+import { getDomainStatusBadge } from '../../lib/domain-expiry-view';
 import { getFolderBadgeClasses } from '../../lib/folder-utils';
 import { formatLastChecked, formatResponseTime, highlightText } from '../../utils/formatters.tsx';
 import { replayClass, useChangeCount } from '../../hooks/useChangeCount';

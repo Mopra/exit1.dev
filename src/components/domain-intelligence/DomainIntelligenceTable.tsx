@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useMemo, useEffect } from 'react';
 import ChecksTableShell from '../check/ChecksTableShell';
 import { FolderGroupHeaderRow } from '../check/FolderGroupHeaderRow';
-import { getDomainStatusBadge } from '../../hooks/useDomainIntelligence';
+import { getDomainStatusBadge, isExpiryDateMissing, NO_EXPIRY_DATE_TEXT } from '../../lib/domain-expiry-view';
 import { formatShortDate, formatRelativeTime } from '../../lib/format-date';
 import {
   MoreVertical,
@@ -81,7 +81,7 @@ const MobileDomainCard: React.FC<MobileDomainCardProps> = ({
           <p className="font-medium truncate">{highlightText(domain.domain, searchQuery)}</p>
           <p className="text-sm text-muted-foreground truncate">{highlightText(domain.checkName, searchQuery)}</p>
           <div className="mt-2 text-xs text-muted-foreground space-y-1">
-            <div>Expires: {!domain.expiryDate && domain.lastCheckedAt && !domain.lastError ? 'N/A (registry doesn\'t publish)' : formatShortDate(domain.expiryDate)}</div>
+            <div>Expires: {isExpiryDateMissing(domain) ? 'No date found, no expiry alerts' : formatShortDate(domain.expiryDate)}</div>
             <div>Last checked: {formatRelativeTime(domain.lastCheckedAt)}</div>
           </div>
         </div>
@@ -646,14 +646,14 @@ const DomainIntelligenceTable: React.FC<DomainIntelligenceTableProps> = ({
                     )}
                     {columnVisibility.expiryDate && (
                       <TableCell className="px-4 py-4">
-                        {!domain.expiryDate && domain.lastCheckedAt && !domain.lastError ? (
+                        {isExpiryDateMissing(domain) ? (
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <span className="text-sm font-mono text-muted-foreground/60 inline-flex items-center gap-1 cursor-help">
                                 N/A <Info className="w-3 h-3" />
                               </span>
                             </TooltipTrigger>
-                            <TooltipContent>This registry does not publish expiry dates</TooltipContent>
+                            <TooltipContent className="max-w-xs">{NO_EXPIRY_DATE_TEXT}</TooltipContent>
                           </Tooltip>
                         ) : (
                           <span className="text-sm font-mono text-muted-foreground">

@@ -33,6 +33,7 @@ import type { DomainIntelligenceItem } from '../types';
 import { cn } from '@/lib/utils';
 import { normalizeFolder, getFolderName, getFolderTheme } from '@/lib/folder-utils';
 import { formatLongDate, formatRelativeTime } from '@/lib/format-date';
+import { isExpiryDateMissing, NO_EXPIRY_DATE_TEXT } from '@/lib/domain-expiry-view';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import {
   Dialog,
@@ -448,7 +449,9 @@ const AddDomainModal: React.FC<AddDomainModalProps> = ({ onClose }) => {
     if (result.data?.id) {
       const refresh = await apiClient.refreshDomainExpiry(result.data.id);
       setSubmitting(false);
-      if (refresh.success) {
+      if (refresh.success && !refresh.data?.expiryDate) {
+        toast.warning(`${trimmed} was added. ${NO_EXPIRY_DATE_TEXT}`);
+      } else if (refresh.success) {
         toast.success(`Tracking ${trimmed}.`);
       } else {
         toast.success(`Tracking ${trimmed}. Initial RDAP fetch deferred to next scheduler tick.`);
@@ -857,7 +860,7 @@ const DomainSettingsPanel: React.FC<DomainSettingsPanelProps> = ({
 
   if (!domain) return null;
 
-  const expiryUnavailable = !domain.expiryDate && !!domain.lastCheckedAt && !domain.lastError;
+  const expiryUnavailable = isExpiryDateMissing(domain);
   
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -926,7 +929,7 @@ const DomainSettingsPanel: React.FC<DomainSettingsPanelProps> = ({
               </div>
               {expiryUnavailable ? (
                 <p className="text-xs text-muted-foreground">
-                  This domain's registry does not publish expiry dates, so expiry alerts are not available. Nameservers, status, and other registration data are still monitored.
+                  {NO_EXPIRY_DATE_TEXT}
                 </p>
               ) : isEditingThresholds ? (
                 <div className="space-y-3">

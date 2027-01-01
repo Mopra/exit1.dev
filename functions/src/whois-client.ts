@@ -218,6 +218,8 @@ const FIELD_PATTERNS = {
     /expires:\s*(.+)/i,
     /paid-till:\s*(.+)/i,
     /Renewal date:\s*\n?\s*(.+)/i,
+    /^Valid Until:\s*(.+)/im,     // SK-NIC .sk
+    /^Expiration Time:\s*(.+)/im, // CNNIC .cn
   ],
   createdDate: [
     /Creation Date:\s*(.+)/i,
@@ -225,6 +227,7 @@ const FIELD_PATTERNS = {
     /Registration Date:\s*(.+)/i,
     /created:\s*(.+)/i,
     /Registered:\s*(.+)/i,
+    /^Registration Time:\s*(.+)/im, // CNNIC .cn
   ],
   updatedDate: [
     /Updated Date:\s*(.+)/i,
@@ -233,6 +236,7 @@ const FIELD_PATTERNS = {
     /last-modified:\s*(.+)/i,
     /Modified:\s*(.+)/i,
     /^Changed:\s*(.+)/im,  // DENIC .de format
+    /^Updated:\s*(.+)/im,  // SK-NIC .sk: the first one is the domain's own
   ],
   registrar: [
     /Registrar:\s*\n?\s*(.+)/i,
@@ -458,7 +462,7 @@ const TLD_POST_PROCESSORS: Record<string, (result: RdapDomainInfo, raw: string) 
 /**
  * Parse a raw WHOIS response into the RdapDomainInfo interface.
  */
-function parseWhoisResponse(rawInput: string, tld: string): RdapDomainInfo {
+export function parseWhoisResponse(rawInput: string, tld: string): RdapDomainInfo {
   // Normalize line endings — WHOIS uses \r\n but our regexes expect \n.
   // Also collapse whitespace before `:` so aligned-column registries
   // (e.g., NIC Monaco's "Expires on         : 2027-01-08") match the
