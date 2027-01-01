@@ -1,6 +1,6 @@
 import * as logger from "firebase-functions/logger";
 import { CheckSeverity, Website, WebhookSettings, WebhookEvent, EmailSettings, SmsSettings } from './types';
-import { normalizeEventList } from './webhook-events';
+import { isTeamsUrl, normalizeEventList } from './webhook-events';
 import { daysLeftText, domainAlertCopy, type DomainAlertCopy } from './domain-alert-copy';
 import type { DomainNotice } from './domain-expiry-policy';
 import { firestore } from './init';
@@ -18,7 +18,14 @@ import {
   webhookAppliesToCheck,
 } from './alert-helpers';
 import { cleanSubject, capEmailRecipients, safeHref } from './alert-email';
-import { DISCORD_NO_MENTIONS, escapeSlack, isTelegramChatLinked, TELEGRAM_UNLINKED_ERROR } from './alert-webhook';
+import {
+  DISCORD_NO_MENTIONS,
+  dispatchPayloadWebhooks,
+  escapeSlack,
+  isTelegramChatLinked,
+  registerPayloadWebhookSender,
+  TELEGRAM_UNLINKED_ERROR,
+} from './alert-webhook';
 import { deliverSmsAlert, normalizeSmsBody, sendSmsMessage } from './alert-sms';
 import { sendTransactionalEmail } from './email-send';
 import {
@@ -121,7 +128,7 @@ export async function triggerDomainAlert(check: Website, notice: WarningNotice):
   });
 
   // Send webhooks
-  await dispatchDomainWebhooks(check.userId, event, payload, copy, check.id, check.folder);
+  await dispatchDomainWebhooks(check, event, payload, copy);
 
   // Send email
   await sendDomainAlertEmail(check.userId, check, payload, copy);
@@ -167,7 +174,7 @@ export async function triggerDomainRenewalAlert(
   });
 
   // Send webhooks
-  await dispatchDomainWebhooks(check.userId, event, payload, copy, check.id, check.folder);
+  await dispatchDomainWebhooks(check, event, payload, copy);
 
   // Send email (positive event)
   await sendDomainRenewalEmail(check.userId, check, payload, copy);
@@ -183,13 +190,12 @@ export async function triggerDomainRenewalAlert(
  * Dispatch domain webhooks to user's configured endpoints
  */
 async function dispatchDomainWebhooks(
-  userId: string,
+  check: Website,
   event: WebhookEvent,
   payload: DomainAlertPayload | DomainRenewalPayload,
-  copy: DomainAlertCopy,
-  checkId: string,
-  checkFolder?: string | null
+  copy: DomainAlertCopy
 ): Promise<void> {
+  const { userId } = check;
   try {
     const webhooksSnap = await firestore.collection('webhooks')
       .where('userId', '==', userId)
@@ -204,12 +210,12 @@ async function dispatchDomainWebhooks(
         const events = normalizeEventList(wh.events);
         if (!events.includes(event)) return false;
 
-        return webhookAppliesToCheck(wh, checkId, checkFolder);
+        return webhookAppliesToCheck(wh, check.id, check.folder);
       });
 
-    await Promise.allSettled(
-      webhooks.map(webhook => sendDomainWebhook(webhook, payload, copy))
-    );
+    // Same guards, queue and retries as the status alerts.
+    const queued: QueuedDomainAlert = { alert: payload, copy };
+    await dispatchPayloadWebhooks('domain', webhooks, check, event, { ...queued });
   } catch (error) {
     logger.warn('Failed to dispatch domain webhooks', { error, userId });
   }
@@ -219,8 +225,19 @@ async function dispatchDomainWebhooks(
 // SEND DOMAIN WEBHOOK
 // ============================================================================
 
+/** What the retry queue keeps, so a retry says exactly what the first try said. */
+interface QueuedDomainAlert {
+  alert: DomainAlertPayload | DomainRenewalPayload;
+  copy: DomainAlertCopy;
+}
+
+registerPayloadWebhookSender('domain', (webhook, payload) => {
+  const { alert, copy } = payload as unknown as QueuedDomainAlert;
+  return sendDomainWebhook(webhook, alert, copy);
+});
+
 /**
- * Send domain webhook to a specific endpoint
+ * Send domain webhook to a specific endpoint. Throws when it was not delivered.
  */
 async function sendDomainWebhook(
   webhook: WebhookSettings,
@@ -237,7 +254,7 @@ async function sendDomainWebhook(
 
   const isSlack = webhook.webhookType === 'slack' || webhook.webhookType === 'pumble' || webhook.url.includes('hooks.slack.com') || webhook.url.includes('api.pumble.com') || webhook.url.includes('hooks.pumble.com');
   const isDiscord = webhook.webhookType === 'discord' || webhook.url.includes('discord.com') || webhook.url.includes('discordapp.com');
-  const isTeams = webhook.webhookType === 'teams' || webhook.url.includes('.webhook.office.com') || webhook.url.includes('.logic.azure.com');
+  const isTeams = webhook.webhookType === 'teams' || isTeamsUrl(webhook.url);
   const isPagerDuty = webhook.webhookType === 'pagerduty';
   const isOpsgenie = webhook.webhookType === 'opsgenie';
   const isPushover = webhook.webhookType === 'pushover';
@@ -265,15 +282,7 @@ async function sendDomainWebhook(
     if (!credentials) {
       // Send-time backstop: our bot only messages a chat this account linked.
       if (!(await isTelegramChatLinked(webhook.userId, webhook.url))) {
-        logger.warn(`Domain alert: Telegram chat not linked to the account, webhook ${getWebhookTrackerKey(webhook)} marked failed`);
-        if (webhook.id) {
-          await firestore.collection('webhooks').doc(webhook.id).update({
-            lastDeliveryStatus: 'failed',
-            lastError: TELEGRAM_UNLINKED_ERROR,
-            lastErrorAt: Date.now(),
-          }).catch((err) => logger.warn('Failed to record the unlinked Telegram chat on the webhook', err));
-        }
-        return;
+        throw new Error(TELEGRAM_UNLINKED_ERROR);
       }
       await sendTelegramAlert(webhook.url, title, lines);
       return;
@@ -468,9 +477,7 @@ async function sendDomainWebhook(
     logger.info(`Domain webhook delivered: ${getWebhookTrackerKey(webhook)}`);
   } catch (error) {
     clearTimeout(timeoutId);
-    logger.warn(`Domain webhook failed: ${getWebhookTrackerKey(webhook)}`, {
-      error: error instanceof Error ? error.message : String(error),
-    });
+    throw error;
   }
 }
 

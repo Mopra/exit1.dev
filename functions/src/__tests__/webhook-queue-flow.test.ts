@@ -404,6 +404,43 @@ test("a DNS alert that fails once is retried", async () => {
   assert.equal(waiting(), 0);
 });
 
+// ── Domain alerts ───────────────────────────────────────────────────────────
+const domainCheck = () => ({
+  id: "dom", userId: "u", name: "dom", url: "https://dom.example",
+  domainExpiry: { domain: "dom.example", expiryDate: Date.now() + 5 * 24 * 60 * MIN },
+}) as unknown as Website;
+
+test("a domain alert that fails is retried and says the same as the first try", async () => {
+  const id = hook("w", { events: ["domain_expiring"] });
+  answer = () => 503;
+  await alert.triggerDomainAlert(domainCheck(), { kind: "expiring", threshold: 7, daysUntilExpiry: 5 });
+  assert.equal(waiting(), 1);
+  answer = () => 200;
+  await run(3);
+  assert.deepEqual(hits.map((h) => h.status), [503, 200]);
+  assert.equal(hits[1].body.event, "domain_expiring");
+  assert.deepEqual(hits[1].body, hits[0].body);
+  assert.equal(waiting(), 0);
+  assert.equal(stored(id).lastDeliveryStatus, "success");
+});
+
+test("a domain renewal during a receiver outage waits and arrives", async () => {
+  hook("w", { events: ["domain_renewed", "website_down"] });
+  answer = () => 503;
+  await down("a");
+  await alert.triggerDomainRenewalAlert(domainCheck(), { kind: "renewed", oldExpiryDate: 1, newExpiryDate: 2 });
+  answer = () => 200;
+  hits = [];
+  await run(5);
+  assert.deepEqual(hits.map((h) => h.body.event), ["website_down", "domain_renewed"]);
+});
+
+test("a domain alert to a Power Platform address is a Teams card", async () => {
+  hook("w", { events: ["domain_expiring"], url: "https://x.environment.api.powerplatform.com/powerautomate/x" });
+  await alert.triggerDomainAlert(domainCheck(), { kind: "expiring", threshold: 7, daysUntilExpiry: 5 });
+  assert.equal((hits[0].body.attachments as Doc[])[0].contentType, "application/vnd.microsoft.card.adaptive");
+});
+
 test("a failed DNS lookup is one website_down and nothing else", async () => {
   hook("w", { events: DNS_EVENTS });
   await alert.triggerAlert(dnsCheck(), "online", "offline", {}, { settings: settings() });
