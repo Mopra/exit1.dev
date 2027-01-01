@@ -2089,7 +2089,7 @@ export default function CheckForm({
                                   )}
                                 />
                                 <FormDescription className="text-xs">
-                                  Comma-separated, case-insensitive. Only the first part of a large response is searched.
+                                  Comma-separated, case-insensitive. Only the first 1 MB of a response is searched.
                                 </FormDescription>
                               </div>
                             )}
