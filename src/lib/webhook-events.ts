@@ -1,6 +1,6 @@
 import type { LucideIcon } from 'lucide-react'
 import type { WebhookEvent } from '../api/types'
-import { AlertTriangle, CheckCircle, Clock, RefreshCw, Shield, ShieldAlert } from 'lucide-react'
+import { AlertTriangle, CheckCircle, Clock, RefreshCw, SearchX, Shield, ShieldAlert } from 'lucide-react'
 
 export interface WebhookEventConfig {
   value: WebhookEvent
@@ -9,6 +9,8 @@ export interface WebhookEventConfig {
   badgeVariant: 'success' | 'warning' | 'error' | 'default'
   color: 'red' | 'green' | 'yellow'
   icon: LucideIcon
+  /** Only for checks the paid plans have. The server refuses it on Free (webhooks.ts). */
+  paidOnly?: true
 }
 
 export const WEBHOOK_EVENTS: WebhookEventConfig[] = [
@@ -68,5 +70,27 @@ export const WEBHOOK_EVENTS: WebhookEventConfig[] = [
     color: 'green',
     icon: RefreshCw,
   },
+  {
+    value: 'dns_record_changed',
+    label: 'DNS Changed',
+    description: 'Triggered when a DNS check finds a record with a new value',
+    badgeVariant: 'warning',
+    color: 'yellow',
+    icon: RefreshCw,
+    paidOnly: true,
+  },
+  {
+    value: 'dns_record_missing',
+    label: 'DNS Missing',
+    description: 'Triggered when a DNS check finds that a record is gone',
+    badgeVariant: 'error',
+    color: 'red',
+    icon: SearchX,
+    paidOnly: true,
+  },
 ]
+
+/** The events to show for a webhook. Free sees a paid one only while the webhook still has it. */
+export const webhookEventsFor = (paid: boolean, chosen: readonly string[] = []): WebhookEventConfig[] =>
+  WEBHOOK_EVENTS.filter((event) => paid || !event.paidOnly || chosen.includes(event.value))
 

@@ -18,6 +18,7 @@ test("retry serialization round-trip preserves severity and body fields", () => 
     url: "ping://family.example.co.uk",
     status: "offline",
     responseTime: 9046,
+    responseTimeLimit: 5000,
     detailedStatus: "DOWN",
     lastStatusCode: 0,
     severity: 1,
@@ -31,6 +32,7 @@ test("retry serialization round-trip preserves severity and body fields", () => 
 
   assert.equal(hydrated.severity, 1, "severity (drives Pushover priority) must survive the round-trip");
   assert.equal(hydrated.type, "ping");
+  assert.equal(hydrated.responseTimeLimit, 5000);
   assert.equal(hydrated.targetIp, "92.234.104.113");
   assert.equal(hydrated.lastError, "Ping failed: host unreachable");
   assert.equal(hydrated.timezone, "Europe/London");

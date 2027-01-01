@@ -45,7 +45,8 @@ import {
   Loader2,
 } from 'lucide-react';
 
-import { WEBHOOK_EVENTS } from '../../lib/webhook-events';
+import { webhookEventsFor } from '../../lib/webhook-events';
+import { usePlan } from '../../hooks/usePlan';
 import { apiClient } from '../../api/client';
 import type { Website } from '../../types';
 import type { WebhookCheckFilter } from '../../api/types';
@@ -331,6 +332,7 @@ export default function WebhookForm({
   scope = 'webhook',
   allowedPlatformTypes,
 }: WebhookFormProps) {
+  const { paid } = usePlan();
   const [checkSearch, setCheckSearch] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(!!editingWebhook);
   const [targetOpen, setTargetOpen] = useState(false);
@@ -653,19 +655,11 @@ export default function WebhookForm({
         };
       case 'teams':
         return {
-          placeholder: 'https://YOUR_TENANT.webhook.office.com/...',
+          placeholder: 'https://YOUR_ID.environment.api.powerplatform.com/...',
           description: (
             <>
-              HTTPS only. Try{' '}
-              <a
-                href="https://webhook.site"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-primary hover:underline"
-              >
-                webhook.site
-              </a>
-              {' '}for testing.
+              In Teams, open Workflows from the channel menu, pick the template that sends webhook
+              alerts to a channel, and paste its URL here.
             </>
           ),
         };
@@ -1113,7 +1107,7 @@ export default function WebhookForm({
                         </span>
                       </div>
                       <div className="grid grid-cols-2 gap-2">
-                        {WEBHOOK_EVENTS.map((evt) => {
+                        {webhookEventsFor(paid, editingWebhook?.events).map((evt) => {
                           const selected = (field.value || []).includes(evt.value);
                           const Icon = evt.icon;
                           const toggle = () => {

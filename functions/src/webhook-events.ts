@@ -9,7 +9,34 @@ const KNOWN_EVENTS: readonly WebhookEvent[] = [
   'domain_expiring',
   'domain_expired',
   'domain_renewed',
+  // No dns_resolution_failed: a failed lookup takes the check down, and that
+  // is website_down on every channel.
+  'dns_record_changed',
+  'dns_record_missing',
 ] as const;
+
+const DNS_RECORD_EVENTS: readonly WebhookEvent[] = ['dns_record_changed', 'dns_record_missing'];
+
+export const DNS_EVENTS_NEED_PAID_PLAN = 'DNS record alerts come with the paid plans, like DNS checks.';
+
+/** True when `next` asks for a DNS event the webhook does not have yet. */
+export const addsDnsEvents = (next: readonly WebhookEvent[], stored: readonly WebhookEvent[] = []): boolean =>
+  next.some((event) => DNS_RECORD_EVENTS.includes(event) && !stored.includes(event));
+
+// The old connector, the old workflow address and, since late 2025, the Power
+// Platform address every new Teams workflow gets.
+const TEAMS_HOSTS = ['webhook.office.com', 'logic.azure.com', 'api.powerplatform.com'];
+
+/** Is this the address of a Microsoft Teams webhook? Looks at the host only. */
+export function isTeamsUrl(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return TEAMS_HOSTS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
 
 const FALLBACK_MAP: Record<string, WebhookEvent> = {
   down: 'website_down',

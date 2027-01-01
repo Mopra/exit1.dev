@@ -267,6 +267,32 @@ test("update: a new URL clears a permanent failure, read from the stored documen
   }]);
 });
 
+// ── DNS record events ───────────────────────────────────────────────────────
+const DNS_REFUSED = "DNS record alerts come with the paid plans, like DNS checks.";
+const DNS = ["website_down", "dns_record_changed", "dns_record_missing"];
+
+test("save: DNS events are stored on a paid plan and refused on Free", async () => {
+  await assert.rejects(call(webhooks.saveWebhookSettings, { ...NEW, events: DNS }), refusal("permission-denied", DNS_REFUSED));
+  assert.deepEqual(db.ids("webhooks"), []);
+  setTier("nano");
+  const { id } = await call(webhooks.saveWebhookSettings, { ...NEW, events: DNS });
+  assert.deepEqual(stored(id)!.events, DNS);
+});
+
+test("update: adding a DNS event needs a paid plan, one that is already there stays", async () => {
+  hook("w1");
+  await assert.rejects(call(webhooks.updateWebhookSettings, { id: "w1", events: DNS }), refusal("permission-denied", DNS_REFUSED));
+  assert.deepEqual(stored("w1")!.events, ["website_down"]);
+
+  hook("had", { events: DNS });
+  await call(webhooks.updateWebhookSettings, { id: "had", events: ["dns_record_changed"] });
+  assert.deepEqual(stored("had")!.events, ["dns_record_changed"]);
+
+  setTier("nano");
+  await call(webhooks.updateWebhookSettings, { id: "w1", events: DNS });
+  assert.deepEqual(stored("w1")!.events, DNS);
+});
+
 // ── The ownership checks: same errors, in the same order ────────────────────
 const SINGLE = [
   ["update", () => webhooks.updateWebhookSettings, { name: "x" }],
@@ -385,6 +411,16 @@ test("bulk status: one owned-ids query, one batch of updates with one clock, one
   assert.equal(stored("a")!.name, "a");
   assert.equal(stored("keep")!.enabled, true);
   assert.equal(stored("theirs")!.enabled, true);
+});
+
+test("bulk status: switching on starts a stopped webhook again", async () => {
+  hook("a", { enabled: false, lastDeliveryStatus: "permanent_failure", lastError: "HTTP 404: gone", exhaustedRetryCount: 3, permanentFailureNotifiedAt: 1 });
+  await call(webhooks.bulkUpdateWebhookStatus, { ids: ["a"], enabled: true });
+  const doc = stored("a")!;
+  assert.deepEqual(
+    [doc.enabled, doc.lastDeliveryStatus, doc.lastError, doc.exhaustedRetryCount, doc.permanentFailureNotifiedAt],
+    [true, null, null, 0, null],
+  );
 });
 
 test("bulk status: bad input fails before any read, nothing owned fails after the query", async () => {

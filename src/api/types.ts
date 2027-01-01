@@ -77,7 +77,7 @@ export interface ManualLogEntry {
   timestamp: number;
   createdAt: number;
   updatedAt: number;
-  type?: 'maintenance_start' | 'maintenance_end' | 'maintenance_scheduled' | 'maintenance_schedule_cancelled';
+  type?: 'maintenance_start' | 'maintenance_end';
   duration?: number;
 }
 
@@ -159,7 +159,7 @@ export interface TestResult {
 }
 
 // Webhook event types
-export type WebhookEvent = 'website_down' | 'website_up' | 'website_error' | 'ssl_error' | 'ssl_warning' | 'domain_expiring' | 'domain_expired' | 'domain_renewed';
+export type WebhookEvent = 'website_down' | 'website_up' | 'website_error' | 'ssl_error' | 'ssl_warning' | 'domain_expiring' | 'domain_expired' | 'domain_renewed' | 'dns_record_changed' | 'dns_record_missing';
 
 export type WebhookCheckFilter = {
   mode: 'all' | 'include';

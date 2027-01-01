@@ -1,11 +1,12 @@
 import React, { useState, useCallback, useMemo, useEffect } from 'react';
 import { CheckCircle, ExternalLink, HelpCircle, Edit, Trash2, Play, MoreVertical, Pause, Loader2, SortAsc, SortDesc, ArrowUpDown, AlertTriangle } from 'lucide-react';
 import { Badge, EmptyState, IconButton, ConfirmationModal, Checkbox, Table, TableHeader, TableBody, TableHead, TableRow, TableCell, BulkActionsBar, Switch, Tooltip, TooltipContent, TooltipTrigger, GlowCard, DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, glassClasses } from '../ui';
-import { WEBHOOK_EVENTS } from '../../lib/webhook-events';
+import { webhookEventsFor } from '../../lib/webhook-events';
 import type { WebhookSettings, TestResult, WebhookEvent } from '../../api/types';
 import { formatCreatedAt, highlightText } from '../../utils/formatters.tsx';
 import ChecksTableShell from '../check/ChecksTableShell';
 import { useMobile } from '../../hooks/useMobile';
+import { usePlan } from '../../hooks/usePlan';
 import type { IntegrationScope } from '../../lib/integration-scope';
 import { labelsForScope } from '../../lib/integration-scope';
 import { CopyGlyph } from "@/components/ui/CopyGlyph"
@@ -29,7 +30,8 @@ const WebhookHealthBadge: React.FC<{
         </TooltipTrigger>
         <TooltipContent className="max-w-xs">
           <p className="font-semibold mb-1">Permanent Failure</p>
-          <p className="text-xs">{lastError || 'Webhook URL is invalid or deleted'}</p>
+          <p className="text-xs mb-1">Alerts are stopped. Fix the endpoint, then save this again or switch it off and on. A test does not start it.</p>
+          <p className="text-xs">{lastError || 'The URL is invalid or deleted'}</p>
           {lastErrorAt && (
             <p className="text-xs mt-1 text-muted-foreground">
               {new Date(lastErrorAt).toLocaleString()}
@@ -165,10 +167,11 @@ const WebhookActionsMenu: React.FC<{
 
 const WebhookEventBadges: React.FC<{
   webhook: WebhookSettings;
+  paid: boolean;
   onToggleEvent?: (id: string, event: WebhookEvent) => void;
-}> = ({ webhook, onToggleEvent }) => (
+}> = ({ webhook, paid, onToggleEvent }) => (
   <div className="flex flex-wrap gap-1">
-    {WEBHOOK_EVENTS.map((e) => {
+    {webhookEventsFor(paid, webhook.events).map((e) => {
       const isOn = webhook.events.includes(e.value);
       const Icon = e.icon;
       return (
@@ -230,6 +233,7 @@ const WebhookTable: React.FC<WebhookTableProps> = ({
   scope = 'webhook',
 }) => {
   const isMobile = useMobile(640);
+  const { paid } = usePlan();
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const labels = labelsForScope(scope);
   // Use persistent sort preference from Firestore, fallback to 'createdAt'
@@ -257,7 +261,7 @@ const WebhookTable: React.FC<WebhookTableProps> = ({
     return optimisticUpdates.includes(webhookId);
   }, [optimisticUpdates]);
   
-  // Event types sourced from WEBHOOK_EVENTS (shared)
+  // Event types sourced from lib/webhook-events (shared)
 
   const getCheckTargetLabel = useCallback((webhook: WebhookSettings) => {
     const filter = webhook.checkFilter;
@@ -438,7 +442,7 @@ const WebhookTable: React.FC<WebhookTableProps> = ({
                     {/* Details Grid */}
                     <div className="grid grid-cols-1 gap-3 text-sm">
                       {/* Events */}
-                      <WebhookEventBadges webhook={webhook} onToggleEvent={onToggleEvent} />
+                      <WebhookEventBadges webhook={webhook} paid={paid} onToggleEvent={onToggleEvent} />
 
                       {/* Health Status */}
                       <div className="flex items-center gap-2">
@@ -601,7 +605,7 @@ const WebhookTable: React.FC<WebhookTableProps> = ({
                       </div>
                     </TableCell>
                     <TableCell className={`px-4 py-4`}>
-                      <WebhookEventBadges webhook={webhook} onToggleEvent={onToggleEvent} />
+                      <WebhookEventBadges webhook={webhook} paid={paid} onToggleEvent={onToggleEvent} />
                     </TableCell>
                     <TableCell className={`px-4 py-4 ${!webhook.enabled ? 'opacity-50' : ''}`}>
                       <div className={`text-sm font-mono text-muted-foreground`}>

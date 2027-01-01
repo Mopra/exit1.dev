@@ -345,7 +345,6 @@ export {
 // DNS
 export {
   triggerDnsRecordAlert,
-  triggerDnsResolutionFailedAlert,
 } from './alert-dns';
 
 // ============================================================================
@@ -489,7 +488,7 @@ export async function triggerAlert(
 
     // DNS checks: use standard website_down / website_up so webhooks configured
     // for those events fire correctly. DNS-specific events (dns_record_changed,
-    // dns_resolution_failed) are sent separately via triggerDnsRecordAlert.
+    // dns_record_missing) are sent separately via triggerDnsRecordAlert.
     if (website.type === 'dns') {
       if (isOffline) {
         eventType = 'website_down';
@@ -1112,7 +1111,8 @@ export async function triggerSSLAlert(
     // that is what makes a missed warning impossible rather than merely unlikely.
     const recentlyNotified = emailOutcome === 'throttle' || smsOutcome === 'throttle';
     const nextAlertedState: SSLAlertState | undefined =
-      (anythingDelivered || recentlyNotified) ? currentState : undefined;
+      // A queued webhook counts: the queue delivers it, a second alert would be a duplicate.
+      (anythingDelivered || webhookStats.queued > 0 || recentlyNotified) ? currentState : undefined;
 
     return { ...emailResult, nextAlertedState };
   } catch (error) {

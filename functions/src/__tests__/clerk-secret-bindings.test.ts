@@ -24,6 +24,7 @@ const CALLABLES: Record<string, unknown> = {
   updateLogNote: logNotes.updateLogNote,
   sendTestSms: sms.sendTestSms,
   saveWebhookSettings: webhooks.saveWebhookSettings,
+  updateWebhookSettings: webhooks.updateWebhookSettings,
   toggleMaintenanceMode: checks.toggleMaintenanceMode,
   scheduleMaintenanceWindow: checks.scheduleMaintenanceWindow,
   setRecurringMaintenance: checks.setRecurringMaintenance,

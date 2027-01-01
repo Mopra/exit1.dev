@@ -7,6 +7,7 @@ import { CONFIG } from './config';
 import { getResendCredentials } from './env';
 import { firestore } from './init';
 import { resolveFolderEntry, collectRecipients } from './email-gate';
+import type { WebhookQueueChannel } from './webhook-queue-policy';
 import { isSmsDestinationAllowed } from './sms-countries';
 export { getWhatsAppRecipients } from './whatsapp-countries';
 import {
@@ -159,7 +160,7 @@ export interface DeliveryFailureMeta {
 
 export type DeliveryState = 'ready' | 'skipped' | 'dropped';
 
-export type WebhookRetryChannel = 'status' | 'ssl';
+export type WebhookRetryChannel = WebhookQueueChannel;
 
 export interface WebhookAttemptContext {
   website: Website;
@@ -167,6 +168,8 @@ export interface WebhookAttemptContext {
   channel: WebhookRetryChannel;
   previousStatus?: string;
   sslCertificate?: SSLCertificateData;
+  /** domain and dns: what their sender needs to build the message again. */
+  payload?: Record<string, unknown>;
   deliveryId: string;
 }
 
@@ -176,7 +179,7 @@ export interface WebhookAttemptContext {
 // mapping back to the legacy High floor. The rest (type/targetIp/lastError/
 // timezone) keep the retried body identical (ping status-code skip, target IP,
 // error reason, localized timestamp).
-export type SerializedWebsite = Pick<Website, 'id' | 'userId' | 'name' | 'url' | 'status' | 'responseTime' | 'detailedStatus' | 'lastStatusCode' | 'severity' | 'type' | 'targetIp' | 'lastError' | 'timezone'>;
+export type SerializedWebsite = Pick<Website, 'id' | 'userId' | 'name' | 'url' | 'status' | 'responseTime' | 'responseTimeLimit' | 'detailedStatus' | 'lastStatusCode' | 'severity' | 'type' | 'targetIp' | 'lastError' | 'timezone'>;
 
 export type WebhookSendFn = (webhook: WebhookSettings) => Promise<void>;
 export type WebhookDispatchContext = Omit<WebhookAttemptContext, 'deliveryId'>;
@@ -525,6 +528,15 @@ export const evaluateDeliveryState = (
   return 'ready';
 };
 
+/**
+ * How long a webhook that just failed is left alone, in ms, or 0. Unlike
+ * evaluateDeliveryState this never gives a target up: webhooks have a queue, so
+ * an alert that arrives in this time waits there, and an old failure is no
+ * reason to lose the next alert.
+ */
+export const webhookBackoffRemaining = (tracker: Map<string, DeliveryFailureMeta>, key: string): number =>
+  Math.max(0, (tracker.get(key)?.nextRetryAt ?? 0) - Date.now());
+
 export const markDeliverySuccess = (
   tracker: Map<string, DeliveryFailureMeta>,
   key: string
@@ -638,6 +650,10 @@ export const isNonRetryableError = (error: unknown): boolean => {
   return [400, 401, 403, 404, 405, 410].includes(status);
 };
 
+/** The receiver says the address is wrong, gone or not ours to use. This stops the webhook. */
+export const isPermanentWebhookError = (error: unknown): boolean =>
+  [401, 403, 404, 410].includes(extractHttpStatus(error) ?? 0);
+
 // HTTP 429 Too Many Requests - retryable but needs longer backoff
 export const isRateLimitError = (error: unknown): boolean => {
   const status = extractHttpStatus(error);
@@ -662,6 +678,7 @@ export const serializeWebsiteForRetry = (website: Website): SerializedWebsite =>
   url: website.url,
   status: website.status,
   responseTime: website.responseTime,
+  responseTimeLimit: website.responseTimeLimit,
   detailedStatus: website.detailedStatus,
   lastStatusCode: website.lastStatusCode,
   // Preserve fields the alert builders read so a retried send matches the
@@ -681,6 +698,7 @@ export const hydrateWebsiteFromRetry = (website: SerializedWebsite): Website => 
   url: website.url,
   status: website.status,
   responseTime: website.responseTime,
+  responseTimeLimit: website.responseTimeLimit,
   detailedStatus: website.detailedStatus,
   lastStatusCode: website.lastStatusCode,
   severity: website.severity,
@@ -696,8 +714,9 @@ export const hydrateWebsiteFromRetry = (website: SerializedWebsite): Website => 
 // DELIVERY ID GENERATION
 // ============================================================================
 
+// Starts with the time: the retry queue reads its documents in id order.
 export const createWebhookDeliveryId = (webhook: WebhookSettings, website: Website, eventType: WebhookEvent): string => {
-  return `${webhook.userId}:${website.id}:${eventType}:${Date.now().toString(36)}:${Math.random()
+  return `${String(Date.now()).padStart(13, '0')}:${webhook.userId}:${website.id}:${eventType}:${Math.random()
     .toString(36)
     .slice(2, 8)}`;
 };

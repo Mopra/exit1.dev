@@ -1,12 +1,11 @@
-import { getFirestore, Timestamp, QueryDocumentSnapshot, FieldValue } from "firebase-admin/firestore";
+import { getFirestore, Timestamp } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { Website, WebhookSettings, WebhookPayload, WebhookEvent } from './types';
-import { CONFIG } from './config';
 
 /**
  * Request bodies for non-Exit1 destinations (Slack/Pumble text, Discord content,
  * Teams Adaptive Card, PagerDuty Events API v2, Opsgenie). Each provider owns its
- * own schema, so this stays permissive on purpose — but it is a *named* escape
+ * own schema, so this stays permissive on purpose, but it is a *named* escape
  * hatch rather than a bare `object` in the payload union, so the WebhookPayload
  * branch is still type-checked against types.ts.
  */
@@ -20,8 +19,6 @@ import {
   DeliveryFailureMeta,
   SSLCertificateData,
   WebhookAttemptContext,
-  WebhookRetryChannel,
-  SerializedWebsite,
   WebhookSendFn,
   WebhookDispatchContext,
   MAX_PARALLEL_NOTIFICATIONS,
@@ -39,20 +36,21 @@ import {
   escapeHtml,
   maskEmail,
   calculateDeliveryBackoff,
-  evaluateDeliveryState,
+  webhookBackoffRemaining,
   markDeliverySuccess,
   recordDeliveryFailure,
   getWebhookTrackerKey,
   getRetryErrorMessage,
   extractHttpStatus,
   isNonRetryableError,
+  isPermanentWebhookError,
   isRateLimitError,
-  isAlreadyExistsError,
   serializeWebsiteForRetry,
   hydrateWebsiteFromRetry,
   createWebhookDeliveryId,
 } from './alert-helpers';
 import { sendTransactionalEmail } from './email-send';
+import { OWED_UP_MAX_AGE_MS } from './alert-retry-flags';
 import {
   PAGERDUTY_EVENTS_URL,
   buildPagerDutyEnvelope,
@@ -72,6 +70,28 @@ import {
 } from './alert-pushover';
 import { sendTelegramAlert, extractTelegramChatId } from './alert-telegram';
 import { guardedFetch } from './guarded-fetch';
+import { isTeamsUrl } from './webhook-events';
+import { getWebhookById } from './webhooks-repo';
+import {
+  addWaitingAlert,
+  claimAlert,
+  clearWaitingForWebhook,
+  listDueAlerts,
+  listWaitingForCheck,
+  listWaitingForWebhook,
+  parkAlert,
+  removeAlerts,
+  rescheduleAlert,
+  type QueuedWebhookAlert,
+  type WebhookRetryRecord,
+} from './webhook-queue-repo';
+import {
+  countGivenUpAlert,
+  finishedOutageTooOld,
+  planQueueEntry,
+  webhookOrderKey,
+  type WaitingAlert,
+} from './webhook-queue-policy';
 
 // ============================================================================
 // CHAT TEXT ENCODING
@@ -134,7 +154,8 @@ export const webhookFailureTracker = new Map<string, DeliveryFailureMeta>();
 
 // Per-URL send chain to serialize sends and avoid rate limiting (e.g. Discord 429s).
 // When multiple checks alert to the same webhook URL concurrently, this ensures
-// sends are sequential with a small delay rather than a parallel burst.
+// sends are sequential with a small delay rather than a parallel burst. Retries
+// take the same lock. Whoever really sent waits PER_URL_SEND_DELAY_MS inside it.
 const urlSendChain = new Map<string, Promise<void>>();
 
 const withUrlLock = async <T>(url: string, fn: () => Promise<T>): Promise<T> => {
@@ -147,35 +168,12 @@ const withUrlLock = async <T>(url: string, fn: () => Promise<T>): Promise<T> => 
   await prev.catch(() => {});
 
   try {
-    const result = await fn();
-    await sleep(PER_URL_SEND_DELAY_MS);
-    return result;
+    return await fn();
   } finally {
     resolve!();
+    if (urlSendChain.get(url) === current) urlSendChain.delete(url);
   }
 };
-
-// ============================================================================
-// WEBHOOK RETRY RECORDS
-// ============================================================================
-
-interface WebhookRetryRecord {
-  deliveryId: string;
-  userId: string;
-  eventType: WebhookEvent;
-  channel: WebhookRetryChannel;
-  attempt: number;
-  nextAttemptAt: Timestamp;
-  createdAt: Timestamp;
-  updatedAt: Timestamp;
-  expireAt: Timestamp;
-  website: SerializedWebsite;
-  previousStatus?: string | null;
-  sslCertificate?: WebhookAttemptContext['sslCertificate'] | null;
-  webhook: WebhookSettings;
-  lastError?: string;
-  isRateLimited?: boolean;
-}
 
 // ============================================================================
 // WEBHOOK HEALTH UPDATES
@@ -279,16 +277,16 @@ export const sendWebhookFailureEmail = async (
     const isCircuitBreaker = reason === 'circuit_breaker';
 
     const subject = isCircuitBreaker
-      ? `ACTION REQUIRED: Webhook "${webhook.name}" has been disabled — endpoint unreachable`
+      ? `ACTION REQUIRED: Webhook "${webhook.name}" has been switched off, endpoint unreachable`
       : `ACTION REQUIRED: Webhook "${webhook.name}" has permanently failed`;
 
     const explanationText = isCircuitBreaker
-      ? 'Your webhook endpoint has been unreachable for an extended period. Multiple notification deliveries failed after exhausting all retry attempts, so Exit1 has disabled this webhook:'
+      ? 'Your webhook endpoint has not accepted a single alert for more than a day. Several alerts used up all their retries, so Exit1 has stopped sending to this webhook:'
       : 'Your webhook has permanently failed and will not receive any more notifications:';
 
     const whatThisMeans = isCircuitBreaker
       ? `<li>The webhook endpoint has been consistently unreachable or returning errors</li>
-              <li>Exit1 has automatically disabled this webhook after multiple delivery failures</li>
+              <li>Exit1 has stopped sending to this webhook</li>
               <li>You will NOT receive notifications for events configured for this webhook</li>`
       : `<li>The webhook URL is invalid, deleted, or unauthorized</li>
               <li>Exit1 will NOT retry sending to this webhook</li>
@@ -297,10 +295,10 @@ export const sendWebhookFailureEmail = async (
     const whatToDo = isCircuitBreaker
       ? `<li>Check that your webhook endpoint is online and accepting requests</li>
               <li>Verify the endpoint URL is correct in your Exit1 webhook settings</li>
-              <li>Update the webhook URL in Exit1 to re-enable notifications</li>`
+              <li>Then save the webhook again in Exit1, or switch it off and on. It does not start by itself, and a test does not start it</li>`
       : `<li>Check your webhook service (Slack, Discord, etc.) to verify the webhook still exists</li>
               <li>If the webhook was deleted, create a new one and update it in Exit1</li>
-              <li>If the webhook still exists, check the permissions and URL</li>
+              <li>If the webhook still exists, check the permissions and URL. Then save it again in Exit1, or switch it off and on. A test does not start it</li>
               <li>Delete this webhook if you no longer need it</li>`;
 
     const html = `
@@ -365,223 +363,364 @@ export const sendWebhookFailureEmail = async (
 // WEBHOOK RETRY QUEUE
 // ============================================================================
 
-const getWebhookRetryCollection = () => getFirestore().collection(CONFIG.WEBHOOK_RETRY_COLLECTION);
+/** Most alerts one webhook gets from the queue per run (about once a minute), so a long outage does not end in a storm. */
+const MAX_QUEUED_SENDS_PER_RUN = 20;
+/** Most pages of due alerts one run looks at. */
+const MAX_DUE_PAGES = 8;
+/** How long a claimed alert stays ours. Well over the 10 second send timeout. */
+const CLAIM_MS = 2 * 60 * 1000;
+/**
+ * How long an alert waits behind the head before it looks for itself. Normally
+ * the head wakes it. This is for a head that Firestore's TTL or a person removed.
+ */
+const PARK_MS = 6 * 60 * 60 * 1000;
+/** A slow queue lookup must not hold an alert back. */
+const WAITING_LOOKUP_TIMEOUT_MS = 3_000;
+
+const toWaitingAlert = (doc: QueuedWebhookAlert): WaitingAlert => {
+  const data = doc.data();
+  return { id: doc.id, eventType: data.eventType, createdAt: data.createdAt.toMillis() };
+};
 
 const createWebhookRetryRecord = (
   webhook: WebhookSettings,
   context: WebhookAttemptContext,
-  error: unknown
+  error?: unknown,
+  timing?: { occurredAt: number; notBefore: number }
 ): WebhookRetryRecord => {
   const now = Date.now();
-  const attempt = 1;
+  const occurredAt = timing?.occurredAt ?? now;
   const rateLimited = isRateLimitError(error);
-  const nextAttemptAt = now + calculateDeliveryBackoff(attempt, rateLimited);
+  const webhookKey = getWebhookTrackerKey(webhook);
+  const fromPayload = context.channel === 'domain' || context.channel === 'dns';
 
   return {
     deliveryId: context.deliveryId,
     userId: webhook.userId,
     eventType: context.eventType,
     channel: context.channel,
-    attempt,
-    website: serializeWebsiteForRetry(context.website),
-    previousStatus: context.previousStatus ?? context.website.status ?? null,
-    sslCertificate: context.channel === 'ssl' ? context.sslCertificate ?? null : null,
+    // With an error the first send is behind us. Without one it never happened.
+    attempt: error === undefined ? 0 : 1,
+    webhookKey,
+    orderKey: webhookOrderKey(webhookKey, context.channel, context.website.id),
+    ...(fromPayload
+      ? { payload: context.payload ?? {} }
+      : {
+        website: serializeWebsiteForRetry(context.website),
+        previousStatus: context.previousStatus ?? context.website.status ?? null,
+        sslCertificate: context.channel === 'ssl' ? context.sslCertificate ?? null : null,
+      }),
     webhook,
-    lastError: getRetryErrorMessage(error),
+    ...(error === undefined ? {} : { lastError: getRetryErrorMessage(error) }),
     isRateLimited: rateLimited,
-    createdAt: Timestamp.fromMillis(now),
+    createdAt: Timestamp.fromMillis(occurredAt),
     updatedAt: Timestamp.fromMillis(now),
-    nextAttemptAt: Timestamp.fromMillis(nextAttemptAt),
-    expireAt: Timestamp.fromMillis(now + WEBHOOK_RETRY_TTL_MS),
+    nextAttemptAt: Timestamp.fromMillis(timing?.notBefore ?? now + calculateDeliveryBackoff(1, rateLimited)),
+    expireAt: Timestamp.fromMillis(occurredAt + WEBHOOK_RETRY_TTL_MS),
   };
 };
 
-const queueWebhookRetry = async (
+/** What already waits for this webhook about this check. On trouble: nothing, so the alert still goes out. */
+const waitingForSameCheck = async (webhook: WebhookSettings, context: WebhookAttemptContext): Promise<WaitingAlert[]> => {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const lookup = listWaitingForCheck(webhookOrderKey(getWebhookTrackerKey(webhook), context.channel, context.website.id));
+    const docs = await Promise.race([
+      lookup,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timed out')), WAITING_LOOKUP_TIMEOUT_MS);
+      }),
+    ]);
+    return docs.map(toWaitingAlert);
+  } catch (error) {
+    logger.warn(`Could not look up waiting webhook alerts for ${context.website.id}: ${getRetryErrorMessage(error)}`);
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/** Put an alert in the queue. True when it, or the same news, waits there. */
+const queueWebhookAlert = async (
   webhook: WebhookSettings,
   context: WebhookAttemptContext,
-  error: unknown
-): Promise<void> => {
-  // Don't retry permanent client errors (400, 401, 403, 404, 405, 410)
-  if (isNonRetryableError(error)) {
-    const status = extractHttpStatus(error);
-    logger.warn(
-      `Not queuing webhook retry for ${context.deliveryId}: HTTP ${status} is a non-retryable error`
-    );
-    emitAlertMetric('webhook_not_retryable', {
-      deliveryId: context.deliveryId,
-      eventType: context.eventType,
-      channel: context.channel,
-      httpStatus: status,
-    });
-    return;
-  }
-
+  waiting: WaitingAlert[],
+  timing: { occurredAt: number; notBefore: number },
+  error?: unknown
+): Promise<boolean> => {
+  const plan = planQueueEntry(waiting, context.channel, context.eventType);
+  if (!plan.queue) return true;
   try {
-    const firestore = getFirestore();
-    const docRef = firestore.collection(CONFIG.WEBHOOK_RETRY_COLLECTION).doc(context.deliveryId);
-    const record = createWebhookRetryRecord(webhook, context, error);
-    await docRef.create(record);
+    await addWaitingAlert(createWebhookRetryRecord(webhook, context, error, timing), plan.replaces);
     emitAlertMetric('webhook_queued', {
       deliveryId: context.deliveryId,
       eventType: context.eventType,
       channel: context.channel,
       isRateLimited: isRateLimitError(error),
     });
+    return true;
   } catch (queueError) {
-    if (isAlreadyExistsError(queueError)) {
-      try {
-        const now = Date.now();
-        const docRef = getWebhookRetryCollection().doc(context.deliveryId);
-        await docRef.set(
-          {
-            lastError: getRetryErrorMessage(error),
-            nextAttemptAt: Timestamp.fromMillis(now + calculateDeliveryBackoff(1)),
-            updatedAt: Timestamp.fromMillis(now),
-            expireAt: Timestamp.fromMillis(now + WEBHOOK_RETRY_TTL_MS),
-          },
-          { merge: true }
-        );
-      } catch (updateErr) {
-        logger.error(`Failed to update existing webhook retry ${context.deliveryId}`, updateErr);
-      }
-      return;
-    }
-    logger.error(`Failed to queue webhook retry ${context.deliveryId}`, queueError);
+    logger.error(`Failed to queue webhook alert ${context.deliveryId}`, queueError);
+    return false;
   }
 };
 
-const deliverRetryWebhook = async (record: WebhookRetryRecord): Promise<void> => {
+// Domain and DNS alerts build their message in their own module. Each one hands
+// its sender in here, so this module can send a queued one without importing it.
+export type PayloadWebhookSender = (webhook: WebhookSettings, payload: Record<string, unknown>) => Promise<void>;
+const payloadSenders = new Map<'domain' | 'dns', PayloadWebhookSender>();
+
+/** The sender must throw when the delivery failed. */
+export const registerPayloadWebhookSender = (channel: 'domain' | 'dns', send: PayloadWebhookSender): void => {
+  payloadSenders.set(channel, send);
+};
+
+const sendPayloadWebhook = (channel: 'domain' | 'dns', webhook: WebhookSettings, payload: Record<string, unknown>): Promise<void> => {
+  const send = payloadSenders.get(channel);
+  if (!send) throw new Error(`No webhook sender for ${channel} alerts`);
+  return send(webhook, payload);
+};
+
+/** Domain and DNS alerts: same guards, queue and retries as the status alerts. */
+export const dispatchPayloadWebhooks = (
+  channel: 'domain' | 'dns',
+  webhooks: WebhookSettings[],
+  website: Website,
+  eventType: WebhookEvent,
+  payload: Record<string, unknown>
+): Promise<{ sent: number; queued: number; skipped: number }> =>
+  dispatchWebhooks(webhooks, webhook => sendPayloadWebhook(channel, webhook, payload), { website, eventType, channel, payload });
+
+const sendQueuedAlert = async (record: WebhookRetryRecord, webhook: WebhookSettings): Promise<void> => {
+  if (record.channel === 'domain' || record.channel === 'dns') {
+    return sendPayloadWebhook(record.channel, webhook, record.payload ?? {});
+  }
+  if (!record.website) throw new Error(`Missing check data for retry ${record.deliveryId}`);
   const website = hydrateWebsiteFromRetry(record.website);
+  const occurredAt = record.createdAt.toMillis();
   if (record.channel === 'ssl') {
     if (!record.sslCertificate) {
       throw new Error(`Missing SSL certificate data for retry ${record.deliveryId}`);
     }
-    await sendSSLWebhook(record.webhook, website, record.eventType, record.sslCertificate);
-  } else {
-    await sendWebhook(record.webhook, website, record.eventType, record.previousStatus || 'unknown');
+    return sendSSLWebhook(webhook, website, record.eventType, record.sslCertificate, occurredAt);
+  }
+  return sendWebhook(webhook, website, record.eventType, record.previousStatus || 'unknown', occurredAt);
+};
+
+/** Stop the webhook: it gets nothing more until the owner saves it again. One write, and one mail a day at most. */
+const stopWebhook = async (webhook: WebhookSettings, error: unknown, reason: 'invalid' | 'circuit_breaker'): Promise<void> => {
+  await updateWebhookHealthFailure(webhook, error, true);
+  sendWebhookFailureEmail(webhook, error, reason).catch(err => {
+    logger.error('Failed to send webhook failure email:', err);
+  });
+};
+
+/** An alert used all its tries. True when that switched the webhook off. One read and one write. */
+const recordGivenUpAlert = async (webhook: WebhookSettings, error: unknown): Promise<boolean> => {
+  if (!webhook.id) return false;
+  try {
+    const ref = getFirestore().collection('webhooks').doc(webhook.id);
+    const stored = (await ref.get()).data();
+    if (!stored || stored.lastDeliveryStatus === 'permanent_failure') return false;
+    const { count, countedAt, switchOff } = countGivenUpAlert(
+      { count: stored.exhaustedRetryCount, countedAt: stored.exhaustedCountedAt },
+      Date.now(),
+      WEBHOOK_CIRCUIT_BREAKER_THRESHOLD
+    );
+    await ref.update({ exhaustedRetryCount: count, exhaustedCountedAt: countedAt });
+    if (!switchOff) return false;
+    emitAlertMetric('webhook_circuit_breaker_tripped', { webhookId: webhook.id, exhaustedRetryCount: count });
+    logger.error(`Circuit breaker tripped for webhook ${webhook.id}: no delivery for over a day`);
+    await stopWebhook(webhook, error, 'circuit_breaker');
+    return true;
+  } catch (cbError) {
+    logger.error(`Failed to update circuit breaker for webhook ${webhook.id}:`, cbError);
+    return false;
   }
 };
 
-const processWebhookRetryDoc = async (
-  doc: QueryDocumentSnapshot<WebhookRetryRecord>
-): Promise<void> => {
+/**
+ * sent, refused: done with, go on with the next one.
+ * failed: the receiver is down, leave the rest waiting.
+ * stopped: the webhook takes nothing more. lost: the other runner has this one.
+ */
+type QueuedSendOutcome = 'sent' | 'refused' | 'failed' | 'stopped' | 'lost';
+
+/** Claim one waiting alert, send it and store what came of it. */
+const sendClaimedAlert = async (
+  doc: QueuedWebhookAlert,
+  webhook: WebhookSettings,
+  next?: QueuedWebhookAlert
+): Promise<QueuedSendOutcome> => {
   const data = doc.data();
-  try {
-    await deliverRetryWebhook(data);
-    await doc.ref.delete();
-    emitAlertMetric('webhook_retry_delivered', {
-      deliveryId: data.deliveryId,
-      eventType: data.eventType,
-      channel: data.channel,
-    });
-  } catch (error) {
-    // Check if this is a non-retryable error (4xx client errors)
-    if (isNonRetryableError(error)) {
-      const status = extractHttpStatus(error);
-      await doc.ref.delete();
-      emitAlertMetric('webhook_retry_non_retryable', {
-        deliveryId: data.deliveryId,
-        eventType: data.eventType,
-        channel: data.channel,
-        httpStatus: status,
-      });
-      logger.warn(
-        `Dropping webhook retry ${data.deliveryId}: HTTP ${status} is a non-retryable error`
-      );
-      return;
+  const trackerKey = getWebhookTrackerKey(webhook);
+  const metric = { deliveryId: data.deliveryId, eventType: data.eventType, channel: data.channel };
+
+  const sent = await withUrlLock(webhook.url, async (): Promise<{ error?: unknown } | null> => {
+    if (!(await claimAlert(doc, Date.now() + CLAIM_MS))) return null;
+    try {
+      await sendQueuedAlert(data, webhook);
+      return {};
+    } catch (error) {
+      return { error: error ?? new Error('unknown error') };
+    } finally {
+      await sleep(PER_URL_SEND_DELAY_MS);
     }
+  });
+  if (!sent) return 'lost';
 
-    const nextAttempt = (data.attempt || 1) + 1;
-    if (nextAttempt >= WEBHOOK_RETRY_MAX_ATTEMPTS) {
-      await doc.ref.delete();
-      emitAlertMetric('webhook_retry_dropped', {
-        deliveryId: data.deliveryId,
-        eventType: data.eventType,
-        channel: data.channel,
-      });
-      logger.error(
-        `Dropping webhook retry ${data.deliveryId} after ${nextAttempt} attempts: ${getRetryErrorMessage(error)}`
-      );
-
-      // Circuit breaker: atomically increment exhausted retry counter on the webhook doc
-      if (data.webhook?.id) {
-        try {
-          const firestore = getFirestore();
-          const webhookRef = firestore.collection('webhooks').doc(data.webhook.id);
-          await webhookRef.update({
-            exhaustedRetryCount: FieldValue.increment(1),
-          });
-          // Re-read to check if threshold is crossed
-          const webhookSnap = await webhookRef.get();
-          const newCount = webhookSnap.data()?.exhaustedRetryCount ?? 0;
-          if (newCount >= WEBHOOK_CIRCUIT_BREAKER_THRESHOLD && webhookSnap.data()?.lastDeliveryStatus !== 'permanent_failure') {
-            // Threshold crossed — mark as permanent failure and notify user
-            await webhookRef.update({
-              lastDeliveryStatus: 'permanent_failure',
-              lastDeliveryAt: Date.now(),
-              lastError: getRetryErrorMessage(error),
-              lastErrorAt: Date.now(),
-            });
-            emitAlertMetric('webhook_circuit_breaker_tripped', {
-              webhookId: data.webhook.id,
-              exhaustedRetryCount: newCount,
-            });
-            logger.error(
-              `Circuit breaker tripped for webhook ${data.webhook.id}: ${newCount} deliveries exhausted all retries`
-            );
-            // Send email notification (fire and forget)
-            sendWebhookFailureEmail(data.webhook, error, 'circuit_breaker').catch(err => {
-              logger.error('Failed to send webhook circuit breaker email:', err);
-            });
-          }
-        } catch (cbError) {
-          logger.error(`Failed to update circuit breaker for webhook ${data.webhook.id}:`, cbError);
-        }
-      }
-
-      return;
-    }
-
-    // Update rate limit status based on current error
-    const rateLimited = isRateLimitError(error) || data.isRateLimited;
-    const now = Date.now();
-    await doc.ref.update({
-      attempt: nextAttempt,
-      lastError: getRetryErrorMessage(error),
-      isRateLimited: rateLimited,
-      nextAttemptAt: Timestamp.fromMillis(now + calculateDeliveryBackoff(nextAttempt, rateLimited)),
-      updatedAt: Timestamp.fromMillis(now),
-    });
+  if (sent.error === undefined) {
+    await removeAlerts([doc.id], next);
+    // The receiver is back: the next live alert goes straight out.
+    markDeliverySuccess(webhookFailureTracker, trackerKey);
+    emitAlertMetric('webhook_retry_delivered', metric);
+    return 'sent';
   }
+
+  const error = sent.error;
+  if (isNonRetryableError(error)) {
+    await removeAlerts([doc.id], next);
+    emitAlertMetric('webhook_retry_non_retryable', { ...metric, httpStatus: extractHttpStatus(error) });
+    logger.warn(`Dropping webhook retry ${data.deliveryId}: HTTP ${extractHttpStatus(error)} is a non-retryable error`);
+    if (!isPermanentWebhookError(error)) return 'refused';
+    await stopWebhook(webhook, error, 'invalid');
+    return 'stopped';
+  }
+
+  recordDeliveryFailure(webhookFailureTracker, trackerKey, error);
+  const attempt = (data.attempt ?? 1) + 1;
+  if (attempt >= WEBHOOK_RETRY_MAX_ATTEMPTS) {
+    await removeAlerts([doc.id], next);
+    emitAlertMetric('webhook_retry_dropped', metric);
+    logger.error(`Dropping webhook retry ${data.deliveryId} after ${attempt} attempts: ${getRetryErrorMessage(error)}`);
+    return (await recordGivenUpAlert(webhook, error)) ? 'stopped' : 'failed';
+  }
+
+  const rateLimited = isRateLimitError(error) || data.isRateLimited === true;
+  await rescheduleAlert(doc, {
+    attempt,
+    lastError: getRetryErrorMessage(error),
+    isRateLimited: rateLimited,
+    nextAttemptAt: Date.now() + calculateDeliveryBackoff(attempt, rateLimited),
+  });
+  return 'failed';
+};
+
+/** The webhook as it is now, null when it takes no alerts any more. On trouble: as it was when the alert was queued. */
+const currentWebhook = async (queued: WebhookSettings): Promise<WebhookSettings | null> => {
+  if (!queued.id) return queued;
+  try {
+    const row = await getWebhookById(queued.id);
+    if (!row || row.data.enabled === false || row.data.lastDeliveryStatus === 'permanent_failure') return null;
+    return { ...row.data, id: queued.id };
+  } catch (error) {
+    logger.warn(`Could not read webhook ${queued.id} before a retry, using the queued copy`, error);
+    return queued;
+  }
+};
+
+/**
+ * Send what waits for one webhook, oldest first, until something fails or this
+ * run's share is used. Returns the alert at the head when the rest has to wait
+ * for it, and null when nothing has to.
+ */
+const drainWebhook = async (webhookKey: string): Promise<{ waitFor: string } | null> => {
+  let webhook: WebhookSettings | null | undefined;
+  for (let sent = 0; sent < MAX_QUEUED_SENDS_PER_RUN;) {
+    const [head, second] = await listWaitingForWebhook(webhookKey, 2);
+    if (!head) return null;
+    const data = head.data();
+    const now = Date.now();
+    // In its own backoff, or being sent by the other runner right now.
+    if (data.nextAttemptAt.toMillis() > now) return { waitFor: head.id };
+
+    if (webhook === undefined) webhook = await currentWebhook(data.webhook);
+    if (!webhook) {
+      await clearWaitingForWebhook(webhookKey);
+      return null;
+    }
+
+    if (data.expireAt.toMillis() <= now) {
+      await removeAlerts([head.id], second);
+      continue;
+    }
+    if (data.channel === 'status' && data.orderKey && now - data.createdAt.toMillis() > OWED_UP_MAX_AGE_MS) {
+      const waiting = (await listWaitingForCheck(data.orderKey)).map(toWaitingAlert);
+      const upId = finishedOutageTooOld(toWaitingAlert(head), waiting, now);
+      if (upId) {
+        const rest = (await listWaitingForWebhook(webhookKey, 3)).filter((doc) => doc.id !== head.id && doc.id !== upId);
+        await removeAlerts([head.id, upId], rest[0]);
+        emitAlertMetric('webhook_finished_outage_dropped', { deliveryId: data.deliveryId });
+        continue;
+      }
+    }
+
+    const outcome = await sendClaimedAlert(head, webhook, second);
+    if (outcome === 'lost') return { waitFor: head.id };
+    if (outcome === 'failed') {
+      // Given up: the one behind it is the head now.
+      const [waitFor] = await listWaitingForWebhook(webhookKey, 1);
+      return waitFor ? { waitFor: waitFor.id } : null;
+    }
+    if (outcome === 'stopped') {
+      await clearWaitingForWebhook(webhookKey);
+      return null;
+    }
+    // One write per run, not per alert.
+    if (outcome === 'sent' && sent === 0) await updateWebhookHealthSuccess(webhook);
+    sent += 1;
+  }
+  return null;
+};
+
+/** An alert queued by the code from before 2027. It knows no order, so it goes on its own. */
+const sendLegacyAlert = async (doc: QueuedWebhookAlert): Promise<void> => {
+  const webhook = await currentWebhook(doc.data().webhook);
+  if (!webhook) return removeAlerts([doc.id]);
+  if ((await sendClaimedAlert(doc, webhook)) === 'sent') await updateWebhookHealthSuccess(webhook);
 };
 
 let isDrainingWebhookRetries = false;
 let lastWebhookRetryDrain = 0;
 
 const drainWebhookRetryQueue = async (): Promise<void> => {
-  const now = Date.now();
-  if (isDrainingWebhookRetries || now - lastWebhookRetryDrain < WEBHOOK_RETRY_DRAIN_INTERVAL_MS) {
+  const start = Date.now();
+  if (isDrainingWebhookRetries || start - lastWebhookRetryDrain < WEBHOOK_RETRY_DRAIN_INTERVAL_MS) {
     return;
   }
   isDrainingWebhookRetries = true;
-  lastWebhookRetryDrain = now;
+  lastWebhookRetryDrain = start;
 
   try {
-    const firestore = getFirestore();
-    const snapshot = await firestore
-      .collection(CONFIG.WEBHOOK_RETRY_COLLECTION)
-      .where('nextAttemptAt', '<=', Timestamp.fromMillis(now))
-      .orderBy('nextAttemptAt')
-      .limit(WEBHOOK_RETRY_BATCH_SIZE)
-      .get();
+    // One broken receiver can have many alerts due at once. Parking them costs
+    // no request, so go on to the next page for the other customers' alerts.
+    const drained = new Map<string, { waitFor: string } | null>();
+    const legacySeen = new Set<string>();
+    for (let page = 0; page < MAX_DUE_PAGES; page++) {
+      const due = await listDueAlerts(Date.now(), WEBHOOK_RETRY_BATCH_SIZE);
+      const keyOf = (doc: QueuedWebhookAlert) => doc.data().webhookKey;
+      const keys = [...new Set(due.map(keyOf))].filter((key): key is string => !!key && !drained.has(key));
+      const legacy = due.filter((doc) => !keyOf(doc) && !legacySeen.has(doc.id));
+      legacy.forEach((doc) => legacySeen.add(doc.id));
 
-    if (snapshot.empty) {
-      return;
+      const results = await Promise.allSettled([
+        ...keys.map(async (key) => {
+          drained.set(key, null);
+          drained.set(key, await drainWebhook(key));
+        }),
+        ...legacy.map(sendLegacyAlert),
+      ]);
+      for (const result of results) {
+        if (result.status === 'rejected') logger.error('Error sending queued webhook alerts', result.reason);
+      }
+
+      const parked = await Promise.all(due.map((doc) => {
+        const wait = drained.get(keyOf(doc) ?? '');
+        return wait && wait.waitFor !== doc.id ? parkAlert(doc, Date.now() + PARK_MS) : false;
+      }));
+      if (due.length < WEBHOOK_RETRY_BATCH_SIZE) break;
+      if (keys.length === 0 && legacy.length === 0 && !parked.includes(true)) break;
     }
-
-    await Promise.all(
-      snapshot.docs.map(doc => processWebhookRetryDoc(doc as QueryDocumentSnapshot<WebhookRetryRecord>))
-    );
   } catch (error) {
     logger.error('Error draining webhook retry queue', error);
   } finally {
@@ -650,87 +789,76 @@ const sendWebhookWithGuards = async (
     return 'skipped';
   }
 
+  const occurredAt = Date.now();
   const trackerKey = getWebhookTrackerKey(webhook);
-  const state = evaluateDeliveryState(webhookFailureTracker, trackerKey);
+  const waiting = await waitingForSameCheck(webhook, context);
 
-  if (state === 'skipped') {
-    const meta = webhookFailureTracker.get(trackerKey);
-    logger.warn(
-      `Webhook delivery deferred for ${trackerKey} (${context.eventType}) due to backoff. Failures: ${meta?.failures || 0}, next retry: ${meta?.nextRetryAt ? new Date(meta.nextRetryAt).toISOString() : 'N/A'}`
-    );
-    emitAlertMetric('webhook_deferred', {
-      key: trackerKey,
-      eventType: context.eventType,
-    });
-    return 'skipped';
-  }
+  /** Join the queue without a send. */
+  const waitInLine = async (waitMs: number): Promise<'queued' | 'skipped'> => {
+    logger.info(`Webhook alert queued for ${trackerKey} (${context.eventType}), next try in ${waitMs}ms`);
+    emitAlertMetric('webhook_deferred', { key: trackerKey, eventType: context.eventType });
+    const queued = await queueWebhookAlert(webhook, context, waiting, { occurredAt, notBefore: Date.now() + waitMs });
+    return queued ? 'queued' : 'skipped';
+  };
 
-  if (state === 'dropped') {
-    const meta = webhookFailureTracker.get(trackerKey);
-    logger.error(
-      `Webhook delivery dropped for ${trackerKey} (${context.eventType}). Failures: ${meta?.failures || 0}, error: ${meta?.lastErrorMessage || 'unknown'}`
-    );
-    emitAlertMetric('webhook_dropped', {
-      key: trackerKey,
-      eventType: context.eventType,
-    });
-    return 'skipped';
-  }
+  // An earlier alert about this check has not arrived yet: an UP must not
+  // overtake its DOWN.
+  if (waiting.length > 0) return waitInLine(0);
+  // The receiver just failed. Leave it alone for a moment, and keep the alert.
+  const backoff = webhookBackoffRemaining(webhookFailureTracker, trackerKey);
+  if (backoff > 0) return waitInLine(backoff);
 
   // Serialize sends to the same URL to avoid rate limiting (e.g. Discord 429s)
-  return withUrlLock(webhook.url, async () => {
+  const result = await withUrlLock(webhook.url, async (): Promise<{ backoff: number } | { error?: unknown }> => {
+    // The send before this one may have failed while this one stood in line.
+    const wait = webhookBackoffRemaining(webhookFailureTracker, trackerKey);
+    if (wait > 0) return { backoff: wait };
     try {
       await sendFn(webhook);
       markDeliverySuccess(webhookFailureTracker, trackerKey);
-      emitAlertMetric('webhook_sent', { key: trackerKey, eventType: context.eventType });
-
-      // Update webhook health in Firestore
-      await updateWebhookHealthSuccess(webhook);
-
-      return 'sent' as const;
+      return {};
     } catch (error) {
-      // Check if this is a permanent failure (webhook URL is invalid/deleted)
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      const isPermanentFailure = /HTTP (404|401|403|410)/.test(errorMessage);
-
-      if (isPermanentFailure) {
-        logger.error(
-          `Webhook permanently failed (invalid/deleted URL) for ${trackerKey} - ${context.website.name}. ` +
-          `Error: ${errorMessage}. Webhook will not be retried. Please check your webhook configuration.`
-        );
-        emitAlertMetric('webhook_permanent_failure', {
-          key: trackerKey,
-          eventType: context.eventType,
-        });
-
-        // Update webhook health in Firestore
-        await updateWebhookHealthFailure(webhook, error, true);
-
-        // Send email notification to user (fire and forget)
-        sendWebhookFailureEmail(webhook, error).catch(err => {
-          logger.error('Failed to send webhook failure email:', err);
-        });
-
-        return 'skipped' as const;
-      }
-
-      recordDeliveryFailure(webhookFailureTracker, trackerKey, error);
-      logger.error(
-        `Failed to send webhook ${trackerKey} for ${context.website.name}`,
-        error
-      );
-      emitAlertMetric('webhook_failed', {
-        key: trackerKey,
-        eventType: context.eventType,
-      });
-
-      // Update webhook health in Firestore
-      await updateWebhookHealthFailure(webhook, error, false);
-
-      await queueWebhookRetry(webhook, context, error);
-      return 'queued' as const;
+      // A 4xx is an answer, not an outage: it holds no later alert back.
+      if (!isNonRetryableError(error)) recordDeliveryFailure(webhookFailureTracker, trackerKey, error);
+      return { error: error ?? new Error('unknown error') };
+    } finally {
+      await sleep(PER_URL_SEND_DELAY_MS);
     }
   });
+
+  if ('backoff' in result) return waitInLine(result.backoff);
+
+  if (result.error === undefined) {
+    emitAlertMetric('webhook_sent', { key: trackerKey, eventType: context.eventType });
+    await updateWebhookHealthSuccess(webhook);
+    return 'sent';
+  }
+
+  const error = result.error;
+  logger.error(`Failed to send webhook ${trackerKey} for ${context.website.name}`, error);
+
+  if (isPermanentWebhookError(error)) {
+    emitAlertMetric('webhook_permanent_failure', { key: trackerKey, eventType: context.eventType });
+    await stopWebhook(webhook, error, 'invalid');
+    return 'skipped';
+  }
+
+  emitAlertMetric('webhook_failed', { key: trackerKey, eventType: context.eventType });
+  await updateWebhookHealthFailure(webhook, error, false);
+
+  // 400 and 405: the receiver refuses this message, and would refuse it again.
+  if (isNonRetryableError(error)) {
+    emitAlertMetric('webhook_not_retryable', {
+      deliveryId: context.deliveryId,
+      eventType: context.eventType,
+      channel: context.channel,
+      httpStatus: extractHttpStatus(error),
+    });
+    return 'skipped';
+  }
+
+  const notBefore = Date.now() + calculateDeliveryBackoff(1, isRateLimitError(error));
+  return (await queueWebhookAlert(webhook, context, waiting, { occurredAt, notBefore }, error)) ? 'queued' : 'skipped';
 };
 
 // Normalize a stored status value (online/offline/UP/DOWN/REDIRECT/…) to the
@@ -761,6 +889,7 @@ async function sendPushoverNotification(
   priority: PushoverPriority,
   linkUrl?: string,
   linkTitle?: string,
+  occurredAt: number = Date.now(),
 ): Promise<void> {
   const body = buildPushoverFormBody({
     credentials,
@@ -769,7 +898,7 @@ async function sendPushoverNotification(
     priority,
     url: linkUrl,
     urlTitle: linkUrl ? (linkTitle ?? 'Open in browser') : undefined,
-    timestampSec: Math.floor(Date.now() / 1000),
+    timestampSec: Math.floor(occurredAt / 1000),
   });
 
   // Spread user-supplied headers FIRST so we can pin Content-Type after them —
@@ -808,6 +937,53 @@ async function sendPushoverNotification(
 }
 
 // ============================================================================
+// POST (shared by every JSON webhook)
+// ============================================================================
+
+/** Signs the body when the webhook has a secret. Throws `HTTP <status>: <body>` on a refusal. */
+export async function postWebhook(webhook: WebhookSettings, requestUrl: string, payload: unknown): Promise<void> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'User-Agent': 'Exit1-Website-Monitor/1.0',
+    ...webhook.headers,
+  };
+
+  if (webhook.secret) {
+    const crypto = await import('crypto');
+    const signature = crypto
+      .createHmac('sha256', webhook.secret)
+      .update(JSON.stringify(payload))
+      .digest('hex');
+    headers['X-Exit1-Signature'] = `sha256=${signature}`;
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
+
+  try {
+    const response = await guardedFetch(requestUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+
+    // Consume response body to release the connection back to the pool
+    const body = await response.text();
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${body || response.statusText}`);
+    }
+
+  } catch (error) {
+    clearTimeout(timeoutId);
+    throw error;
+  }
+}
+
+// ============================================================================
 // SEND WEBHOOK (status alerts)
 // ============================================================================
 
@@ -815,7 +991,9 @@ export async function sendWebhook(
   webhook: WebhookSettings,
   website: Website,
   eventType: WebhookEvent,
-  previousStatus: string
+  previousStatus: string,
+  /** When it happened. A retried alert says so, and not when it was sent. */
+  occurredAt: number = Date.now()
 ): Promise<void> {
   // No bare `object` member here: it silently accepted anything and let the
   // WebhookPayload branch drift out of sync with types.ts (`error` vs `lastError`).
@@ -825,7 +1003,7 @@ export async function sendWebhook(
 
   const isSlack = webhook.webhookType === 'slack' || webhook.webhookType === 'pumble' || webhook.url.includes('hooks.slack.com') || webhook.url.includes('api.pumble.com') || webhook.url.includes('hooks.pumble.com');
   const isDiscord = webhook.webhookType === 'discord' || webhook.url.includes('discord.com') || webhook.url.includes('discordapp.com');
-  const isTeams = webhook.webhookType === 'teams' || webhook.url.includes('.webhook.office.com') || webhook.url.includes('.logic.azure.com');
+  const isTeams = webhook.webhookType === 'teams' || isTeamsUrl(webhook.url);
   const isPagerDuty = webhook.webhookType === 'pagerduty';
   const isOpsgenie = webhook.webhookType === 'opsgenie';
   const isPushover = webhook.webhookType === 'pushover';
@@ -885,7 +1063,7 @@ export async function sendWebhook(
       return;
     }
     const priority = mapEventToPushoverPriority(eventType, credentials.priority ?? 0, website.severity);
-    await sendPushoverNotification(webhook, credentials, title, lines.join('\n'), priority, incidentUrl, 'Go to Incident');
+    await sendPushoverNotification(webhook, credentials, title, lines.join('\n'), priority, incidentUrl, 'Go to Incident', occurredAt);
     return;
   }
 
@@ -917,7 +1095,7 @@ export async function sendWebhook(
       summary,
       severity,
       source: website.url,
-      timestamp: Date.now(),
+      timestamp: occurredAt,
       customDetails: details,
       links: [{ href: website.url, text: website.name }],
     });
@@ -964,7 +1142,7 @@ export async function sendWebhook(
                       eventType === 'ssl_error' ? 'SSL ERROR' :
                       eventType === 'ssl_warning' ? 'SSL WARNING' : 'ALERT';
 
-    let message = `${emoji} *${escapeSlack(website.name)}* is ${statusText}\nURL: ${escapeSlack(website.url)}\nTime: ${formatDateForCheck(new Date(), website.timezone)}`;
+    let message = `${emoji} *${escapeSlack(website.name)}* is ${statusText}\nURL: ${escapeSlack(website.url)}\nTime: ${formatDateForCheck(new Date(occurredAt), website.timezone)}`;
 
     if (responseTimeMessage) {
       message += `\n${escapeSlack(responseTimeMessage)}`;
@@ -991,7 +1169,7 @@ export async function sendWebhook(
                       eventType === 'ssl_error' ? 'SSL ERROR' :
                       eventType === 'ssl_warning' ? 'SSL WARNING' : 'ALERT';
 
-    let message = `${emoji} **${website.name}** is ${statusText}\nURL: ${website.url}\nTime: ${formatDateForCheck(new Date(), website.timezone)}`;
+    let message = `${emoji} **${website.name}** is ${statusText}\nURL: ${website.url}\nTime: ${formatDateForCheck(new Date(occurredAt), website.timezone)}`;
 
     if (responseTimeMessage) {
       message += `\n**${responseTimeMessage}**`;
@@ -1040,7 +1218,7 @@ export async function sendWebhook(
         type: "FactSet",
         facts: [
           { title: "URL", value: website.url },
-          { title: "Time", value: formatDateForCheck(new Date(), website.timezone) },
+          { title: "Time", value: formatDateForCheck(new Date(occurredAt), website.timezone) },
           ...(responseTimeMessage ? [{ title: "Response Time", value: `${website.responseTime}ms` }] : []),
           ...(statusCodeMessage ? [{ title: "Status Code", value: statusCodeMessage }] : []),
           ...(errorMessage ? [{ title: "Error", value: errorMessage }] : []),
@@ -1077,7 +1255,7 @@ export async function sendWebhook(
     payload = {
       event: eventType,
       summary: `${emoji} ${website.name} is ${statusText}`,
-      timestamp: Date.now(),
+      timestamp: occurredAt,
       website: {
         id: website.id,
         name: website.name,
@@ -1097,45 +1275,7 @@ export async function sendWebhook(
     };
   }
 
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'User-Agent': 'Exit1-Website-Monitor/1.0',
-    ...webhook.headers,
-  };
-
-  if (webhook.secret) {
-    const crypto = await import('crypto');
-    const signature = crypto
-      .createHmac('sha256', webhook.secret)
-      .update(JSON.stringify(payload))
-      .digest('hex');
-    headers['X-Exit1-Signature'] = `sha256=${signature}`;
-  }
-
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-  try {
-    const response = await guardedFetch(requestUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-
-    clearTimeout(timeoutId);
-
-    // Consume response body to release the connection back to the pool
-    const body = await response.text();
-
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${body || response.statusText}`);
-    }
-
-  } catch (error) {
-    clearTimeout(timeoutId);
-    throw error;
-  }
+  await postWebhook(webhook, requestUrl, payload);
 }
 
 // ============================================================================
@@ -1146,11 +1286,12 @@ export async function sendSSLWebhook(
   webhook: WebhookSettings,
   website: Website,
   eventType: WebhookEvent,
-  sslCertificate: SSLCertificateData
+  sslCertificate: SSLCertificateData,
+  occurredAt: number = Date.now()
 ): Promise<void> {
   const isSlack = webhook.webhookType === 'slack' || webhook.webhookType === 'pumble' || webhook.url.includes('hooks.slack.com') || webhook.url.includes('api.pumble.com') || webhook.url.includes('hooks.pumble.com');
   const isDiscord = webhook.webhookType === 'discord' || webhook.url.includes('discord.com') || webhook.url.includes('discordapp.com');
-  const isTeams = webhook.webhookType === 'teams' || webhook.url.includes('.webhook.office.com') || webhook.url.includes('.logic.azure.com');
+  const isTeams = webhook.webhookType === 'teams' || isTeamsUrl(webhook.url);
   const isPagerDuty = webhook.webhookType === 'pagerduty';
   const isOpsgenie = webhook.webhookType === 'opsgenie';
   const isPushover = webhook.webhookType === 'pushover';
@@ -1182,7 +1323,7 @@ export async function sendSSLWebhook(
       return;
     }
     const priority = mapEventToPushoverPriority(eventType, credentials.priority ?? 0, website.severity);
-    await sendPushoverNotification(webhook, credentials, title, lines.join('\n'), priority, incidentUrl, 'Go to Incident');
+    await sendPushoverNotification(webhook, credentials, title, lines.join('\n'), priority, incidentUrl, 'Go to Incident', occurredAt);
     return;
   }
 
@@ -1213,7 +1354,7 @@ export async function sendSSLWebhook(
       summary: `${website.name} — ${statusText}`,
       severity,
       source: website.url,
-      timestamp: Date.now(),
+      timestamp: occurredAt,
       customDetails: details,
       links: [{ href: website.url, text: website.name }],
     });
@@ -1251,7 +1392,7 @@ export async function sendSSLWebhook(
     const expiryMsg = sslCertificate.daysUntilExpiry !== undefined ? `\nExpires in: ${sslCertificate.daysUntilExpiry} days` : '';
 
     payload = {
-      text: `${emoji} *${escapeSlack(website.name)}* - ${statusText}\nURL: ${escapeSlack(website.url)}\nTime: ${formatDateForCheck(new Date(), website.timezone)}${errorMsg}${expiryMsg}`
+      text: `${emoji} *${escapeSlack(website.name)}* - ${statusText}\nURL: ${escapeSlack(website.url)}\nTime: ${formatDateForCheck(new Date(occurredAt), website.timezone)}${errorMsg}${expiryMsg}`
     };
   } else if (isDiscord) {
     const emoji = eventType === 'ssl_error' ? '🔒' : '⚠️';
@@ -1260,7 +1401,7 @@ export async function sendSSLWebhook(
     const expiryMsg = sslCertificate.daysUntilExpiry !== undefined ? `\nExpires in: ${sslCertificate.daysUntilExpiry} days` : '';
 
     payload = {
-      content: `${emoji} **${website.name}** - ${statusText}\nURL: ${website.url}\nTime: ${formatDateForCheck(new Date(), website.timezone)}${errorMsg}${expiryMsg}`,
+      content: `${emoji} **${website.name}** - ${statusText}\nURL: ${website.url}\nTime: ${formatDateForCheck(new Date(occurredAt), website.timezone)}${errorMsg}${expiryMsg}`,
       allowed_mentions: DISCORD_NO_MENTIONS,
     };
   } else if (isTeams) {
@@ -1271,7 +1412,7 @@ export async function sendSSLWebhook(
 
     const facts: { title: string; value: string }[] = [
       { title: "URL", value: website.url },
-      { title: "Time", value: formatDateForCheck(new Date(), website.timezone) },
+      { title: "Time", value: formatDateForCheck(new Date(occurredAt), website.timezone) },
     ];
     if (sslCertificate.error) {
       facts.push({ title: "Error", value: sslCertificate.error });
@@ -1320,7 +1461,7 @@ export async function sendSSLWebhook(
     payload = {
       event: eventType,
       summary: `${emoji} ${website.name} - ${statusText}`,
-      timestamp: Date.now(),
+      timestamp: occurredAt,
       website: {
         id: website.id,
         name: website.name,
@@ -1343,45 +1484,7 @@ export async function sendSSLWebhook(
     };
   }
 
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'User-Agent': 'Exit1-Website-Monitor/1.0',
-    ...webhook.headers,
-  };
-
-  if (webhook.secret) {
-    const crypto = await import('crypto');
-    const signature = crypto
-      .createHmac('sha256', webhook.secret)
-      .update(JSON.stringify(payload))
-      .digest('hex');
-    headers['X-Exit1-Signature'] = `sha256=${signature}`;
-  }
-
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-  try {
-    const response = await guardedFetch(requestUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-
-    clearTimeout(timeoutId);
-
-    // Consume response body to release the connection back to the pool
-    const body = await response.text();
-
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${body || response.statusText}`);
-    }
-
-  } catch (error) {
-    clearTimeout(timeoutId);
-    throw error;
-  }
+  await postWebhook(webhook, requestUrl, payload);
 }
 
 // ============================================================================

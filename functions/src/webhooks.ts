@@ -3,7 +3,7 @@ import { FixedWindowRateLimiter } from "./rate-limit";
 import * as logger from "firebase-functions/logger";
 import { getUserEmailFromClerk, getUserTierLive } from "./init";
 import { WebhookCheckFilter, WebhookSettings } from "./types";
-import { normalizeEventList } from "./webhook-events";
+import { addsDnsEvents, DNS_EVENTS_NEED_PAID_PLAN, isTeamsUrl, normalizeEventList } from "./webhook-events";
 import { CONFIG } from "./config";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV, RESEND_API_KEY, TELEGRAM_BOT_TOKEN } from "./env";
 import {
@@ -85,6 +85,9 @@ export const saveWebhookSettings = onCall({
   // Get user tier for webhook limit enforcement
   const userTier = await getUserTierLive(uid);
   const maxWebhooks = CONFIG.getMaxWebhooksForTier(userTier);
+  if (userTier === 'free' && addsDnsEvents(normalizedEvents)) {
+    throw new HttpsError("permission-denied", DNS_EVENTS_NEED_PAID_PLAN);
+  }
 
   // Check user's current webhook count and duplicates in a single query
   // This reduces 2 Firestore reads to 1
@@ -177,7 +180,9 @@ async function fireResendWebhookEvents(
 }
 
 // Callable function to update webhook settings
-export const updateWebhookSettings = onCall(async (request) => {
+export const updateWebhookSettings = onCall({
+  secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
+}, async (request) => {
   const { id, url, name, events, enabled, secret, headers, webhookType, checkFilter } = request.data || {};
   const uid = await resolveAccountId(request, "write");
 
@@ -199,7 +204,7 @@ export const updateWebhookSettings = onCall(async (request) => {
     updatedAt: Date.now(),
   };
 
-  // Clear failure state when user changes the webhook URL — they've presumably fixed the endpoint
+  // Saving (the app always sends the URL) starts a stopped webhook again
   if (url !== undefined && webhookData?.lastDeliveryStatus === 'permanent_failure') {
     updateData.lastDeliveryStatus = null;
     updateData.lastError = null;
@@ -215,6 +220,11 @@ export const updateWebhookSettings = onCall(async (request) => {
     // Allow empty events only when webhook is being disabled
     if (normalizedEvents.length === 0 && enabled !== false) {
       throw new HttpsError("invalid-argument", "At least one valid event is required");
+    }
+    // The plan is only looked up when a DNS event is added. One that is already
+    // there stays after a downgrade: it sends nothing without a DNS check.
+    if (addsDnsEvents(normalizedEvents, normalizeEventList(webhookData.events)) && (await getUserTierLive(uid)) === 'free') {
+      throw new HttpsError("permission-denied", DNS_EVENTS_NEED_PAID_PLAN);
     }
     updateData.events = normalizedEvents;
   }
@@ -272,7 +282,7 @@ export const testWebhook = onCall({ secrets: [TELEGRAM_BOT_TOKEN] }, async (requ
   // Create test payload - detect Slack, Discord, and Teams webhooks and send appropriate format
   const isSlackWebhook = webhookData.webhookType === 'slack' || webhookData.webhookType === 'pumble' || webhookData.url.includes('hooks.slack.com') || webhookData.url.includes('api.pumble.com') || webhookData.url.includes('hooks.pumble.com');
   const isDiscordWebhook = webhookData.webhookType === 'discord' || webhookData.url.includes('discord.com') || webhookData.url.includes('discordapp.com');
-  const isTeamsWebhook = webhookData.webhookType === 'teams' || webhookData.url.includes('.webhook.office.com') || webhookData.url.includes('.logic.azure.com');
+  const isTeamsWebhook = webhookData.webhookType === 'teams' || isTeamsUrl(webhookData.url);
   const isPagerDutyWebhook = webhookData.webhookType === 'pagerduty';
   const isOpsgenieWebhook = webhookData.webhookType === 'opsgenie';
   const isPushoverWebhook = webhookData.webhookType === 'pushover';
@@ -578,10 +588,15 @@ export const bulkUpdateWebhookStatus = onCall(async (request) => {
   // Batch update all valid webhooks
   const batch = newWebhookBatch();
   const now = Date.now();
+  // Switching on starts a stopped webhook again, as the single switch does.
+  const restart = enabled
+    ? { lastDeliveryStatus: null, lastError: null, lastErrorAt: null, exhaustedRetryCount: 0, permanentFailureNotifiedAt: null }
+    : {};
   validIds.forEach(id => {
     updateWebhookFields(id, {
       enabled,
-      updatedAt: now
+      updatedAt: now,
+      ...restart,
     }, batch);
   });
   await batch.commit();
