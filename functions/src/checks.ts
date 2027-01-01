@@ -41,7 +41,6 @@ import { describeHostBlock, hostBlockTracker, isPossibleHostBlock } from "./host
 import { sendPeerDisagreementEmail } from "./peer-disagreement-notify";
 import { handleCheckDisabled } from "./check-events";
 import { hasResponseValidation as hasResponseValidationConfig } from "./response-validation";
-import { peerOpinion, shouldHoldSlowRead, type RuleCheck } from "./unsettled-rule-policy";
 import {
   normalizeCheckType,
   getCanonicalUrlKey,
@@ -1530,25 +1529,6 @@ async function runOneCheck(
       return { id: check.id, skipped: true, reason: 'probe_blocked', status: check.status ?? 'unknown' };
     }
 
-    // ── Text or JSON rule not settled, page too slow ──
-    // The check is failing on its rule and this read ran out of time before the
-    // rule was decided. That neither repeats the failure nor ends it, so status,
-    // failure count and alerts stay. consecutiveSuccesses counts these reads
-    // (unsettled-rule-policy.ts). It is a timing field: no extra Firestore write.
-    const ruleProbe = checkResult as { status: string; statusCode?: number; ruleCheck?: RuleCheck };
-    if (shouldHoldSlowRead(check, ruleProbe)) {
-      const heldNow = Date.now();
-      clearUnconfirmedDown(check.id); // The site answered: our network works.
-      logger.info(`Slow read, rule not settled: keeping ${check.status} for check ${check.id} (${check.name || check.url})`);
-      await addStatusUpdate(check.id, {
-        lastChecked: heldNow,
-        updatedAt: heldNow,
-        nextCheckAt: CONFIG.getNextCheckAtMs(check.checkFrequency || CONFIG.CHECK_INTERVAL_MINUTES, heldNow),
-        consecutiveSuccesses: Number((check as Website & { consecutiveSuccesses?: number }).consecutiveSuccesses || 0) + 1,
-      } as StatusUpdateData);
-      return { id: check.id, skipped: true, reason: 'rule_not_settled', status: check.status ?? 'unknown' };
-    }
-
     // Widen to include "unknown" so peer-suppression can fall back to the
     // previous check.status value (which may itself be "unknown" on a
     // brand-new check). All downstream consumers (Firestore status field,
@@ -1577,8 +1557,7 @@ async function runOneCheck(
       const peerRegion = peerRegionFor(primaryRegion);
       if (peerRegion) {
         const checkTypeForPeer = normalizeCheckType(check.type);
-        peerResult = peerOpinion(
-          await callPeerConfirm(check, peerRegion, checkTypeForPeer, primaryRegion), ruleProbe);
+        peerResult = await callPeerConfirm(check, peerRegion, checkTypeForPeer, primaryRegion);
       }
     }
     // peerSuppressed: peer is reachable AND saw the target as online.
@@ -3715,11 +3694,6 @@ export const manualCheck = onCall({
       // no observation: keep the stored status, write nothing, alert nobody.
       if ((checkResult as { probeBlocked?: boolean }).probeBlocked === true) {
         logger.warn(`Manual check: probe blocked for ${checkId}: ${checkResult.error}`);
-        return { status: website.status ?? 'unknown', lastChecked: Date.now() };
-      }
-      // Same for a check failing on its text or JSON rule when the page was too
-      // slow to settle it (unsettled-rule-policy.ts). The schedule decides.
-      if (shouldHoldSlowRead({ ...website, consecutiveSuccesses: 0 }, checkResult as { status: string; statusCode?: number; ruleCheck?: RuleCheck })) {
         return { status: website.status ?? 'unknown', lastChecked: Date.now() };
       }
       // Same for a heartbeat that has no ping to judge (heartbeat-policy.ts).

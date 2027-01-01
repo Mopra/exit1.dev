@@ -593,9 +593,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
                       {logEntry.error && (
                         <div className="rounded-lg p-3 sm:p-4 bg-neutral-900/30 border border-neutral-800/50 space-y-3">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <h3 className="text-sm font-medium text-foreground">
-                              {logEntry.status === 'online' ? 'Note' : 'Error Details'}
-                            </h3>
+                            <h3 className="text-sm font-medium text-foreground">Error Details</h3>
                             <Button
                               variant="ghost"
                               size="sm"

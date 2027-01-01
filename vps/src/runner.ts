@@ -46,8 +46,6 @@ const { drainDay3WebhookEvents, getDay3QueueDepth } = await import('../../functi
 // @ts-expect-error — functions/lib/ has no .d.ts files; types are verified at the source level
 const { getPeerCircuitSnapshot } = await import('../../functions/lib/peer-confirm.js');
 // @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
-const { isInconclusive } = await import('../../functions/lib/unsettled-rule-policy.js');
-// @ts-expect-error: functions/lib/ has no .d.ts files; types are verified at the source level
 const { getSelfConnectivitySnapshot, startSelfConnectivityMonitor } = await import('../../functions/lib/self-connectivity.js');
 // Arm the own-network guard before any check runs: it probes the anchors now
 // and every 30 seconds (unref'd timer), so "this box is offline" is known
@@ -365,7 +363,6 @@ async function handlePeerConfirm(req: IncomingMessage, res: ServerResponse) {
       responseTime: number;
       statusCode?: number;
       error?: string;
-      ruleCheck?: 'failed' | 'unsettled_limit' | 'unsettled_slow';
     };
 
     // Mirror the responseTimeLimit flip from processOneCheck
@@ -393,8 +390,6 @@ async function handlePeerConfirm(req: IncomingMessage, res: ServerResponse) {
       statusCode: typeof result.statusCode === 'number' ? result.statusCode : null,
       checkedAt: Date.now(),
       ...(result.error ? { error: result.error.slice(0, 500) } : {}),
-      // status stays online: a primary on older code reads only that.
-      ...(isInconclusive(result) ? { inconclusive: true } : {}),
     }));
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Internal error';
