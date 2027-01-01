@@ -8,7 +8,9 @@ import {
   SNAPSHOT_TTL_MS,
   buildPageSourceKey,
   folderSlotsLeft,
+  mapLocation,
   matchFolderCheckIds,
+  pageHasMap,
   pickFreshEntry,
   pickHeartbeatBySource,
   pickPageCheckIds,
@@ -253,4 +255,22 @@ test("pickHeartbeatBySource rejects entries from before the measured time, but n
   assert.equal(pickHeartbeatBySource(entry, "a", NOW), null);
   // No day carries upMs, and the entry is still a hit.
   assert.equal(pickHeartbeatBySource({ ...entry, hasUptimeMs: true }, "a", NOW), data);
+});
+
+test("check locations are only for custom pages with a Map widget", () => {
+  const widgets = [{ type: "text" }, { type: "map" }];
+  assert.equal(pageHasMap({ layout: "custom", customLayout: { widgets } }), true);
+  assert.equal(pageHasMap({ layout: "grid-2", customLayout: { widgets } }), false);
+  assert.equal(pageHasMap({ layout: "custom", customLayout: { widgets: [{ type: "text" }, null] } }), false);
+  assert.equal(pageHasMap({ layout: "custom", customLayout: null }), false);
+  assert.equal(pageHasMap({}), false);
+});
+
+test("a map location needs both coordinates and carries nothing else from the check", () => {
+  assert.equal(mapLocation({ targetLatitude: 50 }), undefined);
+  assert.equal(mapLocation({ targetLatitude: 50, targetLongitude: NaN }), undefined);
+  assert.deepEqual(
+    mapLocation({ targetLatitude: 50.1, targetLongitude: 8.7, targetCity: "Frankfurt", checkRegion: "vps-us-1", lastStatusCode: 200, targetIp: "192.0.2.1", url: "x" }),
+    { latitude: 50.1, longitude: 8.7, city: "Frankfurt", country: null, checkRegion: "vps-us-1", statusCode: 200 },
+  );
 });

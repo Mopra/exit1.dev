@@ -8,6 +8,7 @@ import {
   FAVICON_MARKER_ID,
   FAVICON_PATH,
   HEARTBEAT_DAYS,
+  buildDownDotSvg,
   buildFallbackHeartbeat,
   buildFaviconDataUrl,
   formatRelativeTime,
@@ -21,6 +22,7 @@ import {
   getStatusLayoutConfig,
   normalizeBrandColor,
   normalizeFolder,
+  toMapChecks,
 } from "../public-status-view.ts"
 
 type HeartbeatArg = Parameters<typeof getHeartbeatTone>[0]
@@ -29,7 +31,7 @@ type LayoutArg = Parameters<typeof getStatusLayoutConfig>[0]
 const GARBAGE = ["", "Online", "up", "down", "OFFLINE", "nonsense"]
 
 test("the constants", () => {
-  assert.equal(HEARTBEAT_DAYS, 90)
+  assert.equal(HEARTBEAT_DAYS, 60)
   assert.equal(DAY_MS, 86_400_000)
   assert.equal(FAVICON_PATH, "/e_.svg")
   assert.equal(FAVICON_MARKER_ID, "exit1-down-marker")
@@ -126,11 +128,11 @@ test("the start of a day is local midnight", () => {
   assert.ok(Number.isNaN(getDayStart(NaN)))
 })
 
-test("the fallback heartbeat is 90 unknown days ending on the end date's day", () => {
+test("the fallback heartbeat is 60 unknown days ending on the end date's day", () => {
   const end = new Date(2026, 5, 15, 13, 45).getTime()
   const days = buildFallbackHeartbeat(end)
-  assert.equal(days.length, 90)
-  const start = getDayStart(end - 89 * DAY_MS)
+  assert.equal(days.length, 60)
+  const start = getDayStart(end - 59 * DAY_MS)
   assert.equal(days[0].day, start)
   days.forEach((entry, index) => {
     assert.deepEqual(entry, {
@@ -144,12 +146,12 @@ test("the fallback heartbeat is 90 unknown days ending on the end date's day", (
   })
   // Days are 24 hour steps from the first local midnight, so the last one is
   // within an hour of the end date's own midnight (off by the DST shift, if any).
-  assert.ok(Math.abs(days[89].day - getDayStart(end)) <= 60 * 60 * 1000)
+  assert.ok(Math.abs(days[59].day - getDayStart(end)) <= 60 * 60 * 1000)
 })
 
-test("the fallback heartbeat for a broken end date is 90 days with NaN", () => {
+test("the fallback heartbeat for a broken end date is 60 days with NaN", () => {
   const days = buildFallbackHeartbeat(NaN)
-  assert.equal(days.length, 90)
+  assert.equal(days.length, 60)
   assert.ok(days.every((entry) => Number.isNaN(entry.day) && entry.status === "unknown"))
 })
 
@@ -262,4 +264,27 @@ test("a missing or unknown layout is the two column grid", () => {
   assert.deepEqual(getStatusLayoutConfig(null as unknown as LayoutArg), twoColumns)
   assert.deepEqual(getStatusLayoutConfig("grid-4" as unknown as LayoutArg), twoColumns)
   assert.deepEqual(getStatusLayoutConfig("" as unknown as LayoutArg), twoColumns)
+})
+
+test("the down dot for a custom favicon is a complete svg in the given color", () => {
+  const svg = buildDownDotSvg("red")
+  assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg".*fill="red".*<\/svg>$/)
+})
+
+test("a visitor's map has the checks with a location, with their status and region", () => {
+  const base = { name: "Shop", url: "https://shop.example", lastChecked: 5, responseTime: 120 }
+  const map = { latitude: 42.3, longitude: -71, city: "Boston", country: "US", checkRegion: "vps-us-1", statusCode: 200 }
+  const checks = toMapChecks([
+    { ...base, checkId: "a", status: "online", map },
+    { ...base, checkId: "b", status: "online" },
+    { ...base, checkId: "c", status: "maintenance", map },
+    { ...base, checkId: "d", status: "disabled", map: { ...map, city: null } },
+  ])
+  assert.deepEqual(checks.map((c) => c.id), ["a", "c", "d"])
+  assert.equal(checks[0].targetLatitude, 42.3)
+  assert.equal(checks[0].checkRegion, "vps-us-1")
+  assert.equal(checks[0].maintenanceMode, false)
+  assert.equal(checks[1].maintenanceMode, true)
+  assert.equal(checks[2].disabled, true)
+  assert.equal(checks[2].targetCity, undefined)
 })

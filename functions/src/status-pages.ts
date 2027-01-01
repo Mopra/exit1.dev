@@ -13,7 +13,6 @@ import { publicMaintenance, type MaintenanceWindow, type PublicMaintenance } fro
 const HEARTBEAT_URL_MASK = 'heartbeat://(hidden)';
 
 const MAX_CHECKS = 50;
-const HEARTBEAT_DAYS = 90;
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Firestore-based cache TTLs (survives across Cloud Function instances)
 // 1 hour: uptime % is read from check_sla_daily, which the VPS cron only
@@ -25,6 +24,8 @@ const HEARTBEAT_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour: daily summaries change
 // more than that, but a page must not start showing older incidents to the
 // public unasked, so both reads are bounded here.
 const PAGE_HISTORY_DAYS = 60;
+/** Days in the heartbeat window: those and today. */
+const HEARTBEAT_DAYS = PAGE_HISTORY_DAYS + 1;
 
 // Read cost of a status page poll (Firestore read 3.95 kr per 1M, a write
 // costs 3 reads). An open tab polls the snapshot every 60 s and the heartbeat
@@ -75,6 +76,8 @@ type StatusPageDoc = {
   checkIds?: string[];
   /** Folder paths for dynamic inclusion: checks in these folders are resolved at query time */
   folderPaths?: string[];
+  layout?: string;
+  customLayout?: unknown;
   updatedAt?: number;
 };
 
@@ -97,7 +100,42 @@ export type SnapshotEntry = {
   maintenanceEndsAt: number | null;
   /** The next planned maintenance window. */
   upcomingMaintenance: MaintenanceWindow | null;
+  /** Only on pages with a Map widget, and only when the location is known. */
+  map?: MapLocation;
 };
+
+/** Where the checked server is, by the location of its IP address. */
+export type MapLocation = {
+  latitude: number;
+  longitude: number;
+  city: string | null;
+  country: string | null;
+  checkRegion: string | null;
+  statusCode: number | null;
+};
+
+/** Whether visitors of this page see a Map widget. Locations are sent only then. */
+export function pageHasMap(page: { layout?: unknown; customLayout?: unknown }): boolean {
+  if (page.layout !== 'custom') return false;
+  const widgets = (page.customLayout as { widgets?: unknown } | null | undefined)?.widgets;
+  return Array.isArray(widgets) && widgets.some((w) => (w as { type?: unknown } | null)?.type === 'map');
+}
+
+/** The map fields of a check doc. Undefined while the location is unknown. */
+export function mapLocation(check: Record<string, unknown>): MapLocation | undefined {
+  const { targetLatitude: latitude, targetLongitude: longitude } = check;
+  if (typeof latitude !== 'number' || typeof longitude !== 'number') return undefined;
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return undefined;
+  const text = (value: unknown) => (typeof value === 'string' && value ? value : null);
+  return {
+    latitude,
+    longitude,
+    city: text(check.targetCity),
+    country: text(check.targetCountry),
+    checkRegion: text(check.checkRegion),
+    statusCode: typeof check.lastStatusCode === 'number' ? check.lastStatusCode : null,
+  };
+}
 
 export type HeartbeatDay = {
   day: number;
@@ -408,7 +446,7 @@ export async function getCachedUptimeMap(
 }
 
 function heartbeatWindow(now: number): { startDate: number; endDate: number } {
-  return { startDate: getDayStart(now - ((HEARTBEAT_DAYS - 1) * DAY_MS)), endDate: now };
+  return { startDate: uptimeWindowStart(HEARTBEAT_DAYS, now), endDate: now };
 }
 
 /**
@@ -447,10 +485,9 @@ export async function getCachedHeartbeat(
   // Cache miss: use pre-aggregated daily summaries (12 MB scan vs 800 MB)
   const { getPreAggregatedDailySummaryBatch, getCheckHistoryDailySummaryBatch } = await import('./bigquery.js');
   const { getDailyTimeWeightedUptime } = await import('./time-weighted-uptime.js');
-  const historyStart = Math.max(startDate, uptimeWindowStart(PAGE_HISTORY_DAYS + 1, endDate));
   const [batchSummaries, { days: uptimeByCheck, incomplete }] = await Promise.all([
-    getPreAggregatedDailySummaryBatch(checkIds, userId, historyStart, endDate),
-    getDailyTimeWeightedUptime(checkIds, userId, historyStart, endDate),
+    getPreAggregatedDailySummaryBatch(checkIds, userId, startDate, endDate),
+    getDailyTimeWeightedUptime(checkIds, userId, startDate, endDate),
   ]);
 
   // Daily summaries aggregate only twice a day (02:00/14:00 UTC), so a brand-new
@@ -831,7 +868,8 @@ async function buildSnapshot(
   // from the scheduler's status-buffer writes (every 2 min).
   // This eliminates the need for a separate BigQuery getLatestCheckStatuses query.
   const checkDocs = await readCheckDocs(checkIds, prefetched, statusPage.userId);
-  const checkMeta = new Map<string, { name: string; url: string; disabled?: boolean; folder?: string | null; status?: string; lastChecked?: number; responseTime?: number | null; maintenance: PublicMaintenance }>();
+  const checkMeta = new Map<string, { name: string; url: string; disabled?: boolean; folder?: string | null; status?: string; lastChecked?: number; responseTime?: number | null; maintenance: PublicMaintenance; map?: MapLocation }>();
+  const withMap = pageHasMap(statusPage);
   const now = Date.now();
   checkDocs.forEach((raw, id) => {
     const data = raw as { type?: string; name?: unknown; url?: unknown; disabled?: unknown; folder?: unknown; status?: unknown; lastChecked?: unknown; responseTime?: unknown };
@@ -852,7 +890,9 @@ async function buildSnapshot(
     const responseTime = typeof data.responseTime === 'number' ? data.responseTime : null;
     // From the doc already read above, so maintenance adds no reads.
     const maintenance = publicMaintenance(raw, now);
-    checkMeta.set(id, { name, url, disabled, folder, status, lastChecked, responseTime, maintenance });
+    // Also from that doc, so the map costs no reads either.
+    const map = withMap ? mapLocation(raw) : undefined;
+    checkMeta.set(id, { name, url, disabled, folder, status, lastChecked, responseTime, maintenance, map });
   });
 
   // Uptime % requires BigQuery: use the Firestore-cached result (UPTIME_CACHE_TTL_MS).
@@ -882,6 +922,7 @@ async function buildSnapshot(
         folder: meta.folder ?? null,
         maintenanceEndsAt: current?.endsAt ?? null,
         upcomingMaintenance: upcoming,
+        ...(meta.map && { map: meta.map }),
       } as SnapshotEntry;
     });
 

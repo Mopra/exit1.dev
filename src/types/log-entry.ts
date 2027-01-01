@@ -40,7 +40,7 @@ export interface LogEntry {
   responseBodySample?: string;
   isManual?: boolean;
   manualMessage?: string;
-  maintenanceType?: 'maintenance_start' | 'maintenance_end';
+  maintenanceType?: 'maintenance_start' | 'maintenance_end' | 'maintenance_scheduled' | 'maintenance_schedule_cancelled';
   maintenanceDuration?: number;
   // Multi-region (Phase 1 + Phase 2)
   region?: string;

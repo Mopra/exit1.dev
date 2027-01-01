@@ -32,7 +32,8 @@ interface HeartbeatDay {
 interface WidgetGridProps {
   widgets: CustomLayoutWidget[];
   checks: BadgeData[];
-  fullChecks?: Website[];  // Full Website data for map widget
+  fullChecks?: Website[];  // The owner's live check docs; empty for visitors
+  mapChecks?: Website[];   // What the map draws; defaults to fullChecks
   heartbeatMap: Record<string, HeartbeatDay[]>;
   editMode: boolean;
   onConfigureWidget: (widgetId: string) => void;
@@ -70,12 +71,13 @@ interface WidgetBodyProps {
   /** Every check on the page; the widget's own checks are resolved from these. */
   checks: BadgeData[];
   fullChecks: Website[];
+  mapChecks?: Website[];
   heartbeatMap: Record<string, HeartbeatDay[]>;
   editMode: boolean;
 }
 
 /** Renders one widget of any type. Shared by the public grid and the editor. */
-export const WidgetBody: React.FC<WidgetBodyProps> = ({ widget, checks, fullChecks, heartbeatMap, editMode }) => {
+export const WidgetBody: React.FC<WidgetBodyProps> = ({ widget, checks, fullChecks, mapChecks = fullChecks, heartbeatMap, editMode }) => {
   const ids = resolveWidgetCheckIds(widget, checks);
   const widgetChecks = ids
     .map((id) => checks.find((c) => c.checkId === id))
@@ -99,7 +101,7 @@ export const WidgetBody: React.FC<WidgetBodyProps> = ({ widget, checks, fullChec
     case 'status':
       return <StatusWidget widget={widget} checks={widgetChecks} editMode={editMode} />;
     case 'map':
-      return <MapWidget widget={widget} checks={fullChecks} editMode={editMode} />;
+      return <MapWidget widget={widget} checks={mapChecks} editMode={editMode} />;
     default:
       // The single check comes from the resolved list, so a folder-only
       // selection still renders.
@@ -120,6 +122,7 @@ export const WidgetGrid: React.FC<WidgetGridProps> = ({
   widgets,
   checks,
   fullChecks = [],
+  mapChecks = fullChecks,
   heartbeatMap,
   editMode,
   onConfigureWidget,
@@ -182,6 +185,7 @@ export const WidgetGrid: React.FC<WidgetGridProps> = ({
               widget={widget}
               checks={checks}
               fullChecks={fullChecks}
+              mapChecks={mapChecks}
               heartbeatMap={heartbeatMap}
               editMode={editMode}
             />

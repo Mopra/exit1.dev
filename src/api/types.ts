@@ -77,7 +77,7 @@ export interface ManualLogEntry {
   timestamp: number;
   createdAt: number;
   updatedAt: number;
-  type?: 'maintenance_start' | 'maintenance_end';
+  type?: 'maintenance_start' | 'maintenance_end' | 'maintenance_scheduled' | 'maintenance_schedule_cancelled';
   duration?: number;
 }
 

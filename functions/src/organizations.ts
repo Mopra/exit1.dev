@@ -1,7 +1,6 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { createClerkClient } from "@clerk/backend";
-import { getUserTierLive } from "./init";
 import { CLERK_SECRET_KEY_DEV, CLERK_SECRET_KEY_PROD } from "./env";
 
 type OrganizationBillingAddress = {
@@ -160,16 +159,9 @@ export const updateOrganizationBillingProfile = onCall(
     if (!uid) {
       throw new HttpsError("unauthenticated", "Authentication required");
     }
-    const userTier = await getUserTierLive(uid);
-    if (userTier !== "nano" && userTier !== "pro") {
-      logger.warn(
-        `User ${uid} attempted to update organization billing without a paid subscription (tier: ${userTier}).`
-      );
-      throw new HttpsError(
-        "permission-denied",
-        "Organization billing requires a Nano or Pro subscription. Please upgrade to access this feature."
-      );
-    }
+    // No plan gate. Company and VAT details go on receipts, so every payer needs
+    // them, and so does a former customer who fetches an old receipt. Membership
+    // of the organization is checked below.
 
     const { organizationId, profile } = request.data || {};
     if (!organizationId || typeof organizationId !== "string") {

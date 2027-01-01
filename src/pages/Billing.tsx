@@ -357,7 +357,8 @@ export default function Billing() {
     const email = userEmail ?? "N/A"
     const name = userName ?? (userEmail ? userEmail : "Customer")
 
-    if (!realNano || !orgId) return { name, email }
+    // No plan check: former customers on Free still download old receipts here.
+    if (!orgId) return { name, email }
 
     const metadata = organization?.publicMetadata as Record<string, unknown> | null
     const profile = parseOrganizationBillingProfile(metadata)
@@ -373,7 +374,7 @@ export default function Billing() {
       customFields: profile?.customFields,
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [realNano, userEmail, userName, orgId, orgName, orgMetadataKey])
+  }, [userEmail, userName, orgId, orgName, orgMetadataKey])
 
   const nextPayment = subscription?.nextPayment
   // A cancelled plan stays active until the period it was paid for runs out.

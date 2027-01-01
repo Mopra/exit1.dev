@@ -1,5 +1,6 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { GlowCard } from '../ui';
+import { HEARTBEAT_DAYS } from '../../lib/public-status-view';
 import type { CustomLayoutWidget } from '../../types';
 import { summarizeHealth } from '../../lib/status-page-health';
 import { format } from 'date-fns';
@@ -157,7 +158,6 @@ const getAggregatedCurrentStatus = (checks: BadgeData[]): { tone: string; label:
 // Configuration for bar sizing
 const BAR_MIN_WIDTH = 4;
 const BAR_GAP = 2;
-const MAX_DAYS = 90;
 
 export const TimelineWidget: React.FC<TimelineWidgetProps> = ({
   widget,
@@ -196,8 +196,8 @@ export const TimelineWidget: React.FC<TimelineWidgetProps> = ({
         (availableWidth + BAR_GAP) / (BAR_MIN_WIDTH + BAR_GAP)
       );
 
-      // Cap at MAX_DAYS and available heartbeat data
-      const targetDays = Math.min(maxBarsAtMinWidth, MAX_DAYS, effectiveHeartbeat.length || 30);
+      // Cap at HEARTBEAT_DAYS and available heartbeat data
+      const targetDays = Math.min(maxBarsAtMinWidth, HEARTBEAT_DAYS, effectiveHeartbeat.length || 30);
 
       setVisibleDays(Math.max(7, targetDays)); // Minimum 7 days
     });

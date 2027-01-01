@@ -135,6 +135,27 @@ const FULL_HISTORY_COLUMNS = `
   alert_sent
 `;
 
+// Columns for the export on the Logs page: the list view plus which region ran
+// the check and what the second region saw. No body samples or edge headers,
+// because an export holds thousands of rows.
+const EXPORT_HISTORY_COLUMNS = `
+  id,
+  website_id,
+  user_id,
+  timestamp,
+  status,
+  response_time,
+  status_code,
+  error,
+  region,
+  peer_region,
+  peer_status,
+  peer_response_time,
+  peer_status_code,
+  peer_checked_at,
+  peer_reachable
+`;
+
 export const getCheckHistory = async (
   websiteId: string,
   userId: string,
@@ -144,7 +165,7 @@ export const getCheckHistory = async (
   endDate?: number,
   statusFilter?: string,
   searchTerm?: string,
-  includeFullDetails: boolean = false
+  includeFullDetails: boolean | 'export' = false
 ): Promise<BigQueryCheckHistoryRow[]> => {
   try {
     // Full-detail queries select newly added columns (e.g. response_body_sample);
@@ -153,7 +174,9 @@ export const getCheckHistory = async (
     if (includeFullDetails) {
       await ensureCheckHistoryTableSchema();
     }
-    const columns = includeFullDetails ? FULL_HISTORY_COLUMNS : MINIMAL_HISTORY_COLUMNS;
+    const columns = includeFullDetails === 'export'
+      ? EXPORT_HISTORY_COLUMNS
+      : includeFullDetails ? FULL_HISTORY_COLUMNS : MINIMAL_HISTORY_COLUMNS;
     let query = `
       SELECT ${columns}
       FROM \`exit1-dev.checks.${TABLE_ID}\`

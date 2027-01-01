@@ -1278,7 +1278,7 @@ const Status: React.FC = () => {
                         },
                         {
                           label: 'Uptime history',
-                          desc: '90-day history bars on each check',
+                          desc: '60-day history bars on each check',
                           checked: formShowHistory,
                           onChange: setFormShowHistory,
                         },

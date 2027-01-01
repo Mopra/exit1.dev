@@ -93,6 +93,17 @@ export const formatTimeSinceUpdate = (lastUpdate: number) => {
 
 export const noop = () => {};
 
+/** What a maintenance entry in the log says happened. */
+export const maintenanceLabel = (type: LogEntry['maintenanceType']): string => {
+  switch (type) {
+    case 'maintenance_start': return 'Maintenance started';
+    case 'maintenance_end': return 'Maintenance ended';
+    case 'maintenance_scheduled': return 'Maintenance scheduled';
+    case 'maintenance_schedule_cancelled': return 'Scheduled maintenance cancelled';
+    default: return 'Maintenance';
+  }
+};
+
 // Categorical timing-stage labels — each stage gets a distinct hue, all
 // driven by --stage-* tokens in src/style.css.
 export const SLOW_STAGE_STYLES: Record<SlowStageLabel, string> = {

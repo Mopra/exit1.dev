@@ -251,6 +251,7 @@ export const getCheckHistoryBigQuery = onCall({
     startDate,
     endDate,
     includeFullDetails = false, // New param: request full column set for detail views
+    forExport = false, // The export on the Logs page: up to 10,000 rows with region columns
   } = request.data;
   if (!websiteId) {
     throw new HttpsError("invalid-argument", "Website ID is required");
@@ -266,6 +267,8 @@ export const getCheckHistoryBigQuery = onCall({
     await assertCheckOwnership(uid, websiteId);
 
     enforceBigQueryHistoryRateLimit(uid, websiteId);
+    // An export is one large read, so it also counts as an expensive query.
+    if (forExport === true) enforceBigQueryStatsRateLimit(uid, websiteId);
 
     logger.debug(`Website ownership verified for ${websiteId}`);
 
@@ -277,6 +280,11 @@ export const getCheckHistoryBigQuery = onCall({
 
     logger.debug(`Calling BigQuery with offset=${offset}, limit=${cappedLimit}`);
 
+    // An export never reaches back past the plan's own history.
+    const historyStart = forExport === true
+      ? Math.max(resolveHistoryStart(startDate, endDate), await summaryFloorMs(uid))
+      : startDate;
+
     // COST OPTIMIZATION: Fetch limit + 1 to determine hasNext without a separate COUNT query
     // This eliminates one BigQuery query per page load
     const history = await getCheckHistory(
@@ -284,11 +292,11 @@ export const getCheckHistoryBigQuery = onCall({
       uid,
       cappedLimit + 1, // Fetch one extra to detect if there's a next page
       offset,
-      startDate,
+      historyStart,
       endDate,
       statusFilter === 'all' ? undefined : statusFilter,
       searchTerm,
-      includeFullDetails // Pass through to get full or minimal columns
+      forExport === true ? 'export' : Boolean(includeFullDetails) // Which column set
     );
 
     // Safely handle history data - ensure it's an array

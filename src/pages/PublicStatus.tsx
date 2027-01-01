@@ -26,7 +26,7 @@ import { Logo } from "@/components/ui/Logo"
 import { customHostFromLocation } from '../lib/app-hosts';
 import { isDown, overallLabel, summarizeHealth } from '../lib/status-page-health';
 import { BACKEND_UPTIME_DAYS, formatUptimePercent, windowUptime } from '../lib/uptime-format';
-import { type BadgeData, type HeartbeatStatus, type HeartbeatDay, HEARTBEAT_DAYS, DAY_MS, FAVICON_PATH, FAVICON_MARKER_ID, getHealthLabel, getHealthTone, getHeartbeatTone, getHealthChipClasses, getHeartbeatLabel, formatRelativeTime, getDayStart, buildFallbackHeartbeat, buildFaviconDataUrl, normalizeFolder, getFolderColor, normalizeBrandColor, getStatusLayoutConfig } from '../lib/public-status-view';
+import { type BadgeData, type HeartbeatStatus, type HeartbeatDay, HEARTBEAT_DAYS, DAY_MS, FAVICON_PATH, FAVICON_MARKER_ID, POSTED_INCIDENT_DAYS, buildDownDotSvg, toMapChecks, getHealthLabel, getHealthTone, getHeartbeatTone, getHealthChipClasses, getHeartbeatLabel, formatRelativeTime, getDayStart, buildFallbackHeartbeat, buildFaviconDataUrl, normalizeFolder, getFolderColor, normalizeBrandColor, getStatusLayoutConfig } from '../lib/public-status-view';
 
 const getFaviconLink = () => {
   let link = document.querySelector<HTMLLinkElement>('link[rel~="icon"]');
@@ -38,15 +38,16 @@ const getFaviconLink = () => {
   return link;
 };
 
+// Inlined SVG can't reference CSS variables (browsers render the favicon
+// outside the document tree), so resolve --favicon-offline at runtime.
+const getOfflineColor = () =>
+  getComputedStyle(document.documentElement).getPropertyValue('--favicon-offline').trim() || 'oklch(0.628 0.258 27)';
+
 const buildDownFaviconSvg = (svg: string) => {
   if (svg.includes(FAVICON_MARKER_ID)) {
     return svg;
   }
-  // Inlined SVG can't reference CSS variables (browsers render the favicon
-  // outside the document tree), so resolve --favicon-offline at runtime.
-  const resolved = getComputedStyle(document.documentElement)
-    .getPropertyValue('--favicon-offline')
-    .trim() || 'oklch(0.628 0.258 27)';
+  const resolved = getOfflineColor();
   return svg.replace(
     '</svg>',
     `  <circle id="${FAVICON_MARKER_ID}" cx="50" cy="14" r="20" fill="${resolved}" stroke="#ffffff" stroke-width="4">\n` +
@@ -115,12 +116,12 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
     window.history.replaceState(window.history.state, '', `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`);
   }, [canEdit]);
 
-  // History window the viewer is looking at (7 / 30 / 90 days). Defaults to a
+  // History window the viewer is looking at (7 / 30 / 60 days). Defaults to a
   // shorter span on small screens so the bars stay legible.
   const [historyDays, setHistoryDays] = useState<number>(() =>
     typeof window !== 'undefined' && window.innerWidth < 640 ? 30 : HEARTBEAT_DAYS
   );
-  // Shared hover tooltip for the uptime bars (one floating node, not 90×N DOM nodes).
+  // Shared hover tooltip for the uptime bars (one floating node, not 60×N DOM nodes).
   const [barTip, setBarTip] = useState<{ x: number; y: number; lines: string[] } | null>(null);
 
   // Fetch full check data for owners (needed for map widget with geo data)
@@ -135,6 +136,12 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
     for (const c of statusChecks) includedIds.add(c.checkId);
     return ownerChecks.filter((check) => includedIds.has(check.id));
   }, [isOwner, statusPage, ownerChecks, statusChecks]);
+
+  // The owner's map follows the live checks. A visitor's comes from the snapshot.
+  const mapChecks = useMemo(
+    () => (fullChecks.length > 0 ? fullChecks : toMapChecks(statusChecks)),
+    [fullChecks, statusChecks],
+  );
 
   const [badgeData, setBadgeData] = useState<BadgeData | null>(null);
   const [badgeLoading, setBadgeLoading] = useState(true);
@@ -384,7 +391,7 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
         const nextMap: Record<string, HeartbeatDay[]> = {};
         result.data.heartbeat.forEach((entry) => {
           nextMap[entry.checkId] = Array.isArray(entry.days)
-            ? entry.days.map((day) => ({
+            ? entry.days.slice(-HEARTBEAT_DAYS).map((day) => ({
                 ...day,
                 onlineChecks: typeof day.onlineChecks === 'number' ? day.onlineChecks : 0,
                 offlineChecks: typeof day.offlineChecks === 'number' ? day.offlineChecks : 0,
@@ -486,18 +493,16 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
     const link = getFaviconLink();
     let interval: number | null = null;
 
-    if (faviconSvg) {
-      const downHref = buildFaviconDataUrl(buildDownFaviconSvg(faviconSvg));
-      if (hasDownChecks) {
-        let showDown = true;
-        link.href = downHref;
-        interval = window.setInterval(() => {
-          showDown = !showDown;
-          link.href = showDown ? downHref : faviconUrl;
-        }, 700);
-      } else {
-        link.href = faviconUrl;
-      }
+    if (hasDownChecks) {
+      const downHref = buildFaviconDataUrl(
+        faviconSvg ? buildDownFaviconSvg(faviconSvg) : buildDownDotSvg(getOfflineColor()),
+      );
+      let showDown = true;
+      link.href = downHref;
+      interval = window.setInterval(() => {
+        showDown = !showDown;
+        link.href = showDown ? downHref : faviconUrl;
+      }, 700);
     } else {
       link.href = faviconUrl;
     }
@@ -967,7 +972,7 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
-                {days === HEARTBEAT_DAYS ? '90d' : `${days}d`}
+                {`${days}d`}
               </button>
             ))}
           </div>
@@ -1063,6 +1068,7 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
                       widgets={statusPage?.customLayout?.widgets ?? []}
                       checks={statusChecks}
                       fullChecks={fullChecks}
+                      mapChecks={mapChecks}
                       heartbeatMap={heartbeatMap}
                       editMode={false}
                       onConfigureWidget={() => {}}
@@ -1105,8 +1111,9 @@ const PublicStatus: React.FC<PublicStatusProps> = ({ statusPageId: statusPageIdP
                   <PastIncidents
                     incidents={pageIncidents}
                     checkNames={incidentCheckNames}
-                    // Follow the 7d / 30d / 90d toggle when it is on screen; without it, show the full window.
-                    windowDays={historyControls ? historyDays : HEARTBEAT_DAYS}
+                    // Follow the 7d / 30d toggle when it is on screen. Otherwise show every
+                    // incident the page keeps, which is longer than the bars go back.
+                    windowDays={historyControls && historyDays < HEARTBEAT_DAYS ? historyDays : POSTED_INCIDENT_DAYS}
                   />
                 )}
               </div>

@@ -1,6 +1,7 @@
 import React from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { GlowCard } from '../ui';
+import { HEARTBEAT_DAYS } from '../../lib/public-status-view';
 import type { CustomLayoutWidget } from '../../types';
 
 interface BadgeData {
@@ -94,7 +95,7 @@ export const IncidentsWidget: React.FC<IncidentsWidgetProps> = ({
         <div className="text-xs text-muted-foreground uppercase tracking-wide font-medium">
           {isAverage ? 'Avg Incidents' : incidentCount === 1 ? 'Incident' : 'Incidents'}
         </div>
-        <div className="text-[10px] text-muted-foreground/70">Last 90 days</div>
+        <div className="text-[10px] text-muted-foreground/70">Last {HEARTBEAT_DAYS} days</div>
       </div>
 
       {shouldShowCheckName && checks[0] && (

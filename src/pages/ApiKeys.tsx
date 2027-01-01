@@ -279,8 +279,8 @@ export default function ApiKeys() {
             <UpgradeBanner
               message={
                 nextApiKeyTier
-                  ? `You've reached the maximum of ${maxApiKeys} API ${maxApiKeys === 1 ? 'key' : 'keys'}. Upgrade to ${nextApiKeyTier.name} for up to ${nextApiKeyTier.max}, or revoke a key to free a slot.`
-                  : `You've reached the maximum of ${maxApiKeys} API keys. Revoke and delete unused keys to create new ones.`
+                  ? `You've reached the maximum of ${maxApiKeys} API ${maxApiKeys === 1 ? 'key' : 'keys'}. Upgrade to ${nextApiKeyTier.name} for up to ${nextApiKeyTier.max}, or revoke and delete a key to free its slot.`
+                  : `You've reached the maximum of ${maxApiKeys} API keys. Revoke and delete a key to free its slot.`
               }
               targetTier={nextApiKeyTier?.tier}
             />

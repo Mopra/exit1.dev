@@ -27,8 +27,10 @@ import { ColumnControls, type ColumnConfig } from '../components/logs/ColumnCont
 import { LogsSkeleton } from '../components/logs/LogsSkeleton';
 import { LogsEmptyState } from '../components/logs/LogsEmptyState';
 import { highlightSearchTerm } from '../utils/searchHighlight';
-import { type ManualLogStatus, ALLOWED_TIME_RANGES, type TimeRange, RANGE_DAYS, MANUAL_LOG_STATUS_OPTIONS, LAST_EVENT_CACHE_MS, getCacheDuration, getCacheTierDescription, getStatusBorderColor, formatTimeSinceUpdate, noop, getSlowStageTags, formatLogTime, formatLogDate, formatUtcDateTimeValue, parseUtcDateTimeValue, utcDayRange } from '../lib/logs-view';
+import { type ManualLogStatus, ALLOWED_TIME_RANGES, type TimeRange, RANGE_DAYS, MANUAL_LOG_STATUS_OPTIONS, LAST_EVENT_CACHE_MS, getCacheDuration, getCacheTierDescription, getStatusBorderColor, formatTimeSinceUpdate, maintenanceLabel, noop, getSlowStageTags, formatLogTime, formatLogDate, formatUtcDateTimeValue, parseUtcDateTimeValue, utcDayRange } from '../lib/logs-view';
+import { toast } from 'sonner';
 import { csvRow } from '../lib/csv';
+import { LOG_EXPORT_HEADERS, LOG_EXPORT_WIDTHS, MAX_EXPORT_ROWS, logExportRow } from '../lib/logs-export';
 import { calendarDayKey } from '../lib/date-range-pick';
 
 // Mutable copy for prop passing (avoids creating a new array every render)
@@ -250,7 +252,7 @@ const LogRow = React.memo<LogRowProps>(({ item, index, animate, columnVisibility
             <div>
               <div className={`text-sm font-mono ${isMaintenance ? 'text-warning' : 'text-muted-foreground'}`}>
                 {isMaintenance
-                  ? item.maintenanceType === 'maintenance_start' ? 'Maintenance started' : 'Maintenance ended'
+                  ? maintenanceLabel(item.maintenanceType)
                   : 'Manual entry'}
               </div>
               <div className="text-xs font-mono text-muted-foreground/80">
@@ -497,6 +499,8 @@ const LogsBigQuery: React.FC = () => {
   // Export modal state
   const [showExportModal, setShowExportModal] = useState(false);
   const [selectedExportFormat, setSelectedExportFormat] = useState<'csv' | 'excel'>('csv');
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   
   const fetchLastEventTimestamp = React.useCallback(async (websiteId: string) => {
     if (!websiteId) return;
@@ -976,96 +980,70 @@ const LogsBigQuery: React.FC = () => {
     }
   };
 
-  // Export data to CSV
-  const exportToCSV = () => {
-    if (!logEntries.length) return;
-    
-    const headers = ['Status', 'Name', 'URL', 'Date', 'Time', 'Status Code', 'Response Time (ms)', 'Error'];
-    const csvContent = [
-      csvRow(headers),
-      ...logEntries.map(entry => csvRow([
-        entry.status,
-        entry.websiteName,
-        entry.websiteUrl,
-        entry.date,
-        entry.time,
-        entry.statusCode || 'N/A',
-        entry.responseTime || 'N/A',
-        entry.error || 'N/A'
-      ]))
-    ].join('\n');
-    
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = window.URL.createObjectURL(blob);
+  const downloadFile = (content: BlobPart, type: string, extension: 'csv' | 'xlsx') => {
+    const url = window.URL.createObjectURL(new Blob([content], { type }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = `website-logs-${websiteFilter}-${new Date().toISOString().split('T')[0]}.csv`;
+    a.download = `website-logs-${websiteFilter}-${new Date().toISOString().split('T')[0]}.${extension}`;
     a.click();
     window.URL.revokeObjectURL(url);
   };
 
-  // Export data to Excel (proper XLSX format)
-  const exportToExcel = async () => {
-    if (!logEntries.length) return;
-
-    // Lazy-load xlsx only when exporting (it's a very large dependency).
-    const XLSX = await import('xlsx');
-    
-    // Prepare data for Excel
-    const excelData = logEntries.map(entry => ({
-      'Status': entry.status,
-      'Name': entry.websiteName,
-      'URL': entry.websiteUrl,
-      'Date': entry.date,
-      'Time': entry.time,
-      'Status Code': entry.statusCode || 'N/A',
-      'Response Time (ms)': entry.responseTime || 'N/A',
-      'Error': entry.error || 'N/A'
-    }));
-    
-    // Create workbook and worksheet
-    const workbook = XLSX.utils.book_new();
-    const worksheet = XLSX.utils.json_to_sheet(excelData);
-    
-    // Set column widths for better readability
-    const columnWidths = [
-      { wch: 12 }, // Status
-      { wch: 20 }, // Name
-      { wch: 30 }, // URL
-      { wch: 12 }, // Date
-      { wch: 10 }, // Time
-      { wch: 12 }, // Status Code
-      { wch: 15 }, // Response Time
-      { wch: 40 }  // Error
-    ];
-    worksheet['!cols'] = columnWidths;
-    
-    // Add worksheet to workbook
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'Website Logs');
-    
-    // Generate and download file
-    const excelBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
-    const blob = new Blob([excelBuffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `website-logs-${websiteFilter}-${new Date().toISOString().split('T')[0]}.xlsx`;
-    a.click();
-    window.URL.revokeObjectURL(url);
-  };
-
-  // Handle export with format selection
+  // Exports every check result that matches the filters, not only the page on screen.
   const handleExport = async () => {
-    if (selectedExportFormat === 'csv') {
-      exportToCSV();
-    } else {
-      await exportToExcel();
+    if (!selectedCheck || isExporting) return;
+    setIsExporting(true);
+    setExportError(null);
+    try {
+      const { start, end } = getDateRange();
+      const response = await apiClient.getCheckHistoryBigQuery(
+        selectedCheck.id, 1, MAX_EXPORT_ROWS, searchTerm, statusFilter, start, end, false, true,
+      );
+      if (!response.success || !response.data) {
+        setExportError(response.error || 'The export failed. Please try again.');
+        return;
+      }
+      const rows = response.data.data.map((entry) => logExportRow(entry, selectedCheck));
+      if (rows.length === 0) {
+        setExportError('No check results match these filters.');
+        return;
+      }
+
+      if (selectedExportFormat === 'csv') {
+        const csv = [LOG_EXPORT_HEADERS, ...rows].map(csvRow).join('\n');
+        downloadFile(csv, 'text/csv;charset=utf-8;', 'csv');
+      } else {
+        // Lazy-load xlsx only when exporting (it's a very large dependency).
+        const XLSX = await import('xlsx');
+        const workbook = XLSX.utils.book_new();
+        const worksheet = XLSX.utils.aoa_to_sheet([LOG_EXPORT_HEADERS, ...rows]);
+        worksheet['!cols'] = LOG_EXPORT_WIDTHS.map((wch) => ({ wch }));
+        XLSX.utils.book_append_sheet(workbook, worksheet, 'Website Logs');
+        downloadFile(
+          XLSX.write(workbook, { bookType: 'xlsx', type: 'array' }),
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'xlsx',
+        );
+      }
+
+      const count = rows.length.toLocaleString('en-US');
+      if (response.data.pagination.hasNext) {
+        toast.warning(`Exported the newest ${count} rows. There are more: pick a shorter period to get the rest.`);
+      } else {
+        toast.success(`Exported ${count} ${rows.length === 1 ? 'row' : 'rows'}.`);
+      }
+      setShowExportModal(false);
+    } catch (err) {
+      console.error('Error exporting logs:', err);
+      setExportError('The export failed. Please try again.');
+    } finally {
+      setIsExporting(false);
     }
-    setShowExportModal(false);
   };
 
   // Open export modal
   const openExportModal = () => {
+    setExportError(null);
     setShowExportModal(true);
   };
 
@@ -1520,7 +1498,8 @@ const LogsBigQuery: React.FC = () => {
       >
         <div className="space-y-6">
           <div className={`text-sm text-muted-foreground`}>
-            Choose your preferred export format:
+            Exports every check result for this check that matches the chosen period, status and search,
+            up to {MAX_EXPORT_ROWS.toLocaleString('en-US')} rows with the newest first. Each row shows which region ran the check. Times are UTC.
           </div>
 
           <div className="space-y-3">
@@ -1591,6 +1570,13 @@ const LogsBigQuery: React.FC = () => {
             </button>
           </div>
 
+          {exportError && (
+            <Alert variant="destructive">
+              <AlertTriangle className="h-4 w-4" />
+              <AlertDescription>{exportError}</AlertDescription>
+            </Alert>
+          )}
+
           {/* Action Buttons */}
           <div className="flex items-center gap-3 pt-4">
             <Button
@@ -1603,9 +1589,11 @@ const LogsBigQuery: React.FC = () => {
             <Button
               variant="default"
               onClick={handleExport}
+              disabled={isExporting}
               className="flex-1"
             >
-              Export
+              {isExporting ? <Spinner size="sm" className="mr-2" /> : null}
+              {isExporting ? 'Exporting...' : 'Export'}
             </Button>
           </div>
         </div>

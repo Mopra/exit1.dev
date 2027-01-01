@@ -1,6 +1,7 @@
 import React from 'react';
 import { Clock } from 'lucide-react';
 import { GlowCard } from '../ui';
+import { HEARTBEAT_DAYS } from '../../lib/public-status-view';
 import { combinedDowntimeMs, formatDowntime } from '../../lib/uptime-format';
 import type { CustomLayoutWidget } from '../../types';
 
@@ -81,7 +82,7 @@ export const DowntimeWidget: React.FC<DowntimeWidgetProps> = ({
         <div className="text-xs text-muted-foreground uppercase tracking-wide font-medium">
           {isAverage ? 'Avg Downtime' : 'Downtime'}
         </div>
-        <div className="text-[10px] text-muted-foreground/70">Last 90 days</div>
+        <div className="text-[10px] text-muted-foreground/70">Last {HEARTBEAT_DAYS} days</div>
       </div>
 
       {shouldShowCheckName && checks[0] && (

@@ -1,5 +1,6 @@
 import { httpsCallable } from "@/lib/callable";
 import { getErrorMessage, type CallableError, type ErrorWording } from "@/lib/callable-error";
+import type { MapLocation } from '@/lib/public-status-view';
 import { functions } from '../firebase';
 import { statsCache, historyCache, cacheKeys } from '../utils/cache';
 import type {
@@ -274,10 +275,11 @@ export class Exit1ApiClient {
     startDate?: number,
     endDate?: number,
     includeFullDetails = false,
+    forExport = false,
   ): Promise<ApiResponse<PaginatedResponse<CheckHistory>>> {
     return this.callUnwrap<PaginatedResponse<CheckHistory>>(
       "getCheckHistoryBigQuery",
-      { websiteId, page, limit, searchTerm, statusFilter, startDate, endDate, includeFullDetails },
+      { websiteId, page, limit, searchTerm, statusFilter, startDate, endDate, includeFullDetails, ...(forExport && { forExport }) },
       'Failed to get BigQuery check history',
       Exit1ApiClient.BQ_ERRORS,
     );
@@ -343,7 +345,7 @@ export class Exit1ApiClient {
   }
 
   getStatusPageSnapshot(statusPageId: string) {
-    return this.callUnwrap<{ checks: Array<{ checkId: string; name: string; url: string; status: string; lastChecked: number; responseTime?: number | null; uptimePercentage: number | null; folder?: string | null; maintenanceEndsAt?: number | null; upcomingMaintenance?: { startsAt: number; endsAt: number } | null }> }>(
+    return this.callUnwrap<{ checks: Array<{ checkId: string; name: string; url: string; status: string; lastChecked: number; responseTime?: number | null; uptimePercentage: number | null; folder?: string | null; maintenanceEndsAt?: number | null; upcomingMaintenance?: { startsAt: number; endsAt: number } | null; map?: MapLocation | null }> }>(
       "getStatusPageSnapshot", { statusPageId }, 'Failed to get status page data', Exit1ApiClient.STATUS_ERRORS,
     );
   }

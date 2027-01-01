@@ -372,3 +372,48 @@ test("getCheckReportMetrics: the hour and the day have a ceiling, without a shor
   assert.equal(second.passed, 80);
   assert.match(second.refused!.message, /Try again in \d+ hours\./);
 });
+
+type HistoryReply = { success: boolean; data: { data: Doc[]; pagination: { hasNext: boolean; limit: number } } };
+
+test("getCheckHistoryBigQuery: an export asks for the region columns, is capped and stays inside the plan", async () => {
+  put("checks", "c1", { userId: "owner-export" });
+  put("users", "owner-export", { tier: "free", subscribedPlanKey: "free_user", tierSource: "clerk", tierUpdatedAt: Date.now() });
+  stubBigQuery("getCheckHistory", [{
+    id: "r1", website_id: "c1", user_id: "owner-export", timestamp: { value: new Date().toISOString() }, status: "offline",
+    region: "vps-eu-1", peer_region: "vps-us-1", peer_status: "offline", peer_reachable: true,
+  }]);
+
+  const endDate = Date.now();
+  const reply = await call(history.getCheckHistoryBigQuery, "owner-export", {
+    websiteId: "c1", limit: 1_000_000, startDate: endDate - 900 * DAY, endDate, forExport: true,
+  }) as HistoryReply;
+
+  const { args } = bigQueryCalls[0];
+  assert.equal(args[2], 10_001); // one extra row tells whether there is more
+  assert.equal(args[8], "export");
+  // Free keeps 60 days.
+  assert.ok(Math.abs((args[4] as number) - (endDate - 60 * DAY)) < 60_000);
+  assert.equal(reply.success, true);
+  assert.equal(reply.data.pagination.hasNext, false);
+  assert.equal(reply.data.data[0].region, "vps-eu-1");
+  assert.equal(reply.data.data[0].peerRegion, "vps-us-1");
+});
+
+test("getCheckHistoryBigQuery: a page view passes its arguments on as before", async () => {
+  put("checks", "c1", { userId: "owner-page" });
+  stubBigQuery("getCheckHistory", []);
+  await call(history.getCheckHistoryBigQuery, "owner-page", { websiteId: "c1", ...RANGE, includeFullDetails: true });
+  assert.deepEqual(bigQueryCalls[0].args, ["c1", "owner-page", 26, 0, RANGE.startDate, RANGE.endDate, undefined, "", true]);
+  // A caller cannot reach the export columns without the export's limits.
+  await call(history.getCheckHistoryBigQuery, "owner-page", { websiteId: "c1", ...RANGE, includeFullDetails: "export" });
+  assert.equal(bigQueryCalls[1].args[8], true);
+});
+
+test("getCheckHistoryBigQuery: exports have their own limit of 5 a minute per check", async () => {
+  put("checks", "c1", { userId: "owner-many" });
+  put("users", "owner-many", { tier: "free", subscribedPlanKey: "free_user", tierSource: "clerk", tierUpdatedAt: Date.now() });
+  stubBigQuery("getCheckHistory", []);
+  const ask = () => call(history.getCheckHistoryBigQuery, "owner-many", { websiteId: "c1", ...RANGE, forExport: true });
+  for (let i = 0; i < 5; i++) await ask();
+  await assert.rejects(ask(), { code: "resource-exhausted" });
+});

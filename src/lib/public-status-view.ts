@@ -2,7 +2,7 @@
 // normalizeBrandColor here accepts null and undefined; the settings page has its
 // own in status-branding.ts with a different signature. They are kept apart on
 // purpose.
-import type { StatusPageLayout } from '../types';
+import type { StatusPageLayout, Website } from '../types';
 
 export interface BadgeData {
   checkId: string;
@@ -16,7 +16,44 @@ export interface BadgeData {
   folder?: string | null;
   maintenanceEndsAt?: number | null;
   upcomingMaintenance?: { startsAt: number; endsAt: number } | null;
+  /** Only sent for pages with a Map widget. */
+  map?: MapLocation | null;
 }
+
+/** Where the checked server is, by the location of its IP address. */
+export interface MapLocation {
+  latitude: number;
+  longitude: number;
+  city: string | null;
+  country: string | null;
+  checkRegion: string | null;
+  statusCode: number | null;
+}
+
+/** The page's checks in the shape the map draws, for visitors who cannot read the check docs. */
+export const toMapChecks = (checks: readonly Pick<BadgeData, 'checkId' | 'name' | 'url' | 'status' | 'lastChecked' | 'responseTime' | 'map'>[]): Website[] =>
+  checks.flatMap((check) => {
+    if (!check.map) return [];
+    const { latitude, longitude, city, country, checkRegion, statusCode } = check.map;
+    return [{
+      id: check.checkId,
+      name: check.name,
+      url: check.url,
+      status: check.status as Website['status'],
+      // The map reads REDIRECT and REACHABLE_WITH_ERROR from here.
+      detailedStatus: check.status as Website['detailedStatus'],
+      disabled: check.status === 'disabled',
+      maintenanceMode: check.status === 'maintenance',
+      lastChecked: check.lastChecked,
+      responseTime: check.responseTime ?? undefined,
+      lastStatusCode: statusCode ?? undefined,
+      checkRegion: (checkRegion ?? undefined) as Website['checkRegion'],
+      targetLatitude: latitude,
+      targetLongitude: longitude,
+      targetCity: city ?? undefined,
+      targetCountry: country ?? undefined,
+    } as Website];
+  });
 
 export type HeartbeatStatus = 'online' | 'offline' | 'unknown';
 
@@ -32,10 +69,19 @@ export type HeartbeatDay = {
   downMs?: number;
 };
 
-export const HEARTBEAT_DAYS = 90;
+/** Days of history a page shows. The backend sends 60 days back, see PAGE_HISTORY_DAYS in functions/src/status-pages.ts. */
+export const HEARTBEAT_DAYS = 60;
+/** Posted incidents stay on the page this long after they are resolved. */
+export const POSTED_INCIDENT_DAYS = 90;
 export const DAY_MS = 24 * 60 * 60 * 1000;
 export const FAVICON_PATH = '/e_.svg';
 export const FAVICON_MARKER_ID = 'exit1-down-marker';
+/**
+ * The "down" icon for a custom favicon. An uploaded favicon is a PNG, GIF or ICO,
+ * so no marker can be drawn into it: the tab blinks between it and a red dot.
+ */
+export const buildDownDotSvg = (color: string) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="42" fill="${color}" stroke="#ffffff" stroke-width="6"/></svg>`;
 
 export const getHealthLabel = (status?: string) => {
   switch (status) {

@@ -19,11 +19,11 @@ export interface WidgetTypeInfo {
 // One catalog for the toolbar menu and the empty editor state, so labels and
 // descriptions never drift between the two.
 export const WIDGET_TYPES: WidgetTypeInfo[] = [
-  { type: 'timeline', label: 'Timeline', description: 'Daily up and down bars for the last 90 days', icon: BarChart3 },
+  { type: 'timeline', label: 'Timeline', description: 'Daily up and down bars for the last 60 days', icon: BarChart3 },
   { type: 'status', label: 'Status', description: 'Live status of one check or a group', icon: Activity },
-  { type: 'uptime', label: 'Uptime', description: 'Uptime percentage over the last 90 days', icon: TrendingUp },
-  { type: 'incidents', label: 'Incidents', description: 'Days with incidents in the last 90 days', icon: AlertTriangle },
-  { type: 'downtime', label: 'Downtime', description: 'Estimated downtime in the last 90 days', icon: Clock },
+  { type: 'uptime', label: 'Uptime', description: 'Uptime percentage over the last 60 days', icon: TrendingUp },
+  { type: 'incidents', label: 'Incidents', description: 'Days with incidents in the last 60 days', icon: AlertTriangle },
+  { type: 'downtime', label: 'Downtime', description: 'Estimated downtime in the last 60 days', icon: Clock },
   { type: 'text', label: 'Text', description: 'A headline, note or section label', icon: Type },
   { type: 'map', label: 'Map', description: 'World map of the checks on this page', icon: MapIcon },
 ];
