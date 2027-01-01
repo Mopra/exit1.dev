@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 
 import {
   eventAllowedForCheck,
+  eventListAllowsCheck,
   collectRecipients,
   resolveFolderEntry,
+  type GateCheck,
   type GateSettings,
 } from "../email-gate";
 
@@ -211,4 +213,75 @@ test("getGlobalRecipients prefers the array and falls back to the legacy field",
   assert.deepEqual(getGlobalRecipients({ recipients: ["x@example.com"], recipient: "y@example.com" }), ["x@example.com"]);
   assert.deepEqual(getGlobalRecipients({ recipients: [], recipient: "y@example.com" }), ["y@example.com"]);
   assert.deepEqual(getGlobalRecipients({}), []);
+});
+
+// ── An override with events and no `enabled` ────────────────────────────────
+//
+// The app saved this shape when one alert type was switched off for a check that
+// was on through 'all' mode. It showed every type as off while all of them mailed.
+
+const ownEvents = (mode: "all" | "include" | undefined, entry: NonNullable<GateSettings["perCheck"]>[string], over: Partial<GateSettings> = {}) =>
+  working({ events: [DOWN, UP], checkFilter: mode && { mode }, perCheck: { [CHECK.id]: entry }, ...over });
+
+test("events with no enabled: in 'all' mode the check's own list decides", () => {
+  const s = ownEvents("all", { events: [UP] });
+  assert.equal(eventAllowedForCheck(s, CHECK, UP), true);
+  assert.equal(eventAllowedForCheck(s, CHECK, DOWN), false);
+  const wider = ownEvents("all", { events: [DOWN, UP] }, { checkFilter: { mode: "all", defaultEvents: [UP] } });
+  assert.equal(eventAllowedForCheck(wider, CHECK, DOWN), true);
+});
+
+test("events with no enabled: in 'include' mode the check still sends nothing", () => {
+  for (const mode of ["include", undefined] as const) {
+    assert.equal(eventAllowedForCheck(ownEvents(mode, { events: [DOWN, UP] }), CHECK, DOWN), false, String(mode));
+  }
+});
+
+test("an entry that names no alert type silences nothing in 'all' mode", () => {
+  for (const entry of [{}, { events: [] }, { recipients: ["client@example.com"] }]) {
+    assert.equal(eventAllowedForCheck(ownEvents("all", entry), CHECK, DOWN), true, JSON.stringify(entry));
+  }
+});
+
+test("enabled: false stays off whatever the events say", () => {
+  for (const mode of ["all", "include"] as const) {
+    assert.equal(eventAllowedForCheck(ownEvents(mode, { enabled: false, events: [DOWN] }), CHECK, DOWN), false, mode);
+  }
+});
+
+/** The rule as alert.ts and alert-dns.ts carried it inline before it moved here. */
+const inlineRule = (s: GateSettings, check: GateCheck, event: typeof DOWN): boolean => {
+  const globalAllows = (s.events || []).includes(event);
+  const perCheck = s.perCheck?.[check.id];
+  const perCheckAllows = perCheck?.events ? perCheck.events.includes(event) : undefined;
+  const perFolder = !perCheck ? resolveFolderEntry(s, check.folder) : undefined;
+  const perFolderAllows = perFolder?.events ? perFolder.events.includes(event) : undefined;
+  const defaultsAllow = s.checkFilter?.defaultEvents ? s.checkFilter.defaultEvents.includes(event) : undefined;
+  return perCheck?.enabled === true ? (perCheckAllows ?? globalAllows)
+    : perCheck?.enabled === false ? false
+    : perFolder?.enabled === true ? (perFolderAllows ?? globalAllows)
+    : perFolder?.enabled === false ? false
+    : s.checkFilter?.mode === "all" ? (defaultsAllow ?? globalAllows)
+    : false;
+};
+
+test("every other stored shape decides as the inline copies did", () => {
+  const lists = [undefined, [], [DOWN], [UP], [DOWN, UP]];
+  const entries = [undefined, ...[undefined, true, false].flatMap((enabled) =>
+    lists.map((events) => ({ ...(enabled === undefined ? {} : { enabled }), ...(events ? { events } : {}) })))];
+  const filters = [undefined, { mode: "include" as const }, ...lists.map((defaultEvents) => ({ mode: "all" as const, ...(defaultEvents ? { defaultEvents } : {}) }))];
+  const check = { id: "c1", folder: "Clients/Acme" };
+  let compared = 0;
+  for (const events of lists) for (const own of entries) for (const folder of entries) for (const checkFilter of filters) {
+    const s: GateSettings = {
+      events, checkFilter,
+      ...(own ? { perCheck: { c1: own } } : {}),
+      ...(folder ? { perFolder: { Clients: folder } } : {}),
+    };
+    const fixedShape = checkFilter?.mode === "all" && own && !("enabled" in own) && !!own.events?.length;
+    if (fixedShape) continue;
+    compared++;
+    assert.equal(eventListAllowsCheck(s, check, DOWN), inlineRule(s, check, DOWN), JSON.stringify(s));
+  }
+  assert.ok(compared > 5000, String(compared));
 });

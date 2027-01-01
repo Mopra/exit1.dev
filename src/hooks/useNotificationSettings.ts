@@ -14,6 +14,7 @@ import {
   type NotificationUsage,
   whatsappNumberError,
 } from '../lib/notification-shared';
+import { perCheckEventsUpdate, showOwnEventsAsOn } from '../lib/per-check-alerts';
 import { toast } from 'sonner';
 
 export const defaultEventsFor = (collection: 'smsSettings' | 'emailSettings') =>
@@ -441,7 +442,7 @@ export function useNotificationSettings(options: UseNotificationSettingsOptions)
             merged = { ...seed, perCheck, updatedAt: Date.now() };
           }
         }
-        setSettings(merged);
+        setSettings(merged && showOwnEventsAsOn(merged));
 
         // Form fields (recipients / filter mode / default events / format):
         // apply server values only when the local copy has no unsaved edits,
@@ -717,41 +718,29 @@ export function useNotificationSettings(options: UseNotificationSettingsOptions)
   const handlePerCheckEvents = useCallback(async (checkId: string, newEvents: WebhookEvent[]) => {
     if (pendingCheckUpdatesRef.current.has(checkId)) return;
     markChecksPending([checkId], true);
-    queuePendingOverride(checkId, { events: newEvents });
-
     const per = settingsRef.current?.perCheck?.[checkId];
-    const wasEnabled = per?.enabled !== false;
+    const update = perCheckEventsUpdate(per, newEvents);
+    queuePendingOverride(checkId, update);
 
     setSettings((prev) => {
       if (!prev) return prev;
       const perCheck = { ...(prev.perCheck || {}) };
-      perCheck[checkId] = {
-        ...(perCheck[checkId] || {}),
-        events: newEvents,
-        enabled: wasEnabled ? true : undefined,
-      };
+      perCheck[checkId] = { ...(perCheck[checkId] || {}), ...update };
       return { ...prev, perCheck, updatedAt: Date.now() };
     });
 
     try {
-      await callablesRef.current.updatePerCheck({ checkId, events: newEvents });
+      await callablesRef.current.updatePerCheck({ checkId, ...update });
       toast.success('Saved', { duration: 2000 });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Failed to update check events';
       toast.error('Failed to update check events', { description: msg, duration: 4000 });
       // Revert
-      const previousEvents = per?.events;
       setSettings((prev) => {
         if (!prev) return prev;
         const perCheck = { ...(prev.perCheck || {}) };
-        if (previousEvents) {
-          perCheck[checkId] = { ...(perCheck[checkId] || {}), events: previousEvents };
-        } else {
-          const entry = { ...(perCheck[checkId] || {}) };
-          delete entry.events;
-          if (Object.keys(entry).length === 0) delete perCheck[checkId];
-          else perCheck[checkId] = entry;
-        }
+        if (per) perCheck[checkId] = per;
+        else delete perCheck[checkId];
         return { ...prev, perCheck };
       });
     } finally {

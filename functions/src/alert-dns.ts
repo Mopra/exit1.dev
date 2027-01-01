@@ -1,7 +1,8 @@
 import * as logger from "firebase-functions/logger";
 import { CheckSeverity, Website, WebhookEvent, DnsChange, EmailSettings } from "./types";
 import { firestore } from "./init";
-import { getEmailRecipientsForCheck, resolvePerFolder } from "./alert-helpers";
+import { getEmailRecipientsForCheck } from "./alert-helpers";
+import { eventListAllowsCheck } from "./email-gate";
 import { deliverEmailAlert, capEmailRecipients, sendDnsChangeEmail } from "./alert-email";
 import { DISCORD_NO_MENTIONS, escapeSlack, isTelegramChatLinked, TELEGRAM_UNLINKED_ERROR } from "./alert-webhook";
 import {
@@ -74,8 +75,8 @@ export async function triggerDnsRecordAlert(
  * DNS checks have no dedicated DNS event in the email-settings UI, so a
  * record-change email rides the check's existing `website_down` subscription —
  * i.e. if the user gets outage emails for this check, they also get DNS-change
- * emails. Gating precedence (perCheck > perFolder > checkFilter) mirrors the
- * status-alert email gate in alert.ts. Throttle/budget guards come from
+ * emails. Gating is the same rule as the status-alert emails:
+ * eventListAllowsCheck in email-gate.ts. Throttle/budget guards come from
  * deliverEmailAlert, keyed on the DNS event so they bucket separately from
  * outage emails.
  */
@@ -93,25 +94,7 @@ async function dispatchDnsEmail(
     if (emailSettings.enabled === false || emailRecipients.length === 0) return;
 
     const GATE_EVENT: WebhookEvent = 'website_down';
-    const globalAllows = (emailSettings.events || []).includes(GATE_EVENT);
-    const perCheck = emailSettings.perCheck?.[check.id];
-    const perCheckEnabled = perCheck && 'enabled' in perCheck ? perCheck.enabled : undefined;
-    const perCheckAllows = perCheck?.events ? perCheck.events.includes(GATE_EVENT) : undefined;
-    const perFolder = !perCheck ? resolvePerFolder(emailSettings, check.folder) : undefined;
-    const perFolderEnabled = perFolder && 'enabled' in perFolder ? perFolder.enabled : undefined;
-    const perFolderAllows = perFolder?.events ? perFolder.events.includes(GATE_EVENT) : undefined;
-    const checkFilterMode = emailSettings.checkFilter?.mode;
-    const defaultEventsAllow = emailSettings.checkFilter?.defaultEvents
-      ? emailSettings.checkFilter.defaultEvents.includes(GATE_EVENT) : undefined;
-    const shouldSend = perCheckEnabled === true
-      ? (perCheckAllows ?? globalAllows)
-      : perCheckEnabled === false ? false
-      : perFolderEnabled === true
-        ? (perFolderAllows ?? globalAllows)
-        : perFolderEnabled === false ? false
-        : checkFilterMode === 'all' ? (defaultEventsAllow ?? globalAllows)
-        : false;
-    if (!shouldSend) return;
+    if (!eventListAllowsCheck(emailSettings, { id: check.id, folder: check.folder }, GATE_EVENT)) return;
 
     const emailFormat = emailSettings.emailFormat || 'html';
     await deliverEmailAlert({

@@ -32,7 +32,7 @@ import { decideSSLAlertTransition, normalizeSSLAlertState, type SSLAlertState } 
 import { sendTransactionalEmail } from './email-send';
 import { notifyPublicMonitorFollowers } from './public-monitor-follows';
 import { pushPublicMonitorTransition } from './public-monitor-freshness';
-import { eventAllowedForCheck } from './email-gate';
+import { eventAllowedForCheck, eventListAllowsCheck } from './email-gate';
 import { DOWN_REMINDER_BUDGET_SHARE } from './down-reminder';
 import { abandonedAlertResult } from './abandoned-invocation';
 import { isOwedUpTooOld } from './alert-retry-flags';
@@ -574,34 +574,7 @@ export async function triggerAlert(
           // Get combined recipients (global + per-check + per-folder) for this specific check
           const emailRecipients = helpers.getEmailRecipientsForCheck(emailSettings, website.id, website.folder);
           if (emailRecipients.length > 0 && emailSettings.enabled !== false) {
-            const globalAllows = (emailSettings.events || []).includes(eventType);
-            const perCheck = emailSettings.perCheck?.[website.id];
-            // Explicitly check if perCheck entry exists and has enabled property
-            const perCheckEnabled = perCheck && 'enabled' in perCheck ? perCheck.enabled : undefined;
-            const perCheckAllows = perCheck?.events ? perCheck.events.includes(eventType) : undefined;
-
-            // Folder-level fallback: if no perCheck entry, check perFolder
-            const perFolder = !perCheck ? helpers.resolvePerFolder(emailSettings, website.folder) : undefined;
-            const perFolderEnabled = perFolder && 'enabled' in perFolder ? perFolder.enabled : undefined;
-            const perFolderAllows = perFolder?.events ? perFolder.events.includes(eventType) : undefined;
-
-            // Logic:
-            // - perCheck takes priority: if perCheck.enabled === true, send based on perCheck/global events
-            // - perCheck.enabled === false explicitly excludes (even in 'all' mode)
-            // - Otherwise fall back to perFolder (same logic)
-            // - If checkFilter.mode === 'all', auto-include checks with no perCheck/perFolder override
-            // - Otherwise (mode 'include' or absent), don't send
-            const checkFilterMode = emailSettings.checkFilter?.mode;
-            const defaultEventsAllow = emailSettings.checkFilter?.defaultEvents
-              ? emailSettings.checkFilter.defaultEvents.includes(eventType) : undefined;
-            const shouldSend = perCheckEnabled === true
-              ? (perCheckAllows ?? globalAllows)
-              : perCheckEnabled === false ? false
-              : perFolderEnabled === true
-                ? (perFolderAllows ?? globalAllows)
-                : perFolderEnabled === false ? false
-                : checkFilterMode === 'all' ? (defaultEventsAllow ?? globalAllows)
-                : false;
+            const shouldSend = eventListAllowsCheck(emailSettings, { id: website.id, folder: website.folder }, eventType);
 
             if (shouldSend) {
               // Flap suppression is handled upstream by the per-check Down-
@@ -694,26 +667,7 @@ export async function triggerAlert(
         // WhatsApp numbers share the SMS events, filters, throttle and budget.
         const whatsappRecipients = isWhatsAppConfigured() ? helpers.getWhatsAppRecipients(smsSettings) : [];
         if (smsRecipients.length + whatsappRecipients.length > 0 && smsSettings.enabled !== false) {
-          const globalAllows = (smsSettings.events || []).includes(eventType);
-          const perCheck = smsSettings.perCheck?.[website.id];
-          const perCheckEnabled = perCheck && 'enabled' in perCheck ? perCheck.enabled : undefined;
-          const perCheckAllows = perCheck?.events ? perCheck.events.includes(eventType) : undefined;
-
-          const perFolder = !perCheck ? helpers.resolvePerFolder(smsSettings, website.folder) : undefined;
-          const perFolderEnabled = perFolder && 'enabled' in perFolder ? perFolder.enabled : undefined;
-          const perFolderAllows = perFolder?.events ? perFolder.events.includes(eventType) : undefined;
-
-          const smsCheckFilterMode = smsSettings.checkFilter?.mode;
-          const smsDefaultEventsAllow = smsSettings.checkFilter?.defaultEvents
-            ? smsSettings.checkFilter.defaultEvents.includes(eventType) : undefined;
-          const shouldSend = perCheckEnabled === true
-            ? (perCheckAllows ?? globalAllows)
-            : perCheckEnabled === false ? false
-            : perFolderEnabled === true
-              ? (perFolderAllows ?? globalAllows)
-              : perFolderEnabled === false ? false
-              : smsCheckFilterMode === 'all' ? (smsDefaultEventsAllow ?? globalAllows)
-              : false;
+          const shouldSend = eventListAllowsCheck(smsSettings, { id: website.id, folder: website.folder }, eventType);
 
           if (shouldSend) {
             // Flap suppression is handled upstream by the per-check Down-
@@ -1009,29 +963,7 @@ export async function triggerSSLAlert(
           // Get combined recipients (global + per-check + per-folder) for this specific check
           const emailRecipients = helpers.getEmailRecipientsForCheck(emailSettings, website.id, website.folder);
           if (emailRecipients.length > 0 && emailSettings.enabled !== false) {
-            const globalAllows = (emailSettings.events || []).includes(eventType);
-            const perCheck = emailSettings.perCheck?.[website.id];
-            // Explicitly check if perCheck entry exists and has enabled property
-            const perCheckEnabled = perCheck && 'enabled' in perCheck ? perCheck.enabled : undefined;
-            const perCheckAllows = perCheck?.events ? perCheck.events.includes(eventType) : undefined;
-
-            // Folder-level fallback: if no perCheck entry, check perFolder
-            const perFolder = !perCheck ? helpers.resolvePerFolder(emailSettings, website.folder) : undefined;
-            const perFolderEnabled = perFolder && 'enabled' in perFolder ? perFolder.enabled : undefined;
-            const perFolderAllows = perFolder?.events ? perFolder.events.includes(eventType) : undefined;
-
-            // Logic: perCheck > perFolder > checkFilter 'all' > don't send
-            const checkFilterMode = emailSettings.checkFilter?.mode;
-            const defaultEventsAllow = emailSettings.checkFilter?.defaultEvents
-              ? emailSettings.checkFilter.defaultEvents.includes(eventType) : undefined;
-            const shouldSend = perCheckEnabled === true
-              ? (perCheckAllows ?? globalAllows)
-              : perCheckEnabled === false ? false
-              : perFolderEnabled === true
-                ? (perFolderAllows ?? globalAllows)
-                : perFolderEnabled === false ? false
-                : checkFilterMode === 'all' ? (defaultEventsAllow ?? globalAllows)
-                : false;
+            const shouldSend = eventListAllowsCheck(emailSettings, { id: website.id, folder: website.folder }, eventType);
 
             if (shouldSend) {
               // Send to all recipients (global + per-check + per-folder) - throttle/budget check happens once for the alert
@@ -1098,26 +1030,7 @@ export async function triggerSSLAlert(
         // WhatsApp numbers share the SMS events, filters, throttle and budget.
         const whatsappRecipients = isWhatsAppConfigured() ? helpers.getWhatsAppRecipients(smsSettings) : [];
         if (smsRecipients.length + whatsappRecipients.length > 0 && smsSettings.enabled !== false) {
-          const globalAllows = (smsSettings.events || []).includes(eventType);
-          const perCheck = smsSettings.perCheck?.[website.id];
-          const perCheckEnabled = perCheck && 'enabled' in perCheck ? perCheck.enabled : undefined;
-          const perCheckAllows = perCheck?.events ? perCheck.events.includes(eventType) : undefined;
-
-          const perFolder = !perCheck ? helpers.resolvePerFolder(smsSettings, website.folder) : undefined;
-          const perFolderEnabled = perFolder && 'enabled' in perFolder ? perFolder.enabled : undefined;
-          const perFolderAllows = perFolder?.events ? perFolder.events.includes(eventType) : undefined;
-
-          const smsCheckFilterMode = smsSettings.checkFilter?.mode;
-          const smsDefaultEventsAllow = smsSettings.checkFilter?.defaultEvents
-            ? smsSettings.checkFilter.defaultEvents.includes(eventType) : undefined;
-          const shouldSend = perCheckEnabled === true
-            ? (perCheckAllows ?? globalAllows)
-            : perCheckEnabled === false ? false
-            : perFolderEnabled === true
-              ? (perFolderAllows ?? globalAllows)
-              : perFolderEnabled === false ? false
-              : smsCheckFilterMode === 'all' ? (smsDefaultEventsAllow ?? globalAllows)
-              : false;
+          const shouldSend = eventListAllowsCheck(smsSettings, { id: website.id, folder: website.folder }, eventType);
 
           if (shouldSend) {
             // Send to all recipients - throttle/budget check happens once for the alert
