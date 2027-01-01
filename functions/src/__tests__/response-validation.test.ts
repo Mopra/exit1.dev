@@ -5,6 +5,7 @@ import {
   BODY_SNIPPET_BYTES,
   VALIDATION_BODY_BYTES,
   bodyReadLimit,
+  earlyOutcomeTest,
   effectiveJsonAssertions,
   evaluateResponseValidation,
 } from "../response-validation";
@@ -130,6 +131,25 @@ test("the hint does not depend on how many characters the bytes make", () => {
   assert.ok(body.length < 65536);
   const res = evaluateResponseValidation(body, { jsonPath: "$.a", jsonPathOperator: "exists" }, 65536);
   assert.match(res.reason ?? "", /only the first 65536 bytes/);
+});
+
+test("earlyOutcomeTest: required text settles it only when the rest can not change the outcome", () => {
+  const text = earlyOutcomeTest({ containsText: ["One", "two"] });
+  assert.equal(text?.("one"), false);
+  assert.equal(text?.("ONE and two"), true);
+  assert.equal(earlyOutcomeTest({ containsText: ["one", "two"], containsTextMode: "any" })?.("two"), true);
+
+  // Forbidden text may still come, and JSON must be whole.
+  const mixed = earlyOutcomeTest({ containsText: ["one"], notContainsText: ["bad"] });
+  assert.equal(mixed?.("one"), false);
+  assert.equal(mixed?.("bad"), false);
+  assert.equal(mixed?.("one bad"), true);
+  assert.equal(earlyOutcomeTest({ notContainsText: ["bad"] })?.("fine"), false);
+  assert.equal(earlyOutcomeTest({ notContainsText: ["bad"] })?.("bad"), true);
+
+  for (const rule of [undefined, {}, { containsText: [] }, { jsonPath: "$.a" }, { jsonPath: "$.a", containsText: ["one"] }]) {
+    assert.equal(earlyOutcomeTest(rule), undefined);
+  }
 });
 
 test("text missing from a cut off response says how much was read", () => {

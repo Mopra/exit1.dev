@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "http";
+import zlib from "zlib";
 
 import { checkRestEndpoint, performHttpRequest } from "../check-utils";
 import { setSsrfGuardExemptionForTests } from "../ssrf-guard";
+import { VALIDATION_BODY_BYTES, bodyReadLimit, earlyOutcomeTest } from "../response-validation";
 import type { Website } from "../types";
 
 // These tests probe servers on loopback, which the SSRF guard refuses in production.
@@ -139,8 +141,8 @@ test("JSON of 8,526 bytes passes, also with non Latin text", async () => {
   }
 });
 
-test("a body of exactly 64 KB is read whole", async () => {
-  const { port, close } = await serveBody(jsonOfBytes(65536));
+test("a body of exactly the cap is read whole", async () => {
+  const { port, close } = await serveBody(jsonOfBytes(VALIDATION_BODY_BYTES));
   try {
     assert.equal((await checkRestEndpoint(makeWebsite(port, SUCCESS))).status, "online");
   } finally {
@@ -148,13 +150,13 @@ test("a body of exactly 64 KB is read whole", async () => {
   }
 });
 
-test("JSON over 64 KB says what was read, not that it is invalid, and stores only 8 KB", async () => {
+test("JSON over the cap says what was read, not that it is invalid, and stores only 8 KB", async () => {
   for (const filler of ["x", "\u5168"]) {
-    const { port, close } = await serveBody(jsonOfBytes(65537, filler));
+    const { port, close } = await serveBody(jsonOfBytes(VALIDATION_BODY_BYTES + 1, filler));
     try {
       const result = await checkRestEndpoint(makeWebsite(port, SUCCESS));
       assert.equal(result.status, "offline");
-      assert.match(result.error ?? "", /only the first 65536 bytes/);
+      assert.match(result.error ?? "", /only the first 1048576 bytes/);
       assert.doesNotMatch(result.error ?? "", /not valid/);
       assert.ok((result.error ?? "").length < 200);
       for (const kept of [result.responseBodySample, result.responseBody]) {
@@ -239,5 +241,192 @@ test("a response that stalls or breaks after 8 KB is judged on what came in", as
     } finally {
       close();
     }
+  }
+});
+
+const serveWith = (encoding: string, body: Buffer) => startServer((req, res) => {
+  res.setHeader("content-encoding", encoding);
+  res.end(body);
+});
+
+const KB = 1024;
+const PHRASE = "K\u00f8b billetter \u5168";
+const pageWith = (phraseAtKb: number, totalKb: number): string =>
+  `${"x".repeat(phraseAtKb * KB)}${PHRASE}${"y".repeat((totalKb - phraseAtKb) * KB)}`;
+
+test("text 200 KB into a 500 KB page is found", async () => {
+  const { port, close } = await serveBody(pageWith(200, 500));
+  try {
+    const result = await checkRestEndpoint(makeWebsite(port, { containsText: [PHRASE.toUpperCase()] }));
+    assert.equal(result.status, "online", result.error);
+    assert.ok((result.responseBody ?? "").length <= 8192);
+  } finally {
+    close();
+  }
+});
+
+test("a phrase split over chunks is found, also in the middle of a character", async () => {
+  const page = Buffer.from(pageWith(200, 210));
+  const start = page.indexOf(Buffer.from(PHRASE));
+  for (const cut of [start + 2, start + 4, page.indexOf(Buffer.from("\u5168")) + 1]) {
+    const { port, close } = await startServer((req, res) => {
+      res.write(page.subarray(0, cut));
+      setTimeout(() => res.end(page.subarray(cut)), 30);
+    });
+    try {
+      const result = await checkRestEndpoint(makeWebsite(port, { containsText: [PHRASE] }));
+      assert.equal(result.status, "online", result.error);
+    } finally {
+      close();
+    }
+  }
+});
+
+test("the read stops once the text is found, and goes on for forbidden text and JSON", async () => {
+  const { port, close } = await serveBody(pageWith(1, 900));
+  const read = async (rule: NonNullable<Website["responseValidation"]>) => {
+    return performHttpRequest({
+      url: `http://127.0.0.1:${port}`, method: "GET", headers: {}, useRange: false, readBody: true, totalTimeoutMs: 5000,
+      maxBodyBytes: bodyReadLimit(rule), isBodySettled: earlyOutcomeTest(rule),
+    });
+  };
+  try {
+    const found = await read({ containsText: [PHRASE] });
+    assert.ok((found.body?.length ?? 0) < 200 * KB, `read ${found.body?.length}`);
+    for (const rule of [{ containsText: [PHRASE], notContainsText: ["nope"] }, { containsText: [PHRASE], jsonPath: "$.a" }]) {
+      const whole = await read(rule);
+      assert.ok((whole.body?.length ?? 0) > 900 * KB);
+      assert.equal(whole.bodyCutAtBytes, undefined);
+    }
+  } finally {
+    close();
+  }
+});
+
+test("a compressed body is judged on its text", async () => {
+  const page = pageWith(200, 500);
+  const json = jsonOfBytes(300 * KB);
+  const encodings: Array<[string, (b: string) => Buffer]> = [
+    ["gzip", zlib.gzipSync], ["br", zlib.brotliCompressSync], ["deflate", zlib.deflateSync],
+  ];
+  for (const [encoding, compress] of encodings) {
+    const { port, close } = await startServer((req, res) => {
+      res.setHeader("content-encoding", encoding);
+      res.end(compress(req.url === "/json" ? json : page));
+    });
+    try {
+      const site = makeWebsite(port, { containsText: [PHRASE] });
+      const hit = await checkRestEndpoint(site);
+      assert.equal(hit.status, "online", `${encoding}: ${hit.error}`);
+      const miss = await checkRestEndpoint({ ...site, responseValidation: { containsText: ["absent"] } });
+      assert.equal(miss.status, "offline");
+      assert.doesNotMatch(miss.error ?? "", /only the first/);
+      assert.equal(miss.responseBodySample, "x".repeat(8192));
+      const asJson = await checkRestEndpoint({ ...site, url: `${site.url}/json`, responseValidation: SUCCESS });
+      assert.equal(asJson.status, "online", `${encoding}: ${asJson.error}`);
+    } finally {
+      close();
+    }
+  }
+});
+
+test("a wrong Content-Encoding is judged on the bytes as sent", async () => {
+  const { port, close } = await startServer((req, res) => {
+    res.setHeader("content-encoding", "gzip");
+    res.write("x".repeat(20 * KB));
+    setTimeout(() => res.end("plain footer"), 30);
+  });
+  try {
+    const result = await checkRestEndpoint(makeWebsite(port, { containsText: ["plain footer"] }));
+    assert.equal(result.status, "online", result.error);
+  } finally {
+    close();
+  }
+});
+
+test("compressed data that breaks off is judged on what came in, not as a whole page", async () => {
+  // Random text, so the compressed form is long enough to cut.
+  const text = Array.from({ length: 40_000 }, () => Math.random().toString(36).slice(2, 6)).join("");
+  const packed = zlib.gzipSync(text);
+  const { port, close } = await serveWith("gzip", packed.subarray(0, packed.length / 2));
+  try {
+    const result = await checkRestEndpoint(makeWebsite(port, { containsText: ["absent!"] }));
+    assert.equal(result.status, "offline");
+    assert.match(result.error ?? "", /only the first \d+ bytes/);
+  } finally {
+    close();
+  }
+});
+
+test("a compression bomb stops at the cap, counted after decompression", async () => {
+  const bomb = zlib.gzipSync(Buffer.alloc(200 * KB * KB, "x"));
+  assert.ok(bomb.length < 300 * KB);
+  const { port, close } = await serveWith("gzip", bomb);
+  try {
+    const before = process.memoryUsage().arrayBuffers;
+    const result = await checkRestEndpoint(makeWebsite(port, { containsText: ["absent"] }));
+    assert.match(result.error ?? "", /only the first 1048576 bytes/);
+    assert.ok(process.memoryUsage().arrayBuffers - before < 20 * KB * KB);
+  } finally {
+    close();
+  }
+});
+
+test("text past the cap fails and the error says how much was read", async () => {
+  const { port, close } = await serveBody(pageWith(1100, 1200));
+  try {
+    const result = await checkRestEndpoint(makeWebsite(port, { containsText: [PHRASE] }));
+    assert.equal(result.status, "offline");
+    assert.match(result.error ?? "", /did not contain expected text.*only the first 1048576 bytes/);
+  } finally {
+    close();
+  }
+});
+
+test("a body slower than the check timeout is no timeout and does not raise response time", async () => {
+  const { port, close } = await startServer((req, res) => {
+    res.write(`needle${"x".repeat(70 * KB)}`);
+    const drip = setInterval(() => res.write("x".repeat(KB)), 20);
+    res.on("close", () => clearInterval(drip));
+  });
+  try {
+    // 1.05 s in total for this interval.
+    const site = { ...makeWebsite(port, { containsText: ["absent"] }), checkFrequency: 0.025 };
+    const miss = await checkRestEndpoint(site);
+    assert.equal(miss.statusCode, 200);
+    assert.match(miss.error ?? "", /only the first \d+ bytes/);
+    assert.ok(miss.responseTime < 500, `response time ${miss.responseTime}`);
+    assert.ok((miss.timings?.ttfbMs ?? 0) < 500);
+    const hit = await checkRestEndpoint({ ...site, responseValidation: { containsText: ["needle"], notContainsText: ["absent"] } });
+    assert.equal(hit.status, "online", hit.error);
+  } finally {
+    close();
+  }
+});
+
+test("JSONPath works on an 800 KB document", async () => {
+  const { port, close } = await serveBody(jsonOfBytes(800 * KB));
+  try {
+    const result = await checkRestEndpoint(makeWebsite(port, SUCCESS));
+    assert.equal(result.status, "online", result.error);
+  } finally {
+    close();
+  }
+});
+
+test("a check without a rule still asks for one byte and reads no body", async () => {
+  let range: string | undefined;
+  const { port, close } = await startServer((req, res) => {
+    range = req.headers.range;
+    res.setHeader("content-encoding", "gzip");
+    res.end(zlib.gzipSync(pageWith(200, 500)));
+  });
+  try {
+    const result = await checkRestEndpoint(makeWebsite(port, undefined));
+    assert.equal(result.status, "online");
+    assert.equal(range, "bytes=0-0");
+    assert.equal(result.responseBody, undefined);
+  } finally {
+    close();
   }
 });

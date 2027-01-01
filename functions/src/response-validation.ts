@@ -46,8 +46,12 @@ export interface ResponseValidationResult {
  */
 export const BODY_SNIPPET_BYTES = 8 * 1024;
 
-/** How much of a response is read when a text or JSON rule has to be checked. */
-export const VALIDATION_BODY_BYTES = 64 * 1024;
+/**
+ * The most that is read, after decompression, when a text or JSON rule has to
+ * be checked. Measured on production 2027-01-01: pages with a text rule are
+ * 3 KB (median) to 428 KB (90th percentile), and no phrase sat past 200 KB.
+ */
+export const VALIDATION_BODY_BYTES = 1024 * 1024;
 
 /** The JSONPath assertions a check actually runs: the list if set, else the legacy single one. */
 export function effectiveJsonAssertions(validation: ResponseValidation): JsonAssertion[] {
@@ -80,7 +84,13 @@ export function hasResponseValidation(validation: ResponseValidation | undefined
 const nonEmpty = (list: string[] | undefined): string[] =>
   (list ?? []).filter((t) => typeof t === "string" && t.length > 0);
 
-/** How many bytes of the response this check needs. */
+/** Case-insensitive substring search in one body. */
+const textFinder = (body: string) => {
+  const lowerBody = body.toLowerCase();
+  return (text: string): boolean => lowerBody.includes(text.toLowerCase());
+};
+
+/** How many bytes of the response this check may read. */
 export function bodyReadLimit(validation: ResponseValidation | undefined | null): number {
   if (!validation) return BODY_SNIPPET_BYTES;
   const hasRule =
@@ -88,6 +98,31 @@ export function bodyReadLimit(validation: ResponseValidation | undefined | null)
     nonEmpty(validation.notContainsText).length > 0 ||
     effectiveJsonAssertions(validation).length > 0;
   return hasRule ? VALIDATION_BODY_BYTES : BODY_SNIPPET_BYTES;
+}
+
+/**
+ * For a check with text rules: a test that says whether the start of a response
+ * already decides the outcome, so the rest need not be read. It decides once
+ * all required text is in and there is nothing left that the rest could break,
+ * or once forbidden text is in as well. Undefined when only the whole response
+ * can tell (JSONPath rules alone).
+ */
+export function earlyOutcomeTest(
+  validation: ResponseValidation | undefined | null,
+): ((bodySoFar: string) => boolean) | undefined {
+  if (!validation) return undefined;
+  const required = nonEmpty(validation.containsText);
+  const forbidden = nonEmpty(validation.notContainsText);
+  if (required.length === 0 && forbidden.length === 0) return undefined;
+  const needsWhole = forbidden.length > 0 || effectiveJsonAssertions(validation).length > 0;
+  if (needsWhole && forbidden.length === 0) return undefined;
+
+  return (bodySoFar) => {
+    const includes = textFinder(bodySoFar);
+    const requiredFound = required.length === 0 ||
+      (validation.containsTextMode === "any" ? required.some(includes) : required.every(includes));
+    return requiredFound && (!needsWhole || forbidden.some(includes));
+  };
 }
 
 /**
@@ -103,8 +138,7 @@ export function evaluateResponseValidation(
   const cutNote = cutAtBytes === undefined
     ? ""
     : ` (only the first ${cutAtBytes} bytes of the response were read)`;
-  const lowerBody = body.toLowerCase();
-  const includes = (text: string) => lowerBody.includes(text.toLowerCase());
+  const includes = textFinder(body);
 
   // Required text (case-insensitive substring).
   const required = nonEmpty(validation.containsText);

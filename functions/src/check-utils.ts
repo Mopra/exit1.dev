@@ -4,6 +4,7 @@ import https from "https";
 import net from "net";
 import tls from "tls";
 import dgram from "dgram";
+import zlib from "zlib";
 import crypto from "crypto";
 import { execFile } from "child_process";
 import { Website } from "./types";
@@ -16,7 +17,7 @@ import { cachedLookup } from "./dns-cache";
 import dns from "dns/promises";
 import { DnsRecordType } from "./types";
 import { normalizeDnsValues } from "./dns-normalize";
-import { BODY_SNIPPET_BYTES, bodyReadLimit, evaluateResponseValidation } from "./response-validation";
+import { BODY_SNIPPET_BYTES, bodyReadLimit, earlyOutcomeTest, evaluateResponseValidation } from "./response-validation";
 import { detectWafBlock, describeWafBlock, mayBeWafResponse } from "./waf-block";
 import {
   describeProbeBlock,
@@ -223,37 +224,70 @@ type BodyRead = {
   snippetAt: number;
 };
 
-// Accumulates chunks until maxBytes or end-of-body, then aborts the download.
-// Reading across chunks (not just the first one) matters for chunked-transfer
-// responses, where containsText/jsonPath targets can arrive split mid-document.
+/** The decompressor for a response that came back compressed although we ask for identity. */
+const bodyDecoder = (contentEncoding: string | undefined): zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | undefined => {
+  switch (contentEncoding?.trim().toLowerCase()) {
+    case "gzip":
+    case "x-gzip":
+      return zlib.createGunzip();
+    case "deflate":
+      return zlib.createInflate();
+    case "br":
+      return zlib.createBrotliDecompress();
+    default:
+      return undefined;
+  }
+};
+
+// Accumulates chunks until maxBytes, end-of-body or a settled outcome, then
+// aborts the download. Reading across chunks (not just the first one) matters
+// for chunked-transfer responses, where containsText/jsonPath targets can
+// arrive split mid-document.
+//
+// maxBytes counts decompressed bytes, so a small compressed body can not grow
+// without end in memory. Only reads for a text or JSON rule (maxBytes above
+// BODY_SNIPPET_BYTES) are decompressed.
 const readBodySnippet = (
   res: http.IncomingMessage,
   maxBytes: number,
   fallbackFirstByteAt: number,
   // Called once when the snippet is in and more is wanted. Returns how long
   // the rest may take.
-  onSnippet: () => number
+  onSnippet: () => number,
+  // True when the part read so far already decides the rules.
+  isSettled?: (bodySoFar: string) => boolean
 ): Promise<BodyRead> =>
   new Promise((resolve) => {
+    const readsRest = maxBytes > BODY_SNIPPET_BYTES;
+    let decoder = readsRest ? bodyDecoder(res.headers["content-encoding"]) : undefined;
     let resolved = false;
     let firstByteAt: number | undefined;
     let snippetAt: number | undefined;
+    let endedAt: number | undefined;
+    let brokeOff = false;
     let restTimer: NodeJS.Timeout | undefined;
-    const chunks: Buffer[] = [];
+    // Bytes as sent. Kept only until the decoder gives its first output.
+    let undecoded: Buffer[] = [];
+    let wireBytes = 0;
+    let chunks: Buffer[] = [];
     let totalBytes = 0;
+    // The rules look at the body each time it has doubled. That keeps the work
+    // in proportion to the size, and a phrase split over chunks is no special case.
+    let nextLookAt = BODY_SNIPPET_BYTES;
 
     const cleanup = () => {
       if (restTimer) clearTimeout(restTimer);
       res.removeListener("data", onData);
       res.removeListener("end", onEnd);
       res.removeListener("error", onError);
+      decoder?.destroy();
     };
 
     const finish = (complete: boolean) => {
       if (resolved) return;
       resolved = true;
       cleanup();
-      const finishedAt = Date.now();
+      const finishedAt = endedAt ?? Date.now();
       if (chunks.length === 0) {
         resolve({ firstByteAt: fallbackFirstByteAt, snippetAt: finishedAt });
         return;
@@ -276,22 +310,84 @@ const readBodySnippet = (
       res.destroy();
     };
 
-    const onData = (chunk: Buffer) => {
+    const keep = (chunk: Buffer) => {
       if (resolved) return;
-      if (firstByteAt === undefined) firstByteAt = Date.now();
       chunks.push(chunk);
       totalBytes += chunk.length;
       if (totalBytes >= maxBytes) {
         // A body of exactly maxBytes is whole, if the server said its length.
-        stop(totalBytes === maxBytes && Number(res.headers["content-length"]) === maxBytes);
-      } else if (totalBytes >= BODY_SNIPPET_BYTES && snippetAt === undefined) {
-        snippetAt = Date.now();
-        restTimer = setTimeout(() => stop(false), onSnippet());
+        stop(!decoder && totalBytes === maxBytes && Number(res.headers["content-length"]) === maxBytes);
+      } else if (isSettled && totalBytes >= nextLookAt) {
+        nextLookAt = totalBytes * 2;
+        const soFar = Buffer.concat(chunks);
+        chunks = [soFar];
+        if (isSettled(new TextDecoder().decode(soFar))) stop(false);
       }
     };
 
-    const onEnd = () => finish(true);
-    const onError = () => finish(false);
+    // The body is not what its Content-Encoding says, or decodes to nothing:
+    // judge the bytes as they were sent.
+    const keepUndecoded = () => {
+      decoder = undefined;
+      const raw = Buffer.concat(undecoded);
+      undecoded = [];
+      if (raw.length > 0) keep(raw);
+    };
+
+    const onData = (chunk: Buffer) => {
+      if (resolved) return;
+      if (firstByteAt === undefined) firstByteAt = Date.now();
+      wireBytes += chunk.length;
+      if (readsRest && wireBytes >= BODY_SNIPPET_BYTES && snippetAt === undefined) {
+        snippetAt = Date.now();
+        restTimer = setTimeout(() => stop(false), onSnippet());
+      }
+      if (!decoder) {
+        keep(chunk);
+        return;
+      }
+      if (wireBytes > maxBytes) {
+        stop(false);
+        return;
+      }
+      if (totalBytes === 0) undecoded.push(chunk);
+      if (!decoder.write(chunk)) {
+        res.pause();
+        decoder.once("drain", () => res.resume());
+      }
+    };
+
+    const onEnd = () => {
+      endedAt = Date.now();
+      if (decoder) decoder.end();
+      else finish(true);
+    };
+    const onError = () => {
+      endedAt = Date.now();
+      brokeOff = true;
+      if (decoder) decoder.end();
+      else finish(false);
+    };
+
+    decoder?.on("data", (chunk: Buffer) => {
+      undecoded = [];
+      keep(chunk);
+    });
+    decoder?.once("end", () => {
+      if (totalBytes === 0) keepUndecoded();
+      finish(!brokeOff);
+    });
+    // Stays attached: an error after the read was settled must not be unhandled.
+    decoder?.on("error", () => {
+      if (resolved) return;
+      if (totalBytes > 0) {
+        stop(false);
+        return;
+      }
+      keepUndecoded();
+      if (endedAt !== undefined) finish(!brokeOff);
+      else res.resume();
+    });
 
     res.on("data", onData);
     res.once("end", onEnd);
@@ -343,6 +439,7 @@ export const performHttpRequest = async ({
   useRange,
   readBody,
   maxBodyBytes = BODY_SNIPPET_BYTES,
+  isBodySettled,
   totalTimeoutMs,
   onResolved,
   ignoreSslErrors,
@@ -355,6 +452,8 @@ export const performHttpRequest = async ({
   readBody: boolean;
   /** How much of the body to read, see bodyReadLimit. */
   maxBodyBytes?: number;
+  /** Ends the read before maxBodyBytes, see earlyOutcomeTest. */
+  isBodySettled?: (bodySoFar: string) => boolean;
   totalTimeoutMs: number;
   // Reports the IP this request actually talked to, as observed on the socket.
   // Fires before the response (and before a connect-stage error), so failure
@@ -449,7 +548,7 @@ export const performHttpRequest = async ({
             clearTimers();
             readingRest = true;
             return Math.max(0, Math.min(BODY_REST_TIMEOUT_MS, startTime + totalTimeoutMs - Date.now()));
-          });
+          }, isBodySettled);
           firstByteAt = bodyResult.firstByteAt;
         } else {
           firstByteAt = responseAt;
@@ -1100,6 +1199,7 @@ export async function checkRestEndpoint(
     const disableRange = options?.disableRange === true;
     const shouldReadBody = Boolean(website.responseValidation);
     const maxBodyBytes = bodyReadLimit(website.responseValidation);
+    const isBodySettled = earlyOutcomeTest(website.responseValidation);
     const shouldUseRange =
       !disableRange && requestedMethod === "GET" && !website.responseValidation;
     if (!shouldUseRange) {
@@ -1129,6 +1229,7 @@ export async function checkRestEndpoint(
         useRange,
         readBody,
         maxBodyBytes,
+        isBodySettled,
         totalTimeoutMs: timeoutMs,
         ignoreSslErrors: website.ignoreSslErrors === true,
         // First observation only. Later hops (redirect chain, https fallback)
