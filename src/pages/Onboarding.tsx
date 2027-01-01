@@ -477,9 +477,9 @@ export default function Onboarding() {
     setListOutcome({
       added: added.length,
       problems: [
-        ...failed.map((r) => ({ address: r.url, reason: r.error ?? 'It could not be added.' })),
+        ...failed.map((r) => ({ address: r.url, reason: (r.error ?? 'It could not be added').replace(/[^.!?]$/, '$&.') })),
         ...siteList.wrong,
-        ...overLimit.map((site) => ({ address: site.url, reason: 'There was no room for it.' })),
+        ...overLimit.map((site) => ({ address: site.url, reason: 'There was no more room.' })),
       ],
       // A tab keeps the name with its address when the field is read again.
       toFix: [
@@ -936,10 +936,12 @@ export default function Onboarding() {
                   <Zap className="h-5 w-5" />
                 </div>
                 <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-2">
-                  Add your first check
+                  {pastedList ? 'Add your sites' : 'Add your first check'}
                 </h1>
                 <p className="text-muted-foreground text-base">
-                  Paste a URL. We'll monitor it and run a live check right now.
+                  {pastedList
+                    ? "We'll start checking them right away."
+                    : "Paste a URL. We'll monitor it and run a live check right now."}
                 </p>
               </div>
             )}
@@ -964,7 +966,7 @@ export default function Onboarding() {
                     ref={firstCheckInputRef}
                     rows={Math.min(8, firstCheckUrl.split('\n').length)}
                     aria-label="Site address, or a list of them"
-                    aria-describedby="first-check-hint"
+                    aria-describedby={pastedList ? undefined : 'first-check-hint'}
                     inputMode="url"
                     enterKeyHint="go"
                     autoCapitalize="none"
@@ -983,16 +985,20 @@ export default function Onboarding() {
                       if (firstCheckUrl.trim()) submitFirstCheck();
                     }}
                     disabled={firstCheckLoading}
-                    className="min-h-12 max-h-60 resize-none py-3 pl-10 text-base md:py-3.5"
+                    // The height of the h-12 input the other steps have, until there is more than one line.
+                    className={cn(
+                      'min-h-12 max-h-44 resize-none py-[0.75rem] pl-10 text-base md:py-[0.875rem]',
+                      !pastedList && 'break-all',
+                    )}
                     autoFocus
                   />
                 </div>
 
-                <p id="first-check-hint" className="text-xs text-muted-foreground">
-                  More than one site? Paste the whole list, or a column from a sheet.
-                </p>
-
-                {pastedList && (
+                {!pastedList ? (
+                  <p id="first-check-hint" className="text-xs text-muted-foreground">
+                    More than one site? Paste a list or a sheet column.
+                  </p>
+                ) : (
                   <SiteListPreview
                     list={siteList}
                     notes={limitNotes(

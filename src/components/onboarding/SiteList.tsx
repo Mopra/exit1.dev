@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { AlertCircle, ArrowRight, CheckCircle2 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { nameFromUrl, type LeftOutRow, type ParsedCheck } from '@/lib/bulk-import';
+import { cn } from '@/lib/utils';
 import { countSites, listSummary, type SiteList } from '@/lib/site-list';
 
 // The two views of a pasted list in onboarding: what was understood before it is
@@ -12,7 +13,7 @@ const MAX_ROWS = 100;
 
 function Rows<T>({ items, children }: { items: T[]; children: (item: T) => ReactNode }) {
   return (
-    <ul className="max-h-44 space-y-1 overflow-y-auto text-xs">
+    <ul className="max-h-28 space-y-1 overflow-y-auto text-xs">
       {items.slice(0, MAX_ROWS).map((item, i) => (
         <li key={i} className="break-words">{children(item)}</li>
       ))}
@@ -21,15 +22,23 @@ function Rows<T>({ items, children }: { items: T[]; children: (item: T) => React
   );
 }
 
-function ProblemBox({ title, rows }: { title: string; rows: LeftOutRow[] }) {
+function ProblemBox({ title, rows, className }: { title: string; rows: LeftOutRow[]; className?: string }) {
+  // One reason for all of them is said once, not on every row.
+  const sharedReason = rows.length > 1 && rows.every((row) => row.reason === rows[0].reason) ? rows[0].reason : null;
   return (
-    <div className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2.5">
+    <div className={cn('space-y-2 rounded-lg border border-border/50 bg-card/40 px-3 py-2.5', className)}>
       <p className="flex items-center gap-2 text-sm font-medium">
         <AlertCircle className="h-4 w-4 shrink-0 text-warning" />
         {title}
       </p>
+      {sharedReason && <p className="text-xs text-muted-foreground">{sharedReason}</p>}
       <Rows items={rows}>
-        {(row) => <><span className="font-mono">{row.address}</span>: {row.reason}</>}
+        {(row) => (
+          <>
+            <span className="font-mono text-foreground/80">{row.address}</span>{' '}
+            {!sharedReason && <span className="ml-1 text-muted-foreground">{row.reason}</span>}
+          </>
+        )}
       </Rows>
     </div>
   );
@@ -39,10 +48,12 @@ export function SiteListPreview({ list, notes }: { list: SiteList; notes: string
   return (
     <div className="space-y-3">
       <p role="status" className="text-sm font-medium">{listSummary(list)}</p>
-      {list.wrong.length > 0 && <ProblemBox title="Not added unless you fix it above" rows={list.wrong} />}
-      {notes.map((note) => (
-        <p key={note} className="text-sm text-muted-foreground">{note}</p>
-      ))}
+      {list.wrong.length > 0 && <ProblemBox title={list.wrong.length === 1 ? 'We could not read this one' : 'We could not read these'} rows={list.wrong} />}
+      {notes.length > 0 && (
+        <div className="space-y-1 text-sm text-muted-foreground">
+          {notes.map((note) => <p key={note}>{note}</p>)}
+        </div>
+      )}
       {list.sites.length > 0 && (
         <div className="rounded-lg border border-border/50 bg-card/40 px-3 py-2.5 text-muted-foreground">
           <Rows<ParsedCheck> items={list.sites}>
@@ -80,7 +91,13 @@ export function SiteListAdded({ added, problems, nextLine, onFix, onContinue }: 
         {added > 0 && <p className="mt-2 text-sm text-muted-foreground">{nextLine}</p>}
       </div>
 
-      {problems.length > 0 && <ProblemBox title={`${countSites(problems.length)} not added`} rows={problems} />}
+      {problems.length > 0 && (
+        <ProblemBox
+          title={added > 0 ? `${countSites(problems.length)} not added` : `${countSites(problems.length)} to try again`}
+          rows={problems}
+          className="rounded-2xl px-6 py-4 sm:px-7"
+        />
+      )}
 
       <div className="flex flex-col gap-2.5 sm:flex-row-reverse">
         {added > 0 && (
@@ -97,7 +114,7 @@ export function SiteListAdded({ added, problems, nextLine, onFix, onContinue }: 
             onClick={onFix}
             className="w-full cursor-pointer font-semibold sm:flex-1"
           >
-            Fix and try again
+            {added > 0 ? 'Fix and try again' : 'Try again'}
           </Button>
         )}
       </div>
