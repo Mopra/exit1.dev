@@ -41,10 +41,13 @@ function ProblemBox({ title, rows, className }: { title: string; rows: LeftOutRo
 }
 
 export function SiteListPreview({ list, notes }: { list: SiteList; notes: string[] }) {
+  const unread = list.wrong.filter((row) => !row.understood);
+  const stays = list.wrong.filter((row) => row.understood);
   return (
     <div className="space-y-3">
       <p className="text-sm font-medium">{listSummary(list)}</p>
-      {list.wrong.length > 0 && <ProblemBox title={list.wrong.length === 1 ? 'We could not read this one' : 'We could not read these'} rows={list.wrong} />}
+      {unread.length > 0 && <ProblemBox title={unread.length === 1 ? 'We could not read this one' : 'We could not read these'} rows={unread} />}
+      {stays.length > 0 && <ProblemBox title={stays.length === 1 ? 'This one does not come along' : 'These do not come along'} rows={stays} />}
       {notes.length > 0 && (
         <div className="space-y-1 text-sm text-muted-foreground">
           {notes.map((note) => <p key={note}>{note}</p>)}

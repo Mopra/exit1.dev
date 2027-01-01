@@ -1,6 +1,6 @@
-import { nameFromUrl, parseCSVLine, readAddress, type LeftOutRow, type ParsedCheck } from './bulk-import.ts';
+import { nameFromUrl, parseCSVLine, readAddress, type ParsedCheck } from './bulk-import.ts';
 import { hostOf } from './monitor-host.ts';
-import { NOT_CERTAIN, markedRow, readMonitorRow, sheetTypes, type MonitorRow } from './site-list-types.ts';
+import { MONITOR_ADDRESS_TITLES, NOT_CERTAIN, markedRow, oneHost, readMonitorRow, sheetTypes, type HeldRow, type MonitorRow } from './site-list-types.ts';
 import { cleanAddress, hasScheme, isOneAddress, mentionsAddress, quotedAddress, readCells, type Cell } from './site-list-rows.ts';
 import { addressKey } from './uptimerobot-import.ts';
 import { CHECK_NAME_MAX_LENGTH } from '../../functions/src/check-name.ts';
@@ -14,8 +14,8 @@ import { CHECK_NAME_MAX_LENGTH } from '../../functions/src/check-name.ts';
 
 export interface SiteList {
   sites: ParsedCheck[];
-  /** What looks like it was meant as an address but can't be read as one. */
-  wrong: LeftOutRow[];
+  /** What can't be read as an address, and monitors of a kind that does not come along. */
+  wrong: HeldRow[];
   /** Addresses that were on the list more than once. */
   doubles: number;
   /** The whole field is one address. It is sent as it was written, with no list to look at first. */
@@ -58,7 +58,7 @@ function asName(cell: string): string | null {
 
 interface ReadLine {
   sites: { address: string; name: string | null }[];
-  wrong: LeftOutRow[];
+  wrong: HeldRow[];
 }
 
 const notRead = (line: string, reason: string): ReadLine => ({ sites: [], wrong: [{ address: line.trim(), reason }] });
@@ -71,7 +71,7 @@ function readMonitor(row: MonitorRow): ReadLine {
 
 function readLine(line: string): ReadLine {
   const marked = markedRow(line);
-  if (marked) return readMonitor(marked);
+  if (marked) return 'plainLine' in marked ? readLine(marked.plainLine) : readMonitor(marked);
   const cells = readCells(line);
   if (!cells) return notRead(line, NOT_CERTAIN);
   const all = cells.filter(isAddress);
@@ -107,24 +107,33 @@ function readLine(line: string): ReadLine {
   };
 }
 
-/** How to read the rows under a line with column titles, or null when it is no such line. */
-function readTitles([line, ...rows]: string[]): ((row: string) => ReadLine) | null {
+/**
+ * How to read the rows under a line with column titles, or null when it is no
+ * such line. With `monitorsOnly`, also null when it is no list of monitors.
+ */
+function readTitles([line, ...rows]: string[], monitorsOnly: boolean): ((row: string) => ReadLine) | null {
   for (const separator of ['\t', ',', ';']) {
     const titles = parseCSVLine(line, separator).map((title) => title.toLowerCase().replace(/_/g, ' '));
-    const site = titles.findIndex((title) => ADDRESS_TITLES.has(title));
+    const typeOf = sheetTypes(titles, () => rows.map((row) => parseCSVLine(row, separator)));
+    if (monitorsOnly && !typeOf) continue;
+    const ordinary = titles.findIndex((title) => ADDRESS_TITLES.has(title));
+    const site = ordinary < 0 && typeOf ? titles.findIndex((title) => MONITOR_ADDRESS_TITLES.has(title)) : ordinary;
     if (site < 0 || titles.some((title) => mentionsAddress(title))) continue;
     if (titles.length === 1) return readLine;
     const name = titles.findIndex((title) => NAME_TITLES.has(title));
-    const typeOf = sheetTypes(titles, rows.map((row) => parseCSVLine(row, separator)));
     const port = titles.indexOf('port');
+    const isHost = (i: number) => ADDRESS_TITLES.has(titles[i]) || MONITOR_ADDRESS_TITLES.has(titles[i]);
     return (row) => {
       const cells = parseCSVLine(row, separator);
       const cell = cells[site] ?? '';
-      const type = typeOf(cells);
-      if (type !== 'HTTP') {
+      const type = typeOf?.(cells) ?? 'HTTP';
+      // "wss://" says it all, and is read as any other address.
+      if (type !== 'HTTP' && !(type === 'WEBSOCKET' && /^wss?:/i.test(cell))) {
         // With more cells than titles, any of them can be in the wrong column. So all of them are shown.
-        const tooMany = cells.slice(titles.length).some(Boolean);
-        return readMonitor({ type, host: tooMany ? cells.filter(Boolean).join(', ') : cell, port: cells[port] ?? '', name: cells[name] ?? '' });
+        if (cells.slice(titles.length).some(Boolean)) return readMonitor({ type, host: cells.filter(Boolean).join(', '), port: '', name: '' });
+        const read = readMonitor({ type, host: oneHost(cells.filter((_, i) => isHost(i))), port: cells[port] ?? '', name: cells[name] ?? '' });
+        const unused = read.sites.length > 0 ? cells.filter((other, i) => !isHost(i) && i !== name && mentionsAddress(other)) : [];
+        return { ...read, wrong: [...read.wrong, ...unused.map((other) => ({ address: other, reason: NOT_CERTAIN }))] };
       }
       const address = row.includes(`"${cell}"`) ? quotedAddress(cell) : cleanAddress(cell);
       if (!address || cells.slice(titles.length).some(Boolean)) return notRead(row, mentionsAddress(row) ? NOT_CERTAIN : NO_ADDRESS);
@@ -139,13 +148,16 @@ function readTitles([line, ...rows]: string[]): ((row: string) => ReadLine) | nu
 }
 
 export function readSiteList(content: string): SiteList {
-  const list: SiteList = { sites: [], wrong: [], doubles: 0, asTyped: !content.trim() || isOneAddress(content.trim()) };
+  const list: SiteList = { sites: [], wrong: [], doubles: 0, asTyped: !content.trim() || (isOneAddress(content.trim()) && !markedRow(content)) };
   const lines = content.split(/[\r\n]+/).filter((line) => /[\p{L}\p{N}]/u.test(line));
-  const underTitles = lines.length > 1 ? readTitles(lines) : null;
+  // A list of monitors can have a line or two above its titles.
+  const above = [0, 1, 2, 3].find((i) => i < lines.length - 1 && readTitles(lines.slice(i), true)) ?? 0;
+  const underTitles = lines.length > 1 ? readTitles(lines.slice(above), false) : null;
   const seen = new Set<string>();
 
-  for (const line of underTitles ? lines.slice(1) : lines) {
-    const { sites, wrong } = (underTitles ?? readLine)(line);
+  for (const [i, line] of lines.entries()) {
+    if (underTitles && i === above) continue;
+    const { sites, wrong } = (underTitles && i > above ? underTitles : readLine)(line);
     list.wrong.push(...wrong);
     for (const { address, name } of sites) {
       const site = readSite(address);
@@ -194,7 +206,9 @@ export function fieldValue(typed: string, before: FieldState): FieldState {
 export function retryLine({ url, name }: { url: string; name?: string }): string {
   const quote = (text: string) => `"${text.replace(/"/g, '""')}"`;
   const address = cleanAddress(url) === url ? url : quote(url);
-  return name && name !== nameFromUrl(url) ? `${/["\t]/.test(name) ? quote(name) : name}\t${address}` : address;
+  const named = `${/["\t]/.test(name ?? '') ? quote(name ?? '') : name}\t${address}`;
+  // A site called "Ping" must not come back as a ping check.
+  return name && name !== nameFromUrl(url) && !markedRow(named) ? named : address;
 }
 
 export const countSites = (count: number): string => `${count} ${count === 1 ? 'site' : 'sites'}`;
@@ -208,11 +222,14 @@ export function addingLine(done: number, total: number): string {
   return quarter < 1 || quarter > 3 ? `Adding ${countSites(total)}.` : `${Math.floor((total * quarter) / 4)} of ${total} sites done.`;
 }
 
-/** "12 sites found, 1 looks wrong, 2 doubles removed" */
+/** "12 sites found, 1 does not come along, 1 looks wrong, 2 doubles removed" */
 export function listSummary({ sites, wrong, doubles }: SiteList): string {
+  const stays = wrong.filter((row) => row.understood).length;
+  const unread = wrong.length - stays;
   return [
     `${countSites(sites.length)} found`,
-    ...(wrong.length > 0 ? [`${wrong.length} ${wrong.length === 1 ? 'looks' : 'look'} wrong`] : []),
+    ...(stays > 0 ? [`${stays} ${stays === 1 ? 'does' : 'do'} not come along`] : []),
+    ...(unread > 0 ? [`${unread} ${unread === 1 ? 'looks' : 'look'} wrong`] : []),
     ...(doubles > 0 ? [`${doubles} ${doubles === 1 ? 'double' : 'doubles'} removed`] : []),
   ].join(', ');
 }

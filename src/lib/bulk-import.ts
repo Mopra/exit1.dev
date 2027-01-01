@@ -39,7 +39,7 @@ const TYPE_ALIASES: Record<string, CheckType> = {
 };
 
 /** Types an export can hold that need more than a CSV row to set up. */
-const TYPES_LEFT_OUT: Record<string, string> = {
+export const TYPES_LEFT_OUT: Record<string, string> = {
   dns: "DNS checks can't be imported. Add it with Add Check.",
   heartbeat: "Heartbeats can't be imported. Add it with Add Check.",
   domain: "Domain checks can't be imported. Add it from Domain Intelligence.",
