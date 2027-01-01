@@ -1,6 +1,6 @@
 /**
- * Which check history the nightly purge may delete, from the raw history and
- * from the daily summaries. An account is judged once and the verdict holds for
+ * Which check history the nightly purge may delete, from the raw history, the
+ * daily summaries and the daily report facts. An account is judged once and the verdict holds for
  * every table; the tables are listed and deleted from independently.
  *
  * Deletion cannot be undone, so the rule is an allow list. An account loses rows
@@ -44,7 +44,7 @@ export interface PurgeGroup {
   userIds: string[];
 }
 
-export type PurgeTableName = "history" | "summaries";
+export type PurgeTableName = "history" | "summaries" | "reports";
 
 /** One table the purge works on. */
 export interface PurgeTable {
@@ -54,9 +54,18 @@ export interface PurgeTable {
    * status pages and /stats still show it (today and 60 days back on Free).
    */
   wholeDays: boolean;
+  /** Days kept on top of the plan's. Leave out for none. */
+  extraDays?: number;
   listCandidates(olderThanMs: number, floorMs: number): Promise<PurgeCandidate[]>;
   deleteRows(request: PurgeRequest): Promise<number>;
 }
+
+/**
+ * check_report_daily keeps one day more than the plan. The Reports page shows a
+ * plan's full number of local days, and in some time zones the oldest of them
+ * begins in the UTC day before the cutoff.
+ */
+export const REPORT_PURGE_EXTRA_DAYS = 1;
 
 export interface PurgeRequest {
   /** Oldest row any group may lose. Bounds the partitions the DELETE reads. */
@@ -114,8 +123,8 @@ export function resolveRetentionTier(value: unknown): Tier | null {
 }
 
 /** Rows from before this moment are past the plan. */
-const cutoffFor = (tier: Tier, now: number, table: Pick<PurgeTable, "wholeDays">): number => {
-  const cutoff = now - CONFIG.getHistoryRetentionDaysForTier(tier) * DAY_MS;
+const cutoffFor = (tier: Tier, now: number, table: Pick<PurgeTable, "wholeDays" | "extraDays">): number => {
+  const cutoff = now - (CONFIG.getHistoryRetentionDaysForTier(tier) + (table.extraDays ?? 0)) * DAY_MS;
   return table.wholeDays ? Math.floor(cutoff / DAY_MS) * DAY_MS : cutoff;
 };
 

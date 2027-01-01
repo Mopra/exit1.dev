@@ -11,6 +11,7 @@ import {
   ensureCheckHistoryTableSchema,
   ensureDailySummaryTableSchema,
 } from './bigquery-shared';
+import { REPORT_TABLE_ID } from './report-rollup-sql';
 
 // The candidate scan reads two columns of every partition older than the shortest
 // retention, which grows with Pro history, so it gets more room than the default.
@@ -37,15 +38,16 @@ export const listAccountsWithOldHistory = async (
     .map((r) => ({ userId: r.user_id as string, oldestMs: Number(r.oldest_ms) }));
 };
 
-/** The same for check_daily_summaries, in whole UTC days. */
-export const listAccountsWithOldSummaries = async (
+/** The same for a table with one row per UTC day. */
+const listAccountsWithOldDays = async (
+  tableId: string,
   olderThanMs: number,
   floorMs: number,
 ): Promise<PurgeCandidate[]> => {
   const [rows] = await bigquery.query({
     query: `
       SELECT user_id, UNIX_MILLIS(TIMESTAMP(MIN(day))) AS oldest_ms
-      FROM \`${bigquery.projectId}.${DATASET_ID}.${DAILY_SUMMARY_TABLE_ID}\`
+      FROM \`${bigquery.projectId}.${DATASET_ID}.${tableId}\`
       WHERE day >= DATE(@floor)
         AND day < DATE(@olderThan)
       GROUP BY user_id
@@ -54,6 +56,27 @@ export const listAccountsWithOldSummaries = async (
   });
   return (rows as Array<{ user_id: string; oldest_ms: number }>)
     .map((r) => ({ userId: r.user_id, oldestMs: Number(r.oldest_ms) }));
+};
+
+/** The same for check_daily_summaries. */
+export const listAccountsWithOldSummaries = (olderThanMs: number, floorMs: number): Promise<PurgeCandidate[]> =>
+  listAccountsWithOldDays(DAILY_SUMMARY_TABLE_ID, olderThanMs, floorMs);
+
+/**
+ * The same for check_report_daily. The report rollup creates that table on its
+ * first run; until then there is nothing to purge, which is not a failure.
+ */
+export const listAccountsWithOldReports = async (olderThanMs: number, floorMs: number): Promise<PurgeCandidate[]> => {
+  try {
+    return await listAccountsWithOldDays(REPORT_TABLE_ID, olderThanMs, floorMs);
+  } catch (error) {
+    const { code, message } = error as { code?: unknown; message?: unknown };
+    if (code === 404 && String(message).includes(REPORT_TABLE_ID)) {
+      logger.info(`History purge: ${REPORT_TABLE_ID} does not exist yet`);
+      return [];
+    }
+    throw error;
+  }
 };
 
 /**
@@ -70,6 +93,10 @@ export const purgeOldDailySummaries = async (request: PurgeRequest): Promise<num
   await ensureDailySummaryTableSchema();
   return runPurgeStatement(buildPurgeStatement(`${bigquery.projectId}.${DATASET_ID}.${DAILY_SUMMARY_TABLE_ID}`, request, 'day'));
 };
+
+/** The same for check_report_daily: its rows hold error texts and addresses from the raw history. */
+export const purgeOldReports = (request: PurgeRequest): Promise<number> =>
+  runPurgeStatement(buildPurgeStatement(`${bigquery.projectId}.${DATASET_ID}.${REPORT_TABLE_ID}`, request, 'day'));
 
 const runPurgeStatement = async (statement: ReturnType<typeof buildPurgeStatement>): Promise<number> => {
   const [job] = await bigquery.createQueryJob({ ...statement, maximumBytesBilled: PURGE_MAX_BYTES_BILLED });

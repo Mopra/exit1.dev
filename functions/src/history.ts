@@ -7,13 +7,15 @@ import { clampStatsRange } from "./stats-range";
 import {
   BigQueryCheckHistoryRow,
   listAccountsWithOldHistory,
+  listAccountsWithOldReports,
   listAccountsWithOldSummaries,
   purgeOldCheckHistory,
   purgeOldDailySummaries,
+  purgeOldReports,
   resolveHistoryStart,
 } from "./bigquery";
 import { CLERK_LIST_CHUNK } from "./clerk-users";
-import { activePlanKeys, isClerkNotFound, planHistoryFloorMs, runHistoryPurge, type ClerkAccount, type StoredUser } from "./history-retention";
+import { activePlanKeys, isClerkNotFound, planHistoryFloorMs, REPORT_PURGE_EXTRA_DAYS, runHistoryPurge, type ClerkAccount, type StoredUser } from "./history-retention";
 import { PLAN_HOLD_FIELD } from "./plan-hold-policy";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
 import { FixedWindowRateLimiter } from "./rate-limit";
@@ -831,7 +833,7 @@ async function readClerkAccounts(
   return out;
 }
 
-/** Nightly: delete check history and daily summaries past each account's plan retention. Rules in history-retention.ts. */
+/** Nightly: delete check history, daily summaries and daily report facts past each account's plan retention. Rules in history-retention.ts. */
 export async function runBigQueryHistoryPurge(): Promise<void> {
   try {
     const clerk = createPurgeClerkClient();
@@ -841,6 +843,7 @@ export async function runBigQueryHistoryPurge(): Promise<void> {
       tables: [
         { name: 'history', wholeDays: false, listCandidates: listAccountsWithOldHistory, deleteRows: purgeOldCheckHistory },
         { name: 'summaries', wholeDays: true, listCandidates: listAccountsWithOldSummaries, deleteRows: purgeOldDailySummaries },
+        { name: 'reports', wholeDays: true, extraDays: REPORT_PURGE_EXTRA_DAYS, listCandidates: listAccountsWithOldReports, deleteRows: purgeOldReports },
       ],
       readStoredUsers,
       readClerkAccounts: (userIds) => readClerkAccounts(clerk, userIds),

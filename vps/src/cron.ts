@@ -43,7 +43,7 @@ const every6h = [0, 6, 12, 18];
 const MIN = 60_000;
 
 // functions/lib has no .d.ts files; types are verified at the source level.
-const JOBS: JobSpec[] = [
+export const JOBS: readonly JobSpec[] = [
   {
     name: 'publicMonitorsRefresh', minute: 5, leaseMs: 30 * MIN,
     // @ts-expect-error: functions/lib has no .d.ts
@@ -123,6 +123,14 @@ const JOBS: JobSpec[] = [
     name: 'slaRollup', hours: [2, 8, 14, 20], minute: 10, leaseMs: 30 * MIN,
     // @ts-expect-error: functions/lib has no .d.ts
     run: async () => (await import('../../functions/lib/sla-rollup.js')).runSlaRollup(),
+  },
+  {
+    // Reports page: builds checks.check_report_daily (why outages started,
+    // false alarms held back, speed). 15 min after slaRollup, and a job of its
+    // own so a failure here cannot touch SLA reports or their mail.
+    name: 'reportRollup', hours: [2, 8, 14, 20], minute: 25, leaseMs: 30 * MIN,
+    // @ts-expect-error: functions/lib has no .d.ts
+    run: async () => (await import('../../functions/lib/report-rollup.js')).runReportRollup(),
   },
   {
     // Sends each SLA report's monthly email once its month is final. Runs 30

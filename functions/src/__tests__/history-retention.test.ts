@@ -7,6 +7,7 @@ import {
   buildPurgeStatement,
   isClerkNotFound,
   planHistoryFloorMs,
+  REPORT_PURGE_EXTRA_DAYS,
   resolveRetentionTier,
   runHistoryPurge,
   type ClerkAccount,
@@ -51,6 +52,7 @@ async function run(
   accounts: Account[],
   over: Partial<PurgeDeps> = {},
   overTable: { history?: Partial<PurgeTable>; summaries?: Partial<PurgeTable> } = {},
+  moreTables: PurgeTable[] = [],
 ) {
   const deletes: PurgeRequest[] = [];
   const summaryDeletes: PurgeRequest[] = [];
@@ -75,6 +77,7 @@ async function run(
         deleteRows: async (r) => { summaryDeletes.push(r); return 1; },
         ...overTable.summaries,
       },
+      ...moreTables,
     ],
     readStoredUsers: async () =>
       new Map(accounts.flatMap((a) => (a.doc ? [[a.id, a.doc] as [string, StoredUser]] : []))),
@@ -367,6 +370,67 @@ for (const [broken, healthy] of [["history", "summaries"], ["summaries", "histor
     });
   }
 }
+
+// check_report_daily: error texts and addresses copied from the raw history.
+const reportTable = (rows: Record<string, number>, over: Partial<PurgeTable> = {}) => {
+  const deletes: PurgeRequest[] = [];
+  const table: PurgeTable = {
+    name: "reports", wholeDays: true, extraDays: REPORT_PURGE_EXTRA_DAYS,
+    listCandidates: async (olderThan) => Object.entries(rows)
+      .map(([userId, days]) => ({ userId, oldestMs: TODAY - days * DAY })).filter((c) => c.oldestMs < olderThan),
+    deleteRows: async (r) => { deletes.push(r); return 2; },
+    ...over,
+  };
+  return { table, deletes };
+};
+
+test("report facts follow the verdict of the account: cut by whole days, kept on hold or when unsure", async () => {
+  const { table, deletes } = reportTable({ anchor: 100, f: 62, edge: 61, held: 800, unsure: 400, gone: 70 });
+  const { outcome } = await run([
+    anchor, known("f", "free", 5), known("edge", "free", 5), heldFree("held", NOW + DAY),
+    known("unsure", "free", 5, { plans: "fails" }), { id: "gone", oldestDays: 5, clerk: null, missing: true },
+  ], {}, {}, [table]);
+  assert.deepEqual(deletes, [{
+    floorMs: TODAY - 70 * DAY,
+    groups: [{ tier: "free", cutoffMs: TODAY - (TIER_LIMITS.free.retentionDays + 1) * DAY, userIds: ["f", "gone"] }],
+  }]);
+  assert.equal(keptReason(outcome, "held"), "on_hold");
+  assert.equal(keptReason(outcome, "unsure"), "clerk_lookup_failed");
+});
+
+test("the extra day of the report table leaves the raw history purge byte for byte as it was", async () => {
+  const accounts = [anchor, ...TIERS.map((t) => known(`u_${t}`, t, TIER_LIMITS[t].retentionDays + 1, { summaryDays: TIER_LIMITS[t].retentionDays + 1 }))];
+  const { table, deletes: reportDeletes } = reportTable(Object.fromEntries(TIERS.map((t) => [`u_${t}`, TIER_LIMITS[t].retentionDays + 2])));
+  const { deletes, summaryDeletes } = await run(accounts, {}, {}, [table]);
+  const cuts = (r: PurgeRequest) => Object.fromEntries(r.groups.map((g) => [g.tier, g.cutoffMs]));
+  const expected = (from: number, extra: number) => Object.fromEntries(TIERS.map((t) => [t, from - (TIER_LIMITS[t].retentionDays + extra) * DAY]));
+  assert.deepEqual(cuts(deletes[0]), expected(NOW, 0));
+  assert.deepEqual(cuts(summaryDeletes[0]), expected(TODAY, 0));
+  assert.deepEqual(cuts(reportDeletes[0]), expected(TODAY, 1));
+  const { query } = buildPurgeStatement("p.d.t", { floorMs: 0, groups: [{ tier: "free", cutoffMs: 1, userIds: ["a"] }] });
+  assert.equal(query, `
+    DELETE FROM \`p.d.t\`
+    WHERE timestamp >= @floor
+      AND timestamp < @newestCutoff
+      AND ((timestamp < @cutoff0 AND user_id IN UNNEST(@users0)))
+  `);
+});
+
+test("a broken report table, or one without rows, changes nothing for the other tables", async () => {
+  const accounts = [anchor, known("f", "free", 70, { summaryDays: 70 })];
+  const fine = await run(accounts);
+  const fail = async () => { throw new Error("bq down"); };
+  for (const [table, error] of [
+    [reportTable({}).table, undefined],
+    [reportTable({}, { listCandidates: fail }).table, /bq down/],
+    [reportTable({ f: 70 }, { deleteRows: fail }).table, /bq down/],
+  ] as const) {
+    const { outcome, deletes, summaryDeletes } = await run(accounts, {}, {}, [table]);
+    assert.deepEqual([deletes, summaryDeletes], [fine.deletes, fine.summaryDeletes]);
+    if (error) assert.match(tableResult(outcome, "reports")!.error!, error);
+    else assert.equal(tableResult(outcome, "reports")!.error, undefined);
+  }
+});
 
 test("the summaries statement compares days, bounded on both sides", () => {
   const { query, params } = buildPurgeStatement("p.d.s", {

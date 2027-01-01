@@ -65,6 +65,29 @@ export function carryMsForFrequency(checkFrequencyMinutes: unknown): number {
 }
 
 /**
+ * What one history row (alias `s`) says about the check, as a CASE. Needs the
+ * @wafPrefixes parameter. Shared with the report rollup (report-rollup-sql.ts),
+ * so an outage starts at the same moment in both tables.
+ *
+ * splitUnconfirmed names a failure that was never confirmed 'unconfirmed'
+ * instead of 'up'. SLA reports count such a failure as up.
+ */
+export function buildRowStateCaseSql(opts: { splitUnconfirmed?: boolean } = {}): string {
+  const unconfirmed = opts.splitUnconfirmed
+    ? "\n        WHEN LOWER(s.status) IN ('offline', 'down', 'reachable_with_error') THEN 'unconfirmed'"
+    : "";
+  return `CASE
+        WHEN COALESCE(s.maintenance, FALSE) THEN 'maintenance'
+        WHEN LOWER(s.status) = 'disabled' THEN 'no_data'
+        WHEN LOWER(s.status) IN ('offline', 'down', 'reachable_with_error')
+             AND EXISTS(SELECT 1 FROM UNNEST(@wafPrefixes) p WHERE STARTS_WITH(COALESCE(s.error, ''), p)) THEN 'blocked'
+        WHEN LOWER(s.status) IN ('offline', 'down', 'reachable_with_error')
+             AND COALESCE(s.confirmed, TRUE) THEN 'down'${unconfirmed}
+        ELSE 'up'
+      END`;
+}
+
+/**
  * The per-day classification and segment build, as a SELECT. Wrapped in a
  * MERGE by buildRollupMergeSql; run alone for dry runs.
  */
@@ -97,15 +120,7 @@ export function buildRollupSelectSql(): string {
   classified AS (
     SELECT s.website_id, s.user_id, s.start_ts, s.row_ts,
       COALESCE(c.carry_ms, @defaultCarryMs) AS carry_ms,
-      CASE
-        WHEN COALESCE(s.maintenance, FALSE) THEN 'maintenance'
-        WHEN LOWER(s.status) = 'disabled' THEN 'no_data'
-        WHEN LOWER(s.status) IN ('offline', 'down', 'reachable_with_error')
-             AND EXISTS(SELECT 1 FROM UNNEST(@wafPrefixes) p WHERE STARTS_WITH(COALESCE(s.error, ''), p)) THEN 'blocked'
-        WHEN LOWER(s.status) IN ('offline', 'down', 'reachable_with_error')
-             AND COALESCE(s.confirmed, TRUE) THEN 'down'
-        ELSE 'up'
-      END AS state,
+      ${buildRowStateCaseSql()} AS state,
       LEAD(s.start_ts) OVER (PARTITION BY s.website_id, s.user_id ORDER BY s.start_ts, s.row_ts) AS next_ts
     FROM seeded s
     LEFT JOIN UNNEST(@carry) c ON c.website_id = s.website_id
