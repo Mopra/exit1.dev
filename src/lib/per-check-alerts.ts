@@ -14,21 +14,26 @@ export const perCheckEventsUpdate = (
   entry?.enabled === false ? { events } : { events, enabled: true };
 
 /**
- * Stored entries as the pages should show them. Older saves left `events` with no
- * `enabled`. In 'all' mode the alert code sends exactly those events
- * (eventListAllowsCheck in functions/src/email-gate.ts), so the check is on. In
- * 'include' mode it sends nothing, and the entry stays as it is. Returns the same
- * object when nothing changes.
+ * Stored entries as the pages should show them: what is really sent. An entry with
+ * no `enabled` does not decide anything in 'all' mode. The default types go out
+ * (eventListAllowsCheck in functions/src/email-gate.ts), so those show as on, and
+ * the next click saves that whole visible list with `enabled: true`. In 'include'
+ * mode such an entry sends nothing and stays as it is. Returns the same object when
+ * nothing changes.
  */
-export const showOwnEventsAsOn = <T extends { perCheck?: Record<string, PerCheckEntry>; checkFilter?: { mode?: string } }>(
-  settings: T,
-): T => {
+export const showSentEvents = <T extends {
+  events?: WebhookEvent[];
+  perCheck?: Record<string, PerCheckEntry>;
+  checkFilter?: { mode?: string; defaultEvents?: WebhookEvent[] };
+}>(settings: T): T => {
   if (settings.checkFilter?.mode !== 'all' || !settings.perCheck) return settings;
+  const sent = settings.checkFilter.defaultEvents ?? settings.events ?? [];
+  if (sent.length === 0) return settings;
   const perCheck = { ...settings.perCheck };
   let changed = false;
   for (const [id, entry] of Object.entries(perCheck)) {
-    if (entry.enabled !== undefined || !entry.events?.length) continue;
-    perCheck[id] = { ...entry, enabled: true };
+    if (entry.enabled !== undefined) continue;
+    perCheck[id] = { ...entry, enabled: true, events: [...sent] };
     changed = true;
   }
   return changed ? { ...settings, perCheck } : settings;

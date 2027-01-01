@@ -14,7 +14,7 @@ import {
   type NotificationUsage,
   whatsappNumberError,
 } from '../lib/notification-shared';
-import { perCheckEventsUpdate, showOwnEventsAsOn } from '../lib/per-check-alerts';
+import { perCheckEventsUpdate, showSentEvents } from '../lib/per-check-alerts';
 import { toast } from 'sonner';
 
 export const defaultEventsFor = (collection: 'smsSettings' | 'emailSettings') =>
@@ -442,7 +442,7 @@ export function useNotificationSettings(options: UseNotificationSettingsOptions)
             merged = { ...seed, perCheck, updatedAt: Date.now() };
           }
         }
-        setSettings(merged && showOwnEventsAsOn(merged));
+        setSettings(merged && showSentEvents(merged));
 
         // Form fields (recipients / filter mode / default events / format):
         // apply server values only when the local copy has no unsaved edits,

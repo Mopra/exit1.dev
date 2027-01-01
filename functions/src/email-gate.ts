@@ -102,13 +102,13 @@ export function collectRecipients(settings: GateSettings, check: GateCheck): str
  *   1. perCheck.enabled === true  -> perCheck.events, else the global event list
  *   2. perCheck.enabled === false -> never, even in 'all' mode
  *   3. perFolder.enabled === true/false, same rules (only when no perCheck entry)
- *   4. checkFilter.mode === 'all' -> the check's own non-empty perCheck.events,
- *      else checkFilter.defaultEvents, else global events
+ *   4. checkFilter.mode === 'all' -> checkFilter.defaultEvents, else global events
  *   5. otherwise (mode 'include', or absent) -> never
  *
- * The own list in rule 4 is for entries saved with `events` and no `enabled`. The
- * app wrote those when someone switched one alert type off for a check that was on
- * through 'all' mode. An empty list is no choice, so the defaults apply.
+ * A perCheck entry with `events` and no `enabled` lands in rule 4 and its list is
+ * not used. The app wrote those until 2027-01-01, when someone switched one alert
+ * type off in 'all' mode, and then showed every type as off. What they wanted is
+ * unknown, so they keep their mail: following the list would stop DOWN mail unasked.
  *
  * Rule 5 is the trap worth knowing about: 'include' was the DEFAULT the app wrote
  * until the alert-coverage fix, so a settings document with a valid recipient and
@@ -133,7 +133,6 @@ export function eventListAllowsCheck(
   if (perFolder?.enabled === false) return false;
 
   if (settings.checkFilter?.mode === "all") {
-    if (perCheck?.events?.length) return perCheck.events.includes(event);
     const defaults = settings.checkFilter.defaultEvents;
     return defaults ? defaults.includes(event) : globalAllows;
   }

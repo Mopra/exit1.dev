@@ -218,17 +218,24 @@ test("getGlobalRecipients prefers the array and falls back to the legacy field",
 // ── An override with events and no `enabled` ────────────────────────────────
 //
 // The app saved this shape when one alert type was switched off for a check that
-// was on through 'all' mode. It showed every type as off while all of them mailed.
+// was on through 'all' mode, and then showed every type as off. What the user wanted
+// is unknown, so no one may lose a DOWN mail over it: the default types keep going out.
 
 const ownEvents = (mode: "all" | "include" | undefined, entry: NonNullable<GateSettings["perCheck"]>[string], over: Partial<GateSettings> = {}) =>
   working({ events: [DOWN, UP], checkFilter: mode && { mode }, perCheck: { [CHECK.id]: entry }, ...over });
 
-test("events with no enabled: in 'all' mode the check's own list decides", () => {
+test("events with no enabled: in 'all' mode the default types keep going out", () => {
   const s = ownEvents("all", { events: [UP] });
+  assert.equal(eventAllowedForCheck(s, CHECK, DOWN), true);
   assert.equal(eventAllowedForCheck(s, CHECK, UP), true);
+  const narrow = ownEvents("all", { events: [DOWN, UP] }, { checkFilter: { mode: "all", defaultEvents: [UP] } });
+  assert.equal(eventAllowedForCheck(narrow, CHECK, DOWN), false);
+});
+
+test("the same list saved with enabled: true is followed", () => {
+  const s = ownEvents("all", { enabled: true, events: [UP] });
   assert.equal(eventAllowedForCheck(s, CHECK, DOWN), false);
-  const wider = ownEvents("all", { events: [DOWN, UP] }, { checkFilter: { mode: "all", defaultEvents: [UP] } });
-  assert.equal(eventAllowedForCheck(wider, CHECK, DOWN), true);
+  assert.equal(eventAllowedForCheck(s, CHECK, UP), true);
 });
 
 test("events with no enabled: in 'include' mode the check still sends nothing", () => {
@@ -265,7 +272,7 @@ const inlineRule = (s: GateSettings, check: GateCheck, event: typeof DOWN): bool
     : false;
 };
 
-test("every other stored shape decides as the inline copies did", () => {
+test("every stored shape decides as the inline copies did", () => {
   const lists = [undefined, [], [DOWN], [UP], [DOWN, UP]];
   const entries = [undefined, ...[undefined, true, false].flatMap((enabled) =>
     lists.map((events) => ({ ...(enabled === undefined ? {} : { enabled }), ...(events ? { events } : {}) })))];
@@ -278,8 +285,6 @@ test("every other stored shape decides as the inline copies did", () => {
       ...(own ? { perCheck: { c1: own } } : {}),
       ...(folder ? { perFolder: { Clients: folder } } : {}),
     };
-    const fixedShape = checkFilter?.mode === "all" && own && !("enabled" in own) && !!own.events?.length;
-    if (fixedShape) continue;
     compared++;
     assert.equal(eventListAllowsCheck(s, check, DOWN), inlineRule(s, check, DOWN), JSON.stringify(s));
   }
