@@ -52,7 +52,6 @@ test("each UptimeRobot type becomes the right check, or is shown with a reason",
     ["Heartbeat,https://heartbeat.uptimerobot.com/m1,Nightly job,", "not read: Heartbeat \u00b7 Nightly job \u00b7 https://heartbeat.uptimerobot.com/m1 | A heartbeat needs a new ping address in your job. Add it with Add Check."],
     ["Heartbeat,,Nightly job,", "not read: Heartbeat \u00b7 Nightly job | A heartbeat needs a new ping address in your job. Add it with Add Check."],
     ["DNS,acme.dk,Names,", "not read: DNS \u00b7 Names \u00b7 acme.dk | DNS checks can't be imported yet. Add it with Add Check."],
-    ["Mystery,acme.dk,Shop,", "not read: Unknown type \u00b7 Shop \u00b7 acme.dk | We don't know this kind of monitor. Add it by hand."],
   ]) assert.deepEqual(read(row), [result], row)
 })
 
@@ -106,7 +105,7 @@ test("random sheets: only HTTP rows become websites, every row is accounted for"
     const rows = Array.from({ length: 1 + random(5) }, (_, n) => ({
       type: pick(types), host: `h${n}.acme.dk`, tail: pick(["", "", "/shop", ":8080", " x.dk", "/a b"]), scheme: pick(["", "https://"]), port: pick(["", "53", "5432", "x"]), name: pick(["", "Shop", "Hotels.com"]),
     }))
-    const pasted = [["Type", "URL/IP", "Friendly Name", "Port"], ...rows.map((r) => [r.type, r.scheme + r.host + r.tail, r.name, r.port])].map((cells) => cells.join(separator)).join("\n")
+    const pasted = [["Type", "URL/IP", "Friendly Name", "Port"], ...rows.map((r) => [r.type, r.scheme + r.host + r.tail, r.name, r.port]), ["HTTP", "last.dk", "", ""]].map((cells) => cells.join(separator)).join("\n")
     const list = readSiteList(pasted)
     for (const row of rows) {
       const site = list.sites.filter((s) => s.url.includes(row.host))
@@ -144,8 +143,8 @@ test("API, DNS or Hosting in an ordinary client sheet makes no monitor list of i
 test("two address columns: a monitor row is never given the wrong host", () => {
   const titles = "Type,Name,Website,Host,Port"
   assert.deepEqual(read("Port,DB,https://acme.dk,db.acme.dk,5432\nPing,Srv,acme.dk,srv.acme.dk,", titles), [
-    "not read: Port \u00b7 DB \u00b7 https://acme.dk, db.acme.dk | It has more than one address. Write the right one.",
-    "not read: Ping \u00b7 Srv \u00b7 acme.dk, srv.acme.dk | It has more than one address. Write the right one.",
+    "not read: Port \u00b7 DB \u00b7 https://acme.dk, db.acme.dk | More than one cell can be the address. Write only the right one.",
+    "not read: Ping \u00b7 Srv \u00b7 acme.dk, srv.acme.dk | More than one cell can be the address. Write only the right one.",
   ])
   // One of the two is empty, or both say the same.
   assert.deepEqual(read("Port,DB,,db.acme.dk,5432\nPing,Srv,https://acme.dk,acme.dk,", titles), ["tcp tcp://db.acme.dk:5432 (DB)", "ping ping://acme.dk (Srv)"])
@@ -191,7 +190,7 @@ test("rows without their titles, or with a line above them", () => {
     ["UDP,ns.acme.dk:53,Names", "udp udp://ns.acme.dk:53 (Names)"],
     // 5432 could be the interval too.
     ["Port,db.acme.dk,DB,5432", "not read: Port \u00b7 DB \u00b7 db.acme.dk"],
-    ["Keyword,https://acme.dk,Shop", "not read: Keyword \u00b7 Shop \u00b7 https://acme.dk"],
+    ["Keyword,acme.dk,Shop", "not read: Keyword \u00b7 Shop \u00b7 acme.dk"],
     ["Ping,a.acme.dk,b.acme.dk", "not read: Ping \u00b7 a.acme.dk, b.acme.dk"],
     ["My monitors\nType,URL/IP,Friendly Name\nPing,s.acme.dk,Server\nHTTP,acme.dk,Shop", "ping ping://s.acme.dk (Server)", "website https://acme.dk (Shop)", "not read: My monitors"],
     ["Type,Name,IP\nPing,Server,93.184.216.34", "ping ping://93.184.216.34 (Server)"],
@@ -233,7 +232,7 @@ test("a kind that does not come along is not called unreadable", () => {
 
 test("a site with a type for a name comes back as the same site", () => {
   for (const name of ["Ping", "Port", "Keyword"]) {
-    assert.deepEqual(readSiteList(`${retryLine({ url: "https://acme.dk", name })}\nlast.dk`).sites[0], { url: "https://acme.dk", type: "website", name: "acme.dk" })
+    assert.deepEqual(readSiteList(`${retryLine({ url: "https://acme.dk", name })}\nlast.dk`).sites[0], { url: "https://acme.dk", type: "website", name })
   }
 })
 
@@ -263,8 +262,9 @@ function* ordinarySheets(count: number) {
   }
 }
 
-// The hash is what the parser gave for these before it knew types (commit
-// 52bd310). When it changes, an ordinary sheet is read in another way.
+// This hash and the one for web addresses below are what the parser gave before
+// it knew types (commit 52bd310). When one changes, ordinary lines are read in
+// another way.
 test("sheets with no monitor types are read exactly as before", () => {
   const hash = createHash("sha256")
   let sites = 0
@@ -275,4 +275,86 @@ test("sheets with no monitor types are read exactly as before", () => {
   }
   assert.ok(sites > 10_000, String(sites))
   assert.equal(hash.digest("hex"), "1783f181dc9abae11c9c9c718188c9c7121cc8de6a6617f1d87681c888a7e104")
+})
+
+test("a web address stays a website, whatever word stands in front", () => {
+  for (const [line, result] of [
+    ["Ping: https://api.acme.dk/ping", "website https://api.acme.dk/ping (Ping)"],
+    ["Ping check: https://api.acme.dk/ping", "website https://api.acme.dk/ping (Ping check)"],
+    ["Ping - https://acme.dk/status?x=1", "website https://acme.dk/status?x=1 (Ping)"],
+    ["Port: https://acme.dk:8443/admin", "website https://acme.dk:8443/admin (Port)"],
+    ["Ping,https://ping.dk", "website https://ping.dk (Ping)"],
+    ["Ping\thttps://ping.dk/a", "website https://ping.dk/a (Ping)"],
+    ["Ping: acme.dk/status", "website https://acme.dk/status (Ping)"],
+    ["Keyword,https://keyword.com", "website https://keyword.com (Keyword)"],
+    ["Heartbeat - https://acme.dk", "website https://acme.dk (Heartbeat)"],
+    ["Cron: https://acme.dk", "website https://acme.dk (Cron)"],
+    ["port: 443 | 1.2.3.4 | Beta A/S", "website https://1.2.3.4 (port: 443)"],
+    // With our own dot it is a row that stayed behind.
+    ["Ping \u00b7 https://acme.dk", "ping ping://acme.dk (acme.dk)"],
+    // A bare host goes by the word in front.
+    ["Ping: s.acme.dk, Server", "ping ping://s.acme.dk (Server)"],
+  ]) assert.deepEqual(show(`${line}\nlast.dk`).filter((l) => !l.includes("last.dk")), [result], line)
+})
+
+test("a type with only a space after it is asked about", () => {
+  for (const line of ["Port f.acme.dk:22", "ping s.acme.dk"]) assert.deepEqual(show(line), [`not read: ${line}`])
+  assert.deepEqual(show("Port Authority port.dk"), ["website https://port.dk (Port Authority)"])
+})
+
+test("a row without an address never gets its name for one", () => {
+  const first = readSiteList("Type,URL/IP,Name\nPing,,Hotels.com\nPort,,")
+  assert.deepEqual(first.sites, [])
+  assert.deepEqual(first.wrong.map((w) => `${w.address} | ${w.reason}`), [
+    "Ping \u00b7 Hotels.com \u00b7 no address | There is no web address here.", "Port \u00b7 no address | There is no web address here.",
+  ])
+  const again = readSiteList(first.wrong.map((w) => w.address).join("\n"))
+  assert.deepEqual([again.sites, again.wrong], [[], first.wrong])
+})
+
+test("the title Friendly name or URL/IP needs a type of monitor under it", () => {
+  for (const title of ["URL", "URL/IP"]) {
+    assert.deepEqual(show(`Type,${title},Friendly name\nShop,acme.dk,A\nBlog,beta.dk,B\nWebsite,gamma.dk,C`),
+      ["website https://acme.dk (A)", "website https://beta.dk (B)", "website https://gamma.dk (C)"])
+  }
+  assert.deepEqual(read("Mystery,acme.dk,Shop,\nHTTP,beta.dk,Beta,"),
+    ["website https://beta.dk (Beta)", "not read: Unknown type \u00b7 Shop \u00b7 acme.dk | We don't know this kind of monitor. Add it by hand."])
+})
+
+test("the port beside a WebSocket is not dropped", () => {
+  const titles = "Type,Name,URL,Port"
+  assert.deepEqual(read("WebSocket,Feed,wss://ws.acme.dk/a,443\nWebSocket,Two,wss://ws2.acme.dk:8443,8443", titles), ["websocket wss://ws.acme.dk/a (Feed)", "websocket wss://ws2.acme.dk:8443 (Two)"])
+  for (const address of ["wss://ws.acme.dk/a", "ws.acme.dk"]) {
+    assert.deepEqual(read(`WebSocket,Feed,${address},8443`, titles), [`not read: WebSocket \u00b7 Feed \u00b7 ${address} | Write the port in the address, like wss://example.com:8443.`])
+  }
+})
+
+/** Lines with an address that starts with http:// or https://, and words in front that are also types. */
+function* webLines(count: number) {
+  let seed = 20270104
+  const random = (max: number) => (seed = (seed * 48271) % 2147483647) % max
+  const pick = <T>(from: T[]): T => from[random(from.length)]
+  const words = ["Ping", "Port", "Keyword", "Heartbeat", "port", "TCP", "UDP", "Cron", "Ping check", "WebSocket", "API", "DNS", "Acme", "Hotels.com", "port: 443", "5", "", "live", "info@acme.dk"]
+  const addresses = ["https://acme.dk", "https://api.acme.dk/ping", "http://beta.com:8080/a?b=c", "https://zeta.pl/7,1.html", "https://93.184.216.34", "https://ping.dk/"]
+  const separators = [",", ", ", ": ", " - ", "\t", ";", " | ", " ", ":"]
+  const titles = ["", "", "", "Name,Website", "Client\tURL", "Website", "My sites"]
+  for (let i = 0; i < count; i++) {
+    const lines = Array.from({ length: 1 + random(4) }, () => {
+      const cells = [...Array.from({ length: random(3) }, () => pick(words)), pick(addresses), ...Array.from({ length: random(3) }, () => pick(random(5) ? words : addresses))]
+      return (random(6) ? "" : "- ") + cells.map((cell) => (random(8) ? cell : `"${cell}"`)).reduce((line, cell) => line + pick(separators) + cell)
+    })
+    yield [pick(titles), ...lines].filter(Boolean).join("\n")
+  }
+}
+
+test("lines with a full web address are read exactly as before", () => {
+  const hash = createHash("sha256")
+  let sites = 0
+  for (const pasted of webLines(20_000)) {
+    const list = readSiteList(pasted)
+    sites += list.sites.length
+    hash.update(JSON.stringify([pasted, list.sites, list.wrong, list.doubles, list.asTyped]))
+  }
+  assert.ok(sites > 10_000, String(sites))
+  assert.equal(hash.digest("hex"), "b24751c670ed7e79e4580c2e119706adf7f01bba15c7cf6d74107107f59160c5")
 })

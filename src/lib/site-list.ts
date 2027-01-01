@@ -1,6 +1,6 @@
 import { nameFromUrl, parseCSVLine, readAddress, type ParsedCheck } from './bulk-import.ts';
 import { hostOf } from './monitor-host.ts';
-import { MONITOR_ADDRESS_TITLES, NOT_CERTAIN, markedRow, oneHost, readMonitorRow, sheetTypes, type HeldRow, type MonitorRow } from './site-list-types.ts';
+import { MONITOR_ADDRESS_TITLES, NOT_CERTAIN, hasOtherPort, markedRow, oneHost, readMonitorRow, sheetTypes, type HeldRow, type MonitorRow } from './site-list-types.ts';
 import { cleanAddress, hasScheme, isOneAddress, mentionsAddress, quotedAddress, readCells, type Cell } from './site-list-rows.ts';
 import { addressKey } from './uptimerobot-import.ts';
 import { CHECK_NAME_MAX_LENGTH } from '../../functions/src/check-name.ts';
@@ -71,7 +71,8 @@ function readMonitor(row: MonitorRow): ReadLine {
 
 function readLine(line: string): ReadLine {
   const marked = markedRow(line);
-  if (marked) return 'plainLine' in marked ? readLine(marked.plainLine) : readMonitor(marked);
+  if (marked && 'plainLine' in marked) return readLine(marked.plainLine);
+  if (marked) return 'unclear' in marked ? notRead(line, marked.unclear) : readMonitor(marked);
   const cells = readCells(line);
   if (!cells) return notRead(line, NOT_CERTAIN);
   const all = cells.filter(isAddress);
@@ -128,7 +129,7 @@ function readTitles([line, ...rows]: string[], monitorsOnly: boolean): ((row: st
       const cell = cells[site] ?? '';
       const type = typeOf?.(cells) ?? 'HTTP';
       // "wss://" says it all, and is read as any other address.
-      if (type !== 'HTTP' && !(type === 'WEBSOCKET' && /^wss?:/i.test(cell))) {
+      if (type !== 'HTTP' && !(type === 'WEBSOCKET' && /^wss?:/i.test(cell) && !hasOtherPort(cell, cells[port] ?? ''))) {
         // With more cells than titles, any of them can be in the wrong column. So all of them are shown.
         if (cells.slice(titles.length).some(Boolean)) return readMonitor({ type, host: cells.filter(Boolean).join(', '), port: '', name: '' });
         const read = readMonitor({ type, host: oneHost(cells.filter((_, i) => isHost(i))), port: cells[port] ?? '', name: cells[name] ?? '' });
@@ -207,7 +208,7 @@ export function retryLine({ url, name }: { url: string; name?: string }): string
   const quote = (text: string) => `"${text.replace(/"/g, '""')}"`;
   const address = cleanAddress(url) === url ? url : quote(url);
   const named = `${/["\t]/.test(name ?? '') ? quote(name ?? '') : name}\t${address}`;
-  // A site called "Ping" must not come back as a ping check.
+  // A name like "Port \u00b7 1" would be read as a type of ours.
   return name && name !== nameFromUrl(url) && !markedRow(named) ? named : address;
 }
 

@@ -25,7 +25,8 @@ export interface MonitorRow {
 }
 
 export const NOT_CERTAIN = 'Put one address on each line, in quotes if it holds a comma.';
-const TWO_ADDRESSES = 'It has more than one address. Write the right one.';
+const TWO_ADDRESSES = 'More than one cell can be the address. Write only the right one.';
+const NO_ADDRESS = 'There is no web address here.';
 
 const TYPE_TITLES = new Set(['type', 'monitor type', 'check type', 'protocol']);
 /** Titles that only a list of monitors has. */
@@ -75,9 +76,13 @@ export function sheetTypes(titles: string[], rows: () => string[][]): ((cells: s
     return found.find(isUnmistakable) ?? found.find(Boolean) ?? '';
   };
   const written = rows().map(typeCell).filter(Boolean);
-  const hasMonitorTitle = titles.some((title) => MONITOR_TITLES.has(title));
-  if (!hasMonitorTitle && !written.some(isUnmistakable)) return null;
-  const allMonitors = hasMonitorTitle || written.every(typeNamed);
+  const someMonitors = written.some(isUnmistakable);
+  const allKnown = written.every(typeNamed);
+  // The titles alone say little: "Friendly name" can stand above "Shop" and "Blog" too.
+  const allMonitors = titles.some((title) => MONITOR_TITLES.has(title))
+    ? someMonitors || written.some((cell) => /^HTTP/.test(plain(cell))) || (allKnown && written.some((cell) => typeNamed(cell) !== 'HTTP'))
+    : someMonitors && allKnown;
+  if (!allMonitors && !someMonitors) return null;
   return (cells) => {
     const cell = typeCell(cells);
     if (!cell) return 'HTTP';
@@ -88,6 +93,10 @@ export function sheetTypes(titles: string[], rows: () => string[][]): ((cells: s
 const portIn = (address: string): string | undefined =>
   address.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').match(/^(?:\[[^\]]*\]|[^:/?#]+):(\d+)(?=[/?#]|$)/)?.[1];
 
+/** A port column that says something else than the WebSocket address beside it. */
+export const hasOtherPort = (address: string, port: string): boolean =>
+  /^\d+$/.test(port) && port !== (portIn(address) ?? (/^(ws|http):/i.test(address) ? '80' : '443'));
+
 /** The one address in these cells. When they name two hosts or ports, all of them, which is then not read. */
 export function oneHost(cells: string[]): string {
   const given = [...new Set(cells.map((cell) => cell.trim()).filter(Boolean))];
@@ -97,30 +106,44 @@ export function oneHost(cells: string[]): string {
 }
 
 const MARK = ' \u00b7 ';
+/** Stands where the address should be, so a name there is never read as one. */
+const NO_HOST = 'no address';
 const BULLET = /^(?:[-*\u2022\u2013\u2014]+|\d+[.)])\s+/;
-/** "Port \u00b7 ", "port: ", "TCP - ", or the first cell of a row. Not "ping://" and not "Port-au-Prince". */
-const TYPE_IN_FRONT = /^"?([^"\u00b7:,;|\t]{1,40}?)"?\s*(\u00b7|:(?!\/\/)|[,;|\t]|\s[-\u2013\u2014]\s?|[-\u2013\u2014]\s)\s*(.*)$/;
+/** "Port: ", "TCP - ", or the first cell of a row. Not "ping://" and not "Port-au-Prince". */
+const TYPE_IN_FRONT = /^"?([^"\u00b7:,;|\t]{1,40}?)"?\s*(?::(?!\/\/)|[,;|\t]|\s[-\u2013\u2014]\s?|[-\u2013\u2014]\s)\s*(.*)$/;
+
+/** "acme.com/shop" or anything with a scheme: it says itself what it is. */
+const isWebAddress = (word: string): boolean => word.includes('://') || (/[/?#]/.test(word) && mentionsAddress(word));
 
 /**
- * A line that starts with its type: a row that stayed behind and comes back to
- * be fixed, or a row of a sheet without its titles. `plainLine` is a website
- * with our own label in front.
+ * A line that starts with its type. With our own dot it is a row that stayed
+ * behind and comes back to be fixed; `plainLine` is a website marked that way.
+ * Otherwise the word can also be a name, as in "Ping: https://ping.com", so
+ * only a bare host is read by it. Null: read it as any other line.
  */
-export function markedRow(line: string): MonitorRow | { plainLine: string } | null {
-  const [, label, mark, rest] = line.trim().replace(BULLET, '').match(TYPE_IN_FRONT) ?? [];
-  const type = label && plain(label) ? typeNamed(label) : undefined;
-  if (!type || (mark !== '\u00b7' && !isUnmistakable(label))) return null;
-  if (type === 'HTTP') return { plainLine: rest };
-
-  if (!/^[,;|\t]$/.test(mark)) {
-    const parts = rest.split(/\s*\u00b7\s*/);
-    return { type, host: parts.at(-1) ?? '', port: '', name: parts.slice(0, -1).join(MARK) };
+export function markedRow(line: string): MonitorRow | { plainLine: string } | { unclear: string } | null {
+  const text = line.trim().replace(BULLET, '');
+  const [ours, ...parts] = text.split(/\s*\u00b7\s*/);
+  const ourType = parts.length > 0 && plain(ours) ? typeNamed(ours) : undefined;
+  if (ourType === 'HTTP') return { plainLine: text.slice(text.indexOf('\u00b7') + 1).trim() };
+  if (ourType) {
+    const host = parts.at(-1) ?? '';
+    return { type: ourType, host: host === NO_HOST ? '' : host, port: '', name: parts.slice(0, -1).join(MARK) };
   }
-  const cells = parseCSVLine(rest, mark).filter(Boolean);
-  // "Port, Contact" is a line of titles.
-  if (!cells.some(mentionsAddress)) return null;
+
+  const [, spaced, bare] = text.match(/^(\S+)\s+(\S+)$/) ?? [];
+  if (spaced && isUnmistakable(spaced) && /^[^:,;|-]+$/.test(spaced) && !isWebAddress(bare) && cleanAddress(bare)) {
+    return { unclear: `Put a comma after "${spaced}" if that is the type, or https:// before the address if it is a website.` };
+  }
+  const [, label, rest] = text.match(TYPE_IN_FRONT) ?? [];
+  // Without an address it is a line of titles, as "Port, Contact".
+  if (!label || !isUnmistakable(label) || !mentionsAddress(rest) || rest.split(/[\s,;|]+/).some(isWebAddress)) return null;
+  const cells = parseCSVLine(rest, [',', ';', '|', '\t'].find((mark) => rest.includes(mark))).filter(Boolean);
+  // "port: 443 | 1.2.3.4" is a note beside an address.
+  if (/^\d+$/.test(cells[0]) && /^[^,;|\t]*:/.test(text)) return null;
   const addresses = cells.filter((cell) => cleanAddress(cell));
   const others = cells.filter((cell) => !cleanAddress(cell));
+  const type = typeNamed(label) ?? '';
   // A number in it can be a port or an interval, so it is not used for either.
   return addresses.length === 1 && !others.some(mentionsAddress)
     ? { type, host: addresses[0], port: '', name: others.find((cell) => /\p{L}/u.test(cell)) ?? '' }
@@ -139,11 +162,13 @@ export function readMonitorRow({ type, host, port: portCell, name }: MonitorRow)
   if (LEFT_OUT[type]) return { ...held(LEFT_OUT[type]), understood: true };
   if (!(type in KINDS)) return held("We don't know this kind of monitor. Add it by hand.");
   const kind = KINDS[type as keyof typeof KINDS];
+  if (!host.trim()) return held(NO_ADDRESS, NO_HOST);
   // More than one thing in the cell: half of it is never used.
   if (/[\s,;|]/.test(host)) return held(host.includes(', ') ? TWO_ADDRESSES : NOT_CERTAIN);
 
   const bare = kind === 'websocket' ? host : host.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
   let address = bare;
+  if (kind === 'websocket' && hasOtherPort(host, portCell)) return held(`Write the port in the address, like wss://example.com:${portCell.trim()}.`);
   if (kind === 'tcp' || kind === 'udp') {
     const port = /^\d+$/.test(portCell) ? portCell : '';
     const ownPort = portIn(bare);
