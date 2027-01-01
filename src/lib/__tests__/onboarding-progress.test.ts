@@ -227,6 +227,17 @@ test("progress has no age limit: there is no timestamp in what is stored", () =>
   assert.deepEqual(Object.keys(JSON.parse(data.get(KEY) as string)), ["step", "answers"])
 })
 
+test("the site count survives a reload, and anything odd in it reads as none", () => {
+  memoryStorage()
+  const value = { step: 6, answers, sites: { added: 250, leftOut: 150 } }
+  writeProgress("user_1", value)
+  assert.deepEqual(readProgress("user_1"), value)
+  for (const sites of [null, 5, "x", [], {}, { added: 3 }, { added: "3", leftOut: 0 }, { added: -1, leftOut: 2 }, { added: 1.5, leftOut: 0 }, { added: 0, leftOut: 0 }]) {
+    stored({ step: 6, answers, sites })
+    assert.deepEqual(readProgress("user_1"), { step: 6, answers }, JSON.stringify(sites))
+  }
+})
+
 test("a storage that throws is swallowed by all three", () => {
   throwingStorage()
   assert.equal(readProgress("user_1"), null)

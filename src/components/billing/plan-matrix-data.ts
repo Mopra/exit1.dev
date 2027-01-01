@@ -184,7 +184,7 @@ export function trialNote(
 ): string | null {
   if (!offersTrial(entry, accountEligible)) return null
   const firstCharge = period === "annual" ? `$${entry.priceAnnual} a year` : `$${entry.priceMonthly} a month`
-  return `${TRIAL_DAYS} days free, then ${firstCharge}. ${TRIAL_TERMS}`
+  return `${TRIAL_DAYS} days free, then ${firstCharge}. Tax may be added. ${TRIAL_TERMS}`
 }
 
 /**

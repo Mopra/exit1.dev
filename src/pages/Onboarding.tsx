@@ -72,7 +72,7 @@ import { speedUpSites } from '@/lib/speed-up';
 import { cn } from '@/lib/utils';
 import { safeRedirectPath } from '@/lib/safe-redirect';
 import { billingPlansHref } from '@/lib/billing-links';
-import { chosenPlanTooSmall, recommendForSites } from '@/lib/plan-for-sites';
+import { chosenPlanTooSmall, NO_SITES, noRoomFor, recommendForSites } from '@/lib/plan-for-sites';
 import { chosenPlanFromNext } from '@/lib/plan-link';
 import {
   trackBeginCheckout,
@@ -311,6 +311,9 @@ export default function Onboarding() {
     teamSize: null,
   });
 
+  // The sites added before a reload. This visit's own are counted below.
+  const [sitesBefore, setSitesBefore] = useState(NO_SITES);
+
   // Resume where they left off. Runs once per user id: `userId` is null on the
   // first render while Clerk resolves, so this cannot go in the initialiser.
   const progressRestoredRef = useRef<string | null>(null);
@@ -324,6 +327,7 @@ export default function Onboarding() {
     if (!stored) return;
     setAnswers(stored.answers);
     setStep(stored.step);
+    setSitesBefore(stored.sites ?? NO_SITES);
   }, [userId, forcePreview]);
 
   // Persist on every change. Cheap, and the alternative is losing the answers on a
@@ -337,10 +341,6 @@ export default function Onboarding() {
   useEffect(() => {
     if (progressRestoredRef.current === userId && userId) setRestoreSettled(true);
   }, [userId, step, answers]);
-  useEffect(() => {
-    if (!userId || !restoreSettled || forcePreview) return;
-    writeProgress(userId, { step, answers });
-  }, [userId, step, answers, restoreSettled, forcePreview]);
 
   // First-check step state. Seed the input with the prefilled URL right away so
   // it's already showing the moment the step renders: no empty-then-fill flash.
@@ -364,6 +364,8 @@ export default function Onboarding() {
   // Read while typing, before React has drawn the last letter.
   const fieldRef = useRef<FieldState>({ value: firstCheckUrl, added: false });
   const [addedSites, setAddedSites] = useState<{ id?: string; url: string; name: string }[]>([]);
+  // Sites a list had no room for.
+  const [noRoom, setNoRoom] = useState<string[]>([]);
   const [listProgress, setListProgress] = useState(0);
   const [listOutcome, setListOutcome] = useState<
     { added: number; problems: LeftOutRow[]; toFix: string[] } | null
@@ -374,6 +376,20 @@ export default function Onboarding() {
     added: addedSites.length + (firstCheckResult ? 1 : 0),
   };
   const sitesThatFit = roomFor(listRoom);
+
+  // Every site they brought, for the plan step. Saved with the progress, so a
+  // reload does not turn 150 sites into none.
+  const sitesAdded = sitesBefore.added + listRoom.added;
+  const sitesLeftOut = sitesBefore.leftOut + noRoom.length;
+  useEffect(() => {
+    if (!userId || !restoreSettled || forcePreview) return;
+    writeProgress(userId, {
+      step,
+      answers,
+      ...(sitesAdded + sitesLeftOut > 0 ? { sites: { added: sitesAdded, leftOut: sitesLeftOut } } : {}),
+    });
+  }, [userId, step, answers, sitesAdded, sitesLeftOut, restoreSettled, forcePreview]);
+
   // Sent, but no answer came back. See settleLostReplies.
   const noAnswerRef = useRef(new Set<string>());
 
@@ -496,6 +512,11 @@ export default function Onboarding() {
     const failed = results.filter((r) => !r.success);
 
     setAddedSites((before) => [...before, ...added]);
+    setNoRoom((before) => noRoomFor(
+      before,
+      overLimit.map((site) => site.url),
+      [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites, ...added].map((site) => site.url),
+    ));
     setListOutcome({
       added: added.length,
       problems: [
@@ -852,10 +873,10 @@ export default function Onboarding() {
 
   // Which card to badge as recommended, from the survey answers and the sites
   // added on the way here.
-  const sitesAdded = listRoom.added;
+  const siteCount = { added: sitesAdded, leftOut: sitesLeftOut };
   const recommendation = recommendForSites(
     recommendPlan({ useCases: answers.useCases, teamSize: answers.teamSize }),
-    sitesAdded,
+    siteCount,
   );
   const chosenEntry = chosen ? findPlanEntry(chosen.plan) : null;
   const highlightedPlan = chosen?.plan ?? recommendation.recommended;
@@ -1332,7 +1353,7 @@ export default function Onboarding() {
                     : 'Pick a plan to keep it.'}
                 </p>
               )}
-              <p className="text-muted-foreground text-base">
+              <p className="mx-auto max-w-2xl text-muted-foreground text-base">
                 {chosenEntry
                   ? `You chose ${chosenEntry.name}, billed at ${
                       billingPeriod === 'annual'
@@ -1340,7 +1361,7 @@ export default function Onboarding() {
                         : `$${chosenEntry.priceMonthly}/month`
                     }.`
                   : recommendation.reason}{' '}
-                {chosenEntry && chosenPlanTooSmall(chosenEntry.key, sitesAdded)}{' '}
+                {chosenEntry && chosenPlanTooSmall(chosenEntry.key, siteCount)}{' '}
                 You can change this anytime.
               </p>
             </div>
