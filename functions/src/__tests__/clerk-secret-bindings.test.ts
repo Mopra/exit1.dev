@@ -7,6 +7,7 @@ import { installFakeClerk } from "./fake-clerk";
 installFakeClerk();
 
 /* eslint-disable @typescript-eslint/no-require-imports */
+const checks = require("../checks") as typeof import("../checks");
 const email = require("../email") as typeof import("../email");
 const logNotes = require("../log-notes") as typeof import("../log-notes");
 const sms = require("../sms") as typeof import("../sms");
@@ -23,6 +24,9 @@ const CALLABLES: Record<string, unknown> = {
   updateLogNote: logNotes.updateLogNote,
   sendTestSms: sms.sendTestSms,
   saveWebhookSettings: webhooks.saveWebhookSettings,
+  toggleMaintenanceMode: checks.toggleMaintenanceMode,
+  scheduleMaintenanceWindow: checks.scheduleMaintenanceWindow,
+  setRecurringMaintenance: checks.setRecurringMaintenance,
 };
 
 for (const [name, fn] of Object.entries(CALLABLES)) {

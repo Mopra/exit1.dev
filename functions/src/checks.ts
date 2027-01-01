@@ -3351,6 +3351,7 @@ const VALID_MAINTENANCE_DURATIONS = [300000, 900000, 1800000, 3600000]; // 5m, 1
 export const toggleMaintenanceMode = onCall({
   cors: true,
   maxInstances: 10,
+  secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
 }, async (request) => {
   const { checkId, enabled, duration, reason } = request.data || {};
   const uid = await resolveAccountId(request, "write");
@@ -3446,6 +3447,7 @@ const validateCheckOwnership = async (uid: string | undefined, checkId: string) 
 export const scheduleMaintenanceWindow = onCall({
   cors: true,
   maxInstances: 10,
+  secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
 }, async (request) => {
   const { checkId, startTime, duration, reason } = request.data || {};
   const uid = await resolveAccountId(request, "write");
@@ -3516,6 +3518,7 @@ export const cancelScheduledMaintenance = onCall({
 export const setRecurringMaintenance = onCall({
   cors: true,
   maxInstances: 10,
+  secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
 }, async (request) => {
   const { checkId, daysOfWeek, startTimeMinutes, durationMinutes, timezone, reason } = request.data || {};
   const uid = await resolveAccountId(request, "write");
