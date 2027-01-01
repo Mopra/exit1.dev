@@ -358,6 +358,62 @@ test("compressed data that breaks off is judged on what came in, not as a whole 
   }
 });
 
+test("bytes after the end of the compressed data do not keep the connection open", async () => {
+  const packed: Array<[string, Buffer]> = [
+    ["gzip", zlib.gzipSync(pageWith(20, 30))],
+    ["br", zlib.brotliCompressSync(pageWith(20, 30))],
+    ["deflate", zlib.deflateSync(pageWith(20, 30))],
+  ];
+  for (const [encoding, body] of packed) {
+    for (const trickles of [true, false]) {
+      let closed: () => void = () => undefined;
+      const connectionClosed = new Promise<void>((resolve) => { closed = resolve; });
+      const { port, close } = await startServer((req, res) => {
+        res.setHeader("content-encoding", encoding);
+        res.write(Buffer.concat([body, Buffer.alloc(64)]));
+        const drip = trickles ? setInterval(() => res.write(Buffer.alloc(8)), 20) : undefined;
+        res.on("close", () => { clearInterval(drip); closed(); });
+      });
+      try {
+        // The text is missing, so nothing but the end of the data stops the read.
+        const result = await checkRestEndpoint(makeWebsite(port, { containsText: ["absent"] }));
+        assert.equal(result.status, "offline", `${encoding}: ${result.error}`);
+        assert.doesNotMatch(result.error ?? "", /only the first/);
+        let timer: NodeJS.Timeout | undefined;
+        const late = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${encoding}, trickles ${trickles}: connection left open`)), 1000);
+        });
+        await Promise.race([connectionClosed, late]);
+        clearTimeout(timer);
+      } finally {
+        close();
+      }
+    }
+  }
+});
+
+test("compressed bytes that give no text before our time is up: rule not checked, never skipped", async () => {
+  // A gzip header with a file name that never ends: bytes come in, nothing comes out.
+  const header = Buffer.from([0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 3]);
+  const { port, close } = await startServer((req, res) => {
+    res.setHeader("content-encoding", "gzip");
+    res.write(Buffer.concat([header, Buffer.alloc(9000, "n")]));
+    const drip = setInterval(() => res.write("n"), 50);
+    res.on("close", () => clearInterval(drip));
+  });
+  try {
+    // 1.05 s in total for this interval.
+    for (const rule of [{ containsText: ["needle"] }, SUCCESS]) {
+      const result = await checkRestEndpoint({ ...makeWebsite(port, rule), checkFrequency: 0.025 });
+      assert.equal(result.status, "online");
+      assert.match(result.error ?? "", /rule could not be checked: .*our time for reading it was up/);
+      assert.ok(result.responseTime < 500);
+    }
+  } finally {
+    close();
+  }
+});
+
 test("a compression bomb stops at the cap, counted after decompression", async () => {
   const bomb = zlib.gzipSync(Buffer.alloc(200 * KB * KB, "x"));
   assert.ok(bomb.length < 300 * KB);

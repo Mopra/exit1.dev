@@ -146,7 +146,7 @@ export function earlyOutcomeTest(
 }
 
 const sizeLabel = (bytes: number): string =>
-  bytes >= 1024 * 1024 ? `${Math.round(bytes / (1024 * 1024))} MB` : `${Math.round(bytes / 1024)} KB`;
+  bytes >= 1023.5 * 1024 ? `${Math.round(bytes / (1024 * 1024))} MB` : `${Math.round(bytes / 1024)} KB`;
 
 /**
  * `cut` is set when `body` is only the start of the response.
@@ -217,7 +217,8 @@ function evaluateJsonRules(
     parsedBody = JSON.parse(body);
   } catch {
     // A long web page where JSON was expected is a plain failure, cut off or not.
-    if (!cut || !/^\s*[{["]/.test(body)) {
+    // A start with nothing in it yet can still become JSON.
+    if (!cut || !/^\s*(?:$|[{["])/.test(body)) {
       return { passed: false, reason: "JSONPath validation failed: response body is not valid JSON" };
     }
     if (cut.why === "broken") {

@@ -293,7 +293,14 @@ const readBodySnippet = (
       cleanup();
       const finishedAt = endedAt ?? Date.now();
       if (chunks.length === 0) {
-        resolve({ firstByteAt: fallbackFirstByteAt, snippetAt: finishedAt });
+        // Compressed bytes came in but none of them could be unpacked before we
+        // stopped: an empty start of a response, which settles no rule.
+        const nothingUnpacked = end !== "complete" && wireBytes > 0;
+        resolve({
+          ...(nothingUnpacked ? { body: "", cut: { bytes: wireBytes, why: end } } : {}),
+          firstByteAt: firstByteAt ?? fallbackFirstByteAt,
+          snippetAt: snippetAt ?? finishedAt,
+        });
         return;
       }
       const read = Buffer.concat(chunks).subarray(0, maxBytes);
@@ -384,7 +391,9 @@ const readBodySnippet = (
     });
     decoder?.once("end", () => {
       if (totalBytes === 0) keepUndecoded();
-      finish(brokeOff ? "broken" : "complete");
+      // Not finish(): the compressed data can be complete while the response
+      // keeps sending, and only stop() closes that connection.
+      stop(brokeOff ? "broken" : "complete");
     });
     // Stays attached: an error after the read was settled must not be unhandled.
     decoder?.on("error", () => {
@@ -1431,9 +1440,9 @@ export async function checkRestEndpoint(
     let bodyValidationPassed = true;
     let bodyValidationReason: string | undefined;
     let ruleNotChecked = false;
-    if (httpResult.body && website.responseValidation) {
+    if ((httpResult.body || httpResult.bodyCut) && website.responseValidation) {
       const result = evaluateResponseValidation(
-        httpResult.body,
+        httpResult.body ?? "",
         website.responseValidation,
         httpResult.bodyCut
       );
