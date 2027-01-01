@@ -5,6 +5,7 @@ import { type DateRange } from "react-day-picker"
 import { Button, TimeRangeSelector, Input, Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from './index';
 import { DateRangeCalendar } from './DateRangeCalendar';
 import type { TimeRange } from './TimeRangeSelector';
+import type { DayZone } from '../../lib/date-range-pick';
 import { useLocalStorage } from '../../hooks/useLocalStorage';
 import { getFolderGroupClasses, normalizeFolder } from '../../lib/folder-utils';
 import { getTypeIcon } from '../../lib/check-utils';
@@ -25,6 +26,8 @@ interface FilterBarProps {
   dateRange?: DateRange;
   onDateRangeChange?: (range: DateRange | undefined) => void;
   maxDateRangeDays?: number;
+  /** 'utc' when the page reads picked days as UTC days. */
+  dateRangeZone?: DayZone;
   
   // Search
   searchTerm: string;
@@ -73,6 +76,7 @@ const FilterBar: React.FC<FilterBarProps> = ({
   dateRange,
   onDateRangeChange,
   maxDateRangeDays,
+  dateRangeZone,
   searchTerm,
   onSearchChange,
   searchPlaceholder = "Search...",
@@ -261,6 +265,7 @@ const FilterBar: React.FC<FilterBarProps> = ({
               className={isStacked ? 'w-full' : 'w-72'}
               placeholder="Select date range"
               maxRangeDays={maxDateRangeDays}
+              dayZone={dateRangeZone}
             />
           </div>
         )}
@@ -411,6 +416,7 @@ const FilterBar: React.FC<FilterBarProps> = ({
                   className="w-72"
                   placeholder="Select date range"
                   maxRangeDays={maxDateRangeDays}
+                  dayZone={dateRangeZone}
                 />
               )}
               {variant === 'full' && !onDateRangeChange && (onCustomStartDateChange || onCustomEndDateChange) && (

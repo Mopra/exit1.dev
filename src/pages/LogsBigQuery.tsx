@@ -29,6 +29,7 @@ import { LogsEmptyState } from '../components/logs/LogsEmptyState';
 import { highlightSearchTerm } from '../utils/searchHighlight';
 import { type ManualLogStatus, ALLOWED_TIME_RANGES, type TimeRange, RANGE_DAYS, MANUAL_LOG_STATUS_OPTIONS, LAST_EVENT_CACHE_MS, getCacheDuration, getCacheTierDescription, getStatusBorderColor, formatTimeSinceUpdate, noop, getSlowStageTags, formatLogTime, formatLogDate, formatUtcDateTimeValue, parseUtcDateTimeValue, utcDayRange } from '../lib/logs-view';
 import { csvRow } from '../lib/csv';
+import { calendarDayKey } from '../lib/date-range-pick';
 
 // Mutable copy for prop passing (avoids creating a new array every render)
 
@@ -467,16 +468,9 @@ const LogsBigQuery: React.FC = () => {
   const handleCalendarDateRangeChange = React.useCallback((range: DateRange | undefined) => {
     setCalendarDateRange(range);
     if (range?.from && range?.to) {
-      // The calendar hands over local midnights, so read the picked day with the
-      // local getters. toISOString() shifts to UTC, which drops back a day for users east of UTC (CEST picks May 1 → '2026-04-30').
-      const toLocalYmd = (d: Date) => {
-        const y = d.getFullYear();
-        const m = String(d.getMonth() + 1).padStart(2, '0');
-        const day = String(d.getDate()).padStart(2, '0');
-        return `${y}-${m}-${day}`;
-      };
-      setCustomStartDate(toLocalYmd(range.from));
-      setCustomEndDate(toLocalYmd(range.to));
+      // The day the user sees in the calendar is the UTC day we read.
+      setCustomStartDate(calendarDayKey(range.from));
+      setCustomEndDate(calendarDayKey(range.to));
     } else if (!range) {
       setCustomStartDate('');
       setCustomEndDate('');
@@ -1165,6 +1159,7 @@ const LogsBigQuery: React.FC = () => {
             dateRange={calendarDateRange}
             onDateRangeChange={handleCalendarDateRangeChange}
             maxDateRangeDays={retentionDays}
+            dateRangeZone="utc"
             searchTerm={searchTerm}
             onSearchChange={setSearchTerm}
             searchPlaceholder="Search websites, errors..."

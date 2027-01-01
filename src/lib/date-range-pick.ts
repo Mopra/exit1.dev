@@ -37,3 +37,44 @@ export const endDayLimits = (
   last.setDate(last.getDate() + (maxDays - 1));
   return { first, last };
 };
+
+/** Whose day it is: the browser's zone, or UTC for pages that show UTC times. */
+export type DayZone = 'local' | 'utc';
+
+/**
+ * Today as the calendar writes a day: a local midnight that carries the date.
+ * With 'utc' the date is the UTC one, which can be the day before or after the
+ * date on the wall.
+ */
+export const calendarToday = (zone: DayZone, now: number = Date.now()): Date => {
+  const d = new Date(now);
+  return zone === 'utc'
+    ? new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())
+    : new Date(d.getFullYear(), d.getMonth(), d.getDate());
+};
+
+/** The date a calendar day carries, as YYYY-MM-DD. Not toISOString(), which shifts it to UTC. */
+export const calendarDayKey = (day: Date): string => {
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())}`;
+};
+
+export interface RangeShortcut {
+  label: string;
+  range: { from: Date; to: Date };
+}
+
+/** The calendar's shortcuts, counted back from `today`. Ones longer than `maxDays` are left out. */
+export const rangeShortcuts = (today: Date, maxDays?: number): RangeShortcut[] => {
+  const y = today.getFullYear();
+  const m = today.getMonth();
+  const d = today.getDate();
+  const shortcuts: RangeShortcut[] = [
+    { label: 'Last 7 days', range: { from: new Date(y, m, d - 6), to: today } },
+    { label: 'Last 14 days', range: { from: new Date(y, m, d - 13), to: today } },
+    { label: 'Last 30 days', range: { from: new Date(y, m, d - 29), to: today } },
+    { label: 'This month', range: { from: new Date(y, m, 1), to: today } },
+    { label: 'Last month', range: { from: new Date(y, m - 1, 1), to: new Date(y, m, 0) } },
+  ];
+  return maxDays ? shortcuts.filter(({ range }) => daysInRange(range.from, range.to) <= maxDays) : shortcuts;
+};

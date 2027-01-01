@@ -19,71 +19,8 @@ import {
   DrawerTrigger,
 } from "@/components/ui/drawer"
 import { cn } from "@/lib/utils"
-import { daysInRange, endDayLimits, pickDay } from "@/lib/date-range-pick"
+import { calendarToday, endDayLimits, pickDay, rangeShortcuts, type DayZone } from "@/lib/date-range-pick"
 import { useMobile } from "@/hooks/useMobile"
-
-interface DateRangePreset {
-  label: string
-  getValue: () => DateRange
-}
-
-const getDateRangePresets = (maxRangeDays?: number): DateRangePreset[] => {
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
-  
-  const presets: DateRangePreset[] = [
-    {
-      label: "Last 7 days",
-      getValue: () => {
-        const from = new Date(today)
-        from.setDate(from.getDate() - 6)
-        return { from, to: today }
-      }
-    },
-    {
-      label: "Last 14 days",
-      getValue: () => {
-        const from = new Date(today)
-        from.setDate(from.getDate() - 13)
-        return { from, to: today }
-      }
-    },
-    {
-      label: "Last 30 days",
-      getValue: () => {
-        const from = new Date(today)
-        from.setDate(from.getDate() - 29)
-        return { from, to: today }
-      }
-    },
-    {
-      label: "This month",
-      getValue: () => {
-        const from = new Date(today.getFullYear(), today.getMonth(), 1)
-        return { from, to: today }
-      }
-    },
-    {
-      label: "Last month",
-      getValue: () => {
-        const from = new Date(today.getFullYear(), today.getMonth() - 1, 1)
-        const to = new Date(today.getFullYear(), today.getMonth(), 0)
-        return { from, to }
-      }
-    }
-  ]
-  
-  // Filter presets that exceed maxRangeDays
-  if (maxRangeDays) {
-    return presets.filter(preset => {
-      const range = preset.getValue()
-      if (!range.from || !range.to) return true
-      return daysInRange(range.from, range.to) <= maxRangeDays
-    })
-  }
-  
-  return presets
-}
 
 interface DateRangeCalendarProps {
   dateRange?: DateRange
@@ -91,6 +28,11 @@ interface DateRangeCalendarProps {
   className?: string
   placeholder?: string
   maxRangeDays?: number
+  /**
+   * 'utc' for a page that reads the picked days as UTC days: the shortcuts and
+   * the marked today follow the UTC date, and later days can't be picked.
+   */
+  dayZone?: DayZone
 }
 
 export function DateRangeCalendar({
@@ -98,11 +40,14 @@ export function DateRangeCalendar({
   onDateRangeChange,
   className,
   placeholder = "Pick a date range",
-  maxRangeDays
+  maxRangeDays,
+  dayZone = "local"
 }: DateRangeCalendarProps) {
   const isMobile = useMobile(768)
   const [open, setOpen] = React.useState(false)
-  const presets = React.useMemo(() => getDateRangePresets(maxRangeDays), [maxRangeDays])
+  // Read on every render, so a tab left open over midnight moves on.
+  const today = calendarToday(dayZone)
+  const presets = rangeShortcuts(today, maxRangeDays)
   
   const formatDateRange = (range: DateRange | undefined) => {
     if (!range?.from) return placeholder
@@ -119,7 +64,10 @@ export function DateRangeCalendar({
   const [draft, setDraft] = React.useState<DateRange | undefined>(undefined)
   const pickingEnd = Boolean(draft?.from && !draft.to)
   const limits = endDayLimits(draft, maxRangeDays)
-  const disabledDays = limits ? [{ before: limits.first }, { after: limits.last }] : undefined
+  const disabledDays = [
+    ...(limits ? [{ before: limits.first }, { after: limits.last }] : []),
+    ...(dayZone === "utc" ? [{ after: today }] : []),
+  ]
 
   const handleOpenChange = (next: boolean) => {
     if (next) setDraft(dateRange)
@@ -138,8 +86,7 @@ export function DateRangeCalendar({
     if (!isMobile && next.to) commit(next)
   }
 
-  const handlePresetClick = (preset: DateRangePreset) => {
-    const range = preset.getValue()
+  const handlePresetClick = (range: DateRange) => {
     if (isMobile) {
       setDraft(range)
     } else {
@@ -159,7 +106,7 @@ export function DateRangeCalendar({
           key={preset.label}
           variant="outline"
           size="sm"
-          onClick={() => handlePresetClick(preset)}
+          onClick={() => handlePresetClick(preset.range)}
           className="text-xs"
         >
           {preset.label}
@@ -223,6 +170,7 @@ export function DateRangeCalendar({
                 selected={draft}
                 onSelect={handleDayClick}
                 disabled={disabledDays}
+                today={today}
                 numberOfMonths={1}
                 className="rounded-lg border"
               />
@@ -260,6 +208,7 @@ export function DateRangeCalendar({
               selected={draft}
               onSelect={handleDayClick}
               disabled={disabledDays}
+              today={today}
               numberOfMonths={2}
               className="rounded-lg border shadow-sm"
             />

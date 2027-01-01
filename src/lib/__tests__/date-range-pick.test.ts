@@ -2,7 +2,8 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { daysInRange, endDayLimits, pickDay } from "../date-range-pick.ts"
+import { calendarDayKey, calendarToday, daysInRange, endDayLimits, pickDay, rangeShortcuts } from "../date-range-pick.ts"
+import { utcDayRange } from "../logs-view.ts"
 
 process.env.TZ = "Europe/Copenhagen"
 
@@ -40,4 +41,56 @@ test("only an open range limits the end day", () => {
   assert.equal(endDayLimits({ from: day(10), to: day(11) }, 7), undefined)
   assert.equal(endDayLimits({ from: day(10) }, undefined), undefined)
   assert.equal(endDayLimits(undefined, 7), undefined)
+})
+
+const inZone = (tz: string, run: () => void) => {
+  const before = process.env.TZ
+  process.env.TZ = tz
+  try {
+    run()
+  } finally {
+    process.env.TZ = before
+  }
+}
+
+const LA = { tz: "America/Los_Angeles", now: Date.UTC(2027, 0, 2, 1, 0), local: "2027-01-01", utc: "2027-01-02" } // 17:00 on Jan 1
+const CPH = { tz: "Europe/Copenhagen", now: Date.UTC(2027, 0, 1, 23, 30), local: "2027-01-02", utc: "2027-01-01" } // 00:30 on Jan 2
+
+for (const { tz, now, local, utc } of [LA, CPH]) {
+  test(`today is the browser's day by default and the UTC day on request, ${tz}`, () => {
+    inZone(tz, () => {
+      assert.equal(calendarDayKey(calendarToday("local", now)), local)
+      assert.equal(calendarDayKey(calendarToday("utc", now)), utc)
+      assert.equal(calendarToday("utc", now).getHours(), 0)
+    })
+  })
+
+  test(`"Last 7 days" in UTC days holds the newest row, ${tz}`, () => {
+    inZone(tz, () => {
+      const { range } = rangeShortcuts(calendarToday("utc", now))[0]
+      const logs = utcDayRange(calendarDayKey(range.from), calendarDayKey(range.to))!
+      assert.ok(logs.start < now && now <= logs.end)
+      assert.equal(logs.end - logs.start + 1, 7 * 24 * 60 * 60 * 1000)
+    })
+  })
+
+  test(`a day picked by name stays that UTC day, ${tz}`, () => {
+    inZone(tz, () => {
+      const picked = calendarDayKey(new Date(2026, 11, 24))
+      assert.deepEqual(utcDayRange(picked, picked), { start: Date.UTC(2026, 11, 24), end: Date.UTC(2026, 11, 25) - 1 })
+    })
+  })
+}
+
+test("the shortcuts and their dates", () => {
+  const keys = (max?: number) =>
+    rangeShortcuts(new Date(2027, 0, 5), max).map((s) => [s.label, calendarDayKey(s.range.from), calendarDayKey(s.range.to)])
+  assert.deepEqual(keys(), [
+    ["Last 7 days", "2026-12-30", "2027-01-05"],
+    ["Last 14 days", "2026-12-23", "2027-01-05"],
+    ["Last 30 days", "2026-12-07", "2027-01-05"],
+    ["This month", "2027-01-01", "2027-01-05"],
+    ["Last month", "2026-12-01", "2026-12-31"],
+  ])
+  assert.deepEqual(keys(7).map(([label]) => label), ["Last 7 days", "This month"])
 })
