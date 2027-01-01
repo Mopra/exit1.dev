@@ -25,6 +25,10 @@ export function getRouteName(segments: string[], method: string): string {
   if (segments[2] === 'sla-reports') {
     return segments.length === 4 ? 'sla_reports_detail' : 'sla_reports_list';
   }
+  // /v1/public/status-pages/:id/snapshot
+  if (segments.length === 5 && segments[2] === 'status-pages' && segments[4] === 'snapshot') {
+    return 'status_pages_snapshot';
+  }
   // /v1/public/account
   if (segments.length === 3 && segments[2] === 'account') {
     return 'account_get';

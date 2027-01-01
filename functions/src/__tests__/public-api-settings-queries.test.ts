@@ -35,6 +35,15 @@ const coll = (name: string): Map<string, Row> => {
 };
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const record = (op: string) => { if (!op.startsWith("users/")) ops.push(op); };
+// set() with merge: nested maps are merged key by key, lists are replaced.
+const merged = (base: Row, patch: Row): Row => {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch)) {
+    const both = [out[k], v].every((x) => x && typeof x === "object" && !Array.isArray(x));
+    out[k] = both ? merged(out[k] as Row, v as Row) : v;
+  }
+  return out;
+};
 const snap = (id: string, data: Row | undefined) => ({ id, exists: !!data, data: () => data && copy(data), get: (f: string) => data?.[f] });
 
 const docRef = (name: string, id: string) => ({
@@ -51,7 +60,7 @@ const docRef = (name: string, id: string) => ({
   },
   set: async (data: Row, options?: { merge?: boolean }) => {
     record(`${name}/${id} set ${JSON.stringify(data)} ${JSON.stringify(options)}`);
-    coll(name).set(id, options?.merge ? { ...coll(name).get(id), ...copy(data) } : copy(data));
+    coll(name).set(id, options?.merge ? merged(coll(name).get(id) ?? {}, copy(data)) : copy(data));
   },
   delete: async () => { record(`${name}/${id} delete`); coll(name).delete(id); },
 });
@@ -200,7 +209,7 @@ test("alert email: get is one read, an update is read, merge, read", async () =>
 
   const created = await call("PATCH", EMAIL, { recipients: ["a@example.com"] });
   assert.deepEqual(answer(created), [200, {
-    data: { enabled: true, recipients: ["a@example.com"], events: ["website_down", "website_up"], emailFormat: "html" },
+    data: { enabled: true, recipients: ["a@example.com"], events: ["website_down", "website_up"], appliesTo: "all_checks", overrides: { checks: [], folders: [] }, emailFormat: "html" },
   }]);
   const firstWrite = {
     userId: uid, updatedAt: now, recipients: ["a@example.com"], events: ["website_down", "website_up"],
@@ -217,7 +226,7 @@ test("alert email: get is one read, an update is read, merge, read", async () =>
   // A format change on existing settings writes only that, and no checkFilter.
   const format = await call("PATCH", EMAIL, { emailFormat: "text" });
   assert.deepEqual(format.ops[2], `emailSettings/${uid} set ${JSON.stringify({ userId: uid, updatedAt: now, emailFormat: "text" })} {"merge":true}`);
-  assert.deepEqual(format.body.data, { enabled: true, recipients: ["a@example.com"], events: ["website_down", "website_up"], emailFormat: "text" });
+  assert.deepEqual(format.body.data, { enabled: true, recipients: ["a@example.com"], events: ["website_down", "website_up"], appliesTo: "all_checks", overrides: { checks: [], folders: [] }, emailFormat: "text" });
 
   // Settings scoped to particular checks keep their scoping.
   coll("emailSettings").set(uid, { userId: uid, enabled: false, recipients: [], perCheck: { c1: { enabled: true } } });
@@ -227,7 +236,77 @@ test("alert email: get is one read, an update is read, merge, read", async () =>
   // A document with no fields exists: it is not the "none" answer.
   coll("emailSettings").set(uid, {});
   const empty = await call("GET", EMAIL);
-  assert.deepEqual(answer(empty), [200, { data: { enabled: false, recipients: [], events: [], emailFormat: "html", updatedAt: null } }]);
+  assert.deepEqual(answer(empty), [200, { data: { enabled: false, recipients: [], events: [], appliesTo: "selected_checks", overrides: { checks: [], folders: [] }, emailFormat: "html", updatedAt: null } }]);
+});
+
+test("alert email: events also replace the list the app saved, which is the one the sender reads", async () => {
+  coll("emailSettings").set(uid, {
+    userId: uid, enabled: true, recipients: ["a@example.com"], events: ["website_down", "website_up", "ssl_error"],
+    checkFilter: { mode: "all", defaultEvents: ["website_down"] },
+  });
+  assert.deepEqual(((await call("GET", EMAIL)).body.data as Row).events, ["website_down"], "what is sent, not the unused list");
+
+  const changed = await call("PATCH", EMAIL, { events: ["ssl_warning"] });
+  assert.deepEqual((changed.body.data as Row).events, ["ssl_warning"]);
+  assert.equal((changed.body.data as Row).notice, undefined);
+  assert.deepEqual(coll("emailSettings").get(uid)?.checkFilter, { mode: "all", defaultEvents: ["ssl_warning"] });
+
+  // Selected checks only: the mode stays, and the answer says so.
+  coll("emailSettings").set(uid, {
+    userId: uid, enabled: true, recipients: ["a@example.com"], events: ["website_down"],
+    checkFilter: { mode: "include", defaultEvents: ["website_down"] }, perCheck: { c1: { enabled: true } },
+  });
+  const selected = (await call("PATCH", EMAIL, { events: ["website_up"] })).body.data as Row;
+  assert.equal(selected.appliesTo, "selected_checks");
+  assert.match(String(selected.notice), /selected checks/);
+  assert.deepEqual(selected.overrides, { checks: [{ checkId: "c1", enabled: true, events: ["website_up"], extraRecipients: [] }], folders: [] });
+});
+
+test("webhooks: one that can never deliver is refused before anything is read or saved", async () => {
+  for (const url of ["https://events.pagerduty.com/v2/enqueue", "https://api.pushover.net/1/messages.json", "https://api.opsgenie.com/v2/alerts"]) {
+    const sent = await call("POST", WEBHOOKS, { url, name: "x" });
+    assert.equal(sent.status, 400, url);
+    assert.deepEqual(sent.ops.filter((op) => !op.startsWith("apiKeys")), []);
+  }
+  const ops = await call("POST", WEBHOOKS, { url: "https://api.opsgenie.com/v2/alerts", name: "Ops", apiKey: "abc-1" });
+  assert.equal(ops.status, 201, ops.body.error);
+  assert.doesNotMatch(JSON.stringify(ops.body), /abc-1/);
+  const stored = [...coll("webhooks").values()].find((w) => w.name === "Ops");
+  assert.deepEqual([stored?.webhookType, stored?.headers], ["opsgenie", { Authorization: "GenieKey abc-1" }]);
+});
+
+test("DNS record events: webhooks on paid plans only, and never in an email list", async () => {
+  const hook = { url: "https://example.com/h", name: "x", events: ["dns_record_changed"] };
+  const paid = await call("POST", WEBHOOKS, hook);
+  assert.equal(paid.status, 201, paid.body.error);
+  assert.deepEqual((paid.body.data as Row).events, ["dns_record_changed"]);
+
+  coll("emailSettings").set(uid, { userId: uid, enabled: true, recipients: ["a@example.com"], events: ["website_up"], checkFilter: { mode: "all" } });
+  assert.equal((await call("PATCH", EMAIL, { events: ["dns_record_changed"] })).status, 400);
+  const mixed = await call("PATCH", EMAIL, { events: ["website_down", "dns_record_changed"] });
+  assert.deepEqual((mixed.body.data as Row).events, ["website_down"]);
+
+  uid = `free${run}`;
+  coll("users").set(uid, { tier: "free" });
+  const freeKey = newKey(`freekey${run}`, { userId: uid, enabled: true, scopes: ALL_SCOPES });
+  assert.equal((await call("POST", WEBHOOKS, hook, freeKey)).status, 403);
+});
+
+test("account: an unclaimed account sees the limits it is held to", async (t) => {
+  // The gate itself asks Clerk; its rules have their own tests.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  t.mock.method(require("../agent-signup") as typeof import("../agent-signup"), "checkAgentToken", async () => ({ allowed: true, unclaimed: true }));
+  const token = `ek_at_${createHash("sha256").update(`settings-queries-unclaimed-${run}`).digest("hex")}`;
+  coll("users").set(uid, { tier: "free" });
+  const session = { tokenHash: hashOf(token), type: "access", userId: uid, scopes: ALL_SCOPES, clientId: "c", expiresAt: now + 3_600_000 };
+  coll("mcp_oauth_tokens").set("tok", { ...session, provisional: true });
+  const held = (await call("GET", ACCOUNT, {}, token)).body.data as { limits: Row; claimed: boolean; upgradeUrl: unknown };
+  assert.equal(held.claimed, false);
+  assert.deepEqual([held.limits.maxChecks, held.limits.minCheckIntervalMinutes, held.upgradeUrl], [5, 15, null]);
+
+  const normal = (await call("GET", ACCOUNT)).body.data as { limits: Row; claimed: boolean; upgradeUrl: unknown };
+  assert.equal(normal.claimed, true);
+  assert.deepEqual([normal.limits.maxChecks, normal.limits.minCheckIntervalMinutes, normal.upgradeUrl], [50, 5, "https://app.exit1.dev/billing"]);
 });
 
 test("alert email test: no settings and no recipients are refused after one read", async () => {

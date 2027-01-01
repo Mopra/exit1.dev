@@ -2,7 +2,7 @@ import { onRequest } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { Website, ApiKeyDoc, EmailSettings, WebhookSettings } from "./types";
-import { normalizeEventList } from "./webhook-events";
+import { addsDnsEvents, DNS_EVENTS_NEED_PAID_PLAN, normalizeEventList } from "./webhook-events";
 import { BigQueryCheckHistoryRow, CheckStatsResult } from './bigquery';
 import { FixedWindowRateLimiter, applyRateLimitHeaders, getClientIp } from "./rate-limit";
 import { CONFIG, TIER_LIMITS } from "./config";
@@ -53,6 +53,7 @@ const checksModule = (): typeof import("./checks") => require("./checks");
 const rdapClient = (): typeof import("./rdap-client") => require("./rdap-client");
 const domainIntelligence = (): typeof import("./domain-intelligence") => require("./domain-intelligence");
 const emailSend = (): typeof import("./email-send") => require("./email-send");
+const statusPageQuery = (): typeof import("./status-page-query") => require("./status-page-query");
 import {
   CLERK_SECRET_KEY_PROD,
   CLERK_SECRET_KEY_DEV,
@@ -116,7 +117,9 @@ import {
 } from "./public-api-validation";
 import { getRouteName, getRequiredScope, parseBigQueryTimestamp } from "./public-api-routes";
 import { CHECK_STATUS_FILTERS, sanitizeCheck } from "./public-api-check-view";
-import { checkIdempotency, saveIdempotency } from "./public-api-idempotency";
+import { checkIdempotency, hashRequestBody, saveIdempotency } from "./public-api-idempotency";
+import { VALID_WEBHOOK_TYPES, inferWebhookType, resolveWebhookTarget } from "./public-api-webhook-policy";
+import { emailEventList, emailEventsUpdate, emailScopeNotice, emailScopeView } from "./public-api-email-view";
 
 const firestore = getFirestore();
 const API_KEY_USAGE_DEBOUNCE_MS = 10 * 60 * 1000; // 10 minutes
@@ -468,7 +471,8 @@ async function handleCreateCheck(
     res.status(400).json({ error: 'Idempotency-Key header is required for POST requests' });
     return;
   }
-  const idempResult = await checkIdempotency(userId, idempotencyKey, 'POST', path);
+  const bodyHash = hashRequestBody(req.body);
+  const idempResult = await checkIdempotency(userId, idempotencyKey, 'POST', path, bodyHash);
   if ('error' in idempResult) {
     res.status(422).json({ error: idempResult.error });
     return;
@@ -901,7 +905,7 @@ async function handleCreateCheck(
       ...(heartbeatToken ? { heartbeatToken, heartbeatUrl: `https://vps.exit1.dev/heartbeat/${heartbeatToken}` } : {}),
     },
   };
-  await saveIdempotency(userId, idempotencyKey, 'POST', path, 201, responsePayload);
+  await saveIdempotency(userId, idempotencyKey, 'POST', path, 201, responsePayload, bodyHash);
   res.status(201).json(responsePayload);
 }
 
@@ -1443,7 +1447,7 @@ async function handleGetEmailAlerts(
     data: {
       enabled: !!data.enabled,
       recipients: getConfiguredEmailRecipients(data),
-      events: data.events || [],
+      ...emailScopeView(data),
       emailFormat: data.emailFormat || 'html',
       updatedAt: data.updatedAt ?? null,
     },
@@ -1479,6 +1483,7 @@ async function handleUpdateEmailAlerts(
   const { recipients, enabled, events, emailFormat } = body;
 
   const update: Record<string, unknown> = { userId, updatedAt: Date.now() };
+  let normalizedEvents: ReturnType<typeof emailEventList> | null = null;
 
   if (recipients !== undefined) {
     if (!Array.isArray(recipients)) {
@@ -1510,12 +1515,12 @@ async function handleUpdateEmailAlerts(
       res.status(400).json({ error: 'events must be an array' });
       return;
     }
-    const normalized = normalizeEventList(events);
+    const normalized = emailEventList(events);
     if (normalized.length === 0) {
-      res.status(400).json({ error: 'At least one valid event is required. Known events: website_down, website_up, website_error, ssl_error, ssl_warning, domain_expiring, domain_expired, domain_renewed' });
+      res.status(400).json({ error: 'At least one valid event is required. Known events: website_down, website_up, website_error, ssl_error, ssl_warning, domain_expiring, domain_expired, domain_renewed. DNS record changes are mailed with website_down.' });
       return;
     }
-    update.events = normalized;
+    normalizedEvents = normalized;
   }
 
   if (enabled !== undefined) {
@@ -1535,6 +1540,7 @@ async function handleUpdateEmailAlerts(
   }
 
   const existingData = await getEmailSettings(userId);
+  if (normalizedEvents) Object.assign(update, emailEventsUpdate(normalizedEvents, existingData));
 
   // Creating settings from scratch needs both halves — enabling alerts with no
   // recipients, or recipients with no events, silently delivers nothing.
@@ -1572,12 +1578,14 @@ async function handleUpdateEmailAlerts(
 
   // Just written, so it is there.
   const data = (await getEmailSettings(userId))!;
+  const scopeNotice = emailScopeNotice(data);
   res.json({
     data: {
       enabled: !!data.enabled,
       recipients: getConfiguredEmailRecipients(data),
-      events: data.events || [],
+      ...emailScopeView(data),
       emailFormat: data.emailFormat || 'html',
+      ...(scopeNotice ? { notice: scopeNotice } : {}),
     },
   });
 }
@@ -1688,15 +1696,13 @@ function redactWebhookUrl(url: string): string {
   }
 }
 
-const VALID_WEBHOOK_TYPES = ['slack', 'discord', 'teams', 'pumble', 'pagerduty', 'opsgenie', 'pushover', 'generic'];
-
 async function handleCreateWebhookAlert(
   req: Parameters<Parameters<typeof onRequest>[0]>[0],
   res: Parameters<Parameters<typeof onRequest>[0]>[1],
   userId: string
 ): Promise<void> {
   const body = req.body || {};
-  const { url, name, events, webhookType, secret } = body;
+  const { url, name, events, webhookType, secret, apiKey } = body;
 
   if (typeof url !== 'string' || !url.trim()) {
     res.status(400).json({ error: 'url is required' });
@@ -1722,6 +1728,12 @@ async function handleCreateWebhookAlert(
     return;
   }
 
+  const target = resolveWebhookTarget({ url, webhookType, apiKey });
+  if ('error' in target) {
+    res.status(400).json({ error: target.error });
+    return;
+  }
+
   const normalizedEvents = normalizeEventList(Array.isArray(events) && events.length > 0 ? events : ['website_down', 'website_up']);
   if (normalizedEvents.length === 0) {
     res.status(400).json({ error: 'At least one valid event is required' });
@@ -1730,6 +1742,10 @@ async function handleCreateWebhookAlert(
 
   const userTier = await getUserTier(userId);
   const maxWebhooks = CONFIG.getMaxWebhooksForTier(userTier);
+  if (userTier === 'free' && addsDnsEvents(normalizedEvents)) {
+    res.status(403).json({ error: DNS_EVENTS_NEED_PAID_PLAN });
+    return;
+  }
 
   const existing = await listWebhooksForAccount(userId);
   if (existing.length >= maxWebhooks) {
@@ -1750,8 +1766,8 @@ async function handleCreateWebhookAlert(
     events: normalizedEvents,
     checkFilter: { mode: 'all' },
     secret: typeof secret === 'string' && secret ? secret : null,
-    headers: {},
-    webhookType: webhookType || inferWebhookType(url),
+    headers: target.headers,
+    webhookType: target.webhookType,
     createdAt: now,
     updatedAt: now,
   });
@@ -1763,20 +1779,11 @@ async function handleCreateWebhookAlert(
       id: newWebhookId,
       name: name.trim(),
       url: redactWebhookUrl(url),
-      webhookType: webhookType || inferWebhookType(url),
+      webhookType: target.webhookType,
       events: normalizedEvents,
       enabled: true,
     },
   });
-}
-
-/** Match the platform detection the callable path and delivery pipeline use. */
-function inferWebhookType(url: string): string {
-  if (url.includes('hooks.slack.com')) return 'slack';
-  if (url.includes('pumble.com')) return 'pumble';
-  if (url.includes('discord.com') || url.includes('discordapp.com')) return 'discord';
-  if (url.includes('.webhook.office.com') || url.includes('.logic.azure.com')) return 'teams';
-  return 'generic';
 }
 
 async function handleDeleteWebhookAlert(
@@ -1957,7 +1964,8 @@ async function handleGetAccount(
   // Report the effective cap for THIS user, not a hardcoded tier number — this
   // endpoint is what the MCP server and agents plan against, so an inaccurate
   // figure makes them either stop short or plan past a limit they'll hit.
-  const maxChecks = await getMaxChecksForUser(userId, tier);
+  // An unclaimed account is held to less than its plan, as in handleCreateCheck.
+  const maxChecks = accountMaxChecks(await getMaxChecksForUser(userId, tier), accountUnclaimed);
 
   res.json({
     data: {
@@ -1967,7 +1975,7 @@ async function handleGetAccount(
       key,
       limits: {
         maxChecks,
-        minCheckIntervalMinutes: tierLimits.minCheckIntervalMinutes,
+        minCheckIntervalMinutes: accountMinIntervalMinutes(tierLimits.minCheckIntervalMinutes, accountUnclaimed),
         maxWebhooks: CONFIG.getMaxWebhooksForTier(tier),
         maxApiKeys: CONFIG.getMaxApiKeysForTier(tier),
         regionChoice: !!tierLimits.regionChoice,
@@ -1986,12 +1994,13 @@ async function handleGetAccount(
       // Agent-signup accounts: alerts are held until the owner claims it.
       claimed: !accountUnclaimed,
       ...(accountUnclaimed
-        ? { claimHint: 'Alerts are held until the user opens the claim email from exit1 and claims the account.' }
+        ? { claimHint: 'Alerts are held until the user opens the claim email from exit1 and claims the account. Claiming also lifts the check limit and the interval floor shown under limits.' }
         : {}),
       // Agent-onboarded users never see the pricing page, so a free account
       // hits its cap and 5-minute interval floor with no signal that a faster
       // plan exists. Give the agent something concrete to hand off with.
-      upgradeUrl: tier === 'free' ? 'https://app.exit1.dev/billing' : null,
+      // Not before the claim: an upgrade is not what lifts those limits.
+      upgradeUrl: tier === 'free' && !accountUnclaimed ? 'https://app.exit1.dev/billing' : null,
     },
   });
 }
@@ -2378,6 +2387,23 @@ export const publicApi = onRequest({
       return;
     }
 
+    // GET /v1/public/status-pages/:id/snapshot (own pages only)
+    if (routeName === 'status_pages_snapshot') {
+      if (!isValidDocId(segments[3])) {
+        res.status(400).json({ error: 'Invalid status page ID format' });
+        return;
+      }
+      const page = await statusPageQuery().getOwnStatusPage(segments[3], userId);
+      if (!page) {
+        res.status(404).json({ error: 'Status page not found in this account' });
+        return;
+      }
+      res.json({
+        data: { ...page, checks: page.checks.filter((check) => canAccessCheck(access, check.checkId, check.folder)) },
+      });
+      return;
+    }
+
     // GET /v1/public/checks
     if (segments.length === 3 && segments[0] === 'v1' && segments[1] === 'public' && segments[2] === 'checks') {
       const limit = Math.min(parseInt(String(req.query.limit || '25'), 10) || 25, MAX_CHECKS_PAGE_SIZE);
@@ -2671,7 +2697,7 @@ export const publicApi = onRequest({
           return;
         }
 
-        const endDate = req.query.to ? parseDateParam(String(req.query.to)) : undefined;
+        const endDate = req.query.to ? Math.min(parseDateParam(String(req.query.to)), Date.now()) : undefined;
 
         // Uptime comes from a table that keeps three years for everyone, so Free
         // is held to its own retention. Paid plans get no limit, and neither
@@ -2704,7 +2730,9 @@ export const publicApi = onRequest({
       }
 
       const startDate = req.query.from ? parseDateParam(String(req.query.from)) : undefined;
-      const endDate = req.query.to ? parseDateParam(String(req.query.to)) : undefined;
+      // Capped at now: the last result is stretched to the end of the window, so
+      // a later `to` would count time that has not happened yet.
+      const endDate = req.query.to ? Math.min(parseDateParam(String(req.query.to)), Date.now()) : undefined;
 
       const { getCheckStats } = await import('./bigquery.js');
       const stats = await getCheckStats(checkId, userId, startDate, endDate);

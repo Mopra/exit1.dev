@@ -159,3 +159,19 @@ test("a cached Free answer is not served once the upgrade is known", async () =>
   offset = 16 * MIN; // the plan itself is remembered for 15 minutes
   assert.equal(daysMeasured((await getStats("upgrader", { ranges: "90d" })).body, "90d"), 90);
 });
+
+test("a `to` in the future ends the window now, with and without ranges", async () => {
+  tiers = { ahead: "pro" };
+  const to = new Date(Date.now() + 30 * DAY).toISOString();
+  assert.equal((await getStats("ahead", { to })).status, 200);
+  const end = (queries.at(-1)!.params.endDate as Date).getTime();
+  assert.ok(Math.abs(end - Date.now()) < 5_000, `window ends at ${new Date(end).toISOString()}`);
+
+  const { body } = await getStats("ahead", { ranges: "7d", to });
+  assert.equal(daysMeasured(body, "7d"), 7);
+
+  // A past `to` stays as it is.
+  const past = Date.now() - 2 * DAY;
+  await getStats("ahead", { to: new Date(past).toISOString() });
+  assert.equal((queries.at(-1)!.params.endDate as Date).getTime(), past);
+});

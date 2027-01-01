@@ -31,6 +31,7 @@ const SCOPE_BY_ROUTE: Record<string, readonly [string, string, string, string, s
   checks_toggle:         ["checks:read", "checks:write", "checks:write", "checks:read", "checks:read"],
   checks_update:         ["checks:read", "checks:write", "checks:write", "checks:read", "checks:read"],
   default:               ["checks:read", "checks:write", "checks:write", "checks:read", "checks:read"],
+  status_pages_snapshot: ["checks:read", "checks:write", "checks:write", "checks:read", "checks:read"],
   sla_reports_detail:    ["checks:read", "checks:write", "checks:write", "checks:read", "checks:read"],
   sla_reports_list:      ["checks:read", "checks:write", "checks:write", "checks:read", "checks:read"],
 };
@@ -120,6 +121,13 @@ const ROUTES: Record<string, readonly (readonly [string, string])[]> = {
     ["sla_reports_detail", "checks:write"],
     ["sla_reports_detail", "checks:read"],
     ["sla_reports_detail", "checks:read"],
+  ],
+  "/v1/public/status-pages/p1/snapshot": [
+    ["status_pages_snapshot", "checks:read"],
+    ["status_pages_snapshot", "checks:write"],
+    ["status_pages_snapshot", "checks:write"],
+    ["status_pages_snapshot", "checks:read"],
+    ["status_pages_snapshot", "checks:read"],
   ],
   "/v1/public/alerts": [
     ["alerts_default", "alerts:read"],

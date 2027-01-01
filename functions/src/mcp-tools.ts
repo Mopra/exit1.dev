@@ -142,6 +142,8 @@ interface RawCheck {
   lastStatusCode?: number | null;
   lastChecked?: number;
   createdAt?: number;
+  /** Minutes between checks. */
+  checkFrequency?: number | null;
   updatedAt?: number;
   sslCertificate?: { valid?: boolean; issuer?: string; daysUntilExpiry?: number; error?: string } | null;
   uptime24h?: number | null;
@@ -158,6 +160,7 @@ function formatCheck(check: RawCheck) {
     folder: check.folder ?? null,
     disabled: !!check.disabled,
     maintenanceMode: !!check.maintenanceMode,
+    checkFrequencyMinutes: check.checkFrequency ?? null,
     responseTimeMs: check.responseTime ?? null,
     lastStatusCode: check.lastStatusCode ?? null,
     lastChecked: iso(check.lastChecked),
@@ -173,6 +176,41 @@ function formatCheck(check: RawCheck) {
     ...(check.uptime24h !== undefined
       ? { uptime24hPercent: check.uptime24h, uptime30dPercent: check.uptime30d ?? null, avgResponseTime24hMs: check.avgResponseTime24h ?? null }
       : {}),
+  };
+}
+
+// ── Write results ──
+
+/** What the API answers when a check is created, changed or resumed. */
+interface CheckWriteBody {
+  id?: string;
+  /** Minutes between checks as stored, which can be more than was asked for. */
+  checkFrequency?: number;
+  /** Why the interval was raised. */
+  notice?: string;
+  heartbeatUrl?: string;
+}
+
+/** The interval as stored and the reason it was raised, when the API sent them. */
+function storedInterval(body: CheckWriteBody) {
+  return {
+    ...(body.checkFrequency !== undefined ? { checkFrequencyMinutes: body.checkFrequency } : {}),
+    ...(body.notice ? { notice: body.notice } : {}),
+  };
+}
+
+function createdCheckView(created: CheckWriteBody, type: unknown) {
+  const view = `View it at https://app.exit1.dev/checks/${created.id}`;
+  const message = created.heartbeatUrl
+    ? `Heartbeat check created. Nothing is monitored until the job calls in: add a request to heartbeatUrl at the end of the job, so it runs each time the job succeeds, or give the user that URL. ${view}`
+    : type === "domain"
+      ? `Check created. ${view}`
+      : `Check created. It will run its first probe within a minute. ${view}`;
+  return {
+    id: created.id,
+    ...(created.heartbeatUrl ? { heartbeatUrl: created.heartbeatUrl } : {}),
+    ...storedInterval(created),
+    message,
   };
 }
 
@@ -320,7 +358,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     title: "Get check",
     readOnly: true,
     scope: API_SCOPES.CHECKS_READ,
-    description: "Get full detail for one check: status, response time, SSL certificate state and maintenance mode.",
+    description: "Get full detail for one check: status, interval, response time, SSL certificate state and whether maintenance mode is on.",
     inputSchema: {
       type: "object",
       properties: { ...CHECK_ID_PROP },
@@ -375,7 +413,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     readOnly: true,
     scope: API_SCOPES.CHECKS_READ,
     description:
-      "Get aggregate uptime percentage and response-time statistics for a check across one or more time ranges. Good for 'how has this been doing' questions and week-over-week comparisons.",
+      "Get aggregate uptime percentage and response-time statistics for a check across one or more time ranges. Every range ends now. Good for 'how has this been doing' questions and for comparing the last 7 days with the last 30.",
     inputSchema: {
       type: "object",
       properties: {
@@ -401,10 +439,10 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     title: "Get status page",
     readOnly: true,
     scope: API_SCOPES.CHECKS_READ,
-    description: "Get the current snapshot of a public status page, with each check's status and uptime percentage.",
+    description: "Get the current snapshot of one of the account's own status pages, with each check's status and uptime percentage.",
     inputSchema: {
       type: "object",
-      properties: { status_page_id: { type: "string", description: "The status page ID" } },
+      properties: { status_page_id: { type: "string", description: "The status page ID: the last part of the page's address, app.exit1.dev/status/<id>" } },
       required: ["status_page_id"],
       additionalProperties: false,
     },
@@ -445,13 +483,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     readOnly: false,
     scope: API_SCOPES.CHECKS_WRITE,
     description:
-      "Create a new monitor. Use 'website' for a page that should return 200, 'rest_endpoint' for an API endpoint (supports JSONPath assertions on the response body), 'ping' for ICMP, 'tcp' for a raw port, 'dns' for record drift, 'domain' for registration expiry, and 'heartbeat' for cron jobs that call in. Check the plan's minCheckIntervalMinutes via get_account before setting check_frequency_minutes.",
+      "Create a new monitor. Use 'website' for a page that should return 200, 'rest_endpoint' for an API endpoint (supports JSONPath assertions on the response body), 'ping' for ICMP, 'tcp' for a raw port, 'dns' for record drift, 'domain' for registration expiry, and 'heartbeat' for cron jobs that call in: the answer then holds heartbeatUrl, which the job must request each time it runs. If the answer has a notice, the interval was raised: tell the user the interval in checkFrequencyMinutes, not the one you asked for. Check the plan's minCheckIntervalMinutes via get_account before setting check_frequency_minutes.",
     inputSchema: {
       type: "object",
       properties: {
         url: {
           type: "string",
-          description: "URL to monitor. For 'dns' and 'domain' pass a bare domain. Omit for 'heartbeat'.",
+          description: "URL to monitor, with its scheme: https://, or tcp://host:port for 'tcp' and ping://host for 'ping'. For 'dns' and 'domain' pass a bare domain. Omit for 'heartbeat'.",
         },
         name: { type: "string", maxLength: 200, description: "Human-readable name, e.g. 'Production API'" },
         type: { type: "string", enum: CHECK_TYPE_ENUM, description: "Check type (default 'website')" },
@@ -463,7 +501,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         expected_status_codes: {
           type: "array",
           items: { type: "integer", minimum: 100, maximum: 599 },
-          description: "Status codes treated as healthy. Defaults to 2xx.",
+          description: "Status codes treated as healthy. Default for website: 200, 201, 202, 204, common redirects, 401 and 403. Default for rest_endpoint: 200, 201, 202, 204, 401 and 403.",
         },
         request_headers: {
           type: "object",
@@ -539,11 +577,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       for (const key of Object.keys(body)) {
         if (body[key] === undefined) delete body[key];
       }
-      const created = data(await api.call("POST", "/checks", { body })) as { id: string };
-      return {
-        id: created.id,
-        message: `Check created. It will run its first probe within a minute. View it at https://app.exit1.dev/checks/${created.id}`,
-      };
+      return createdCheckView(data(await api.call("POST", "/checks", { body })) as CheckWriteBody, body.type);
     },
   },
 
@@ -581,8 +615,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       for (const key of Object.keys(body)) {
         if (body[key] === undefined) delete body[key];
       }
-      unwrap(await api.call("PATCH", `/checks/${encodeURIComponent(String(args.check_id))}`, { body }));
-      return { id: args.check_id, updated: true };
+      const updated = data(await api.call("PATCH", `/checks/${encodeURIComponent(String(args.check_id))}`, { body })) as CheckWriteBody;
+      return { id: args.check_id, updated: true, ...storedInterval(updated) };
     },
   },
 
@@ -603,12 +637,12 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       additionalProperties: false,
     },
     handler: async (args, api) => {
-      unwrap(
+      const toggled = data(
         await api.call("POST", `/checks/${encodeURIComponent(String(args.check_id))}/toggle`, {
           body: { disabled: args.disabled },
         })
-      );
-      return { id: args.check_id, disabled: args.disabled };
+      ) as CheckWriteBody;
+      return { id: args.check_id, disabled: args.disabled, ...storedInterval(toggled) };
     },
   },
 
@@ -637,7 +671,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     readOnly: true,
     scope: API_SCOPES.ALERTS_READ,
     description:
-      "Show where alerts currently go — email recipients and connected webhooks. Call this before configuring alerts so you do not duplicate a channel the user already has.",
+      "Show where alerts currently go: email recipients, the events that send mail, and connected webhooks. If email.appliesTo is 'selected_checks', only the checks and folders switched on in email.overrides send mail. Call this before configuring alerts so you do not duplicate a channel the user already has.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     handler: async (_args, api) => {
       const [email, webhooks] = await Promise.all([
@@ -657,7 +691,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     readOnly: false,
     scope: API_SCOPES.ALERTS_WRITE,
     description:
-      "Set which email addresses receive alerts and which events trigger them. Events: website_down, website_up, website_error, ssl_error, ssl_warning, domain_expiring, domain_expired, domain_renewed. Defaults to website_down + website_up, which is the right pair for most people.",
+      "Set which email addresses receive alerts and which events trigger them. Checks and folders with their own event list keep it. If the answer has a notice, alerts cover selected checks only: tell the user. Events: website_down, website_up, ssl_error, ssl_warning, domain_expiring, domain_expired, domain_renewed. Defaults to website_down + website_up, which is the right pair for most people.",
     inputSchema: {
       type: "object",
       properties: {
@@ -693,7 +727,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     readOnly: false,
     scope: API_SCOPES.ALERTS_WRITE,
     description:
-      "Send alerts to Slack, Discord, Microsoft Teams or any HTTPS endpoint. Paste the incoming-webhook URL the user gives you; the platform is detected from the URL if you do not pass webhook_type.",
+      "Send alerts to Slack, Discord, Microsoft Teams or any HTTPS endpoint. Paste the incoming-webhook URL the user gives you; the platform is detected from the URL if you do not pass webhook_type. PagerDuty needs ?routing_key= in the URL and Pushover needs ?token= and &user=. Opsgenie is connected in the dashboard.",
     inputSchema: {
       type: "object",
       properties: {
@@ -704,7 +738,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           enum: ["slack", "discord", "teams", "pumble", "generic"],
           description: "Override auto-detection",
         },
-        events: { type: "array", items: { type: "string" }, description: "Defaults to website_down + website_up" },
+        events: { type: "array", items: { type: "string" }, description: "Defaults to website_down + website_up. Also: ssl_error, ssl_warning, domain_expiring, domain_expired, domain_renewed, and on paid plans dns_record_changed and dns_record_missing" },
         secret: { type: "string", description: "Optional HMAC signing secret for generic webhooks" },
       },
       required: ["url", "name"],
@@ -777,7 +811,8 @@ Be fast and autonomous. Do not ask the user for URLs you can find yourself.
        response body, not just the status code: a 200 with a dead database is
        still a 200. Use response_validation with a JSONPath assertion.
      - public APIs and webhook receivers that other systems depend on
-     - scheduled jobs, cron and workers — monitor these as type 'heartbeat'
+     - scheduled jobs, cron and workers: monitor these as type 'heartbeat', then
+       add a request to the returned heartbeatUrl at the end of each job
      - the apex domain — SSL expiry is tracked automatically on https checks,
        and type 'domain' tracks registration expiry
    If the project has no deployed URL you can find, ask for it.
