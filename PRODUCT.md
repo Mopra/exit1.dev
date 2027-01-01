@@ -500,7 +500,7 @@ A guided six-step onboarding flow helps new users set up their first check and a
 1. **Source** — where you heard about us (Google, Reddit, AI assistant, Twitter, Product Hunt, Hacker News, friend, blog, other)
 2. **Use case** — what you'll monitor (infrastructure/APIs, e-commerce, customer sites, SaaS, personal, agency, other)
 3. **Team size** — solo, 2–5, 6–20, 21–100, 100+
-4. **First check** — URL input with **inline check-run** so you see a green result before finishing onboarding; skippable with dynamic logic
+4. **First check**: one field with an **inline check-run**, so you see a green result before finishing onboarding. It also takes a pasted list of sites, shows what it understood and adds them in one go. Skippable with dynamic logic
 5. **Alerts**: turn on email alerts; skipped when an alert channel already exists
 6. **Plan selection**: compare Free, Indie, Nano, and Pro side-by-side
 

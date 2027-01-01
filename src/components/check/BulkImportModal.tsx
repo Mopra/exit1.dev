@@ -24,6 +24,7 @@ import { Upload, FileText, AlertCircle, CheckCircle2, XCircle, Download, Globe, 
 import { apiClient } from '../../api/client';
 import type { AddWebsiteRequest } from '../../api/types';
 import { trackEvent } from '../../lib/analytics';
+import { addInBatches, type BulkAddResult } from '../../lib/bulk-add';
 import { ImportedAlerts, type ImportAlerts } from './ImportedAlerts';
 import { UptimeRobotImport, type ImportPlan } from './UptimeRobotImport';
 import {
@@ -98,11 +99,6 @@ const COLUMN_HINTS: Record<CheckType, { required: string; relevant: string; tip?
   websocket: { required: 'url (ws:// or wss://)', relevant: 'name, check_frequency' },
 };
 
-// Import in small client-side batches so the progress bar reflects real
-// server-side progress. A single call for many checks runs a long sequential
-// loop on the backend, leaving the bar frozen at 0% until it fully resolves.
-const BULK_IMPORT_BATCH_SIZE = 10;
-
 interface BulkImportModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -110,14 +106,6 @@ interface BulkImportModalProps {
   plan: ImportPlan;
   /** Left out until the alert settings have loaded. */
   alerts?: ImportAlerts;
-}
-
-interface ImportResult {
-  id?: string;
-  url: string;
-  name?: string;
-  success: boolean;
-  error?: string;
 }
 
 function downloadCSVTemplate(type: CheckType) {
@@ -138,7 +126,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
   const [checkType, setCheckType] = useState<CheckType>('website');
   const [isImporting, setIsImporting] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [results, setResults] = useState<ImportResult[]>([]);
+  const [results, setResults] = useState<BulkAddResult[]>([]);
   const [showResults, setShowResults] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -196,46 +184,15 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
     setProgress(0);
     setResults([]);
 
-    // Split into batches so the bar advances per batch and results stream in,
-    // instead of sitting at 0% until one large request resolves. Each call is
-    // independent on the backend (stats + url-hash dedup are persisted per
-    // call), so later batches correctly see what earlier batches added.
-    const batches: AddWebsiteRequest[][] = [];
-    for (let i = 0; i < items.length; i += BULK_IMPORT_BATCH_SIZE) {
-      batches.push(items.slice(i, i + BULK_IMPORT_BATCH_SIZE));
-    }
+    // In small calls, so the bar advances and results stream in instead of
+    // sitting at 0% until one large request resolves. Each call is independent on
+    // the backend, so later calls see what earlier ones added.
+    const allResults = await addInBatches(items, (batch) => apiClient.bulkAddChecks(batch), (soFar, done) => {
+      setResults(soFar);
+      setProgress((done / items.length) * 100);
+    });
 
-    const allResults: ImportResult[] = [];
-    let anySucceeded = false;
-
-    for (let b = 0; b < batches.length; b++) {
-      const batch = batches[b];
-      try {
-        const result = await apiClient.bulkAddChecks(batch);
-
-        if (result.success && result.data?.results) {
-          for (const r of result.data.results) {
-            allResults.push({ id: r.id, url: r.url, name: r.name, success: r.success, error: r.error });
-            if (r.success) anySucceeded = true;
-          }
-        } else {
-          // This batch failed as a whole - mark its items as failed but keep going
-          for (const item of batch) {
-            allResults.push({ url: item.url, name: item.name, success: false, error: result.error || 'Bulk import failed' });
-          }
-        }
-      } catch (error) {
-        for (const item of batch) {
-          allResults.push({ url: item.url, name: item.name, success: false, error: error instanceof Error ? error.message : 'Unknown error' });
-        }
-      }
-
-      // Stream partial results and advance the bar after each batch
-      setResults([...allResults]);
-      setProgress(((b + 1) / batches.length) * 100);
-    }
-
-    if (anySucceeded) {
+    if (allResults.some((r) => r.success)) {
       onSuccess();
     }
 

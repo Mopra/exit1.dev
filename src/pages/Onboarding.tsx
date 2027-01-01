@@ -37,6 +37,8 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
+import { Textarea } from '@/components/ui/textarea';
+import { SiteListAdded, SiteListPreview } from '@/components/onboarding/SiteList';
 import { useAuth, useUser } from '@clerk/clerk-react';
 import { CheckoutButton, usePaymentAttempts, usePlans } from '@clerk/clerk-react/experimental';
 import { useOnboardingProbes } from '@/hooks/useOnboardingData';
@@ -60,7 +62,11 @@ import {
   type PlanMatrixEntry,
 } from '@/components/billing/plan-matrix-data';
 import { DEFAULT_NOTIFICATION_EVENTS } from '@/lib/notification-shared';
-import { getMinCheckIntervalSecondsForTier } from '@/lib/subscription';
+import { getMinCheckIntervalSecondsForTier, getTierLimits } from '@/lib/subscription';
+import { addInBatches } from '@/lib/bulk-add';
+import { nameFromUrl, type LeftOutRow } from '@/lib/bulk-import';
+import { MAX_IMPORT_PER_DAY } from '@/lib/uptimerobot-import';
+import { countSites, isList, limitNotes, readSiteList, roomFor } from '@/lib/site-list';
 import { cn } from '@/lib/utils';
 import { safeRedirectPath } from '@/lib/safe-redirect';
 import { chosenPlanFromNext } from '@/lib/plan-link';
@@ -70,6 +76,7 @@ import {
   trackEvent,
   trackOnboardingAlertsEnabled,
   trackOnboardingComplete,
+  trackOnboardingList,
   trackOnboardingSkip,
   trackOnboardingStep,
   trackTrialStart,
@@ -233,7 +240,7 @@ export default function Onboarding() {
   // also counts the no-card Nano reverse trial every new account starts on, so
   // the real test is paid AND not on the reverse trial. Trial users must still
   // see the picker, or nobody new ever gets offered a plan.
-  const { tier, paid, onReverseTrial, reverseTrial, trialEligible, isLoading } = usePlan();
+  const { tier, paid, onReverseTrial, reverseTrial, trialEligible, maxChecks, isLoading } = usePlan();
   const alreadySubscribed = paid && !onReverseTrial;
   const { data: plans } = usePlans();
   // Only labels a checkout that gave no trial, in the analytics below. Whether
@@ -338,11 +345,27 @@ export default function Onboarding() {
   const [firstCheckPhase, setFirstCheckPhase] = useState<'adding' | 'running'>('adding');
   const [firstCheckError, setFirstCheckError] = useState<string | null>(null);
   const [firstCheckResult, setFirstCheckResult] = useState<
-    | { id: string; status: string; url: string; responseTime?: number; detailedStatus?: string }
+    | { id: string; status: string; url: string; name: string; responseTime?: number; detailedStatus?: string }
     | null
   >(null);
   const prefillHandledRef = useRef(false);
-  const firstCheckInputRef = useRef<HTMLInputElement>(null);
+  const firstCheckInputRef = useRef<HTMLTextAreaElement>(null);
+
+  // The same field takes a pasted list. `addedSites` are the ones a list has
+  // added so far; `listOutcome` is the last list, shown until it is fixed.
+  const siteList = useMemo(() => readSiteList(firstCheckUrl), [firstCheckUrl]);
+  const pastedList = isList(siteList);
+  const [addedSites, setAddedSites] = useState<{ id: string; url: string; name: string }[]>([]);
+  const [listProgress, setListProgress] = useState(0);
+  const [listOutcome, setListOutcome] = useState<
+    { added: number; problems: LeftOutRow[]; toFix: string[] } | null
+  >(null);
+  const listRoom = {
+    maxChecks,
+    maxPerDay: MAX_IMPORT_PER_DAY,
+    added: addedSites.length + (firstCheckResult ? 1 : 0),
+  };
+  const sitesThatFit = roomFor(listRoom);
 
   // Alert step state. The recipient is seeded from the Clerk primary email, which
   // is the address they just verified to get here, so the common path is one click
@@ -357,11 +380,12 @@ export default function Onboarding() {
   const [alertsEnabled, setAlertsEnabled] = useState(false);
   const [alertsError, setAlertsError] = useState<string | null>(null);
 
-  const handleFirstCheckUrlChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFirstCheckUrlChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     let value = e.target.value;
     const caret = e.target.selectionStart ?? value.length;
 
-    if (value && !/^https?:\/\//i.test(value)) {
+    // Not for a list: each address in it gets its own.
+    if (value && !/^https?:\/\//i.test(value) && !/[\s,;]/.test(value)) {
       value = `https://${value}`;
       const newCaret = caret + 8;
       // Restore cursor after React's re-render so the user keeps typing in place.
@@ -374,7 +398,7 @@ export default function Onboarding() {
     if (firstCheckError) setFirstCheckError(null);
   };
 
-  const runFirstCheck = useCallback(async (overrideUrl?: string) => {
+  const runFirstCheck = useCallback(async (overrideUrl?: string, givenName?: string) => {
     let url = (overrideUrl ?? firstCheckUrl).trim();
     if (!url) return;
     if (!/^https?:\/\//i.test(url)) {
@@ -391,7 +415,7 @@ export default function Onboarding() {
     const phaseTimer = window.setTimeout(() => setFirstCheckPhase('running'), 600);
 
     try {
-      const friendlyName = generateFriendlyName(url);
+      const friendlyName = givenName ?? generateFriendlyName(url);
       const addRes = await apiClient.addWebsite({
         url,
         name: friendlyName,
@@ -413,6 +437,7 @@ export default function Onboarding() {
         id: addRes.data.id,
         status: addRes.data.status ?? 'unknown',
         url,
+        name: friendlyName,
         responseTime: addRes.data.responseTime,
         detailedStatus: addRes.data.detailedStatus,
       });
@@ -424,6 +449,71 @@ export default function Onboarding() {
       setFirstCheckLoading(false);
     }
   }, [firstCheckUrl]);
+
+  const addSiteList = async () => {
+    const sites = siteList.sites.slice(0, sitesThatFit);
+    const overLimit = siteList.sites.slice(sitesThatFit);
+    if (sites.length === 0) return;
+
+    setFirstCheckLoading(true);
+    setFirstCheckError(null);
+    setListProgress(0);
+    const results = await addInBatches(
+      // The settings a single address gets in runFirstCheck.
+      sites.map((site) => ({
+        ...site,
+        checkFrequency: FREE_FLOOR_MINUTES,
+        ...(site.type === 'website'
+          ? { httpMethod: 'GET' as const, expectedStatusCodes: getDefaultExpectedStatusCodes('website') }
+          : {}),
+      })),
+      (batch) => apiClient.bulkAddChecks(batch),
+      (_results, done) => setListProgress(done),
+    );
+    const added = results.flatMap((r) => (r.success && r.id ? [{ id: r.id, url: r.url, name: r.name ?? nameFromUrl(r.url) }] : []));
+    const failed = results.filter((r) => !r.success);
+
+    setAddedSites((before) => [...before, ...added]);
+    setListOutcome({
+      added: added.length,
+      problems: [
+        ...failed.map((r) => ({ address: r.url, reason: r.error ?? 'It could not be added.' })),
+        ...siteList.wrong,
+        ...overLimit.map((site) => ({ address: site.url, reason: 'There was no room for it.' })),
+      ],
+      // A tab keeps the name with its address when the field is read again.
+      toFix: [
+        ...failed.map((r) => (r.name && r.name !== nameFromUrl(r.url) ? `${r.name}\t${r.url}` : r.url)),
+        ...siteList.wrong.map((row) => row.address),
+      ],
+    });
+    setFirstCheckLoading(false);
+
+    if (added.length > 0) trackCheckCreated({ surface: 'onboarding', check_type: 'website' });
+    trackOnboardingList({
+      added: added.length,
+      failed: failed.length,
+      looksWrong: siteList.wrong.length,
+      overLimit: overLimit.length,
+    });
+  };
+
+  const fixSiteList = () => {
+    setFirstCheckUrl(listOutcome?.toFix.join('\n') ?? '');
+    setListOutcome(null);
+  };
+
+  const submitFirstCheck = () => {
+    if (firstCheckLoading) return;
+    if (pastedList) {
+      void addSiteList();
+      return;
+    }
+    // Text that holds no address goes to the server as written, which says what is wrong.
+    const [site] = siteList.sites;
+    if (site?.type !== 'website') void runFirstCheck();
+    else void runFirstCheck(site.url, site.name === nameFromUrl(site.url) ? undefined : site.name);
+  };
 
   // Marketing-site handoff: the prefilled URL is already in the input above. As
   // soon as we've confirmed the account is empty, kick the live check off in the
@@ -537,7 +627,7 @@ export default function Onboarding() {
   }, [userId, navigate]);
 
   /**
-   * Speed the onboarding check up to what the new plan actually allows.
+   * Speed the onboarding checks up to what the new plan actually allows.
    *
    * Step 4 creates the check at 5 minutes, the best the free tier permits, and
    * `enforceTierCeiling` on the backend only ever clamps intervals DOWN on a tier
@@ -548,35 +638,35 @@ export default function Onboarding() {
    */
   const upgradeFirstCheckInterval = useCallback(
     async (choice: Exclude<PlanKey, 'free'>) => {
-      const check = firstCheckResult;
-      if (!check) return;
+      const [first, ...others] = [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites];
+      if (!first) return;
       const minSeconds = getMinCheckIntervalSecondsForTier(choice);
       // No improvement over what step 4 created at the free floor.
       if (minSeconds >= FREE_FLOOR_SECONDS) return;
       // `updateCheck` re-validates and rewrites url and name, so both have to be
-      // sent. generateFriendlyName is the same call step 4 made on the same url, so
-      // the name cannot drift.
-      //
+      // sent, as they were when the check was made.
+      const speedUp = async ({ id, url, name }: { id: string; url: string; name: string }) => {
+        try {
+          return (await apiClient.updateWebsite({ id, url, name, checkFrequency: minSeconds / 60 })).success;
+        } catch {
+          return false;
+        }
+      };
       // The callable re-reads the tier from Clerk and clamps to that tier's floor.
       // Right after checkout Clerk can briefly still report the old plan, so one
       // retry after a short wait covers the common case. Still best-effort and
       // swallowed: a failure here must never strand someone who has just paid.
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const res = await apiClient.updateWebsite({
-            id: check.id,
-            url: check.url,
-            name: generateFriendlyName(check.url),
-            checkFrequency: minSeconds / 60,
-          });
-          if (res.success) return;
-        } catch {
-          // fall through to the retry
-        }
-        if (attempt === 0) await new Promise((r) => setTimeout(r, 2500));
+      if (!(await speedUp(first))) {
+        await new Promise((r) => setTimeout(r, 2500));
+        if (!(await speedUp(first))) return;
       }
+      // The rest of a pasted list follows in the background, a few at a time, so
+      // a long one does not hold up the way out.
+      void (async () => {
+        for (let i = 0; i < others.length; i += 5) await Promise.all(others.slice(i, i + 5).map(speedUp));
+      })();
     },
-    [firstCheckResult],
+    [firstCheckResult, addedSites],
   );
 
   const runSubmitAndFinish = useCallback(
@@ -594,7 +684,7 @@ export default function Onboarding() {
         if (choice !== 'free') {
           await upgradeFirstCheckInterval(choice);
         }
-        trackOnboardingComplete(choice, Boolean(firstCheckResult), alertsEnabled);
+        trackOnboardingComplete(choice, Boolean(firstCheckResult) || addedSites.length > 0, alertsEnabled);
         finishOnboarding(destination);
       } finally {
         setSubmitting(false);
@@ -602,7 +692,7 @@ export default function Onboarding() {
     },
     // finishOnboarding changes only with `userId` and `navigate`, the two values
     // listed here before, so this callback is re-created exactly as often as it was.
-    [submitResponse, upgradeFirstCheckInterval, firstCheckResult, alertsEnabled, finishOnboarding],
+    [submitResponse, upgradeFirstCheckInterval, firstCheckResult, addedSites, alertsEnabled, finishOnboarding],
   );
 
   const handleContinueFree = () => {
@@ -840,7 +930,7 @@ export default function Onboarding() {
 
         {step === STEP_FIRST_CHECK && (
           <div>
-            {!firstCheckResult && (
+            {!firstCheckResult && !listOutcome && (
               <div className="text-center mb-6 sm:mb-8">
                 <div className="mx-auto mb-3 flex size-12 items-center justify-center rounded-full bg-primary/10 text-primary">
                   <Zap className="h-5 w-5" />
@@ -854,14 +944,30 @@ export default function Onboarding() {
               </div>
             )}
 
-            {!firstCheckResult ? (
+            {listOutcome ? (
+              <SiteListAdded
+                added={listOutcome.added}
+                problems={listOutcome.problems}
+                nextLine={`We check each one every ${FREE_FLOOR_MINUTES} minutes. ${
+                  steps.includes(STEP_ALERTS)
+                    ? 'Alerts are the next step.'
+                    : "We'll alert you the moment one goes down."
+                }`}
+                onFix={listOutcome.toFix.length > 0 ? fixSiteList : undefined}
+                onContinue={goNext}
+              />
+            ) : !firstCheckResult ? (
               <div className="space-y-3">
                 <div className="relative">
-                  <Globe className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
-                  <Input
+                  <Globe className="absolute left-3 top-4 h-4 w-4 text-muted-foreground pointer-events-none" />
+                  <Textarea
                     ref={firstCheckInputRef}
-                    type="text"
+                    rows={Math.min(8, firstCheckUrl.split('\n').length)}
+                    aria-label="Site address, or a list of them"
+                    aria-describedby="first-check-hint"
                     inputMode="url"
+                    enterKeyHint="go"
+                    autoCapitalize="none"
                     autoComplete="off"
                     autoCorrect="off"
                     spellCheck={false}
@@ -869,16 +975,33 @@ export default function Onboarding() {
                     value={firstCheckUrl}
                     onChange={handleFirstCheckUrlChange}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && firstCheckUrl.trim() && !firstCheckLoading) {
-                        e.preventDefault();
-                        void runFirstCheck();
-                      }
+                      if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+                      // In a list Enter starts a new line, and Ctrl or Cmd with Enter adds it.
+                      const newLine = pastedList ? !(e.ctrlKey || e.metaKey) : e.shiftKey;
+                      if (newLine) return;
+                      e.preventDefault();
+                      if (firstCheckUrl.trim()) submitFirstCheck();
                     }}
                     disabled={firstCheckLoading}
-                    className="h-12 pl-10 text-base"
+                    className="min-h-12 max-h-60 resize-none py-3 pl-10 text-base md:py-3.5"
                     autoFocus
                   />
                 </div>
+
+                <p id="first-check-hint" className="text-xs text-muted-foreground">
+                  More than one site? Paste the whole list, or a column from a sheet.
+                </p>
+
+                {pastedList && (
+                  <SiteListPreview
+                    list={siteList}
+                    notes={limitNotes(
+                      siteList.sites.length,
+                      listRoom,
+                      onReverseTrial ? { keeps: getTierLimits('free').maxChecks } : null,
+                    )}
+                  />
+                )}
 
                 {firstCheckError && (
                   <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-sm text-destructive">
@@ -890,18 +1013,25 @@ export default function Onboarding() {
                 <Button
                   type="button"
                   size="lg"
-                  onClick={() => void runFirstCheck()}
-                  disabled={!firstCheckUrl.trim() || firstCheckLoading}
+                  onClick={submitFirstCheck}
+                  disabled={
+                    !firstCheckUrl.trim() || firstCheckLoading
+                    || (pastedList && Math.min(siteList.sites.length, sitesThatFit) === 0)
+                  }
                   className="w-full cursor-pointer gap-2 font-semibold disabled:cursor-not-allowed"
                 >
                   {firstCheckLoading ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      {firstCheckPhase === 'adding' ? 'Adding check…' : 'Running live check…'}
+                      {pastedList
+                        ? `Adding sites… ${listProgress} of ${Math.min(siteList.sites.length, sitesThatFit)}`
+                        : firstCheckPhase === 'adding' ? 'Adding check…' : 'Running live check…'}
                     </>
                   ) : (
                     <>
-                      Run check
+                      {pastedList
+                        ? `Add ${countSites(Math.min(siteList.sites.length, sitesThatFit))}`
+                        : 'Run check'}
                       <ArrowRight className="h-4 w-4" />
                     </>
                   )}
@@ -1281,14 +1411,14 @@ export default function Onboarding() {
               <ArrowLeft className="h-4 w-4" />
               Back
             </Button>
-            {!firstCheckResult && !firstCheckLoading && (
+            {!firstCheckResult && !firstCheckLoading && !(listOutcome && listOutcome.added > 0) && (
               <Button
                 type="button"
                 variant="ghost"
                 onClick={skipStep}
                 className="cursor-pointer text-muted-foreground"
               >
-                Add later
+                {addedSites.length > 0 ? 'Continue without these' : 'Add later'}
               </Button>
             )}
           </div>

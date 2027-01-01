@@ -1,0 +1,42 @@
+// Run with: node --test src/lib/__tests__/bulk-add.test.ts
+import test from "node:test"
+import assert from "node:assert/strict"
+
+import { addInBatches } from "../bulk-add.ts"
+
+const items = Array.from({ length: 23 }, (_, i) => ({ url: `https://site${i}.dk`, name: `Site ${i}` }))
+const allAdded = (batch: { url: string; name?: string }[]) => ({
+  success: true,
+  data: { results: batch.map(({ url, name }) => ({ url, name, success: true, id: url })) },
+})
+
+test("sends ten at a time, one call after another, and reports progress", async () => {
+  const sizes: number[] = []
+  const progress: number[] = []
+  const results = await addInBatches(
+    items,
+    async (batch) => { sizes.push(batch.length); return allAdded(batch) },
+    (soFar, done) => { assert.equal(soFar.length, done); progress.push(done) },
+  )
+  assert.deepEqual(sizes, [10, 10, 3])
+  assert.deepEqual(progress, [10, 20, 23])
+  assert.deepEqual(results.map((r) => r.url), items.map((i) => i.url))
+})
+
+test("a call that fails takes only its own rows with it", async () => {
+  let call = 0
+  const results = await addInBatches(items, async (batch) => {
+    call++
+    if (call === 1) return { success: false, error: "Too many import requests." }
+    if (call === 2) throw new Error("offline")
+    return allAdded(batch)
+  })
+  assert.deepEqual(results.map((r) => r.error), [
+    ...Array(10).fill("Too many import requests."), ...Array(10).fill("offline"), ...Array(3).fill(undefined),
+  ])
+  assert.equal(results.filter((r) => r.success).length, 3)
+})
+
+test("nothing to add sends nothing", async () => {
+  assert.deepEqual(await addInBatches([], async () => { throw new Error("called") }), [])
+})

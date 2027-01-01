@@ -176,7 +176,7 @@ export function parsePlainText(content: string, type: CheckType): ParsedImport {
       leftOut.push({ address: parts[0].trim() || trimmed, reason: address.problem });
       continue;
     }
-    checks.push({ ...address, name: parts[1]?.trim() || extractNameFromUrl(address.url) });
+    checks.push({ ...address, name: parts[1]?.trim() || nameFromUrl(address.url) });
   }
 
   return { checks, leftOut };
@@ -319,7 +319,7 @@ export function parseCSV(content: string, defaultType: CheckType): ParsedImport 
     if (nameIndex !== undefined && fields[nameIndex]) {
       check.name = fields[nameIndex];
     } else {
-      check.name = extractNameFromUrl(check.url);
+      check.name = nameFromUrl(check.url);
     }
     
     // HTTP Method
@@ -449,7 +449,8 @@ export function parseCSV(content: string, defaultType: CheckType): ParsedImport 
   return { checks, leftOut };
 }
 
-function extractNameFromUrl(url: string): string {
+/** The name a check gets when none was given: its host without "www." */
+export function nameFromUrl(url: string): string {
   try {
     const hostname = new URL(url).hostname;
     return hostname.replace(/^www\./, '');

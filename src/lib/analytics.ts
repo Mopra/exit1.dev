@@ -195,6 +195,16 @@ export function trackOnboardingAlertsEnabled(trigger: 'button' | 'already_config
   trackEvent('onboarding_alerts_enabled', { trigger });
 }
 
+/** A pasted list of sites was added in the first check step. One address on its own sends no such event. */
+export function trackOnboardingList(result: { added: number; failed: number; looksWrong: number; overLimit: number }): void {
+  trackEvent('onboarding_list_added', {
+    added: result.added,
+    failed: result.failed,
+    looks_wrong: result.looksWrong,
+    over_limit: result.overLimit,
+  });
+}
+
 export function trackOnboardingComplete(planChoice: string, hadCheck: boolean, hadAlerts: boolean): void {
   trackEvent('onboarding_complete', {
     plan_choice: planChoice,
