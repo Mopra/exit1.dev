@@ -1,5 +1,6 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
+import { CLERK_SECRET_KEY_DEV, CLERK_SECRET_KEY_PROD } from "./env";
 import { getUserTier } from "./init";
 import { resolveAccount, resolveAccountId } from "./team-access";
 import { assertCheckOwnership } from "./check-ownership";
@@ -16,6 +17,9 @@ async function assertCommentsEntitled(uid: string): Promise<void> {
 }
 
 const NOTE_MESSAGE_MAX = 2000;
+
+// For callables that use assertCommentsEntitled: it asks Clerk when the stored tier is old.
+const CLERK_SECRETS = [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV];
 
 const getLogKey = (websiteId: string, logId: string) => `${websiteId}:${logId}`;
 
@@ -63,7 +67,7 @@ export const getLogNotes = onCall({ cors: true }, async (request) => {
   }
 });
 
-export const addLogNote = onCall({ cors: true }, async (request) => {
+export const addLogNote = onCall({ cors: true, secrets: CLERK_SECRETS }, async (request) => {
   const { accountId: uid, actorUid } = await resolveAccount(request, "write");
 
   const { websiteId, logId, message } = request.data || {};
@@ -116,7 +120,7 @@ export const addLogNote = onCall({ cors: true }, async (request) => {
   }
 });
 
-export const updateLogNote = onCall({ cors: true }, async (request) => {
+export const updateLogNote = onCall({ cors: true, secrets: CLERK_SECRETS }, async (request) => {
   const uid = await resolveAccountId(request, "write");
 
   const { websiteId, logId, noteId, message } = request.data || {};

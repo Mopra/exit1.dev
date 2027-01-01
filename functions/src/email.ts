@@ -440,7 +440,9 @@ export const bulkUpdateEmailPerCheck = onCall({
 });
 
 // Update per-folder overrides (enable/disable email alerts for all checks in a folder)
-export const updateEmailPerFolder = onCall(async (request) => {
+export const updateEmailPerFolder = onCall({
+  secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
+}, async (request) => {
   const uid = await resolveAccountId(request, 'write');
   const { folderPath, enabled, events: rawEvents, recipients: rawRecipients } = request.data || {};
   if (!folderPath || typeof folderPath !== 'string') {
