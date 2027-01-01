@@ -11,17 +11,25 @@ import {
   RANGE_DAYS,
   SLOW_STAGE_STYLES,
   SLOW_STAGE_THRESHOLDS_MS,
-  formatLocalDateTimeValue,
+  formatLogDate,
+  formatLogDateTime,
+  formatLogTime,
   formatTimeSinceUpdate,
+  formatUtcDateTimeValue,
   getCacheDuration,
   getCacheTierDescription,
   getSlowStageTags,
   getStatusBorderColor,
   noop,
+  parseUtcDateTimeValue,
+  utcDayRange,
 } from "../logs-view.ts"
 
 type Entry = Parameters<typeof getSlowStageTags>[0]
 const entry = (timings: Record<string, unknown>) => timings as unknown as Entry
+
+// A zone far from UTC, so a helper that falls back to local time fails here.
+process.env.TZ = "America/Los_Angeles"
 
 const MIN = 60 * 1000
 
@@ -166,15 +174,36 @@ test("missing, null, text and NaN timings are never slow", () => {
   ])
 })
 
-test("a timestamp as a local datetime-local input value", () => {
-  assert.equal(formatLocalDateTimeValue(new Date(2026, 0, 5, 3, 7, 59, 999).getTime()), "2026-01-05T03:07")
-  assert.equal(formatLocalDateTimeValue(new Date(2026, 11, 31, 23, 59).getTime()), "2026-12-31T23:59")
-  assert.equal(formatLocalDateTimeValue(new Date(2024, 1, 29, 0, 0).getTime()), "2024-02-29T00:00")
+test("log times and dates are UTC, not the zone of the browser", () => {
+  const ms = Date.UTC(2027, 0, 1, 2, 5, 9)
+  assert.equal(new Date(ms).getDate(), 31) // still Dec 31 in the test zone
+  assert.equal(formatLogTime(ms), "02:05:09")
+  assert.equal(formatLogDate(ms), "Jan 1, 2027")
+  assert.equal(formatLogDateTime(ms), "Jan 1, 2027, 02:05:09 UTC")
 })
 
-test("a year under 1000 is not padded and a broken timestamp gives NaN text", () => {
-  const early = new Date(2026, 0, 1, 0, 0)
-  early.setFullYear(987)
-  assert.equal(formatLocalDateTimeValue(early.getTime()), "987-01-01T00:00")
-  assert.equal(formatLocalDateTimeValue(NaN), "NaN-NaN-NaNTNaN:NaN")
+test("midnight is 00, not 24", () => {
+  assert.equal(formatLogTime(Date.UTC(2027, 0, 1)), "00:00:00")
+})
+
+test("the manual entry time goes in and out as UTC", () => {
+  const ms = Date.UTC(2026, 11, 31, 23, 59)
+  assert.equal(formatUtcDateTimeValue(ms), "2026-12-31T23:59")
+  assert.equal(parseUtcDateTimeValue("2026-12-31T23:59"), ms)
+  assert.equal(parseUtcDateTimeValue("2026-12-31T23:59:30"), ms + 30_000)
+  assert.equal(parseUtcDateTimeValue(""), null)
+  assert.equal(parseUtcDateTimeValue("nonsense"), null)
+  assert.equal(formatUtcDateTimeValue(NaN), "")
+})
+
+test("a custom range covers whole UTC days", () => {
+  assert.deepEqual(utcDayRange("2026-12-30", "2026-12-31"), {
+    start: Date.UTC(2026, 11, 30),
+    end: Date.UTC(2027, 0, 1) - 1,
+  })
+  assert.deepEqual(utcDayRange("2026-12-30", "2026-12-30"), {
+    start: Date.UTC(2026, 11, 30),
+    end: Date.UTC(2026, 11, 31) - 1,
+  })
+  assert.equal(utcDayRange("", "2026-12-30"), null)
 })

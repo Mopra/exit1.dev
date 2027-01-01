@@ -27,7 +27,7 @@ import { ColumnControls, type ColumnConfig } from '../components/logs/ColumnCont
 import { LogsSkeleton } from '../components/logs/LogsSkeleton';
 import { LogsEmptyState } from '../components/logs/LogsEmptyState';
 import { highlightSearchTerm } from '../utils/searchHighlight';
-import { type ManualLogStatus, ALLOWED_TIME_RANGES, type TimeRange, RANGE_DAYS, MANUAL_LOG_STATUS_OPTIONS, LAST_EVENT_CACHE_MS, getCacheDuration, getCacheTierDescription, getStatusBorderColor, formatTimeSinceUpdate, noop, getSlowStageTags, formatLocalDateTimeValue } from '../lib/logs-view';
+import { type ManualLogStatus, ALLOWED_TIME_RANGES, type TimeRange, RANGE_DAYS, MANUAL_LOG_STATUS_OPTIONS, LAST_EVENT_CACHE_MS, getCacheDuration, getCacheTierDescription, getStatusBorderColor, formatTimeSinceUpdate, noop, getSlowStageTags, formatLogTime, formatLogDate, formatUtcDateTimeValue, parseUtcDateTimeValue, utcDayRange } from '../lib/logs-view';
 
 // Mutable copy for prop passing (avoids creating a new array every render)
 
@@ -419,7 +419,7 @@ const LogsBigQuery: React.FC = () => {
 
   const [isManualLogOpen, setIsManualLogOpen] = useState(false);
   const [manualLogMessage, setManualLogMessage] = useState('');
-  const [manualLogTimestamp, setManualLogTimestamp] = useState(() => formatLocalDateTimeValue(Date.now()));
+  const [manualLogTimestamp, setManualLogTimestamp] = useState(() => formatUtcDateTimeValue(Date.now()));
   const [manualLogStatus, setManualLogStatus] = useState<ManualLogStatus>('unknown');
   const [manualLogSaving, setManualLogSaving] = useState(false);
   const [manualLogSaveError, setManualLogSaveError] = useState<string | null>(null);
@@ -427,7 +427,7 @@ const LogsBigQuery: React.FC = () => {
   useEffect(() => {
     if (!isManualLogOpen) return;
     setManualLogMessage('');
-    setManualLogTimestamp(formatLocalDateTimeValue(Date.now()));
+    setManualLogTimestamp(formatUtcDateTimeValue(Date.now()));
     setManualLogStatus('unknown');
     setManualLogSaveError(null);
   }, [isManualLogOpen]);
@@ -466,8 +466,8 @@ const LogsBigQuery: React.FC = () => {
   const handleCalendarDateRangeChange = React.useCallback((range: DateRange | undefined) => {
     setCalendarDateRange(range);
     if (range?.from && range?.to) {
-      // Format as YYYY-MM-DD in LOCAL time. toISOString() shifts to UTC,
-      // which drops back a day for users east of UTC (CEST picks May 1 → '2026-04-30').
+      // The calendar hands over local midnights, so read the picked day with the
+      // local getters. toISOString() shifts to UTC, which drops back a day for users east of UTC (CEST picks May 1 → '2026-04-30').
       const toLocalYmd = (d: Date) => {
         const y = d.getFullYear();
         const m = String(d.getMonth() + 1).padStart(2, '0');
@@ -542,13 +542,10 @@ const LogsBigQuery: React.FC = () => {
     const now = Date.now();
     const oneDay = 24 * 60 * 60 * 1000;
 
-    // If custom range is set, use it
+    // A custom range covers whole UTC days, because the rows show UTC.
     if (customStartDate && customEndDate) {
-      const startTs = new Date(customStartDate + 'T00:00:00').getTime();
-      const endTs = new Date(customEndDate + 'T23:59:59').getTime();
-      if (!Number.isNaN(startTs) && !Number.isNaN(endTs)) {
-        return { start: startTs, end: endTs };
-      }
+      const range = utcDayRange(customStartDate, customEndDate);
+      if (range) return range;
     }
 
     switch (dateRange) {
@@ -604,8 +601,7 @@ const LogsBigQuery: React.FC = () => {
       return;
     }
 
-    const parsedTimestamp = manualLogTimestamp ? new Date(manualLogTimestamp).getTime() : Date.now();
-    const timestamp = Number.isNaN(parsedTimestamp) ? Date.now() : parsedTimestamp;
+    const timestamp = parseUtcDateTimeValue(manualLogTimestamp) ?? Date.now();
 
     setManualLogSaving(true);
     setManualLogSaveError(null);
@@ -702,17 +698,8 @@ const LogsBigQuery: React.FC = () => {
           websiteId: website.id,
           websiteName: website.name,
           websiteUrl: website.url,
-          time: new Date(entry.timestamp).toLocaleTimeString('en-US', {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hour12: false
-          }),
-          date: new Date(entry.timestamp).toLocaleDateString('en-US', {
-            year: 'numeric',
-            month: 'short',
-            day: 'numeric'
-          }),
+          time: formatLogTime(entry.timestamp),
+          date: formatLogDate(entry.timestamp),
           timezone: website.timezone || undefined,
           localTime: website.timezone ? (() => {
             try {
@@ -930,17 +917,8 @@ const LogsBigQuery: React.FC = () => {
       websiteId: entry.websiteId,
       websiteName: selectedCheck.name,
       websiteUrl: selectedCheck.url,
-      time: new Date(entry.timestamp).toLocaleTimeString('en-US', {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false
-      }),
-      date: new Date(entry.timestamp).toLocaleDateString('en-US', {
-        year: 'numeric',
-        month: 'short',
-        day: 'numeric'
-      }),
+      time: formatLogTime(entry.timestamp),
+      date: formatLogDate(entry.timestamp),
       timezone: selectedCheck.timezone || undefined,
       localTime: selectedCheck.timezone ? (() => {
         try {
@@ -1489,7 +1467,7 @@ const LogsBigQuery: React.FC = () => {
                 onChange={(event) => setManualLogTimestamp(event.target.value)}
                 className="h-9"
               />
-              <div className="text-xs text-muted-foreground">Local time</div>
+              <div className="text-xs text-muted-foreground">UTC, like the log</div>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="manual-log-status" className="text-xs">Status</Label>

@@ -9,6 +9,7 @@ import { formatResponseTime } from '../../utils/formatters';
 import { copyToClipboard, copyRowData } from '../../utils/clipboard';
 import { CopyGlyph, useCopiedKey } from '../ui/CopyGlyph';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../ui/Tooltip";
+import { formatLogDateTime } from '../../lib/logs-view';
 import { apiClient } from '../../api/client';
 import type { LogNote } from '../../api/types';
 import type { LogEntry } from '../../types/log-entry';
@@ -445,7 +446,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
                                 >
                                   <div className="flex items-center justify-between gap-2">
                                     <div className="text-xs text-muted-foreground">
-                                      {new Date(note.createdAt).toLocaleString()}
+                                      {formatLogDateTime(note.createdAt)}
                                       {isEdited ? ' (edited)' : ''}
                                     </div>
                                     {canComment && (

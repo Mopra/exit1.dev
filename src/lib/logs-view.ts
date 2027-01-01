@@ -119,8 +119,44 @@ export const getSlowStageTags = (entry: LogEntry) => {
     }));
 };
 
-export const formatLocalDateTimeValue = (timestamp: number) => {
+// Every time on the Logs page is UTC: the rows, the details sheet, manual
+// entries and the custom date range. h23 because `hour12: false` prints
+// midnight as 24:00:00 in Chrome.
+export const formatLogTime = (timestamp: number) =>
+  new Date(timestamp).toLocaleTimeString('en-US', {
+    timeZone: 'UTC',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+
+export const formatLogDate = (timestamp: number) =>
+  new Date(timestamp).toLocaleDateString('en-US', {
+    timeZone: 'UTC',
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+
+export const formatLogDateTime = (timestamp: number) =>
+  `${formatLogDate(timestamp)}, ${formatLogTime(timestamp)} UTC`;
+
+// Value for a datetime-local input that holds a UTC time. '' when the timestamp is broken.
+export const formatUtcDateTimeValue = (timestamp: number) => {
   const date = new Date(timestamp);
-  const pad = (value: number) => String(value).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return Number.isNaN(date.getTime()) ? '' : date.toISOString().slice(0, 16);
+};
+
+// Reads a datetime-local value as UTC. null when it is empty or not a time.
+export const parseUtcDateTimeValue = (value: string): number | null => {
+  const timestamp = value ? new Date(`${value}Z`).getTime() : NaN;
+  return Number.isNaN(timestamp) ? null : timestamp;
+};
+
+// First and last millisecond of a range of UTC days, both given as YYYY-MM-DD.
+export const utcDayRange = (startDay: string, endDay: string): { start: number; end: number } | null => {
+  const start = new Date(`${startDay}T00:00:00.000Z`).getTime();
+  const end = new Date(`${endDay}T23:59:59.999Z`).getTime();
+  return Number.isNaN(start) || Number.isNaN(end) ? null : { start, end };
 };

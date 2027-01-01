@@ -5,6 +5,7 @@ import { Badge, CHECK_INTERVALS, GlowCard, StatusBadge } from '../ui';
 import { formatDistanceToNow } from 'date-fns';
 import { Info, List, Plus, Search, Settings } from 'lucide-react';
 import type { Website } from '../../types';
+import { formatLogDateTime } from '../../lib/logs-view';
 import { formatLastChecked, formatNextRun, formatResponseTime } from '../../utils/formatters.tsx';
 
 interface LogsEmptyStateProps {
@@ -130,7 +131,7 @@ export const LogsEmptyState: React.FC<LogsEmptyStateProps> = ({
                     <span className="text-muted-foreground">Last event</span>
                     <span
                       className="font-mono"
-                      title={lastEventAt ? new Date(lastEventAt).toLocaleString() : undefined}
+                      title={lastEventAt ? formatLogDateTime(lastEventAt) : undefined}
                     >
                       {getLastEventLabel(lastEventAt, lastEventStatus)}
                     </span>
