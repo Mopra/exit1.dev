@@ -1,6 +1,8 @@
 import * as logger from "firebase-functions/logger";
 import { CheckSeverity, Website, WebhookSettings, WebhookEvent, EmailSettings, SmsSettings } from './types';
 import { normalizeEventList } from './webhook-events';
+import { daysLeftText, domainAlertCopy, type DomainAlertCopy } from './domain-alert-copy';
+import type { DomainNotice } from './domain-expiry-policy';
 import { firestore } from './init';
 import {
   formatDateForCheck,
@@ -9,6 +11,7 @@ import {
   getEmailRecipientsForCheck,
   getSmsRecipients,
   getWebhookTrackerKey,
+  resolveSmsTier,
   maskEmail,
   maskPhone,
   resolvePerFolder,
@@ -16,7 +19,7 @@ import {
 } from './alert-helpers';
 import { cleanSubject, capEmailRecipients, safeHref } from './alert-email';
 import { DISCORD_NO_MENTIONS, escapeSlack, isTelegramChatLinked, TELEGRAM_UNLINKED_ERROR } from './alert-webhook';
-import { sendSmsMessage } from './alert-sms';
+import { deliverSmsAlert, normalizeSmsBody, sendSmsMessage } from './alert-sms';
 import { sendTransactionalEmail } from './email-send';
 import {
   PAGERDUTY_EVENTS_URL,
@@ -40,6 +43,12 @@ import { guardedFetch } from './guarded-fetch';
 // TYPES
 // ============================================================================
 
+/** As many phones as one alert may reach, like MAX_SMS_RECIPIENTS_PER_ALERT in alert.ts. */
+const MAX_DOMAIN_SMS_RECIPIENTS = 10;
+
+type RenewedNotice = Extract<DomainNotice, { kind: 'renewed' }>;
+type WarningNotice = Exclude<DomainNotice, RenewedNotice>;
+
 interface DomainAlertPayload {
   event: WebhookEvent;
   checkId: string;
@@ -47,9 +56,14 @@ interface DomainAlertPayload {
   checkUrl: string;
   checkSeverity?: CheckSeverity;
   domain: string;
-  daysUntilExpiry: number;
+  /** Which of the warnings this is. Two of them share an event with another. */
+  notice: WarningNotice['kind'];
+  message: string;
+  /** Left out when the registry gives no date. Below 0 once it has expired. */
+  daysUntilExpiry?: number;
   expiryDate?: number;
   registrar?: string;
+  /** The threshold that was crossed, 0 for a warning that has none. */
   threshold: number;
   timestamp: number;
 }
@@ -73,16 +87,15 @@ interface DomainRenewalPayload {
 /**
  * Trigger domain expiry alert (used by domain-intelligence.ts)
  */
-export async function triggerDomainAlert(
-  check: Website,
-  threshold: number,
-  daysUntilExpiry: number
-): Promise<void> {
+export async function triggerDomainAlert(check: Website, notice: WarningNotice): Promise<void> {
   const domainExpiry = check.domainExpiry;
   if (!domainExpiry) return;
   if (check.agentUnclaimed) return; // see Website.agentUnclaimed
 
-  const event: WebhookEvent = daysUntilExpiry <= 0 ? 'domain_expired' : 'domain_expiring';
+  const copy = domainAlertCopy(notice, domainExpiry.domain);
+  const { event } = copy;
+  const { daysUntilExpiry } = notice;
+  const threshold = notice.kind === 'expiring' ? notice.threshold : 0;
 
   const payload: DomainAlertPayload = {
     event,
@@ -91,7 +104,9 @@ export async function triggerDomainAlert(
     checkUrl: check.url,
     ...(check.severity != null ? { checkSeverity: check.severity } : {}),
     domain: domainExpiry.domain,
-    daysUntilExpiry,
+    notice: notice.kind,
+    message: copy.message,
+    ...(daysUntilExpiry !== undefined ? { daysUntilExpiry } : {}),
     expiryDate: domainExpiry.expiryDate,
     registrar: domainExpiry.registrar,
     threshold,
@@ -100,18 +115,19 @@ export async function triggerDomainAlert(
 
   logger.info(`Triggering domain alert for ${domainExpiry.domain}`, {
     event,
+    notice: notice.kind,
     daysUntilExpiry,
     threshold
   });
 
   // Send webhooks
-  await dispatchDomainWebhooks(check.userId, event, payload, check.id, check.folder);
+  await dispatchDomainWebhooks(check.userId, event, payload, copy, check.id, check.folder);
 
   // Send email
-  await sendDomainAlertEmail(check.userId, check, payload);
+  await sendDomainAlertEmail(check.userId, check, payload, copy);
 
-  // Send SMS (Nano only, domain alerts are critical)
-  await sendDomainAlertSms(check.userId, check, payload);
+  // Send SMS, under the same plan and budget rules as every other SMS
+  if (copy.sms) await sendDomainAlertSms(check.userId, check, event, copy.sms);
 }
 
 // ============================================================================
@@ -123,13 +139,15 @@ export async function triggerDomainAlert(
  */
 export async function triggerDomainRenewalAlert(
   check: Website,
-  newExpiryDate: number
+  notice: RenewedNotice
 ): Promise<void> {
   const domainExpiry = check.domainExpiry;
   if (!domainExpiry) return;
   if (check.agentUnclaimed) return; // see Website.agentUnclaimed
 
-  const event: WebhookEvent = 'domain_renewed';
+  const copy = domainAlertCopy(notice, domainExpiry.domain);
+  const { event } = copy;
+  const { oldExpiryDate, newExpiryDate } = notice;
 
   const payload: DomainRenewalPayload = {
     event,
@@ -137,22 +155,22 @@ export async function triggerDomainRenewalAlert(
     checkName: check.name,
     ...(check.severity != null ? { checkSeverity: check.severity } : {}),
     domain: domainExpiry.domain,
-    oldExpiryDate: domainExpiry.expiryDate,
+    ...(oldExpiryDate ? { oldExpiryDate } : {}),
     newExpiryDate,
     registrar: domainExpiry.registrar,
     timestamp: Date.now(),
   };
 
   logger.info(`Triggering domain renewal alert for ${domainExpiry.domain}`, {
-    oldExpiryDate: domainExpiry.expiryDate,
+    oldExpiryDate,
     newExpiryDate
   });
 
   // Send webhooks
-  await dispatchDomainWebhooks(check.userId, event, payload, check.id, check.folder);
+  await dispatchDomainWebhooks(check.userId, event, payload, copy, check.id, check.folder);
 
   // Send email (positive event)
-  await sendDomainRenewalEmail(check.userId, check, payload);
+  await sendDomainRenewalEmail(check.userId, check, payload, copy);
 
   // SMS not needed for renewals (positive event)
 }
@@ -168,6 +186,7 @@ async function dispatchDomainWebhooks(
   userId: string,
   event: WebhookEvent,
   payload: DomainAlertPayload | DomainRenewalPayload,
+  copy: DomainAlertCopy,
   checkId: string,
   checkFolder?: string | null
 ): Promise<void> {
@@ -189,7 +208,7 @@ async function dispatchDomainWebhooks(
       });
 
     await Promise.allSettled(
-      webhooks.map(webhook => sendDomainWebhook(webhook, payload))
+      webhooks.map(webhook => sendDomainWebhook(webhook, payload, copy))
     );
   } catch (error) {
     logger.warn('Failed to dispatch domain webhooks', { error, userId });
@@ -205,8 +224,17 @@ async function dispatchDomainWebhooks(
  */
 async function sendDomainWebhook(
   webhook: WebhookSettings,
-  payload: DomainAlertPayload | DomainRenewalPayload
+  payload: DomainAlertPayload | DomainRenewalPayload,
+  copy: DomainAlertCopy
 ): Promise<void> {
+  const { emoji, label: statusText } = copy;
+  // The days left are worth a line while the domain runs on its own date.
+  const expiresIn = 'notice' in payload && payload.notice === 'expiring' && payload.daysUntilExpiry !== undefined
+    ? daysLeftText(payload.daysUntilExpiry)
+    : null;
+  // What to do about it. The plain warning and the renewal speak for themselves.
+  const advice = 'notice' in payload && payload.notice !== 'expiring' ? payload.message : null;
+
   const isSlack = webhook.webhookType === 'slack' || webhook.webhookType === 'pumble' || webhook.url.includes('hooks.slack.com') || webhook.url.includes('api.pumble.com') || webhook.url.includes('hooks.pumble.com');
   const isDiscord = webhook.webhookType === 'discord' || webhook.url.includes('discord.com') || webhook.url.includes('discordapp.com');
   const isTeams = webhook.webhookType === 'teams' || webhook.url.includes('.webhook.office.com') || webhook.url.includes('.logic.azure.com');
@@ -226,19 +254,14 @@ async function sendDomainWebhook(
     if (isPushover && !credentials) {
       throw new Error('Pushover webhook URL is missing token or user key');
     }
-    const emoji = payload.event === 'domain_expired' ? '🚨'
-      : payload.event === 'domain_expiring' ? '⏰'
-      : '🎉';
-    const statusText = payload.event === 'domain_expired' ? 'EXPIRED'
-      : payload.event === 'domain_expiring' ? 'EXPIRING SOON'
-      : 'RENEWED';
     const title = `${emoji} Domain ${statusText}: ${payload.domain}`;
     const lines: string[] = [];
-    if ('daysUntilExpiry' in payload) lines.push(`Expires in: ${payload.daysUntilExpiry} days`);
+    if (expiresIn) lines.push(`Expires in: ${expiresIn}`);
     if ('expiryDate' in payload && payload.expiryDate) lines.push(`Expiry date: ${new Date(payload.expiryDate).toLocaleDateString()}`);
     if ('newExpiryDate' in payload) lines.push(`New expiry: ${new Date(payload.newExpiryDate).toLocaleDateString()}`);
     if ('registrar' in payload && payload.registrar) lines.push(`Registrar: ${payload.registrar}`);
     lines.push(`Check: ${payload.checkName}`);
+    if (advice) lines.push(advice);
     if (!credentials) {
       // Send-time backstop: our bot only messages a chat this account linked.
       if (!(await isTelegramChatLinked(webhook.userId, webhook.url))) {
@@ -272,9 +295,6 @@ async function sendDomainWebhook(
       throw new Error('PagerDuty webhook URL is missing the routing_key query parameter');
     }
     const { action, severity } = mapEventToPagerDuty(payload.event);
-    const statusText = payload.event === 'domain_expired' ? 'EXPIRED'
-      : payload.event === 'domain_expiring' ? 'EXPIRING SOON'
-      : 'RENEWED';
     const summary = `Domain ${statusText}: ${payload.domain}`;
     const details: Record<string, unknown> = {
       domain: payload.domain,
@@ -284,6 +304,7 @@ async function sendDomainWebhook(
     if ('expiryDate' in payload && payload.expiryDate) details.expiry_date = new Date(payload.expiryDate).toISOString();
     if ('newExpiryDate' in payload) details.new_expiry_date = new Date(payload.newExpiryDate).toISOString();
     if ('registrar' in payload && payload.registrar) details.registrar = payload.registrar;
+    if (advice) details.message = advice;
 
     body = JSON.stringify(buildPagerDutyEnvelope({
       routingKey,
@@ -298,13 +319,11 @@ async function sendDomainWebhook(
     requestUrl = PAGERDUTY_EVENTS_URL;
   } else if (isOpsgenie) {
     const { priority, isResolve } = mapEventToOpsgenie(payload.event);
-    const statusText = payload.event === 'domain_expired' ? 'EXPIRED'
-      : payload.event === 'domain_expiring' ? 'EXPIRING SOON'
-      : 'RENEWED';
     const descriptionLines = [`Domain: ${payload.domain}`, `Check: ${payload.checkName}`];
-    if ('daysUntilExpiry' in payload) descriptionLines.push(`Expires in: ${payload.daysUntilExpiry} days`);
+    if (expiresIn) descriptionLines.push(`Expires in: ${expiresIn}`);
     if ('newExpiryDate' in payload) descriptionLines.push(`New expiry: ${new Date(payload.newExpiryDate).toLocaleDateString()}`);
     if ('registrar' in payload && payload.registrar) descriptionLines.push(`Registrar: ${payload.registrar}`);
+    if (advice) descriptionLines.push(advice);
 
     const details: Record<string, string> = { domain: payload.domain, check: payload.checkName };
     if ('daysUntilExpiry' in payload) details.days_until_expiry = String(payload.daysUntilExpiry);
@@ -324,42 +343,28 @@ async function sendDomainWebhook(
     body = JSON.stringify(delivery.body);
     requestUrl = delivery.url;
   } else if (isSlack) {
-    const emoji = payload.event === 'domain_expired' ? '🚨' :
-                  payload.event === 'domain_expiring' ? '⏰' : '🎉';
-    const statusText = payload.event === 'domain_expired' ? 'EXPIRED' :
-                      payload.event === 'domain_expiring' ? 'EXPIRING SOON' : 'RENEWED';
 
     let message = `${emoji} *Domain ${statusText}*\nDomain: ${escapeSlack(payload.domain)}`;
-    if ('daysUntilExpiry' in payload) {
-      message += `\nExpires in: ${payload.daysUntilExpiry} days`;
-    }
+    if (expiresIn) message += `\nExpires in: ${expiresIn}`;
     if ('newExpiryDate' in payload) {
       message += `\nNew expiry: ${new Date(payload.newExpiryDate).toLocaleDateString()}`;
     }
     message += `\nCheck: ${escapeSlack(payload.checkName)}`;
+    if (advice) message += `\n${advice}`;
 
     body = JSON.stringify({ text: message });
   } else if (isDiscord) {
-    const emoji = payload.event === 'domain_expired' ? '🚨' :
-                  payload.event === 'domain_expiring' ? '⏰' : '🎉';
-    const statusText = payload.event === 'domain_expired' ? 'EXPIRED' :
-                      payload.event === 'domain_expiring' ? 'EXPIRING SOON' : 'RENEWED';
 
     let message = `${emoji} **Domain ${statusText}**\nDomain: ${payload.domain}`;
-    if ('daysUntilExpiry' in payload) {
-      message += `\nExpires in: ${payload.daysUntilExpiry} days`;
-    }
+    if (expiresIn) message += `\nExpires in: ${expiresIn}`;
     if ('newExpiryDate' in payload) {
       message += `\nNew expiry: ${new Date(payload.newExpiryDate).toLocaleDateString()}`;
     }
     message += `\nCheck: ${payload.checkName}`;
+    if (advice) message += `\n${advice}`;
 
     body = JSON.stringify({ content: message, allowed_mentions: DISCORD_NO_MENTIONS });
   } else if (isTeams) {
-    const emoji = payload.event === 'domain_expired' ? '🚨' :
-                  payload.event === 'domain_expiring' ? '⏰' : '🎉';
-    const statusText = payload.event === 'domain_expired' ? 'EXPIRED' :
-                      payload.event === 'domain_expiring' ? 'EXPIRING SOON' : 'RENEWED';
     const summaryText = `${emoji} Domain ${statusText}: ${payload.domain}`;
     const containerStyle = payload.event === 'domain_expired' ? 'attention' :
                           payload.event === 'domain_expiring' ? 'warning' : 'good';
@@ -367,13 +372,12 @@ async function sendDomainWebhook(
     const facts: { title: string; value: string }[] = [
       { title: "Domain", value: payload.domain },
     ];
-    if ('daysUntilExpiry' in payload) {
-      facts.push({ title: "Expires in", value: `${payload.daysUntilExpiry} days` });
-    }
+    if (expiresIn) facts.push({ title: "Expires in", value: expiresIn });
     if ('newExpiryDate' in payload) {
       facts.push({ title: "New expiry", value: new Date(payload.newExpiryDate).toLocaleDateString() });
     }
     facts.push({ title: "Check", value: payload.checkName });
+    if (advice) facts.push({ title: "What to do", value: advice });
 
     body = JSON.stringify({
       type: "message",
@@ -409,10 +413,6 @@ async function sendDomainWebhook(
       }],
     });
   } else {
-    const emoji = payload.event === 'domain_expired' ? '🚨' :
-                  payload.event === 'domain_expiring' ? '⏰' : '🎉';
-    const statusText = payload.event === 'domain_expired' ? 'EXPIRED' :
-                      payload.event === 'domain_expiring' ? 'EXPIRING SOON' : 'RENEWED';
     const domain = 'domain' in payload ? payload.domain : '';
 
     body = JSON.stringify({
@@ -484,7 +484,8 @@ async function sendDomainWebhook(
 async function sendDomainAlertEmail(
   userId: string,
   check: Website,
-  payload: DomainAlertPayload
+  payload: DomainAlertPayload,
+  copy: DomainAlertCopy
 ): Promise<void> {
   try {
     // Get email settings
@@ -519,21 +520,20 @@ async function sendDomainAlertEmail(
     if (!shouldSend) return;
 
     const isExpired = payload.event === 'domain_expired';
-    const subject = cleanSubject(isExpired
-      ? `DOMAIN EXPIRED: ${payload.domain}`
-      : `Domain Expiring Soon: ${payload.domain} (${payload.daysUntilExpiry} days)`);
+    const days = payload.notice === 'expiring' ? payload.daysUntilExpiry : undefined;
+    const subject = cleanSubject(copy.subject);
     const esc = escapeHtml;
 
     const formatDate = (timestamp?: number) => formatDateOnlyForCheck(timestamp, check.timezone);
 
     const urgencyColor = isExpired ? '#ef4444' :
-                         payload.daysUntilExpiry <= 7 ? '#f97316' :
-                         payload.daysUntilExpiry <= 14 ? '#eab308' : '#3b82f6';
+                         days === undefined || days <= 7 ? '#f97316' :
+                         days <= 14 ? '#eab308' : '#3b82f6';
 
     const html = `
       <div style="font-family:Inter,ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;line-height:1.6;padding:16px;background:#0b1220;color:#e2e8f0">
         <div style="max-width:560px;margin:0 auto;background:rgba(2,6,23,0.6);backdrop-filter:blur(12px);border:1px solid rgba(148,163,184,0.15);border-radius:12px;padding:20px">
-          <h2 style="margin:0 0 8px 0;color:${urgencyColor}">${isExpired ? '🚨' : '⏰'} ${esc(subject)}</h2>
+          <h2 style="margin:0 0 8px 0;color:${urgencyColor}">${copy.emoji} ${esc(subject)}</h2>
           <p style="margin:0 0 12px 0;color:#94a3b8">${esc(formatDateForCheck(new Date(), check.timezone))}</p>
 
           <div style="margin:12px 0;padding:12px;border-radius:8px;background:rgba(14,165,233,0.08);border:1px solid ${urgencyColor}40">
@@ -542,13 +542,11 @@ async function sendDomainAlertEmail(
             <div><strong>URL:</strong> <a href="${safeHref(check.url)}" style="color:#38bdf8">${esc(check.url)}</a></div>
             ${payload.registrar ? `<div><strong>Registrar:</strong> ${esc(payload.registrar)}</div>` : ''}
             <div><strong>Expiry Date:</strong> ${esc(formatDate(payload.expiryDate))}</div>
-            ${!isExpired ? `<div style="font-size:18px;font-weight:bold;margin-top:8px;color:${urgencyColor}">Expires in ${esc(payload.daysUntilExpiry)} days</div>` : ''}
+            ${days !== undefined ? `<div style="font-size:18px;font-weight:bold;margin-top:8px;color:${urgencyColor}">Expires in ${esc(daysLeftText(days))}</div>` : ''}
           </div>
 
           <p style="margin:16px 0 0 0;color:#94a3b8">
-            ${isExpired
-              ? 'Your domain has expired. Renew immediately to avoid losing it.'
-              : 'Renew your domain before it expires to avoid service disruption.'}
+            ${esc(copy.message)}
           </p>
         </div>
       </div>
@@ -580,7 +578,8 @@ async function sendDomainAlertEmail(
 async function sendDomainRenewalEmail(
   userId: string,
   check: Website,
-  payload: DomainRenewalPayload
+  payload: DomainRenewalPayload,
+  copy: DomainAlertCopy
 ): Promise<void> {
   try {
     // Get email settings
@@ -614,7 +613,7 @@ async function sendDomainRenewalEmail(
 
     const formatDate = (timestamp?: number) => formatDateOnlyForCheck(timestamp, check.timezone);
 
-    const subject = cleanSubject(`Domain Renewed: ${payload.domain}`);
+    const subject = cleanSubject(copy.subject);
     const esc = escapeHtml;
 
     const html = `
@@ -632,7 +631,7 @@ async function sendDomainRenewalEmail(
           </div>
 
           <p style="margin:16px 0 0 0;color:#94a3b8">
-            Your domain registration has been extended. No further action is needed.
+            ${esc(copy.message)}
           </p>
         </div>
       </div>
@@ -658,12 +657,14 @@ async function sendDomainRenewalEmail(
 // ============================================================================
 
 /**
- * Send domain expiry alert SMS (Nano only)
+ * Send domain expiry alert SMS. Plan, hourly and monthly budget and the
+ * throttle are those of every other SMS (see alert.ts).
  */
 async function sendDomainAlertSms(
   userId: string,
   check: Website,
-  payload: DomainAlertPayload
+  event: WebhookEvent,
+  text: string
 ): Promise<void> {
   try {
     // Get SMS settings
@@ -675,16 +676,16 @@ async function sendDomainAlertSms(
     if (!smsSettings.enabled || smsRecipients.length === 0) return;
 
     // Domain alert filtering: respect checkFilter mode and per-check/per-folder overrides
-    const globalAllows = normalizeEventList(smsSettings.events).includes(payload.event);
+    const globalAllows = normalizeEventList(smsSettings.events).includes(event);
     const perCheck = smsSettings.perCheck?.[check.id];
     const perCheckEnabled = perCheck && 'enabled' in perCheck ? perCheck.enabled : undefined;
-    const perCheckAllows = perCheck?.events ? perCheck.events.includes(payload.event) : undefined;
+    const perCheckAllows = perCheck?.events ? perCheck.events.includes(event) : undefined;
     const perFolder = !perCheck ? resolvePerFolder(smsSettings, check.folder) : undefined;
     const perFolderEnabled = perFolder && 'enabled' in perFolder ? perFolder.enabled : undefined;
-    const perFolderAllows = perFolder?.events ? perFolder.events.includes(payload.event) : undefined;
+    const perFolderAllows = perFolder?.events ? perFolder.events.includes(event) : undefined;
     const smsCheckFilterMode = smsSettings.checkFilter?.mode;
     const smsDefaultEventsAllow = smsSettings.checkFilter?.defaultEvents
-      ? smsSettings.checkFilter.defaultEvents.includes(payload.event) : undefined;
+      ? smsSettings.checkFilter.defaultEvents.includes(event) : undefined;
     const shouldSend = perCheckEnabled === false ? false
       : perCheck ? (perCheckAllows ?? globalAllows)
       : perFolderEnabled === false ? false
@@ -694,30 +695,36 @@ async function sendDomainAlertSms(
       : true;
     if (!shouldSend) return;
 
-    const isExpired = payload.event === 'domain_expired';
-    const body = isExpired
-      ? `DOMAIN EXPIRED: ${payload.domain} - Renew immediately!`
-      : `Domain ${payload.domain} expires in ${payload.daysUntilExpiry} days. Renew soon.`;
+    const smsTier = await resolveSmsTier(check);
+    if (smsTier !== 'pro') return;
 
-    // Send to all recipients, continuing even if some fail
-    const results: { recipient: string; success: boolean; error?: string }[] = [];
-    for (const recipient of smsRecipients) {
-      try {
-        await sendSmsMessage(recipient, body);
-        logger.info(`Domain alert SMS sent to ${maskPhone(recipient)}`);
-        results.push({ recipient, success: true });
-      } catch (recipientError) {
-        const errorMsg = recipientError instanceof Error ? recipientError.message : String(recipientError);
-        logger.error(`Domain alert SMS failed to ${maskPhone(recipient)}: ${errorMsg}`);
-        results.push({ recipient, success: false, error: errorMsg });
-      }
+    const recipients = smsRecipients.slice(0, MAX_DOMAIN_SMS_RECIPIENTS);
+    if (recipients.length < smsRecipients.length) {
+      logger.warn(`Domain alert SMS cut to the per-alert ceiling for user ${userId}: ${recipients.length}/${smsRecipients.length}`);
     }
-    // Log summary if any succeeded
-    const successCount = results.filter(r => r.success).length;
-    if (successCount > 0 && successCount < results.length) {
-      const failedRecipients = results.filter(r => !r.success).map(r => maskPhone(r.recipient));
-      logger.warn(`Domain alert SMS partially delivered: ${successCount}/${results.length} succeeded. Failed: ${failedRecipients.join(', ')}`);
-    }
+
+    const outcome = await deliverSmsAlert({
+      website: check,
+      eventType: event,
+      smsTier,
+      send: async () => {
+        // Send to all recipients, continuing even if some fail
+        let sent = 0;
+        for (const recipient of recipients) {
+          try {
+            await sendSmsMessage(recipient, normalizeSmsBody(text));
+            sent++;
+            logger.info(`Domain alert SMS sent to ${maskPhone(recipient)}`);
+          } catch (recipientError) {
+            const errorMsg = recipientError instanceof Error ? recipientError.message : String(recipientError);
+            logger.error(`Domain alert SMS failed to ${maskPhone(recipient)}: ${errorMsg}`);
+          }
+        }
+        // Counts as a failed delivery only when nobody got it
+        if (sent === 0) throw new Error(`All ${recipients.length} domain alert SMS failed`);
+      },
+    });
+    if (outcome !== 'sent') logger.warn(`Domain alert SMS not sent for user ${userId}: ${outcome}`);
   } catch (error) {
     logger.warn('Failed to send domain alert SMS', { error, userId });
   }

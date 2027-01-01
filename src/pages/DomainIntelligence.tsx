@@ -33,7 +33,7 @@ import type { DomainIntelligenceItem } from '../types';
 import { cn } from '@/lib/utils';
 import { normalizeFolder, getFolderName, getFolderTheme } from '@/lib/folder-utils';
 import { formatLongDate, formatRelativeTime } from '@/lib/format-date';
-import { isExpiryDateMissing, NO_EXPIRY_DATE_TEXT } from '@/lib/domain-expiry-view';
+import { daysLeftLabel, getRegistryProblem, isExpiryDateMissing, NO_EXPIRY_DATE_TEXT } from '@/lib/domain-expiry-view';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import {
   Dialog,
@@ -525,6 +525,8 @@ const AddDomainModal: React.FC<AddDomainModalProps> = ({ onClose }) => {
   );
 };
 
+const MAX_FAILURE_TOASTS = 3;
+
 // Enable Domain Modal (self-contained — mounts only when open)
 interface EnableDomainModalProps {
   onClose: () => void;
@@ -578,7 +580,12 @@ const EnableDomainModal: React.FC<EnableDomainModalProps> = ({
         toast.success(`Enabled Domain Intelligence for ${successCount} check(s). Domains will be checked within 6 hours, or use "Check now" for immediate results.`);
       }
 
-      failures.forEach(failure => {
+      // One message per check is too many after a large selection.
+      const shown = failures.slice(0, MAX_FAILURE_TOASTS);
+      if (failures.length > shown.length) {
+        toast.error(`${failures.length - shown.length} more check(s) could not be enabled`);
+      }
+      shown.forEach(failure => {
         const checkName = availableChecks.find(c => c.id === failure.checkId)?.name || failure.checkId;
         toast.error(`${checkName}: ${failure.error}`);
       });
@@ -861,6 +868,7 @@ const DomainSettingsPanel: React.FC<DomainSettingsPanelProps> = ({
   if (!domain) return null;
 
   const expiryUnavailable = isExpiryDateMissing(domain);
+  const registryProblem = getRegistryProblem(domain.registryStatus);
   
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -889,11 +897,11 @@ const DomainSettingsPanel: React.FC<DomainSettingsPanelProps> = ({
                   ) : (
                     <span className={cn(
                       "font-mono font-medium",
-                      domain.daysUntilExpiry !== undefined && domain.daysUntilExpiry <= 7 ? "text-destructive" :
-                      domain.daysUntilExpiry !== undefined && domain.daysUntilExpiry <= 30 ? "text-warning" :
+                      registryProblem?.variant === 'destructive' || (domain.daysUntilExpiry !== undefined && domain.daysUntilExpiry <= 7) ? "text-destructive" :
+                      registryProblem || (domain.daysUntilExpiry !== undefined && domain.daysUntilExpiry <= 30) ? "text-warning" :
                       "text-success"
                     )}>
-                      {domain.daysUntilExpiry !== undefined ? `${domain.daysUntilExpiry} days` : '—'}
+                      {domain.daysUntilExpiry !== undefined ? daysLeftLabel(domain.daysUntilExpiry) : 'Unknown'}
                     </span>
                   )}
                 </div>
@@ -903,8 +911,13 @@ const DomainSettingsPanel: React.FC<DomainSettingsPanelProps> = ({
                 </div>
                 <div className="flex justify-between items-center">
                   <span className="text-sm text-muted-foreground">Next check</span>
-                  <span className="text-sm">{domain.nextCheckAt ? formatRelativeTime(domain.nextCheckAt, true) : '—'}</span>
+                  <span className="text-sm">{domain.nextCheckAt ? formatRelativeTime(domain.nextCheckAt, true) : 'Unknown'}</span>
                 </div>
+                {registryProblem && (
+                  <p className={cn("text-sm", registryProblem.variant === 'destructive' ? "text-destructive" : "text-warning")}>
+                    {registryProblem.text}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1045,7 +1058,7 @@ const DomainSettingsPanel: React.FC<DomainSettingsPanelProps> = ({
                     })}
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    You'll receive alerts when the domain is within these thresholds of expiration.
+                    You'll receive alerts when the domain is within these thresholds of expiration, and once more if it expires.
                   </p>
                 </>
               )}

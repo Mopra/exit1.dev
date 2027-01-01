@@ -11,6 +11,7 @@ import * as logger from 'firebase-functions/logger';
 import { firestore } from './init';
 import { queryWhois } from './whois-client';
 import { guardedFetch } from './guarded-fetch';
+import { daysUntil } from './domain-expiry-policy';
 
 // RDAP Bootstrap URL from IANA
 const RDAP_BOOTSTRAP_URL = 'https://data.iana.org/rdap/dns.json';
@@ -164,7 +165,7 @@ async function getRdapServerForTld(tld: string): Promise<string> {
 /**
  * Parse RDAP response into normalized DomainInfo
  */
-function parseRdapResponse(response: RdapResponse): RdapDomainInfo {
+export function parseRdapResponse(response: RdapResponse): RdapDomainInfo {
   const events = response.events || [];
   
   let expiryDate: number | undefined;
@@ -172,12 +173,17 @@ function parseRdapResponse(response: RdapResponse): RdapDomainInfo {
   let updatedDate: number | undefined;
   
   for (const event of events) {
+    // The standard asks for 2027-02-03T... Anything else could be misread.
+    if (!/^\d{4}-\d{2}-\d{2}/.test(event.eventDate)) continue;
     const date = new Date(event.eventDate).getTime();
     if (isNaN(date)) continue;
     
     switch (event.eventAction.toLowerCase()) {
       case 'expiration':
         expiryDate = date;
+        break;
+      case 'soft expiration': // .is: the day the paid period ends
+        expiryDate ??= date;
         break;
       case 'registration':
         createdDate = date;
@@ -227,11 +233,7 @@ function parseRdapResponse(response: RdapResponse): RdapDomainInfo {
   const nameservers = response.nameservers?.map(ns => ns.ldhName.toLowerCase()) || [];
   
   // Calculate days until expiry
-  let daysUntilExpiry: number | undefined;
-  if (expiryDate) {
-    const now = Date.now();
-    daysUntilExpiry = Math.floor((expiryDate - now) / (24 * 60 * 60 * 1000));
-  }
+  const daysUntilExpiry = daysUntil(expiryDate, Date.now());
   
   return {
     expiryDate,
@@ -441,8 +443,8 @@ export function calculateNextCheckTime(
     intervalDays = 1;
   } else if (daysUntilExpiry > 1) {
     intervalDays = 0.5; // 12 hours
-  } else if (daysUntilExpiry > 0) {
-    intervalDays = 0.25; // 6 hours
+  } else if (daysUntilExpiry >= 0) {
+    intervalDays = 0.25; // 6 hours, also through the last day
   } else {
     // Expired, check daily for renewal
     intervalDays = 1;
@@ -464,23 +466,4 @@ export function calculateNextCheckTime(
   }
 
   return now + intervalDays * 24 * 60 * 60 * 1000;
-}
-
-/**
- * Calculate domain status based on days until expiry
- */
-export function calculateDomainStatus(daysUntilExpiry: number | undefined): 'active' | 'expiring_soon' | 'expired' | 'unknown' {
-  if (daysUntilExpiry === undefined) {
-    return 'unknown';
-  }
-  
-  if (daysUntilExpiry <= 0) {
-    return 'expired';
-  }
-  
-  if (daysUntilExpiry <= 30) {
-    return 'expiring_soon';
-  }
-  
-  return 'active';
 }

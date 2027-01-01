@@ -66,6 +66,7 @@ const MobileDomainCard: React.FC<MobileDomainCardProps> = ({
   const badge = getDomainStatusBadge(domain.status, domain.daysUntilExpiry, {
     lastCheckedAt: domain.lastCheckedAt,
     lastError: domain.lastError,
+    registryStatus: domain.registryStatus,
   });
   const isRefreshing = refreshInProgress.has(domain.checkId);
 
@@ -595,7 +596,7 @@ const DomainIntelligenceTable: React.FC<DomainIntelligenceTableProps> = ({
               ).map((item) => {
                 if (!('domain' in item)) return item as React.ReactNode;
                 const domain: DomainIntelligenceItem = item.domain;
-                const badge = getDomainStatusBadge(domain.status, domain.daysUntilExpiry, { lastCheckedAt: domain.lastCheckedAt, lastError: domain.lastError });
+                const badge = getDomainStatusBadge(domain.status, domain.daysUntilExpiry, { lastCheckedAt: domain.lastCheckedAt, lastError: domain.lastError, registryStatus: domain.registryStatus });
                 const isRefreshing = refreshInProgress.has(domain.checkId);
 
                 return (

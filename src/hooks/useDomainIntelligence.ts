@@ -3,6 +3,7 @@ import { db, auth } from '../firebase';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { apiClient } from '../api/client';
+import { getRegistryProblem } from '../lib/domain-expiry-view';
 import type { Website, DomainIntelligenceItem } from '../types';
 
 export interface UseDomainIntelligenceOptions {
@@ -132,13 +133,13 @@ export function useDomainIntelligence(
   const stats: DomainStats = useMemo(() => ({
     total: domains.length,
     expiringSoon: domains.filter(d =>
-      d.daysUntilExpiry !== undefined && d.daysUntilExpiry <= 30 && d.daysUntilExpiry > 0
+      d.daysUntilExpiry !== undefined && d.daysUntilExpiry <= 30 && d.daysUntilExpiry >= 0 && d.status !== 'expired'
     ).length,
     healthy: domains.filter(d =>
-      d.daysUntilExpiry !== undefined && d.daysUntilExpiry > 30
+      d.daysUntilExpiry !== undefined && d.daysUntilExpiry > 30 && !getRegistryProblem(d.registryStatus)
     ).length,
     expired: domains.filter(d =>
-      d.daysUntilExpiry !== undefined && d.daysUntilExpiry <= 0
+      d.status === 'expired' || (d.daysUntilExpiry !== undefined && d.daysUntilExpiry < 0)
     ).length,
     errors: domains.filter(d => d.status === 'error').length,
   }), [domains]);

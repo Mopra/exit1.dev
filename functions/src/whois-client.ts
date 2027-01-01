@@ -8,6 +8,7 @@
 
 import net from 'net';
 import type { RdapDomainInfo } from './rdap-client';
+import { daysUntil } from './domain-expiry-policy';
 import { assertPublicHost, guardedSystemLookupOption } from './ssrf-guard';
 
 // WHOIS port per RFC 3912
@@ -220,6 +221,8 @@ const FIELD_PATTERNS = {
     /Renewal date:\s*\n?\s*(.+)/i,
     /^Valid Until:\s*(.+)/im,     // SK-NIC .sk
     /^Expiration Time:\s*(.+)/im, // CNNIC .cn
+    /^Expire:\s*(.+)/im,          // .ee
+    /^Expires on\.*:\s*(.+)/im,   // .tr: "Expires on..............: 2027-Aug-22."
   ],
   createdDate: [
     /Creation Date:\s*(.+)/i,
@@ -228,6 +231,7 @@ const FIELD_PATTERNS = {
     /created:\s*(.+)/i,
     /Registered:\s*(.+)/i,
     /^Registration Time:\s*(.+)/im, // CNNIC .cn
+    /^Created on\.*:\s*(.+)/im,     // .tr
   ],
   updatedDate: [
     /Updated Date:\s*(.+)/i,
@@ -277,60 +281,64 @@ const MONTHS: Record<string, number> = {
 };
 
 /**
- * Parse a date string from a WHOIS response into a Unix timestamp.
- * Handles multiple formats:
- *   - ISO 8601: 2025-12-31T23:59:59Z
- *   - Nominet:  31-December-2025 or 00:00:00 31-Dec-2025
- *   - Compact:  2025-12-31
- *   - Slash:    31/12/2025
- *   - Dot:      2025.12.31
+ * Endings whose registry writes a numeric date with the day first and the year
+ * last ("03/02/2027" is 3 February). Seen in live answers, January 2027.
  */
-function parseWhoisDate(dateStr: string): number | undefined {
-  const trimmed = dateStr.trim();
-  if (!trimmed) return undefined;
+const DAY_FIRST_TLDS = new Set(['pt', 'rs', 'hk', 'im', 'uk']);
 
-  // 1. Try native Date parsing (ISO 8601, standard formats)
-  const native = new Date(trimmed);
-  if (!isNaN(native.getTime()) && native.getFullYear() > 1990) {
-    return native.getTime();
+/** Time zones a registry writes by name, in minutes from UTC. */
+const NAMED_ZONES: Record<string, number> = { z: 0, utc: 0, gmt: 0, clst: -180, clt: -240 };
+
+const TIME = /(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(?:([+-])(\d{2}):?(\d{2})|([a-z]{1,5})\b)?/i;
+
+/**
+ * Parse a date from a WHOIS answer, or undefined when we cannot be sure of it.
+ *
+ * Never through new Date(): that reads 03/02/2027 as 2 March, so a warning
+ * would come a month late. Understood are year first (2027-02-03, 2027.2.3,
+ * 2027/02/03), a written month in any order (3-Feb-2027, Feb 3 2027,
+ * 2027-Feb-03) and year last (03/02/2027, 03.02.2027, 03-02-2027). The last one
+ * needs to know the registry, or a day above 12 that settles the order.
+ *
+ * A date without a time is midnight UTC. A time without a zone is read as UTC,
+ * never in the zone of the machine: our servers are not all in the same one.
+ */
+export function parseWhoisDate(dateStr: string, tld: string): number | undefined {
+  const text = dateStr.trim();
+  const time = text.match(TIME);
+  const date = time ? text.replace(time[0], ' ') : text;
+
+  let ymd: [number, number, number] | undefined;
+  const yearFirst = date.match(/^\s*(\d{4})[-/.]\s*(\d{1,2})[-/.]\s*(\d{1,2})(?!\d)/);
+  const yearLast = date.match(/^\s*(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})(?!\d)/);
+  if (yearFirst) {
+    ymd = [Number(yearFirst[1]), Number(yearFirst[2]), Number(yearFirst[3])];
+  } else if (yearLast) {
+    const [a, b, year] = yearLast.slice(1).map(Number);
+    if (DAY_FIRST_TLDS.has(tld.toLowerCase()) || a > 12) ymd = [year, b, a];
+    else if (b > 12) ymd = [year, a, b];
+  } else {
+    const month = (date.match(/[a-z]{3,}/gi) ?? []).map((word) => MONTHS[word.toLowerCase()]).find((m) => m !== undefined);
+    const year = date.match(/(?<!\d)\d{4}(?!\d)/);
+    const day = date.match(/(?<!\d)\d{1,2}(?!\d)/);
+    if (month !== undefined && year && day) ymd = [Number(year[0]), month + 1, Number(day[0])];
   }
+  if (!ymd) return undefined;
 
-  // 2. Nominet format: "HH:MM:SS DD-Mon-YYYY" or "DD-Month-YYYY"
-  //    e.g., "00:00:00 31-Dec-2025" or "31-December-2025"
-  const nominetMatch = trimmed.match(
-    /(?:\d{1,2}:\d{2}:\d{2}\s+)?(\d{1,2})-(\w+)-(\d{4})/
-  );
-  if (nominetMatch) {
-    const day = parseInt(nominetMatch[1]);
-    const monthName = nominetMatch[2].toLowerCase();
-    const year = parseInt(nominetMatch[3]);
-    const month = MONTHS[monthName];
-    if (month !== undefined) {
-      return new Date(year, month, day).getTime();
-    }
-  }
+  const [year, month, day] = ymd;
+  const midnight = new Date(Date.UTC(year, month - 1, day));
+  // Date rolls 31 February over into March. That is not a date.
+  if (year < 1980 || midnight.getUTCMonth() !== month - 1 || midnight.getUTCDate() !== day) return undefined;
+  if (!time) return midnight.getTime();
 
-  // 3. DD/MM/YYYY
-  const slashDmy = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-  if (slashDmy) {
-    return new Date(
-      parseInt(slashDmy[3]),
-      parseInt(slashDmy[2]) - 1,
-      parseInt(slashDmy[1])
-    ).getTime();
-  }
-
-  // 4. YYYY.MM.DD
-  const dotYmd = trimmed.match(/^(\d{4})\.(\d{1,2})\.(\d{1,2})$/);
-  if (dotYmd) {
-    return new Date(
-      parseInt(dotYmd[1]),
-      parseInt(dotYmd[2]) - 1,
-      parseInt(dotYmd[3])
-    ).getTime();
-  }
-
-  return undefined;
+  const [hours, minutes, seconds] = [time[1], time[2], time[3] ?? '0'].map(Number);
+  if (hours > 23 || minutes > 59 || seconds > 60) return midnight.getTime();
+  const sign = time[4];
+  const offset: number | undefined = sign
+    ? (sign === '-' ? -1 : 1) * (Number(time[5]) * 60 + Number(time[6]))
+    : NAMED_ZONES[time[7]?.toLowerCase() ?? ''];
+  // No zone, or a name we do not know: at most some hours off.
+  return Date.UTC(year, month - 1, day, hours, minutes, seconds) - (offset ?? 0) * 60_000;
 }
 
 /**
@@ -474,13 +482,13 @@ export function parseWhoisResponse(rawInput: string, tld: string): RdapDomainInf
 
   // Single-value fields
   const expiryStr = extractFirst(raw, FIELD_PATTERNS.expiryDate);
-  if (expiryStr) result.expiryDate = parseWhoisDate(expiryStr);
+  if (expiryStr) result.expiryDate = parseWhoisDate(expiryStr, tld);
 
   const createdStr = extractFirst(raw, FIELD_PATTERNS.createdDate);
-  if (createdStr) result.createdDate = parseWhoisDate(createdStr);
+  if (createdStr) result.createdDate = parseWhoisDate(createdStr, tld);
 
   const updatedStr = extractFirst(raw, FIELD_PATTERNS.updatedDate);
-  if (updatedStr) result.updatedDate = parseWhoisDate(updatedStr);
+  if (updatedStr) result.updatedDate = parseWhoisDate(updatedStr, tld);
 
   result.registrar = extractFirst(raw, FIELD_PATTERNS.registrar);
   result.registrarUrl = extractFirst(raw, FIELD_PATTERNS.registrarUrl);
@@ -502,9 +510,7 @@ export function parseWhoisResponse(rawInput: string, tld: string): RdapDomainInf
 
   // Calculate daysUntilExpiry (same logic as RDAP parser)
   if (result.expiryDate) {
-    result.daysUntilExpiry = Math.floor(
-      (result.expiryDate - Date.now()) / (24 * 60 * 60 * 1000)
-    );
+    result.daysUntilExpiry = daysUntil(result.expiryDate, Date.now());
   }
 
   return result;

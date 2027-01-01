@@ -16,16 +16,30 @@ import {
   extractDomain, 
   validateDomainForRdap, 
   calculateNextCheckTime,
-  calculateDomainStatus,
   RdapDomainInfo
 } from "./rdap-client";
-import { triggerDomainAlert, triggerDomainRenewalAlert } from "./alert";
-import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV } from "./env";
+import { triggerDomainAlert, triggerDomainRenewalAlert } from "./alert-domain";
+import { daysUntil, domainStatus, nextLookAt, planDomainNotice, registryStage } from "./domain-expiry-policy";
+import { storeDomainLookup } from "./domain-expiry-repo";
+import {
+  CLERK_SECRET_KEY_PROD,
+  CLERK_SECRET_KEY_DEV,
+  DAY3_API_KEY,
+  DAY3_FROM,
+  RESEND_API_KEY,
+  RESEND_FROM,
+  TELEGRAM_BOT_TOKEN,
+  TWILIO_ACCOUNT_SID,
+  TWILIO_AUTH_TOKEN,
+  TWILIO_FROM_NUMBER,
+  TWILIO_MESSAGING_SERVICE_SID,
+} from "./env";
 import { TIER_LIMITS } from "./config";
 import { resolveAccountId } from "./team-access";
 import {
   findCheckByMonitoredDomain,
   getCheckById,
+  getChecksByIds,
   listChecksDueForDomainExpiry,
   listChecksWithDomainExpiryForAccount,
   newCheckBatch,
@@ -39,6 +53,9 @@ const DI_TIME_BUDGET_MS = 500 * 1000; // per run; the rest waits for the next ru
 const DI_UNCONFIRMED_RETRY_MS = 6 * 60 * 60 * 1000; // an owner whose tier is not confirmed: look again this much later
 const DI_MANUAL_REFRESH_RATE_LIMIT_COLLECTION = 'domainRefreshRateLimits';
 const DI_MANUAL_REFRESH_LIMIT_PER_DAY = 50;
+const DI_BULK_ENABLE_MAX = TIER_LIMITS.pro.maxChecks; // every check of the largest plan in one call
+const DI_BULK_READ_CHUNK = 300; // checks per round trip
+const DI_BULK_PARALLEL = 25; // domains enabled at a time
 
 // Default alert thresholds (days before expiry)
 export const DEFAULT_ALERT_THRESHOLDS = [30, 14, 7, 1];
@@ -125,19 +142,9 @@ export async function runDomainExpiryCheck(): Promise<void> {
     const domainExpiry = check.domainExpiry!;
     
     try {
-      const rdapData = await queryRdap(domainExpiry.domain);
-      const updateData = processRdapResult(domainExpiry, rdapData, now);
-
-      // Check for alerts BEFORE staging the write — this mutates
-      // updateData.alertsSent, and prefixKeys snapshots the object, so the
-      // batch must be built after alert state is final or the dedup marker
-      // is never persisted and every run re-alerts.
-      await checkAndSendAlerts(check, domainExpiry, updateData);
-
-      // Update nested domainExpiry field
-      updateCheckFields(check.id, prefixKeys('domainExpiry', updateData), batch);
-      batchCount++;
-
+      // Stored on its own, not in the batch: a manual refresh may look at the
+      // same domain during this run, and only one of the two may tell the owner.
+      await lookUpDomain(check);
       processedCount++;
       
     } catch (error) {
@@ -174,16 +181,64 @@ export async function runDomainExpiryCheck(): Promise<void> {
 }
 
 /**
+ * Look a domain up, store the answer and tell the owner what it means. The one
+ * path for the schedule and the manual refresh, so a renewal found by either
+ * clears the used thresholds and is told once.
+ *
+ * What was told is stored before it is sent: a message can get lost when the
+ * process dies in between, but it never goes out twice. Throws when the lookup
+ * fails. One read and one write, plus the sending when there is something to say.
+ */
+async function lookUpDomain(check: Website): Promise<RdapDomainInfo> {
+  const { domain } = check.domainExpiry!;
+  const startedAt = Date.now();
+  const rdapData = await queryRdap(domain);
+
+  const told = await storeDomainLookup(check.id, (stored) => {
+    const current = stored.domainExpiry;
+    // Switched off or moved to another domain meanwhile, or a later lookup was faster.
+    if (!current?.enabled || current.domain !== domain || (current.lastCheckedAt ?? 0) > startedAt) return null;
+
+    const now = Date.now();
+    const update = processRdapResult(current, rdapData, now);
+    const { notice, alertsSent } = planDomainNotice({
+      previous: current,
+      lookup: rdapData,
+      thresholds: current.alertThresholds || DEFAULT_ALERT_THRESHOLDS,
+      now,
+      // Held for an unclaimed agent account: the warning still goes out once
+      // the owner claims it. A paused check is as silent as it is elsewhere.
+      muted: !!stored.agentUnclaimed || !!stored.disabled,
+    });
+    return {
+      fields: prefixKeys('domainExpiry', { ...update, alertsSent }),
+      result: notice && { notice, check: { ...stored, domainExpiry: { ...current, ...update, alertsSent } } },
+    };
+  });
+
+  if (told) {
+    try {
+      if (told.notice.kind === 'renewed') await triggerDomainRenewalAlert(told.check, told.notice);
+      else await triggerDomainAlert(told.check, told.notice);
+    } catch (error) {
+      logger.error(`Domain alert failed for check ${check.id}`, { error: (error as Error).message });
+    }
+  }
+  return rdapData;
+}
+
+/**
  * Process RDAP result and compute update data
  */
 function processRdapResult(
   current: DomainExpiry,
   rdapData: RdapDomainInfo,
   now: number
-): Partial<DomainExpiry> {
-  const daysUntilExpiry = rdapData.daysUntilExpiry;
-  const status = calculateDomainStatus(daysUntilExpiry);
-  
+) {
+  const daysUntilExpiry = daysUntil(rdapData.expiryDate, now);
+  const stage = registryStage(rdapData.registryStatus);
+  const planned = calculateNextCheckTime(daysUntilExpiry, now, current.alertThresholds || DEFAULT_ALERT_THRESHOLDS);
+
   return {
     registrar: rdapData.registrar,
     registrarUrl: rdapData.registrarUrl,
@@ -192,10 +247,10 @@ function processRdapResult(
     expiryDate: rdapData.expiryDate,
     nameservers: rdapData.nameservers,
     registryStatus: rdapData.registryStatus,
-    status,
+    status: domainStatus(daysUntilExpiry, stage),
     daysUntilExpiry,
     lastCheckedAt: now,
-    nextCheckAt: calculateNextCheckTime(daysUntilExpiry, now, current.alertThresholds || DEFAULT_ALERT_THRESHOLDS),
+    nextCheckAt: nextLookAt(planned, stage, now),
     consecutiveErrors: 0,
     lastError: undefined, // Clear any previous error
   };
@@ -225,49 +280,6 @@ function handleCheckError(
 }
 
 /**
- * Check and send alerts for domain expiry thresholds
- */
-async function checkAndSendAlerts(
-  check: Website,
-  currentDomainExpiry: DomainExpiry,
-  updateData: Partial<DomainExpiry>
-): Promise<void> {
-  const daysUntilExpiry = updateData.daysUntilExpiry;
-  if (daysUntilExpiry === undefined) return;
-  
-  const alertsSent = currentDomainExpiry.alertsSent || [];
-  const thresholds = currentDomainExpiry.alertThresholds || DEFAULT_ALERT_THRESHOLDS;
-
-  // A single refresh can cross several thresholds at once (e.g. monitoring
-  // enabled at 6 days out crosses 30/14/7). Send ONE alert for the tightest
-  // crossed threshold and mark them all as sent, so the next runs don't
-  // replay the wider thresholds one by one.
-  const crossed = thresholds.filter(
-    t => daysUntilExpiry <= t && !alertsSent.includes(t)
-  );
-  // Held for an unclaimed agent account: leave the thresholds unmarked so the
-  // warning still goes out once the owner claims it.
-  if (crossed.length > 0 && !check.agentUnclaimed) {
-    await triggerDomainAlert(check, Math.min(...crossed), daysUntilExpiry);
-
-    // Mark as sent (will be included in batch update)
-    updateData.alertsSent = [...alertsSent, ...crossed];
-  }
-  
-  // Check for domain renewed (expiry moved forward significantly)
-  if (currentDomainExpiry.expiryDate && updateData.expiryDate) {
-    const oldExpiry = currentDomainExpiry.expiryDate;
-    const newExpiry = updateData.expiryDate;
-    
-    // If expiry extended by more than 30 days, it's a renewal
-    if (newExpiry > oldExpiry + 30 * 24 * 60 * 60 * 1000) {
-      await triggerDomainRenewalAlert(check, newExpiry);
-      updateData.alertsSent = []; // Reset alerts for new cycle
-    }
-  }
-}
-
-/**
  * Helper to update nested fields with dot notation
  */
 function prefixKeys(prefix: string, obj: Record<string, unknown>): FirebaseFirestore.UpdateData<FirebaseFirestore.DocumentData> {
@@ -281,6 +293,21 @@ function prefixKeys(prefix: string, obj: Record<string, unknown>): FirebaseFires
   }
   return result;
 }
+
+const alreadyMonitored = (domain: string, checkName: string): string =>
+  `Domain "${domain}" is already monitored on check "${checkName}"`;
+
+/** Monitoring that was just switched on, due at the next scheduled run. */
+const freshDomainExpiry = (domain: string, alertThresholds: number[]): DomainExpiry => ({
+  enabled: true,
+  domain,
+  status: 'unknown',
+  lastCheckedAt: 0,
+  nextCheckAt: Date.now(),
+  consecutiveErrors: 0,
+  alertThresholds,
+  alertsSent: [],
+});
 
 // ============================================================================
 // API ENDPOINTS
@@ -341,26 +368,13 @@ export const enableDomainExpiry = onCall(
   const existingCheck = await findCheckByMonitoredDomain(uid, domain);
 
   if (existingCheck) {
-    throw new HttpsError(
-      'already-exists',
-      `Domain "${domain}" is already monitored on check "${existingCheck.name}"`
-    );
+    throw new HttpsError('already-exists', alreadyMonitored(domain, existingCheck.name));
   }
 
   // Enable DI immediately without RDAP query
   // The scheduled job will fetch RDAP data shortly
-  const now = Date.now();
-  const domainExpiry: DomainExpiry = {
-    enabled: true,
-    domain,
-    status: 'unknown',
-    lastCheckedAt: 0,
-    nextCheckAt: now, // Check immediately on next scheduler run
-    consecutiveErrors: 0,
-    alertThresholds: alertThresholds || DEFAULT_ALERT_THRESHOLDS,
-    alertsSent: [],
-  };
-  
+  const domainExpiry = freshDomainExpiry(domain, alertThresholds || DEFAULT_ALERT_THRESHOLDS);
+
   await updateCheckFields(checkId, { domainExpiry });
 
   logger.info(`Domain Intelligence enabled for check ${checkId}`, { domain });
@@ -454,7 +468,23 @@ export const updateDomainExpiry = onCall(
  * Manual refresh of domain expiry data
  */
 export const refreshDomainExpiry = onCall(
-  { secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV] },
+  {
+    // A lookup can find something to tell, so it needs what the alerts send with.
+    secrets: [
+      CLERK_SECRET_KEY_PROD,
+      CLERK_SECRET_KEY_DEV,
+      RESEND_API_KEY,
+      RESEND_FROM,
+      DAY3_API_KEY,
+      DAY3_FROM,
+      TELEGRAM_BOT_TOKEN,
+      TWILIO_ACCOUNT_SID,
+      TWILIO_AUTH_TOKEN,
+      TWILIO_FROM_NUMBER,
+      TWILIO_MESSAGING_SERVICE_SID,
+    ],
+    timeoutSeconds: 120,
+  },
   async (request) => {
   const uid = await resolveAccountId(request, 'write');
   
@@ -474,41 +504,19 @@ export const refreshDomainExpiry = onCall(
     throw new HttpsError('failed-precondition', 'Domain expiry monitoring not enabled');
   }
   
-  // Rate limit manual refreshes (10/day per domain)
+  // Rate limit manual refreshes (50/day per domain)
   await enforceRefreshRateLimit(uid, checkId);
   
-  // Query RDAP
   let rdapData: RdapDomainInfo;
   try {
-    rdapData = await queryRdap(check.domainExpiry.domain);
+    rdapData = await lookUpDomain(check);
   } catch (error) {
     throw new HttpsError('unavailable', `RDAP query failed: ${(error as Error).message}`);
   }
   
-  const now = Date.now();
-  const daysUntilExpiry = rdapData.daysUntilExpiry;
-  
-  const updates: Record<string, unknown> = {
-    'domainExpiry.registrar': rdapData.registrar,
-    'domainExpiry.registrarUrl': rdapData.registrarUrl,
-    'domainExpiry.createdDate': rdapData.createdDate,
-    'domainExpiry.updatedDate': rdapData.updatedDate,
-    'domainExpiry.expiryDate': rdapData.expiryDate,
-    'domainExpiry.nameservers': rdapData.nameservers,
-    'domainExpiry.registryStatus': rdapData.registryStatus,
-    'domainExpiry.status': calculateDomainStatus(daysUntilExpiry),
-    'domainExpiry.daysUntilExpiry': daysUntilExpiry,
-    'domainExpiry.lastCheckedAt': now,
-    'domainExpiry.nextCheckAt': calculateNextCheckTime(daysUntilExpiry, now),
-    'domainExpiry.consecutiveErrors': 0,
-    'domainExpiry.lastError': FieldValue.delete(),
-  };
-  
-  await updateCheckFields(checkId, updates);
-  
   logger.info(`Domain expiry manually refreshed for check ${checkId}`, { 
     domain: check.domainExpiry.domain,
-    daysUntilExpiry 
+    daysUntilExpiry: rdapData.daysUntilExpiry
   });
   
   return { 
@@ -527,7 +535,7 @@ export const refreshDomainExpiry = onCall(
 export const bulkEnableDomainExpiry = onCall(
   {
     secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV],
-    timeoutSeconds: 60, // 1 minute is plenty since we don't query RDAP
+    timeoutSeconds: 120, // no RDAP here, only Firestore
   },
   async (request) => {
   const uid = await resolveAccountId(request, 'write');
@@ -547,91 +555,76 @@ export const bulkEnableDomainExpiry = onCall(
     throw new HttpsError('invalid-argument', 'checkIds array is required');
   }
   
-  // Limit bulk operations to max checks per user
-  if (checkIds.length > 200) {
-    throw new HttpsError('invalid-argument', 'Maximum 200 checks per bulk operation');
+  if (checkIds.length > DI_BULK_ENABLE_MAX) {
+    throw new HttpsError('invalid-argument', `Maximum ${DI_BULK_ENABLE_MAX} checks per bulk operation`);
   }
-  
-  const results: Array<{ checkId: string; success: boolean; error?: string; domain?: string }> = [];
 
-  for (let i = 0; i < checkIds.length; i++) {
-    const checkId = checkIds[i];
+  type BulkResult = { checkId: string; success: boolean; error?: string; domain?: string };
+  const byId = new Map<string, BulkResult>();
+  const toEnable: Array<{ check: Website; domain: string }> = [];
+  // The first check of this call on each domain. A domain is watched once.
+  const firstOnDomain = new Map<string, Website>();
+  const sameDomain: Array<{ checkId: string; domain: string; first: Website }> = [];
 
+  const ids = [...new Set(checkIds)].filter((checkId) => typeof checkId === 'string' && checkId && !checkId.includes('/'));
+  for (let i = 0; i < ids.length; i += DI_BULK_READ_CHUNK) {
+    const chunk = ids.slice(i, i + DI_BULK_READ_CHUNK);
+    let checks: Array<Website | null>;
     try {
-      const check = await getCheckById(checkId);
+      checks = await getChecksByIds(chunk);
+    } catch (error) {
+      logger.warn('Bulk enable: reading checks failed', { error: (error as Error).message });
+      chunk.forEach((checkId) => byId.set(checkId, { checkId, success: false, error: 'Could not read the check. Try again.' }));
+      continue;
+    }
 
-      if (!check || check.userId !== uid) {
-        results.push({ checkId, success: false, error: 'Check not found' });
-        continue;
-      }
-
-      // Skip if already enabled
+    chunk.forEach((checkId, n) => {
+      const check = checks[n];
+      const fail = (error?: string) => byId.set(checkId, { checkId, success: false, error });
+      if (!check || check.userId !== uid) return fail('Check not found');
       if (check.domainExpiry?.enabled) {
-        results.push({
-          checkId,
-          success: true,
-          domain: check.domainExpiry.domain
-        });
-        continue;
+        return byId.set(checkId, { checkId, success: true, domain: check.domainExpiry.domain });
       }
-
-      // Extract domain
       const domain = extractDomain(check.url);
-      if (!domain) {
-        results.push({ checkId, success: false, error: 'Could not extract domain' });
-        continue;
-      }
-
-      // Validate domain
+      if (!domain) return fail('Could not extract domain');
       const validation = validateDomainForRdap(domain);
-      if (!validation.valid) {
-        results.push({ checkId, success: false, error: validation.error });
-        continue;
-      }
+      if (!validation.valid) return fail(validation.error);
 
-      // Check for duplicate domain monitoring (deduplication per user)
+      const first = firstOnDomain.get(domain);
+      if (first) return sameDomain.push({ checkId, domain, first });
+      firstOnDomain.set(domain, check);
+      return toEnable.push({ check, domain });
+    });
+  }
+
+  const enableOne = async ({ check, domain }: { check: Website; domain: string }): Promise<BulkResult> => {
+    try {
       const existingCheck = await findCheckByMonitoredDomain(uid, domain);
-
-      if (existingCheck) {
-        results.push({
-          checkId,
-          success: false,
-          error: `Domain "${domain}" is already monitored on check "${existingCheck.name}"`
-        });
-        continue;
-      }
-
-      // Enable DI immediately without RDAP query
-      // The scheduled job will fetch RDAP data shortly
-      const now = Date.now();
-      const domainExpiry: DomainExpiry = {
-        enabled: true,
-        domain,
-        status: 'unknown',
-        lastCheckedAt: 0,
-        nextCheckAt: now, // Check immediately on next scheduler run
-        consecutiveErrors: 0,
-        alertThresholds: DEFAULT_ALERT_THRESHOLDS,
-        alertsSent: [],
-      };
-
-      await updateCheckFields(checkId, { domainExpiry });
-      results.push({ checkId, success: true, domain });
-
-      logger.info(`Bulk enable: Successfully enabled DI for ${domain} (${i + 1}/${checkIds.length})`);
-
+      if (existingCheck) return { checkId: check.id, success: false, error: alreadyMonitored(domain, existingCheck.name) };
+      // No lookup here: the scheduled job fetches the registration data shortly.
+      await updateCheckFields(check.id, { domainExpiry: freshDomainExpiry(domain, DEFAULT_ALERT_THRESHOLDS) });
+      return { checkId: check.id, success: true, domain };
     } catch (error) {
       const errorMessage = (error as Error).message;
-      logger.warn(`Bulk enable: Failed for check ${checkId}`, { error: errorMessage });
-
-      results.push({
-        checkId,
-        success: false,
-        error: errorMessage
-      });
+      logger.warn(`Bulk enable: Failed for check ${check.id}`, { error: errorMessage });
+      return { checkId: check.id, success: false, error: errorMessage };
+    }
+  };
+  for (let i = 0; i < toEnable.length; i += DI_BULK_PARALLEL) {
+    for (const result of await Promise.all(toEnable.slice(i, i + DI_BULK_PARALLEL).map(enableOne))) {
+      byId.set(result.checkId, result);
     }
   }
-  
+  for (const { checkId, domain, first } of sameDomain) {
+    const outcome = byId.get(first.id);
+    byId.set(checkId, {
+      checkId,
+      success: false,
+      error: outcome?.success ? alreadyMonitored(domain, first.name) : outcome?.error,
+    });
+  }
+
+  const results = checkIds.map((checkId) => byId.get(checkId) ?? { checkId, success: false, error: 'Check not found' });
   const successCount = results.filter(r => r.success).length;
   logger.info(`Bulk domain expiry enable completed`, { 
     requested: checkIds.length, 
