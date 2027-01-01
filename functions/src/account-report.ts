@@ -12,6 +12,7 @@ import { getUserTierDetailed } from "./init";
 import { CLERK_SECRET_KEY_DEV, CLERK_SECRET_KEY_PROD } from "./env";
 import { planHistoryFloorMs } from "./history-retention";
 import { FixedWindowRateLimiter } from "./rate-limit";
+import { readReportRollupSettings } from "./report-rollup";
 import { readRollupSettings } from "./sla-snapshot";
 import { isValidTimeZone } from "./sla-time";
 import { resolveAccountId } from "./team-access";
@@ -32,9 +33,8 @@ function enforceRateLimit(actorUid: string): void {
 }
 
 // Only calls that run a query count here, and a team shares its account's budget.
-// An account needs 2 queries per rollup, 8 a day; the rest is room for custom ranges.
-// Cost: a query reads 49 MB, in time about 100 MB, so one account reads at most
-// 20 GB a day. Counted per instance, like the other report limits (history.ts).
+// The page's own ranges need few of them, the rest is room for custom ranges: see
+// the cost in account-report-sql.ts. Counted per instance, like the other report limits (history.ts).
 const QUERY_LIMITS = { perMinute: 30, perHour: 120, perDay: 200 };
 const minuteQueries = new FixedWindowRateLimiter({ windowMs: 60_000, maxKeys: 10_000 });
 const hourQueries = new FixedWindowRateLimiter({ windowMs: 60 * 60_000, maxKeys: 10_000 });
@@ -87,9 +87,19 @@ function parseInput(data: unknown, nowMs: number): ReportInput {
   return { history: history as ReportInput["history"], endDay: hasEndDay ? endDay as string : null, timeZone: zone };
 }
 
+/** Null when the job behind the facts has not run, or its state cannot be read: the report then goes without. */
+async function readFactsThrough(): Promise<number | null> {
+  try {
+    return (await readReportRollupSettings())?.factsThrough ?? null;
+  } catch (error) {
+    logger.warn("[account-report] no facts, their state cannot be read", { error: error instanceof Error ? error.message : String(error) });
+    return null;
+  }
+}
+
 /** Throws when the rollup state or the history cannot be read: never partial numbers. */
 async function loadReport(accountId: string, input: ReportInput, nowMs: number): Promise<AccountReport> {
-  const [rollup, plan] = await Promise.all([readRollupSettings(), getUserTierDetailed(accountId)]);
+  const [rollup, plan, factsThroughMs] = await Promise.all([readRollupSettings(), getUserTierDetailed(accountId), readFactsThrough()]);
   if (!rollup) throw new Error("The rollup has no state");
 
   const planDays = Math.round((nowMs - planHistoryFloorMs(plan, nowMs)) / DAY_MS);
@@ -101,6 +111,7 @@ async function loadReport(accountId: string, input: ReportInput, nowMs: number):
     history: input.history,
     memoryOnly: input.endDay !== null || plan.failedOpen,
     dataThroughMs: rollup.dataThrough,
+    factsThroughMs,
     beforeQuery: () => enforceQueryLimit(accountId),
   });
   return buildAccountReport(history, scope, input.timeZone);

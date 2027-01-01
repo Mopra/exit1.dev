@@ -83,11 +83,14 @@ Object.assign(firestore, {
 let queries: Array<{ query: string; jobTimeoutMs: number; maximumBytesBilled: string; params: Record<string, { value: string }> & { userId: string } }> = [];
 let rows: Doc[] = [];
 let failQuery: Error | null = null;
+/** Fails only the query that joins the facts. */
+let failFacts: Error | null = null;
 let gate: Promise<void> | null = null;
 BigQuery.prototype.query = (async (q: (typeof queries)[number]) => {
   queries.push(q);
   await gate;
   if (failQuery) throw failQuery;
+  if (failFacts && q.query.includes("check_report_daily")) throw failFacts;
   return [rows];
 }) as unknown as typeof BigQuery.prototype.query;
 
@@ -105,6 +108,7 @@ const account = (tier: string) => {
   put(`users/${uid}`, { tier, tierUpdatedAt: Date.now() });
   return uid;
 };
+const setFacts = (ms: number) => put("system_settings/report_rollup", { factsThrough: ms, ranAt: ms, completeThrough: "2020-01-01" });
 const setThrough = (ms: number) => put(ROLLUP, { dataThrough: ms, ranAt: ms, completeThrough: "2020-01-01" });
 
 beforeEach(() => {
@@ -113,7 +117,7 @@ beforeEach(() => {
   queries = [];
   rows = [];
   failWrites = hangWrites = false;
-  failQuery = null;
+  failQuery = failFacts = null;
   logged.length = 0;
   failReads = null;
   gate = null;
@@ -342,7 +346,7 @@ test("the stored document holds ids and spans, no names", async () => {
   rows = [row("c1", 70, [through - 2 * HOUR, through - HOUR])];
   await call(owner);
   const doc = store.get(`stats_cache/${owner}_report_short`)!;
-  assert.deepEqual(Object.keys(doc).sort(), ["checksGz", "dataThroughMs", "endMs", "startMs", "updatedAt", "version"]);
+  assert.deepEqual(Object.keys(doc).sort(), ["checksGz", "dataThroughMs", "endMs", "factsThroughMs", "hasFacts", "startMs", "updatedAt", "version"]);
   const checks = JSON.parse(gunzipSync(doc.checksGz as Buffer).toString()) as Record<string, { spans: unknown[][] }>;
   assert.deepEqual(Object.keys(checks), ["c1"]);
   assert.deepEqual(Object.keys(checks.c1), ["spans"]);
@@ -418,6 +422,76 @@ test("the log has the text and the stack, never the raw Google error", async () 
   await call(owner);
   assert.match(logged.join(), /"error":"no write"/);
   assert.match(logged.join(), /"error":"no read"/);
+});
+
+// ── Facts ───────────────────────────────────────────────────────────────────
+
+const withFacts = (r: Doc, startMs: number): Doc => ({
+  ...r,
+  outages: [{
+    start_ms: startMs, first_failure_ms: startMs - 60_000, error: "connect ECONNREFUSED 203.0.113.7:443", status_code: 0, region: "vps-eu-1",
+    peer_region: "vps-us-1", peer_status: "offline", peer_checked_ms: startMs - 2000, alert_sent: true, ips: ["203.0.113.7"], org: "Example", cdn: null,
+  }],
+  held: [startMs - 5 * HOUR],
+  speed: `${dayStart(startMs) / DAY},210,400,63`,
+});
+
+test("without the job's state the query does not touch its table, and the answer has no facts", async () => {
+  const through = Date.now() - 2 * HOUR;
+  rows = [row("c1", 70, [through - 2 * HOUR, through - HOUR])];
+  const r = await call(owner);
+  assert.ok(!queries[0].query.includes("check_report_daily"));
+  assert.ok(!("factsThroughMs" in r));
+  assert.deepEqual(Object.keys(r.checks.c1), ["spans"]);
+
+  // The same when the state cannot be read, and this read is the R1 answer from the cache.
+  failReads = "system_settings/report_rollup";
+  assert.deepEqual(await call(owner), r);
+  assert.equal(queries.length, 1);
+  assert.match(logged.join(), /no facts, their state cannot be read/);
+});
+
+test("with the job's state one query brings both, and the cache keeps them", async () => {
+  const through = Date.now() - 2 * HOUR;
+  const startMs = through - 3 * HOUR;
+  setFacts(through + 900_000);
+  rows = [withFacts(row("c1", 70, [startMs, through - HOUR]), startMs)];
+  const r = await call(owner);
+  assert.equal(queries.length, 1);
+  assert.equal(r.factsThroughMs, through + 900_000);
+  assert.equal(r.checks.c1.outages![0].cause, "refused");
+  assert.equal(r.checks.c1.outages![0].start + r.historyStartMs, startMs);
+  assert.equal(r.checks.c1.held![0] + r.historyStartMs, startMs - 5 * HOUR);
+  assert.doesNotMatch(JSON.stringify(r), /ECONNREFUSED/);
+  assert.doesNotMatch(gunzipSync(store.get(`stats_cache/${owner}_report_short`)!.checksGz as Buffer).toString(), /ECONNREFUSED/);
+
+  resetReportMemoryForTests();
+  assert.deepEqual(await call(owner), r);
+  assert.equal(queries.length, 1);
+  // The facts moved on: read again.
+  setFacts(through + 7 * HOUR);
+  await call(owner);
+  assert.equal(queries.length, 2);
+});
+
+test("a missing table gives exactly the answer without facts, from the cache too", async () => {
+  const through = Date.now() - 2 * HOUR;
+  rows = [row("c1", 70, [through - 2 * HOUR, through - HOUR])];
+  const plain = await call(owner);
+  setFacts(through);
+  failFacts = Object.assign(new Error("Not found: Table check_report_daily"), { errors: [{ reason: "notFound" }] });
+  assert.deepEqual(await call(owner), plain);
+  assert.equal(queries.length, 3);
+  resetReportMemoryForTests();
+  assert.deepEqual(await call(owner), plain);
+  assert.equal(queries.length, 3);
+});
+
+test("when BigQuery itself fails, the query without facts is not tried", async () => {
+  setFacts(Date.now() - HOUR);
+  failFacts = Object.assign(new Error("Backend error"), { errors: [{ reason: "backendError" }] });
+  await assert.rejects(call(owner), code("unavailable"));
+  assert.equal(queries.length, 1);
 });
 
 // ── Input and limits ────────────────────────────────────────────────────────

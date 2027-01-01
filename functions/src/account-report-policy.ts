@@ -14,9 +14,14 @@
 //
 // The states are those of SLA reporting (sla-math.ts). A missing day, the time
 // before the first row and the time after a row's covered_to_ms are no data.
+//
+// The daily facts (why, held back, how fast) are extra. Days and whole checks can
+// be missing from them, so a check without facts has no such field at all: that
+// is "we do not know", never "there were none".
 // ============================================================================
 
-import type { AccountReport, AccountReportRequest, ReportCheckData, ReportSpan, SpanState } from "./account-report-types";
+import type { AccountReport, AccountReportRequest, OutageFacts, ReportCheckData, ReportSpan, SpanState } from "./account-report-types";
+import { causeOf, httpStatus } from "./report-cause";
 import { sliceBounds, type SliceBounds } from "./report-policy";
 import { stitchSegments, type SlaSegment, type SlaSegmentState } from "./sla-math";
 import { localMsOf, utcDay, utcDayStart } from "./sla-time";
@@ -101,11 +106,45 @@ export interface ReportRow {
   /** Days covered only up to a moment before midnight. */
   partialDays: Array<{ day: number; coveredToMs: number }>;
   segments: SlaSegment[];
+  // From check_report_daily. All empty without it.
+  outages: StoredOutage[];
+  /** When each held alarm began. */
+  held: number[];
+  speedDays: Array<{ day: number; typicalMs: number; slowMs: number | null; firstBytePercent: number | null }>;
 }
 
-/** What is cached: spans in ms after startMs, free of any time zone. */
+/** An outage as check_report_daily stores it. */
+export interface StoredOutage {
+  startMs: number;
+  firstFailureMs: number | null;
+  error: string | null;
+  statusCode: number | null;
+  region: string | null;
+  peerRegion: string | null;
+  peerStatus: string | null;
+  peerCheckedMs: number | null;
+  alertSent: boolean | null;
+  ips: string[];
+  org: string | null;
+  cdn: string | null;
+}
+
+/** One entry per UTC day of the history, null where it was not measured. */
+interface SpeedHistory {
+  typicalMs: (number | null)[];
+  slowMs: (number | null)[];
+  firstBytePercent: (number | null)[];
+}
+
+export interface CheckHistory extends Omit<ReportCheckData, "speed"> {
+  speed?: SpeedHistory;
+}
+
+/** What is cached: times in ms after startMs, free of any time zone. */
 export interface ReportHistory extends ReportRange {
-  checks: Record<string, ReportCheckData>;
+  checks: Record<string, CheckHistory>;
+  /** How far the daily facts go. Null: they were not read. */
+  factsThroughMs: number | null;
 }
 
 const STATE_CODES: Record<SlaSegmentState, SpanState> = { down: "d", maintenance: "m", blocked: "b", no_data: "n" };
@@ -161,7 +200,7 @@ export function spanLimit(counts: number[]): number {
 }
 
 /** Keeps the newest spans. Everything before them becomes one span without data. */
-export function keepNewest(spans: ReportSpan[], limit: number, lengthMs: number): ReportCheckData {
+export function keepNewest(spans: ReportSpan[], limit: number, lengthMs: number): Pick<ReportCheckData, "spans" | "truncatedBefore"> {
   if (spans.length <= limit) return { spans };
   const kept = spans.slice(spans.length - (limit - 1));
   let cut = kept.length > 0 ? kept[0][1] : lengthMs;
@@ -169,13 +208,66 @@ export function keepNewest(spans: ReportSpan[], limit: number, lengthMs: number)
   return { spans: [["n", 0, cut], ...kept], truncatedBefore: cut };
 }
 
-export function toReportHistory(rows: ReportRow[], range: ReportRange): ReportHistory {
-  const spans = rows.map((row) => toSpans(row, range));
-  const limit = spanLimit(spans.map((s) => s.length));
+/** Without the error text: only a code leaves the server, or enters the cache. */
+function toFacts(o: StoredOutage, startMs: number): OutageFacts {
+  const asked = o.peerRegion !== null && (o.peerStatus === "online" || o.peerStatus === "offline");
   return {
-    ...range,
-    checks: Object.fromEntries(rows.map((row, i) => [row.checkId, keepNewest(spans[i], limit, range.endMs - range.startMs)])),
+    start: o.startMs - startMs,
+    firstFailure: o.firstFailureMs === null ? null : o.firstFailureMs - startMs,
+    cause: causeOf(o.error, o.statusCode),
+    statusCode: httpStatus(o.statusCode),
+    region: o.region,
+    peer: asked
+      ? { region: o.peerRegion!, agreed: o.peerStatus === "offline", at: o.peerCheckedMs === null ? null : o.peerCheckedMs - startMs }
+      : null,
+    alertSent: o.alertSent,
+    ips: o.ips,
+    org: o.org,
+    cdn: o.cdn,
   };
+}
+
+/** Facts belong to a down span that starts at the same ms. Any other outage is one the page does not show. */
+function factsOf(row: ReportRow, spans: ReportSpan[], startMs: number): OutageFacts[] {
+  const byStart = new Map(row.outages.map((o) => [o.startMs - startMs, o]));
+  return spans.flatMap(([state, start]) => {
+    const outage = state === "d" ? byStart.get(start) : undefined;
+    return outage ? [toFacts(outage, startMs)] : [];
+  });
+}
+
+function speedOf(row: ReportRow, range: ReportRange): SpeedHistory | undefined {
+  if (row.speedDays.length === 0) return undefined;
+  const firstDay = range.startMs / DAY_MS;
+  const length = Math.ceil((range.endMs - range.startMs) / DAY_MS);
+  const byDay = new Map(row.speedDays.map((s) => [s.day - firstDay, s]));
+  const column = (pick: (s: ReportRow["speedDays"][number]) => number | null) =>
+    Array.from({ length }, (_, i) => { const s = byDay.get(i); return s ? pick(s) : null; });
+  // An answer within half a millisecond is stored as 0, which would read as "not measured".
+  const shown = (ms: number | null) => (ms === null ? null : Math.max(1, ms));
+  return {
+    typicalMs: column((s) => shown(s.typicalMs)),
+    slowMs: column((s) => shown(s.slowMs)),
+    firstBytePercent: column((s) => s.firstBytePercent),
+  };
+}
+
+export function toReportHistory(rows: ReportRow[], range: ReportRange, factsThroughMs: number | null): ReportHistory {
+  const allSpans = rows.map((row) => toSpans(row, range));
+  const limit = spanLimit(allSpans.map((s) => s.length));
+  const toCheck = (row: ReportRow, i: number): CheckHistory => {
+    const check = keepNewest(allSpans[i], limit, range.endMs - range.startMs);
+    const outages = factsOf(row, check.spans, range.startMs);
+    const held = [...new Set(row.held)].sort((a, b) => a - b).map((ms) => ms - range.startMs);
+    const speed = speedOf(row, range);
+    return {
+      ...check,
+      ...(outages.length > 0 ? { outages } : {}),
+      ...(held.length > 0 ? { held } : {}),
+      ...(speed ? { speed } : {}),
+    };
+  };
+  return { ...range, factsThroughMs, checks: Object.fromEntries(rows.map((row, i) => [row.checkId, toCheck(row, i)])) };
 }
 
 // ── Answer ──────────────────────────────────────────────────────────────────
@@ -192,8 +284,35 @@ function localDays(scope: ReportScope, timeZone: string): SliceBounds[] {
     .filter((d) => d.day >= first);
 }
 
+/** A median of a few days says little. */
+const MIN_SHARE_DAYS = 4;
+
+/** The middle share of the newest `days` entries, 0 to 1. Null when they reach past the history, or too few are measured. */
+function medianShare(percents: (number | null)[], days: number): number | null {
+  if (percents.length < days) return null;
+  const sorted = percents.slice(-days).filter((p): p is number => p !== null).sort((a, b) => a - b);
+  if (sorted.length < MIN_SHARE_DAYS) return null;
+  return (sorted[(sorted.length - 1) >> 1] + sorted[sorted.length >> 1]) / 200;
+}
+
+/** The UTC days whose noon lies in the cut, as the browser places them on local days. */
+function cutSpeed(speed: SpeedHistory, history: ReportRange, fromMs: number, toMs: number): ReportCheckData["speed"] {
+  const first = Math.ceil((fromMs - DAY_MS / 2) / DAY_MS);
+  // Today counts before its noon too.
+  const end = Math.ceil(toMs / DAY_MS);
+  const typicalMs = speed.typicalMs.slice(first, end);
+  if (typicalMs.every((ms) => ms === null)) return undefined;
+  const shares = speed.firstBytePercent.slice(first, end);
+  return {
+    firstUtcDay: utcDay(history.startMs + first * DAY_MS),
+    typicalMs,
+    slowMs: speed.slowMs.slice(first, end),
+    firstByte: { d7: medianShare(shares, 7), d30: medianShare(shares, 30), d90: medianShare(shares, 90) },
+  };
+}
+
 /** Cuts a check to [fromMs, toMs) of the history and counts from fromMs. */
-function cutCheck(check: ReportCheckData, fromMs: number, toMs: number): ReportCheckData {
+function cutCheck(check: CheckHistory, history: ReportRange, fromMs: number, toMs: number): ReportCheckData {
   const spans: ReportSpan[] = [];
   for (const [state, start, end] of check.spans) {
     const a = Math.max(start, fromMs);
@@ -201,7 +320,24 @@ function cutCheck(check: ReportCheckData, fromMs: number, toMs: number): ReportC
     if (b > a) spans.push([state, a - fromMs, b - fromMs]);
   }
   const truncatedBefore = Math.min(check.truncatedBefore ?? 0, toMs) - fromMs;
-  return { spans, ...(truncatedBefore > 0 ? { truncatedBefore } : {}) };
+  // Times before fromMs: an outage that runs in has lost its start, and an alarm belongs to an earlier report.
+  const inside = (ms: number) => ms >= fromMs && ms < toMs;
+  const back = (ms: number | null) => (ms === null ? null : ms - fromMs);
+  const outages = check.outages?.filter((o) => inside(o.start)).map((o): OutageFacts => ({
+    ...o,
+    start: o.start - fromMs,
+    firstFailure: back(o.firstFailure),
+    peer: o.peer && { ...o.peer, at: back(o.peer.at) },
+  }));
+  const held = check.held?.filter(inside).map((ms) => ms - fromMs);
+  const speed = check.speed && cutSpeed(check.speed, history, fromMs, toMs);
+  return {
+    spans,
+    ...(truncatedBefore > 0 ? { truncatedBefore } : {}),
+    ...(outages?.length ? { outages } : {}),
+    ...(held?.length ? { held } : {}),
+    ...(speed ? { speed } : {}),
+  };
 }
 
 /**
@@ -220,7 +356,7 @@ export function buildAccountReport(
   if (history && days.length > 0) {
     const fromMs = startMs - history.startMs;
     const toMs = Math.min(lastEndMs, scope.dataThroughMs) - history.startMs;
-    for (const [id, check] of Object.entries(history.checks)) checks[id] = cutCheck(check, fromMs, toMs);
+    for (const [id, check] of Object.entries(history.checks)) checks[id] = cutCheck(check, history, fromMs, toMs);
   }
   return {
     v: 1,
@@ -232,5 +368,6 @@ export function buildAccountReport(
     planDays: scope.planDays,
     limitedByPlan: days.length < HISTORY_DAYS[scope.history],
     checks,
+    ...(history && history.factsThroughMs !== null ? { factsThroughMs: history.factsThroughMs } : {}),
   };
 }

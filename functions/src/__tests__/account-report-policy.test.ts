@@ -39,6 +39,9 @@ function group(rows: SlaDailyRow[]): ReportRow {
     daysWithRows: days.length === lastDay - firstDay + 1 ? [] : days,
     partialDays: rows.filter((r) => r.coveredToMs < utcDayStart(r.day) + DAY).map((r) => ({ day: utcDayStart(r.day) / DAY, coveredToMs: r.coveredToMs })),
     segments: rows.flatMap((r) => r.segments),
+    outages: [],
+    held: [],
+    speedDays: [],
   };
 }
 
@@ -46,7 +49,7 @@ const daily = (day: string, segments: Array<[SlaSegmentState, string, string]> =
   ({ checkId, day, coveredToMs, segments: segments.map(([state, a, b]) => ({ state, startMs: at(a), endMs: at(b) })) });
 
 const report = (rows: SlaDailyRow[], scope: ReportScope, timeZone = "UTC") =>
-  buildAccountReport(rows.length ? toReportHistory([group(rows)], readRange(scope)!) : null, scope, timeZone);
+  buildAccountReport(rows.length ? toReportHistory([group(rows)], readRange(scope)!, null) : null, scope, timeZone);
 
 const daysOf = (scope: ReportScope, timeZone: string) => {
   const r = buildAccountReport(null, scope, timeZone);
@@ -227,7 +230,7 @@ test("a day stored twice does not hide a missing day, and counts once", () => {
     ["n", "2026-12-15T00:00", "2026-12-16T00:00"],
   ]);
   // The SQL itself: group() above counts days, so must the query.
-  const sql = buildAccountReportSql();
+  const sql = buildAccountReportSql({ facts: false });
   assert.match(sql, /IF\(COUNT\(DISTINCT day\) = /);
   assert.match(sql, /ARRAY_AGG\(DISTINCT UNIX_DATE\(day\)\)/);
   assert.doesNotMatch(sql, /COUNT\(\*\)/);
@@ -244,7 +247,7 @@ test("the plan cuts an answer that was read for a longer plan", () => {
     daily("2026-11-05", [["down", "2026-11-05T10:00", "2026-11-05T11:00"]]),
     daily("2026-12-10", [["down", "2026-12-10T10:00", "2026-12-10T11:00"]]),
   ).values()];
-  const history = toReportHistory([group(rows)], readRange(scope)!);
+  const history = toReportHistory([group(rows)], readRange(scope)!, null);
   const r = buildAccountReport(history, { ...scope, planDays: 29 }, "UTC");
   assert.equal(r.historyStartMs, at("2026-12-01T00:00"));
   assert.deepEqual(absolute(r, r.checks.c1.spans), [["d", "2026-12-10T10:00", "2026-12-10T11:00"]]);
@@ -277,13 +280,13 @@ test("a check over the cap: the cut moves with the reader's first day", () => {
     return { state: "down" as const, startMs, endMs: startMs + MIN };
   });
   const row = { ...group([...allUp(scope).values()]), segments };
-  const r = buildAccountReport(toReportHistory([row], range), scope, "Europe/Copenhagen");
+  const r = buildAccountReport(toReportHistory([row], range, null), scope, "Europe/Copenhagen");
   const { spans, truncatedBefore } = r.checks.c1;
   assert.equal(spans.length, MAX_SPANS_PER_CHECK);
   assert.deepEqual(spans[0], ["n", 0, truncatedBefore]);
   assert.equal(r.historyStartMs + truncatedBefore!, range.endMs - 4_999 * 10 * MIN);
   // Read only from a later day on, nothing visible was cut.
-  const late = buildAccountReport(toReportHistory([row], range), { ...scope, planDays: 5 }, "UTC");
+  const late = buildAccountReport(toReportHistory([row], range, null), { ...scope, planDays: 5 }, "UTC");
   assert.equal("truncatedBefore" in late.checks.c1, false);
 });
 

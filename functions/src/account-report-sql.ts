@@ -4,22 +4,48 @@
 // One row per check with everything check_sla_daily holds for the range. One row
 // per day would be 181,000 rows for 1,000 checks over 181 days.
 //
-// The day bounds are mandatory (cost rule). Dry runs on 2027-01-01: 22.8 MB for
-// 62 days and 48.8 MB for 181, whatever the size of the account. The long one
-// grows to about 100 MB as the older days fill up. One query per account and
-// range until the next rollup, of which there are 4 a day.
+// The daily facts of check_report_daily come along in the same query. Until
+// their job has run, and when the table is missing, the query without them is
+// used.
+//
+// Cost, and the one place that says it. The day bounds are mandatory (cost rule).
+// Dry runs on 2027-01-01, whatever the size of the account:
+//   short (62 days)   51 MB, or 23 MB without the facts
+//   long (181 days)   98 MB, or 49 MB without, growing to about 150 MB as the
+//                     older days, which have fewer checks, leave the range
+// Answers are kept until a rollup moves its table. There are 4 slots a day, and
+// in each the two rollups run 15 minutes apart. So an account causes at most 4
+// queries per slot (2 ranges, 2 rollups), 16 a day, plus its custom ranges.
 // ============================================================================
 
 import { BigQuery } from "@google-cloud/bigquery";
-import type { ReportRange, ReportRow } from "./account-report-policy";
+import type { ReportRange, ReportRow, StoredOutage } from "./account-report-policy";
+import { REPORT_TABLE } from "./report-rollup-sql";
 import { utcDaysForWindow, type SlaSegmentState } from "./sla-math";
 import { SLA_TABLE } from "./sla-rollup-sql";
 
 /**
- * `uptime` is one row per check, so a second table grouped the same way can be
- * joined on website_id.
+ * One row per check as well. The speed of a day is a short text, "day,typical,
+ * slow,share of the first byte in percent", because 1,000 checks over 181 days
+ * are 181,000 of them, and a struct each makes the answer several times larger.
  */
-export function buildAccountReportSql(): string {
+const FACTS_SQL = `,
+facts AS (
+  SELECT website_id,
+    ARRAY_CONCAT_AGG(outages) AS outages,
+    ARRAY_CONCAT_AGG(ARRAY(SELECT at_ms FROM UNNEST(held))) AS held,
+    STRING_AGG(CONCAT(
+      CAST(UNIX_DATE(day) AS STRING), ',', CAST(typical_ms AS STRING), ',',
+      IFNULL(CAST(slow_ms AS STRING), ''), ',', IFNULL(CAST(CAST(ROUND(100 * first_byte_share) AS INT64) AS STRING), '')
+    ), ';') AS speed
+  FROM ${REPORT_TABLE}
+  WHERE user_id = @userId
+    AND day >= @firstDay
+    AND day <= @lastDay
+  GROUP BY website_id
+)`;
+
+export function buildAccountReportSql(opts: { facts: boolean }): string {
   return `
 WITH uptime AS (
   SELECT website_id,
@@ -37,8 +63,8 @@ WITH uptime AS (
     AND day >= @firstDay
     AND day <= @lastDay
   GROUP BY website_id
-)
-SELECT * FROM uptime`;
+)${opts.facts ? FACTS_SQL : ""}
+SELECT * FROM uptime${opts.facts ? " LEFT JOIN facts USING (website_id)" : ""}`;
 }
 
 /** The days must be BigQuery.date() values: see reportRowsParams in sla-rollup-sql.ts. */
@@ -52,6 +78,30 @@ export function accountReportParams(userId: string, range: ReportRange) {
 
 type Row = Record<string, unknown>;
 const list = (value: unknown): Row[] => (Array.isArray(value) ? (value as Row[]) : []);
+/** BigQuery gives a TIMESTAMP or INT64 that is not there as null, and Number(null) is 0. */
+const num = (value: unknown): number | null => (value === null || value === undefined || value === "" ? null : Number(value));
+const text = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value.trim() : null);
+
+const toStoredOutage = (o: Row): StoredOutage => ({
+  startMs: Number(o.start_ms),
+  firstFailureMs: num(o.first_failure_ms),
+  error: text(o.error),
+  statusCode: num(o.status_code),
+  region: text(o.region),
+  peerRegion: text(o.peer_region),
+  peerStatus: text(o.peer_status),
+  peerCheckedMs: num(o.peer_checked_ms),
+  alertSent: typeof o.alert_sent === "boolean" ? o.alert_sent : null,
+  ips: list(o.ips).map(String),
+  org: text(o.org),
+  cdn: text(o.cdn),
+});
+
+const toSpeedDays = (value: unknown): ReportRow["speedDays"] =>
+  (text(value)?.split(";") ?? []).map((entry) => {
+    const [day, typicalMs, slowMs, firstBytePercent] = entry.split(",").map(num);
+    return { day: day!, typicalMs: typicalMs!, slowMs, firstBytePercent };
+  });
 
 export const toReportRow = (row: Row): ReportRow => ({
   checkId: String(row.website_id),
@@ -64,4 +114,7 @@ export const toReportRow = (row: Row): ReportRow => ({
     startMs: Number(s.start_ms),
     endMs: Number(s.end_ms),
   })),
+  outages: list(row.outages).map(toStoredOutage),
+  held: list(row.held).map(Number),
+  speedDays: toSpeedDays(row.speed),
 });

@@ -1,11 +1,12 @@
 // ============================================================================
 // ACCOUNT REPORT DATA
 //
-// Reads one account's history from check_sla_daily and keeps it until the next
-// rollup, in memory and in Firestore.
+// Reads one account's history from check_sla_daily and check_report_daily, and
+// keeps it until the next rollup, in memory and in Firestore.
 //
-// An answer is good for as long as `dataThroughMs` stays the same: the table
-// only changes when the rollup moves it. So there is no expiry by clock.
+// An answer is good for as long as `dataThroughMs` and `factsThroughMs` stay the
+// same: the tables only change when their rollups move them. So there is no
+// expiry by clock.
 //
 // Firestore holds at most two documents per account, stats_cache/{uid}_report_short
 // and _long, overwritten in place. The uid prefix is what deleteAllUserData
@@ -36,7 +37,7 @@ const CACHE_WRITE_DEADLINE_MS = 3_000;
 const READ_DEADLINE_MS = 50_000;
 /** BigQuery stops the job itself then. The deadline above only stops waiting for it. */
 const JOB_TIMEOUT_MS = 45_000;
-/** The longest range reads 49 MB today and is heading for about 100 MB. */
+/** Several times what the long range reads: see the cost in account-report-sql.ts. */
 const MAX_BYTES_BILLED = String(500 * 1024 * 1024);
 /** An entry is at most MAX_SPANS_PER_ACCOUNT spans, about 3 MB. */
 const MEMORY_MAX_ENTRIES = 40;
@@ -46,17 +47,16 @@ export interface HistoryRead extends ReportRange {
   history: "short" | "long";
   /** A custom range or an unsure plan. Kept in memory only. */
   memoryOnly: boolean;
-  /**
-   * The rollup the answer is built on. A second table with its own rollup adds
-   * its moment here, and both must match for a cached answer to count.
-   */
+  /** How far check_sla_daily goes. */
   dataThroughMs: number;
+  /** How far check_report_daily goes. Null: its job has not run, so it is not read. */
+  factsThroughMs: number | null;
   /** Called right before a query runs, never for a cached or shared answer. Throws to refuse it. */
   beforeQuery: () => void;
 }
 
-interface CachedHistory {
-  dataThroughMs: number;
+/** The two moments are those that were asked for, also when the facts turned out to be missing. */
+interface CachedHistory extends Pick<HistoryRead, "dataThroughMs" | "factsThroughMs"> {
   history: ReportHistory;
 }
 
@@ -81,6 +81,7 @@ const memoryKey = (read: HistoryRead): string =>
 /** A longer answer serves a shorter read: the caller cuts it to the plan and the days. */
 const serves = (cached: CachedHistory, read: HistoryRead): boolean =>
   cached.dataThroughMs === read.dataThroughMs
+  && cached.factsThroughMs === read.factsThroughMs
   && cached.history.startMs <= read.startMs
   && cached.history.endMs >= read.endMs;
 
@@ -96,7 +97,7 @@ function fromMemory(read: HistoryRead): ReportHistory | null {
 function toMemory(read: HistoryRead, history: ReportHistory): void {
   const key = memoryKey(read);
   memory.delete(key);
-  memory.set(key, { dataThroughMs: read.dataThroughMs, history });
+  memory.set(key, { dataThroughMs: read.dataThroughMs, factsThroughMs: read.factsThroughMs, history });
   if (memory.size > MEMORY_MAX_ENTRIES) memory.delete(memory.keys().next().value!);
 }
 
@@ -108,7 +109,7 @@ export async function readReportHistory(read: HistoryRead): Promise<ReportHistor
   const known = fromMemory(read);
   if (known) return known;
 
-  const key = `${memoryKey(read)}_${read.startMs}_${read.endMs}_${read.dataThroughMs}`;
+  const key = `${memoryKey(read)}_${read.startMs}_${read.endMs}_${read.dataThroughMs}_${read.factsThroughMs}`;
   const shared = running.get(key);
   if (shared) return shared;
   const promise = withDeadline(load(read), READ_DEADLINE_MS, "Reading the report history").finally(() => running.delete(key));
@@ -128,16 +129,44 @@ async function load(read: HistoryRead): Promise<ReportHistory> {
   return history;
 }
 
-async function queryHistory(read: HistoryRead): Promise<ReportHistory> {
-  read.beforeQuery();
-  const startedAt = Date.now();
+type Row = Record<string, unknown>;
+
+async function runQuery(read: HistoryRead, facts: boolean): Promise<Row[]> {
   const [rows] = await bigquery.query({
-    query: buildAccountReportSql(),
+    query: buildAccountReportSql({ facts }),
     ...accountReportParams(read.accountId, read),
     jobTimeoutMs: JOB_TIMEOUT_MS,
     maximumBytesBilled: MAX_BYTES_BILLED,
   });
-  const history = toReportHistory((rows as Array<Record<string, unknown>>).map(toReportRow), { startMs: read.startMs, endMs: read.endMs });
+  return rows as Row[];
+}
+
+const REFUSALS = new Set(["notFound", "invalidQuery", "bytesBilledLimitExceeded"]);
+
+/**
+ * BigQuery would not start it: a missing table or column, or too many bytes.
+ * Nothing was billed. The reason is where it says so: an error of a job has no code.
+ */
+function isRefusedQuery(error: unknown): boolean {
+  const reasons = (error as { errors?: Array<{ reason?: string }> } | null)?.errors;
+  return Array.isArray(reasons) && reasons.some((e) => REFUSALS.has(e.reason ?? ""));
+}
+
+async function queryHistory(read: HistoryRead): Promise<ReportHistory> {
+  read.beforeQuery();
+  const startedAt = Date.now();
+  let factsThroughMs = read.factsThroughMs;
+  let rows: Row[];
+  try {
+    rows = await runQuery(read, factsThroughMs !== null);
+  } catch (error) {
+    // The facts are extra: without their table the page still has its uptime.
+    if (factsThroughMs === null || !isRefusedQuery(error)) throw error;
+    logger.warn("[account-report] no facts, the query with them was refused", { error: messageOf(error) });
+    factsThroughMs = null;
+    rows = await runQuery(read, false);
+  }
+  const history = toReportHistory(rows.map(toReportRow), { startMs: read.startMs, endMs: read.endMs }, factsThroughMs);
   logger.info("[account-report] read", { accountId: read.accountId, history: read.history, checks: rows.length, ms: Date.now() - startedAt });
   return history;
 }
@@ -151,9 +180,11 @@ async function readStored(read: HistoryRead): Promise<ReportHistory | null> {
     if (!doc || doc.version !== CACHE_VERSION) return null;
     const range = { startMs: Number(doc.startMs), endMs: Number(doc.endMs) };
     // Checked before unpacking: most misses are a document from an earlier rollup.
-    if (!serves({ dataThroughMs: Number(doc.dataThroughMs), history: { ...range, checks: {} } }, read)) return null;
+    const moments = { dataThroughMs: Number(doc.dataThroughMs), factsThroughMs: (doc.factsThroughMs ?? null) as number | null };
+    const factsThroughMs = doc.hasFacts === true ? moments.factsThroughMs : null;
+    if (!serves({ ...moments, history: { ...range, checks: {}, factsThroughMs } }, read)) return null;
     const checks = JSON.parse((await promisify(gunzip)(doc.checksGz as Buffer)).toString("utf8")) as ReportHistory["checks"];
-    return { ...range, checks };
+    return { ...range, checks, factsThroughMs };
   } catch (error) {
     logger.warn("[account-report] cached answer not readable", { doc: docId(read), error: messageOf(error) });
     return null;
@@ -175,11 +206,20 @@ async function store(read: HistoryRead, history: ReportHistory): Promise<void> {
 }
 
 /** Only for an account that still exists, or an open tab would bring a deleted account's history back. */
-async function write(read: HistoryRead, { startMs, endMs }: ReportRange, checksGz: Buffer): Promise<void> {
+async function write(read: HistoryRead, history: ReportHistory, checksGz: Buffer): Promise<void> {
   const ref = firestore.collection(CACHE_COLLECTION).doc(docId(read));
   await firestore.runTransaction(async (tx) => {
     if (!(await tx.get(userRef(read.accountId))).exists) return;
-    tx.set(ref, { version: CACHE_VERSION, dataThroughMs: read.dataThroughMs, startMs, endMs, checksGz, updatedAt: Date.now() });
+    tx.set(ref, {
+      version: CACHE_VERSION,
+      dataThroughMs: read.dataThroughMs,
+      factsThroughMs: read.factsThroughMs,
+      hasFacts: history.factsThroughMs !== null,
+      startMs: history.startMs,
+      endMs: history.endMs,
+      checksGz,
+      updatedAt: Date.now(),
+    });
   });
 }
 
