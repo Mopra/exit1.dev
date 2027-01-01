@@ -58,7 +58,7 @@ import {
   type NewCheck,
 } from "./check-helpers";
 import { bulkAddLimits, decideNewCheck, refuseAdd, refuseBulkType, singleAddLimits, type AddRefusal } from "./check-limits-policy";
-import { duplicateUrlRefusal, namesPublicFields, newDnsMonitoring, readPublicFields, refuseSeverity } from "./check-field-rules";
+import { duplicateUrlRefusal, namesPublicFields, newDnsMonitoring, readPublicFields, refuseMaxRedirects, refuseSeverity } from "./check-field-rules";
 import {
   NO_DOMAIN_IN_INPUT,
   addRefusal,
@@ -2795,8 +2795,8 @@ export const addCheck = onCall({
       domainExpirySeed = newDomainExpiry(inputDomain, now, DEFAULT_ALERT_THRESHOLDS);
     }
 
-    const severityRefusal = refuseSeverity(severity);
-    if (severityRefusal) throw refused(severityRefusal);
+    const fieldRefusal = refuseMaxRedirects(input.maxRedirects) ?? refuseSeverity(severity);
+    if (fieldRefusal) throw refused(fieldRefusal);
 
     // OPTIMIZATION: Use URL hash index for O(1) duplicate detection
     // Instead of querying all checks, we check the hash index in user stats

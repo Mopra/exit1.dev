@@ -30,6 +30,15 @@ export const refuseSeverity = (severity: unknown): Refusal | null => {
   return null;
 };
 
+/** How many redirects a probe follows: 0 to 10. Not given, or null, is the default, 0. */
+export const refuseMaxRedirects = (maxRedirects: unknown): Refusal | null => {
+  if (maxRedirects === undefined || maxRedirects === null) return null;
+  if (!Number.isInteger(maxRedirects) || (maxRedirects as number) < 0 || (maxRedirects as number) > 10) {
+    return refusal("invalid-argument", "maxRedirects must be an integer between 0 and 10");
+  }
+  return null;
+};
+
 /** The refusal for a URL the account already monitors. */
 export const duplicateUrlRefusal = (type: CheckType): Refusal => {
   const typeLabel =

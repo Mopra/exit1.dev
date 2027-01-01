@@ -21,6 +21,7 @@ export interface NewCheckInput {
   requestBody?: unknown;
   responseValidation?: unknown;
   redirectValidation?: unknown;
+  maxRedirects?: unknown;
   responseTimeLimit?: unknown;
   downConfirmationAttempts?: unknown;
   cacheControlNoCache?: unknown;
@@ -103,6 +104,7 @@ export const newCheckHttpSettings = (type: CheckType, input: NewCheckInput) => {
     responseValidation: input.responseValidation === undefined ? {} : input.responseValidation,
     cacheControlNoCache: input.cacheControlNoCache === true,
     ignoreSslErrors: input.ignoreSslErrors === true,
+    ...(typeof input.maxRedirects === "number" ? { maxRedirects: input.maxRedirects } : {}),
   };
 };
 

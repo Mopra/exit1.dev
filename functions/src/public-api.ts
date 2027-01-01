@@ -15,6 +15,7 @@ import {
   type ReadRateLimits,
 } from "./public-api-rate-limits";
 import { getDefaultExpectedStatusCodes, getDefaultHttpMethod } from "./check-defaults";
+import { refuseMaxRedirects } from "./check-field-rules";
 import { CheckRegion } from "./check-region";
 import { hasScope, API_SCOPES } from "./api-scopes";
 import { resolveBearerToken, buildWwwAuthenticate, MCP_TOKENS_COLLECTION } from "./mcp-oauth";
@@ -490,8 +491,9 @@ async function handleCreateCheck(
     pingPackets, timezone, folder: rawFolder,
   } = body;
 
-  if (maxRedirects !== undefined && maxRedirects !== null && (typeof maxRedirects !== 'number' || !Number.isInteger(maxRedirects) || maxRedirects < 0 || maxRedirects > 10)) {
-    res.status(400).json({ error: 'maxRedirects must be an integer between 0 and 10' });
+  const maxRedirectsRefusal = refuseMaxRedirects(maxRedirects);
+  if (maxRedirectsRefusal) {
+    res.status(400).json({ error: maxRedirectsRefusal.reason });
     return;
   }
 
@@ -967,8 +969,9 @@ async function handleUpdateCheck(
     res.status(400).json({ error: 'type must be a string' });
     return;
   }
-  if (maxRedirects !== undefined && maxRedirects !== null && (typeof maxRedirects !== 'number' || !Number.isInteger(maxRedirects) || maxRedirects < 0 || maxRedirects > 10)) {
-    res.status(400).json({ error: 'maxRedirects must be an integer between 0 and 10' });
+  const maxRedirectsRefusal = refuseMaxRedirects(maxRedirects);
+  if (maxRedirectsRefusal) {
+    res.status(400).json({ error: maxRedirectsRefusal.reason });
     return;
   }
 

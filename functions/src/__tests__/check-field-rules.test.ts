@@ -11,6 +11,7 @@ import {
   readPublicFields,
   readRedirectValidation,
   refusal,
+  refuseMaxRedirects,
   refuseSeverity,
 } from "../check-field-rules";
 import type { CheckType } from "../check-helpers";
@@ -21,6 +22,17 @@ test("severity: P1 to P5, or left out", () => {
     assert.deepEqual(
       refuseSeverity(bad),
       refusal("invalid-argument", "Severity must be an integer between 1 (P1) and 5 (P5)"),
+      String(bad),
+    );
+  }
+});
+
+test("redirects to follow: a whole number from 0 to 10, or left out", () => {
+  for (const ok of [undefined, null, 0, 1, 7, 10]) assert.equal(refuseMaxRedirects(ok), null, String(ok));
+  for (const bad of [-1, 11, 2.5, "5", "", true, {}, [], Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.deepEqual(
+      refuseMaxRedirects(bad),
+      refusal("invalid-argument", "maxRedirects must be an integer between 0 and 10"),
       String(bad),
     );
   }

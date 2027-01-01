@@ -601,3 +601,28 @@ test("the update rules import only other rule modules", () => {
   ]);
   assert.deepEqual(impureRequires("check-update-plan"), []);
 });
+
+// ── Follow redirects ────────────────────────────────────────────────────────
+
+test("redirects to follow: saved, cleared by null, refused outside 0 to 10", () => {
+  assert.equal(okPlan(website, { maxRedirects: 5 }).fields.maxRedirects, 5);
+  assert.equal(okPlan({ ...website, maxRedirects: 5 }, { maxRedirects: 0 }).fields.maxRedirects, 0);
+  assert.equal(okPlan({ ...website, maxRedirects: 5 }, { maxRedirects: null }).fields.maxRedirects, null);
+  assert.equal(reasonOf(refuseUpdateInput({ maxRedirects: 11 })), "maxRedirects must be an integer between 0 and 10");
+  assert.equal(codeOf(refuseUpdateInput({ maxRedirects: "5" })), "invalid-argument");
+});
+
+test("an old tab that sends no number of redirects changes nothing", () => {
+  const { fields } = okPlan({ ...website, maxRedirects: 5 }, { name: "Renamed", url: SITE });
+  assert.equal("maxRedirects" in fields, false);
+  assert.equal("nextCheckAt" in fields, false);
+});
+
+test("a changed number probes again, the form's 0 on a check without one does not", () => {
+  assert.equal(okTarget(website, { maxRedirects: 3 }).probeChanged, true);
+  assert.equal(okTarget({ ...website, maxRedirects: 3 }, { maxRedirects: 0 }).probeChanged, true);
+  assert.equal(okTarget({ ...website, maxRedirects: 3 }, { maxRedirects: 3 }).probeChanged, false);
+  for (const stored of [website, { ...website, maxRedirects: null }]) {
+    assert.equal(okTarget(stored, { maxRedirects: 0 }).probeChanged, false);
+  }
+});

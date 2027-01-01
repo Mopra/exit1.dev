@@ -269,6 +269,8 @@ export interface AddWebsiteRequest {
     expectedTarget: string;
     matchMode: 'contains' | 'exact';
   };
+  /** Redirects to follow before the response is judged, 0 to 10. Null or left out: 0. */
+  maxRedirects?: number | null;
   pingPackets?: number;
   timezone?: string | null;
   dnsRecordTypes?: string[];
@@ -297,6 +299,8 @@ export interface UpdateWebsiteRequest {
     expectedTarget: string;
     matchMode: 'contains' | 'exact';
   };
+  /** Redirects to follow before the response is judged, 0 to 10. Null or left out: 0. */
+  maxRedirects?: number | null;
   pingPackets?: number;
   timezone?: string | null;
   checkRegionOverride?: 'us-central1' | 'europe-west1' | 'asia-southeast1' | 'vps-eu-1' | 'vps-us-1' | null;

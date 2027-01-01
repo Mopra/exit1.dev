@@ -292,3 +292,12 @@ test("the create rules import only other rule modules", () => {
   assert.deepEqual(directRequires("check-create-plan"), ["./check-defaults", "./check-field-rules", "./config"]);
   assert.deepEqual(impureRequires("check-create-plan"), []);
 });
+
+test("redirects to follow: kept for every type that sends an HTTP request, left out otherwise", () => {
+  for (const type of ["website", "rest_endpoint", "llm", "redirect"] as CheckType[]) {
+    assert.equal(document({ maxRedirects: 4 }, { type }).maxRedirects, 4, type);
+    assert.equal(document({ maxRedirects: 0 }, { type }).maxRedirects, 0, type);
+    for (const input of [{}, { maxRedirects: null }]) assert.equal("maxRedirects" in document(input, { type }), false, type);
+  }
+  assert.equal("maxRedirects" in document({ maxRedirects: 4 }, { type: "tcp" }), false);
+});

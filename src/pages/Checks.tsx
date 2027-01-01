@@ -469,6 +469,7 @@ const Checks: React.FC = () => {
       expectedTarget: string;
       matchMode: 'contains' | 'exact';
     } | null;
+    maxRedirects?: number | null;
     immediateRecheckEnabled?: boolean;
     downConfirmationAttempts?: number;
     peerConfirmDisabled?: boolean;

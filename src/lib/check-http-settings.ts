@@ -20,6 +20,7 @@ export interface HttpCheckSettings {
   responseValidation?: ResponseValidation;
   cacheControlNoCache?: boolean;
   ignoreSslErrors?: boolean;
+  maxRedirects?: number | null;
 }
 
 /** The request settings to save for a check, with defaults. Empty for a type that sends no HTTP request. */
@@ -33,5 +34,6 @@ export const httpCheckSettings = (data: HttpCheckSettings & { type: Website['typ
     responseValidation: data.responseValidation || {},
     cacheControlNoCache: data.cacheControlNoCache === true,
     ignoreSslErrors: data.ignoreSslErrors === true,
+    ...(data.maxRedirects != null ? { maxRedirects: data.maxRedirects } : {}),
   };
 };

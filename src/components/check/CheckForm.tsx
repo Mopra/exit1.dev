@@ -1982,11 +1982,10 @@ export default function CheckForm({
                                   </FormControl>
                                   <SelectContent>
                                     <SelectItem value="0">Don't follow</SelectItem>
-                                    <SelectItem value="1">1 redirect</SelectItem>
-                                    <SelectItem value="2">2 redirects</SelectItem>
-                                    <SelectItem value="3">3 redirects</SelectItem>
-                                    <SelectItem value="5">5 redirects</SelectItem>
-                                    <SelectItem value="10">10 redirects</SelectItem>
+                                    {/* Every step: the API can store any of them, and a value with no item would show blank. */}
+                                    {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
+                                      <SelectItem key={n} value={String(n)}>{n === 1 ? '1 redirect' : `${n} redirects`}</SelectItem>
+                                    ))}
                                   </SelectContent>
                                 </Select>
                               </div>
@@ -2102,7 +2101,7 @@ export default function CheckForm({
                                   )}
                                 />
                                 <FormDescription className="text-xs">
-                                  Comma-separated, case-insensitive. Only the first part of a large response is searched.
+                                  Comma-separated, case-insensitive. Only the first 1 MB of a response is searched.
                                 </FormDescription>
                               </div>
                             )}

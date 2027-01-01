@@ -30,6 +30,16 @@ test("an LLM check with nothing filled in gets the LLM defaults", () => {
   assert.deepEqual(settings.expectedStatusCodes, [200])
 })
 
+test("the number of redirects to follow is saved, 0 too, and left out when not given", () => {
+  for (const maxRedirects of [0, 5]) {
+    for (const type of ["website", "rest_endpoint", "llm", "redirect"] as const) {
+      assert.equal(httpCheckSettings({ type, maxRedirects }).maxRedirects, maxRedirects, type)
+    }
+  }
+  assert.equal("maxRedirects" in httpCheckSettings({ type: "website" }), false)
+  assert.deepEqual(httpCheckSettings({ type: "ping", maxRedirects: 5 }), {})
+})
+
 test("a type without an HTTP request saves none of these fields", () => {
   assert.deepEqual(httpCheckSettings({ type: "tcp", httpMethod: "GET", requestBody: "x" }), {})
 })

@@ -24,6 +24,7 @@ import {
   readPublicFields,
   readRedirectValidation,
   refusal,
+  refuseMaxRedirects,
   refuseSeverity,
   type Refusal,
 } from "./check-field-rules";
@@ -42,6 +43,7 @@ export interface CheckUpdateInput {
   requestBody?: unknown;
   responseValidation?: unknown;
   redirectValidation?: unknown;
+  maxRedirects?: unknown;
   immediateRecheckEnabled?: unknown;
   downConfirmationAttempts?: unknown;
   peerConfirmDisabled?: unknown;
@@ -77,7 +79,7 @@ const BODY_METHODS = ["POST", "PUT", "PATCH"];
 
 /** Why the request is refused before the check is even read, or null. */
 export const refuseUpdateInput = (input: CheckUpdateInput): Refusal | null => {
-  const { checkRegionOverride, responseTimeLimit, downConfirmationAttempts, severity } = input;
+  const { checkRegionOverride, responseTimeLimit, downConfirmationAttempts, maxRedirects, severity } = input;
 
   // What is stored for the region is decided later, once it is known whether
   // the update touches the probe at all.
@@ -105,7 +107,7 @@ export const refuseUpdateInput = (input: CheckUpdateInput): Refusal | null => {
     }
   }
 
-  return refuseSeverity(severity);
+  return refuseMaxRedirects(maxRedirects) ?? refuseSeverity(severity);
 };
 
 // ── Stage 2: the name and the plan ──────────────────────────────────────────
@@ -267,6 +269,9 @@ export const resolveUpdateTarget = (
     differs("requestBody") ||
     differs("responseValidation") ||
     differs("redirectValidation") ||
+    // Checks saved before the field was carried through have none. That means 0,
+    // so the form's 0 on an untouched check is no change.
+    (input.maxRedirects !== undefined && (input.maxRedirects ?? 0) !== (stored.maxRedirects ?? 0)) ||
     differs("responseTimeLimit") ||
     differs("cacheControlNoCache") ||
     differs("ignoreSslErrors") ||
@@ -319,6 +324,7 @@ export const planCheckUpdate = (
     requestBody,
     responseValidation,
     redirectValidation,
+    maxRedirects,
     immediateRecheckEnabled,
     downConfirmationAttempts,
     peerConfirmDisabled,
@@ -373,6 +379,7 @@ export const planCheckUpdate = (
   if (requestBody !== undefined) fields.requestBody = requestBody;
   if (responseValidation !== undefined) fields.responseValidation = responseValidation;
   if (redirectValidation !== undefined) fields.redirectValidation = readRedirectValidation(redirectValidation);
+  if (maxRedirects !== undefined) fields.maxRedirects = maxRedirects; // null is the default, 0
   if (cacheControlNoCache !== undefined) fields.cacheControlNoCache = cacheControlNoCache;
   if (ignoreSslErrors !== undefined) fields.ignoreSslErrors = ignoreSslErrors === true;
   if (typeof pingPackets === "number" && pingPackets >= 1 && pingPackets <= 5) fields.pingPackets = pingPackets;
