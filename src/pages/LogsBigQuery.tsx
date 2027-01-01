@@ -1153,11 +1153,11 @@ const LogsBigQuery: React.FC = () => {
                 return;
               }
               setShowUpgradeBanner(false);
+              handleCalendarDateRangeChange(undefined);
               setDateRange(range as TimeRange);
             }}
             timeRangeOptions={visibleTimeRanges}
             lockedTimeRanges={lockedTimeRanges}
-            disableTimeRangeToggle={Boolean(customStartDate && customEndDate)}
             customStartDate={customStartDate}
             customEndDate={customEndDate}
             onCustomStartDateChange={setCustomStartDate}

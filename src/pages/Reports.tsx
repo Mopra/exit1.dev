@@ -703,11 +703,11 @@ const Reports: React.FC = () => {
               return;
             }
             setShowUpgradeBanner(false);
+            setCalendarDateRange(undefined);
             setTimeRange(range as TimeRange);
           }}
           timeRangeOptions={allowedTimeRanges}
           lockedTimeRanges={lockedTimeRanges}
-          disableTimeRangeToggle={Boolean(calendarDateRange)}
           dateRange={calendarDateRange}
           onDateRangeChange={setCalendarDateRange}
           maxDateRangeDays={reportWindowDays}

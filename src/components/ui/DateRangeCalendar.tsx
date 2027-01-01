@@ -2,7 +2,7 @@
 
 import React from "react"
 import { type DateRange } from "react-day-picker"
-import { CalendarIcon } from "lucide-react"
+import { CalendarIcon, X } from "lucide-react"
 
 import { Calendar } from "@/components/ui/calendar"
 import { Button } from "@/components/ui/Button"
@@ -19,6 +19,7 @@ import {
   DrawerTrigger,
 } from "@/components/ui/drawer"
 import { cn } from "@/lib/utils"
+import { daysInRange, endDayLimits, pickDay } from "@/lib/date-range-pick"
 import { useMobile } from "@/hooks/useMobile"
 
 interface DateRangePreset {
@@ -77,9 +78,7 @@ const getDateRangePresets = (maxRangeDays?: number): DateRangePreset[] => {
     return presets.filter(preset => {
       const range = preset.getValue()
       if (!range.from || !range.to) return true
-      const dayMs = 24 * 60 * 60 * 1000
-      const diffDays = Math.floor((range.to.getTime() - range.from.getTime()) / dayMs) + 1
-      return diffDays <= maxRangeDays
+      return daysInRange(range.from, range.to) <= maxRangeDays
     })
   }
   
@@ -108,65 +107,49 @@ export function DateRangeCalendar({
   const formatDateRange = (range: DateRange | undefined) => {
     if (!range?.from) return placeholder
     
-    if (!range.to) {
+    if (!range.to || range.to.getTime() === range.from.getTime()) {
       return range.from.toLocaleDateString()
     }
     
-    return `${range.from.toLocaleDateString()} - ${range.to.toLocaleDateString()}`
+    return `${range.from.toLocaleDateString()} to ${range.to.toLocaleDateString()}`
   }
 
-  const clampRange = (range: DateRange | undefined): DateRange | undefined => {
-    if (!maxRangeDays || !range?.from || !range?.to) return range
-    const dayMs = 24 * 60 * 60 * 1000
-    const diffDays = Math.floor((range.to.getTime() - range.from.getTime()) / dayMs) + 1
-    if (diffDays <= maxRangeDays) return range
-    const clampedTo = new Date(range.from.getTime() + (maxRangeDays - 1) * dayMs)
-    return { from: range.from, to: clampedTo }
+  // The range being picked. The parent only hears about a finished range, so
+  // the page does not reload after the first click.
+  const [draft, setDraft] = React.useState<DateRange | undefined>(undefined)
+  const pickingEnd = Boolean(draft?.from && !draft.to)
+  const limits = endDayLimits(draft, maxRangeDays)
+  const disabledDays = limits ? [{ before: limits.first }, { after: limits.last }] : undefined
+
+  const handleOpenChange = (next: boolean) => {
+    if (next) setDraft(dateRange)
+    setOpen(next)
   }
 
-  // Pending range for mobile drawer — only committed on "Apply"
-  const [pendingRange, setPendingRange] = React.useState<DateRange | undefined>(undefined)
+  const commit = (range: DateRange | undefined) => {
+    onDateRangeChange(range)
+    setOpen(false)
+  }
 
-  // Sync pending range when drawer opens
-  React.useEffect(() => {
-    if (open && isMobile) {
-      setPendingRange(dateRange)
-    }
-    // Runs only when the drawer opens. Listing dateRange would overwrite the range the user is picking.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open])
-
-  const maxSelectableDate = React.useMemo(() => {
-    const activeFrom = isMobile ? pendingRange?.from : dateRange?.from
-    if (!maxRangeDays || !activeFrom) return undefined
-    const dayMs = 24 * 60 * 60 * 1000
-    return new Date(activeFrom.getTime() + (maxRangeDays - 1) * dayMs)
-  }, [isMobile, pendingRange?.from, dateRange?.from, maxRangeDays])
-
-  const handleSelect = (range: DateRange | undefined) => {
-    if (isMobile) {
-      setPendingRange(clampRange(range))
-    } else {
-      onDateRangeChange(clampRange(range))
-      if (range?.from && range?.to) {
-        setOpen(false)
-      }
-    }
+  const handleDayClick = (_range: DateRange | undefined, day: Date) => {
+    const next = pickDay(draft, day)
+    setDraft(next)
+    // On mobile the Apply button commits.
+    if (!isMobile && next.to) commit(next)
   }
 
   const handlePresetClick = (preset: DateRangePreset) => {
     const range = preset.getValue()
     if (isMobile) {
-      setPendingRange(range)
+      setDraft(range)
     } else {
-      onDateRangeChange(range)
-      setOpen(false)
+      commit(range)
     }
   }
 
   const handleApply = () => {
-    onDateRangeChange(pendingRange)
-    setOpen(false)
+    if (!draft?.from) return
+    commit({ from: draft.from, to: draft.to ?? draft.from })
   }
 
   const presetsUI = (
@@ -182,7 +165,26 @@ export function DateRangeCalendar({
           {preset.label}
         </Button>
       ))}
+      {dateRange && (
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => commit(undefined)}
+          className="text-xs cursor-pointer"
+        >
+          <X className="size-3.5" />
+          Clear dates
+        </Button>
+      )}
     </div>
+  )
+
+  const hintUI = (
+    <p className="text-xs text-muted-foreground" aria-live="polite">
+      {pickingEnd
+        ? "Now pick the end day. Pick the same day again for a single day."
+        : "Pick the start day."}
+    </p>
   )
 
   const triggerButton = (
@@ -204,7 +206,7 @@ export function DateRangeCalendar({
   if (isMobile) {
     return (
       <div className={cn("grid gap-2", className)}>
-        <Drawer open={open} onOpenChange={setOpen}>
+        <Drawer open={open} onOpenChange={handleOpenChange}>
           <DrawerTrigger asChild>
             {triggerButton}
           </DrawerTrigger>
@@ -214,18 +216,19 @@ export function DateRangeCalendar({
             </DrawerHeader>
             <div className="p-4 pb-8 flex flex-col items-center gap-4">
               {presetsUI}
+              {hintUI}
               <Calendar
                 mode="range"
-                defaultMonth={pendingRange?.from ?? dateRange?.from}
-                selected={pendingRange}
-                onSelect={handleSelect}
-                disabled={maxSelectableDate ? { after: maxSelectableDate } : undefined}
+                defaultMonth={dateRange?.from}
+                selected={draft}
+                onSelect={handleDayClick}
+                disabled={disabledDays}
                 numberOfMonths={1}
                 className="rounded-lg border"
               />
               <Button
                 onClick={handleApply}
-                disabled={!pendingRange?.from || !pendingRange?.to}
+                disabled={!draft?.from}
                 className="w-full"
               >
                 Apply
@@ -240,7 +243,7 @@ export function DateRangeCalendar({
   // Use Popover on desktop
   return (
     <div className={cn("grid gap-2", className)}>
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={open} onOpenChange={handleOpenChange}>
         <PopoverTrigger asChild>
           {triggerButton}
         </PopoverTrigger>
@@ -250,12 +253,13 @@ export function DateRangeCalendar({
         >
           <div className="flex flex-col gap-3 p-3">
             {presetsUI}
+            {hintUI}
             <Calendar
               mode="range"
               defaultMonth={dateRange?.from}
-              selected={dateRange}
-              onSelect={handleSelect}
-              disabled={maxSelectableDate ? { after: maxSelectableDate } : undefined}
+              selected={draft}
+              onSelect={handleDayClick}
+              disabled={disabledDays}
               numberOfMonths={2}
               className="rounded-lg border shadow-sm"
             />
