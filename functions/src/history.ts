@@ -22,6 +22,9 @@ import { resolveAccountId } from "./team-access";
 import { assertCheckOwnership } from "./check-ownership";
 import { accountHasChecks, getCheckById, listOwnedCheckIds } from "./checks-repo";
 import { getUserFieldsByIds } from "./users-repo";
+import { getReport } from "./report-metrics";
+import { legacyReportFields, resolveReportWindow } from "./report-policy";
+import { isValidTimeZone } from "./sla-time";
 
 // ── Stats cache ──────────────────────────────────────────────────────────────
 // Caches BigQuery stats results in Firestore to avoid re-scanning on repeated
@@ -196,35 +199,6 @@ function parseBigQueryTimestamp(
     logger.error(`Error parsing timestamp for entry ${entryId}:`, e);
   }
   return fallback;
-}
-
-function parseBigQueryInt(value: unknown, fallback: number = 0): number {
-  if (typeof value === 'number') return value;
-  if (typeof value === 'string') {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : fallback;
-  }
-  if (typeof value === 'object' && value !== null && 'value' in value) {
-    const inner = (value as { value?: unknown }).value;
-    if (typeof inner === 'number') return inner;
-    if (typeof inner === 'string') {
-      const parsed = Number(inner);
-      return Number.isFinite(parsed) ? parsed : fallback;
-    }
-  }
-  return fallback;
-}
-
-function getReportBucketSizeMs(startDate: number, endDate: number): number {
-  const spanMs = Math.max(0, endDate - startDate);
-  const hour = 60 * 60 * 1000;
-  const day = 24 * hour;
-  const week = 7 * day;
-
-  if (spanMs <= 36 * hour) return hour;
-  if (spanMs <= 14 * day) return day;
-  if (spanMs <= 180 * day) return week;
-  return 30 * day;
 }
 
 // Callable function to get check history from BigQuery
@@ -660,7 +634,7 @@ export const getCheckHistoryDailySummary = onCall({
   }
 });
 
-// Callable function to get aggregated report metrics without full-history download
+// Uptime, outages and response times of one check over a range, for the Reports page.
 export const getCheckReportMetrics = onCall({
   cors: true,
   maxInstances: 10,
@@ -669,7 +643,8 @@ export const getCheckReportMetrics = onCall({
 }, async (request) => {
   const uid = await resolveAccountId(request, "read");
 
-  const { websiteId, startDate, endDate } = request.data;
+  // timeZone decides where a day begins. Tabs from before it existed get UTC.
+  const { websiteId, startDate, endDate, timeZone } = request.data;
   if (!websiteId) {
     throw new HttpsError("invalid-argument", "Website ID is required");
   }
@@ -692,36 +667,21 @@ export const getCheckReportMetrics = onCall({
       throw new HttpsError("permission-denied", "Access denied");
     }
 
-    const createdAt = typeof websiteData.createdAt === "number" ? websiteData.createdAt : 0;
-    const effectiveStart = createdAt > 0 ? Math.max(startDate, createdAt) : startDate;
-    const effectiveEnd = endDate;
-    const bucketSizeMs = getReportBucketSizeMs(effectiveStart, effectiveEnd);
-
-    // Use combined query that fetches all metrics in a single table scan
-    // This reduces BigQuery costs by ~60-80% compared to 3 separate queries
-    const { getReportMetricsCombined } = await import('./bigquery.js');
-    const combined = await getReportMetricsCombined(websiteId, uid, effectiveStart, effectiveEnd, bucketSizeMs);
-
-    const incidents = combined.incidents.map((row) => ({
-      startedAt: parseBigQueryInt(row.started_at_ms),
-      endedAt: parseBigQueryInt(row.ended_at_ms),
-    }));
-
-    const responseBuckets = combined.responseTimeBuckets.map((row) => ({
-      bucketStart: parseBigQueryInt(row.bucket_start_ms),
-      avgResponseTime: Number(row.avg_response_time) || 0,
-      sampleCount: parseBigQueryInt(row.sample_count),
-    }));
-
-    return {
-      success: true,
-      data: {
-        stats: combined.stats,
-        incidents,
-        responseTimeBuckets: responseBuckets,
-        bucketSizeMs,
-      }
-    };
+    const nowMs = Date.now();
+    const { createdAt } = websiteData;
+    const window = resolveReportWindow({
+      startDate,
+      endDate,
+      nowMs,
+      planFloorMs: await summaryFloorMs(uid),
+      createdAtMs: typeof createdAt === "number" && createdAt > 0 ? createdAt : null,
+    });
+    const report = await getReport(websiteId, uid, window, {
+      timeZone: isValidTimeZone(timeZone) ? timeZone : "UTC",
+      checkFrequency: websiteData.checkFrequency,
+      nowMs,
+    });
+    return { success: true, data: { ...legacyReportFields(report), report } };
   } catch (error) {
     logger.error(`Failed to get report metrics for website ${websiteId}:`, error);
 

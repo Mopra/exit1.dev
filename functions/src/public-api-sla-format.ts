@@ -2,7 +2,7 @@
 // (public-api-sla.ts), kept free of firebase-admin for tests.
 
 import { canAccessCheck, type KeyAccess } from "./public-api-access";
-import type { SlaPeriodDoc, SlaReportDoc } from "./sla-types";
+import { reportKind, type SlaPeriodDoc, type SlaReportDoc } from "./sla-types";
 
 export const iso = (ms: number | null | undefined) => (typeof ms === "number" && Number.isFinite(ms) ? new Date(ms).toISOString() : null);
 
@@ -13,10 +13,11 @@ export const SLA_FEATURE_ERROR = {
 } as const;
 
 /** Period doc as API JSON: UTC ISO timestamps plus the report's zone. */
-export function formatSlaPeriod(reportId: string, report: Pick<SlaReportDoc, "name">, p: SlaPeriodDoc) {
+export function formatSlaPeriod(reportId: string, report: Pick<SlaReportDoc, "name" | "kind">, p: SlaPeriodDoc) {
   return {
     reportId,
     name: report.name,
+    kind: reportKind(report),
     period: p.period,
     timezone: p.timezone,
     status: p.status,

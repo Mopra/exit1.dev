@@ -64,6 +64,11 @@ export interface SlaCheckInput {
   /** Check creation time; time before it is outside the span. */
   createdAtMs?: number | null;
   deleted?: boolean;
+  /** Known expiry dates, for client reports. Not part of the SLA numbers. */
+  sslExpiresAt?: number;
+  domainExpiresAt?: number;
+  /** When domainExpiresAt was last looked up. */
+  domainSeenAt?: number;
 }
 
 export interface SlaCheckResult extends SlaTotals {

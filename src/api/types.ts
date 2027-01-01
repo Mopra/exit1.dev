@@ -108,7 +108,48 @@ export interface ReportMetrics {
   };
   incidents: ReportIncidentInterval[];
   responseTimeBuckets: ReportResponseTimeBucket[];
+  /** How wide a bar of the chart should be. */
   bucketSizeMs: number;
+  report: CheckReport;
+}
+
+/** Time in each state, in ms. Uptime is up / (up + down); the other three count for neither. */
+export interface ReportTotals {
+  upMs: number;
+  downMs: number;
+  maintenanceMs: number;
+  blockedMs: number;
+  noDataMs: number;
+}
+
+/** One hour or local day of a report. */
+export interface ReportSlice extends ReportTotals {
+  /** Local day, 'YYYY-MM-DD'. */
+  day: string;
+  startMs: number;
+  endMs: number;
+  outages: number;
+  avgResponseMs: number | null;
+  responseSamples: number;
+}
+
+/** Mirrors Report in functions/src/report-policy.ts. Null means unknown, never 0. */
+export interface CheckReport {
+  timeZone: string;
+  /** The part of the asked range that was read. */
+  startMs: number;
+  endMs: number;
+  /** What moved the start: the plan's history length, or the check's creation. */
+  limitedBy: 'plan' | 'created' | null;
+  dataStartMs: number | null;
+  totals: ReportTotals;
+  uptimePercentage: number | null;
+  outages: Array<{ startMs: number; endMs: number; ongoing: boolean }>;
+  mtbiMs: number | null;
+  response: { avgMs: number | null; minMs: number | null; maxMs: number | null; samples: number; skippedDays: number };
+  checks: { total: number; online: number; offline: number };
+  unit: 'hour' | 'day';
+  slices: ReportSlice[];
 }
 
 

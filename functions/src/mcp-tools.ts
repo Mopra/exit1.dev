@@ -181,6 +181,8 @@ function formatCheck(check: RawCheck) {
 interface SlaReportBody {
   reportId: string;
   name: string;
+  /** Absent on answers from before client reports: an SLA report. */
+  kind?: string;
   period: string;
   timezone: string;
   status: string;
@@ -205,29 +207,48 @@ function inZone(isoTime: string | null, timeZone: string): string | null {
 
 const pct = (v: number | null) => (v === null ? null : Math.floor(v * 100000) / 1000);
 
+/**
+ * A client report has no promised target. The API still sends a stored default
+ * with a status and a budget, so drop them: an assistant must never tell a
+ * client that a target nobody set was missed.
+ */
+function withoutTarget(row: unknown): unknown {
+  const r = row as { kind?: string; current?: Record<string, unknown> };
+  if (r?.kind !== "client") return row;
+  const { targetPercent: _target, current, ...rest } = r as Record<string, unknown> & { current?: Record<string, unknown> };
+  const { status: _status, budgetUsed: _budget, ...numbers } = current ?? {};
+  return { ...rest, current: numbers };
+}
+
 function formatSlaReport(r: SlaReportBody) {
+  const isClient = r.kind === "client";
   const names = new Map(r.checks.map((c) => [c.checkId, c.name]));
   const top = [...r.incidents].sort((a, b) => b.durationMs - a.durationMs).slice(0, 20);
   return {
     reportId: r.reportId,
     name: r.name,
+    kind: isClient ? "client" : "sla",
     period: r.period,
     timezone: r.timezone,
     final: r.status === "final",
     dataThrough: inZone(r.dataThrough, r.timezone),
-    targetPercent: r.targetPercent,
+    ...(isClient ? {} : { targetPercent: r.targetPercent }),
     availabilityPercent: pct(r.overall.availability),
-    status: r.overall.status,
+    ...(isClient ? {} : { status: r.overall.status }),
     downtimeMinutes: Math.round(r.overall.downMs / 60000),
-    errorBudgetMinutes: Math.round(r.overall.budgetMs / 60000),
-    errorBudgetUsedPercent: Math.round(r.overall.budgetUsed * 100),
+    ...(isClient
+      ? {}
+      : {
+          errorBudgetMinutes: Math.round(r.overall.budgetMs / 60000),
+          errorBudgetUsedPercent: Math.round(r.overall.budgetUsed * 100),
+        }),
     coveragePercent: Math.round(r.overall.coverage * 100),
     excludedMinutes: {
       maintenance: Math.round(r.overall.maintenanceMs / 60000),
       blocked: Math.round(r.overall.blockedMs / 60000),
       noData: Math.round(r.overall.noDataMs / 60000),
     },
-    checks: r.checks.map((c) => ({ id: c.checkId, name: c.name, availabilityPercent: pct(c.availability), downtimeMinutes: Math.round(c.downMs / 60000), incidents: c.incidents, status: c.status })),
+    checks: r.checks.map((c) => ({ id: c.checkId, name: c.name, availabilityPercent: pct(c.availability), downtimeMinutes: Math.round(c.downMs / 60000), incidents: c.incidents, ...(isClient ? {} : { status: c.status }) })),
     incidentsTotal: r.incidentsTotal,
     longestIncidents: top.map((i) => ({
       check: names.get(i.checkId) ?? i.checkId,
@@ -397,7 +418,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     readOnly: true,
     scope: API_SCOPES.CHECKS_READ,
     description:
-      "SLA reports (Pro plan). Without report_id, list the account's SLA reports with this month's availability, target and status. With report_id, get one month: availability vs target, error budget, per-check numbers and the 20 longest incidents, with times in the report's time zone. Availability counts confirmed downtime only; maintenance, firewall-blocked probes and unmonitored time are excluded.",
+      "Client and SLA reports (Pro plan). Without report_id, list the account's reports with this month's availability. Reports of kind \"sla\" also have a target and status; kind \"client\" has no promised target. With report_id, get one month: availability (against the target and error budget for kind \"sla\"), per-check numbers and the 20 longest incidents, with times in the report's time zone. Availability counts confirmed downtime only; maintenance, firewall-blocked probes and unmonitored time are excluded.",
     inputSchema: {
       type: "object",
       properties: {
@@ -409,7 +430,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     handler: async (args, api) => {
       if (!args.report_id) {
         const body = unwrap(await api.call("GET", "/sla-reports")) as { data: unknown[] };
-        return { reports: body.data ?? [] };
+        return { reports: (body.data ?? []).map(withoutTarget) };
       }
       const report = data(
         await api.call("GET", `/sla-reports/${encodeURIComponent(String(args.report_id))}`, { query: { period: args.period } })

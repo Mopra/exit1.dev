@@ -524,11 +524,14 @@ export interface UserPreferences {
 }
 
 // ---------------------------------------------------------------------------
-// SLA reporting (Pro). Mirrors functions/src/sla-types.ts and sla-math.ts.
+// Client reports and SLA reports (Pro). One module, two kinds. Mirrors
+// functions/src/sla-types.ts and sla-math.ts.
 // See docs/plans/sla-reporting.md, section 3.1.
 // ---------------------------------------------------------------------------
 
 export type SlaStatus = 'met' | 'breached' | 'at_risk' | 'on_track' | 'no_data';
+/** 'client': what the client got this month. 'sla': did we meet the promised target. */
+export type SlaReportKind = 'sla' | 'client';
 export type SlaExclusionState = 'maintenance' | 'blocked' | 'no_data';
 
 export interface SlaBranding {
@@ -542,7 +545,10 @@ export interface SlaReport {
   /** Account owner uid. */
   userId: string;
   name: string;
-  targetPercent: number;
+  /** Absent means 'sla': reports from before client reports existed. */
+  kind?: SlaReportKind;
+  /** Only shown for 'sla'. A client report may have none. */
+  targetPercent?: number | null;
   checkIds: string[];
   folderPaths: string[];
   /** IANA zone the report's months are counted in. */
@@ -550,6 +556,10 @@ export interface SlaReport {
   countBlockedAsDown: boolean;
   schedule: { enabled: boolean; recipients: string[] };
   branding?: SlaBranding | null;
+  /** Where replies to the monthly email go. */
+  replyTo?: string | null;
+  /** Note for the client per month, keyed 'YYYY-MM'. */
+  notes?: Record<string, string>;
   unsubscribed?: string[];
   nextSendAfter?: number | null;
   lastSentPeriod?: string | null;
@@ -616,6 +626,20 @@ export interface SlaDailyEntry {
   excludedMs: number;
 }
 
+export interface SlaCheckExtras {
+  avgResponseMs: number | null;
+  /** UTC ms. */
+  sslExpiresAt: number | null;
+  /** UTC ms. */
+  domainExpiresAt: number | null;
+}
+
+/** Client reports only, and missing on months computed before it existed. */
+export interface SlaPeriodExtras {
+  avgResponseMs: number | null;
+  checks: Record<string, SlaCheckExtras>;
+}
+
 export interface SlaPeriod {
   /** 'YYYY-MM' in `timezone`. */
   period: string;
@@ -634,6 +658,7 @@ export interface SlaPeriod {
   incidentsTotal: number;
   exclusions: SlaExclusion[];
   exclusionsTotal?: number;
+  extras?: SlaPeriodExtras;
   userId: string;
   reportId: string;
   computedAt: number;
@@ -650,11 +675,17 @@ export interface SlaPeriod {
 /** Payload for the upsertSlaReport callable. */
 export interface SlaReportInput {
   name: string;
-  targetPercent: number;
+  kind: SlaReportKind;
+  /** Required for 'sla', optional for 'client'. */
+  targetPercent?: number;
   checkIds: string[];
   folderPaths: string[];
   timezone: string;
   countBlockedAsDown: boolean;
   schedule: { enabled: boolean; recipients: string[] };
   branding: SlaBranding | null;
+  replyTo: string | null;
 }
+
+/** Unsaved values for the email preview. Anything left out comes from the saved report. */
+export type SlaPreviewDraft = Partial<SlaReportInput> & { note?: string };

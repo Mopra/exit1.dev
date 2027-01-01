@@ -13,6 +13,9 @@
 //
 // Cost (dry runs, see the commit message): ~36 MB per complete day and ~27 MB
 // per partial day of check_history_new, ~15 MB per refresh read.
+// With a client report in the batch, one more read of check_daily_summaries:
+// 8.2 MB scanned for a month (dry run 2027-01-01), billed as the 10 MB minimum.
+// 4 runs a day = 40 MB a day. No client report, no read.
 // ============================================================================
 
 import * as logger from "firebase-functions/logger";

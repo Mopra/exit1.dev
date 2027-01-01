@@ -12,6 +12,7 @@
 // ============================================================================
 
 import { BigQuery } from "@google-cloud/bigquery";
+import { DAILY_SUMMARY_TABLE } from "./daily-summary-sql";
 import { WAF_BLOCK_ERROR_PREFIXES } from "./public-monitor-blocked";
 import { SLA_ROLLUP_VERSION } from "./sla-math";
 
@@ -221,7 +222,27 @@ WHERE website_id IN UNNEST(@ids)
 }
 
 /**
- * Params for buildReportRowsSql. The day bounds MUST be BigQuery.date()
+ * Response times for client reports: the daily averages already in
+ * check_daily_summaries. Same parameters as buildReportRowsSql.
+ *
+ * Only days where every stored result was online. avg_response_time covers
+ * failed probes and timeouts too, and those are stored far more often than
+ * online ones, so a day with one short outage says little about the site.
+ */
+export function buildResponseRowsSql(): string {
+  return `
+SELECT website_id, FORMAT_DATE('%F', day) AS day, online_checks, avg_response_time
+FROM ${DAILY_SUMMARY_TABLE}
+WHERE website_id IN UNNEST(@ids)
+  AND day >= @firstDay
+  AND day <= @lastDay
+  AND avg_response_time IS NOT NULL
+  AND online_checks > 0
+  AND online_checks = total_checks`;
+}
+
+/**
+ * Params for buildReportRowsSql and buildResponseRowsSql. The day bounds MUST be BigQuery.date()
  * values: a plain 'YYYY-MM-DD' string with an explicit DATE type is sent with
  * no parameterValue at all, so the bound is NULL, `day >= NULL` matches
  * nothing, and every report reads 0 rows (2026-11-09 production bug).

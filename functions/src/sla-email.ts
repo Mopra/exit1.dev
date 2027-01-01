@@ -15,11 +15,12 @@ import { firestore, getUserEmailFromClerk, getUserTierDetailed } from "./init";
 import { sendTransactionalEmail } from "./email-send";
 import { isEmailSuppressedCached } from "./email-suppression";
 import { getSlaUnsubscribeSecret } from "./env";
-import { buildSlaEmail, type SlaEmail } from "./sla-email-html";
+import { buildSlaEmail, type SlaEmail, type SlaEmailReport } from "./sla-email-html";
+import { buildClientEmail, type ClientEmailOptions, type ClientEmailPeriod } from "./sla-client-email-html";
 import { decideSlaSends, slaAppUrl, slaEntitlementOf } from "./sla-email-policy";
 import { slaUnsubscribeUrl } from "./sla-unsubscribe-token";
 import { periodDocRef } from "./sla-snapshot";
-import { SLA_REPORTS_COLLECTION, type SlaPeriodDoc, type SlaReportDoc, type SlaSentRecord } from "./sla-types";
+import { SLA_REPORTS_COLLECTION, reportKind, type SlaPeriodDoc, type SlaReportDoc, type SlaReportKind, type SlaSentRecord } from "./sla-types";
 
 const SEND_SPACING_MS = 600;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -37,6 +38,18 @@ export async function slaSenderLabel(report: SlaReportDoc): Promise<string> {
   return report.name;
 }
 
+/** The mail of a report's kind. The only place that chooses between the two builders. */
+export function buildReportEmail(
+  kind: SlaReportKind,
+  report: SlaEmailReport,
+  period: ClientEmailPeriod,
+  opts: Omit<ClientEmailOptions, "sample">,
+): SlaEmail {
+  if (kind === "client") return buildClientEmail(report, period, opts);
+  const { unsubscribeUrl, senderLabel, test } = opts;
+  return buildSlaEmail(report, period, { appUrl: slaAppUrl(report.id, period.period), unsubscribeUrl, senderLabel, test });
+}
+
 /** Build one recipient's copy (the unsubscribe link is per recipient). */
 export function buildSlaEmailFor(
   reportId: string,
@@ -48,14 +61,15 @@ export function buildSlaEmailFor(
 ): SlaEmail {
   const secret = getSlaUnsubscribeSecret();
   if (!secret) throw new Error("SLA_UNSUBSCRIBE_SECRET is not configured");
-  return buildSlaEmail(
+  return buildReportEmail(
+    reportKind(report),
     { id: reportId, name: report.name, timezone: period.timezone, branding: report.branding ?? null },
     period,
     {
-      appUrl: slaAppUrl(reportId, period.period),
       unsubscribeUrl: slaUnsubscribeUrl(secret, reportId, recipient),
       senderLabel,
       test: opts.test,
+      note: report.notes?.[period.period] ?? null,
     },
   );
 }
@@ -153,6 +167,7 @@ export async function runSlaMonthlyEmails(nowMs: number = Date.now()): Promise<S
             subject: email.subject,
             html: email.html,
             text: email.text,
+            ...(report.replyTo ? { replyTo: report.replyTo } : {}),
             category: "reports",
             meta: { reportId: doc.id, period: decision.period, uid: report.userId },
           });

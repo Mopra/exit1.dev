@@ -13,6 +13,8 @@ installFakeClerk();
 /* eslint-disable @typescript-eslint/no-require-imports */
 const { firestore } = require("../init") as typeof import("../init");
 const bigquery = require("../bigquery") as Record<string, unknown>;
+const reportMetrics = require("../report-metrics") as typeof import("../report-metrics");
+const { buildReport } = require("../report-policy") as typeof import("../report-policy");
 const history = require("../history") as typeof import("../history");
 /* eslint-enable @typescript-eslint/no-require-imports */
 
@@ -110,7 +112,7 @@ Object.assign(firestore, {
 const bigQueryCalls: Array<{ name: string; args: unknown[] }> = [];
 const answers = new Map<string, unknown>();
 for (const name of [
-  "getCheckHistory", "getUptimeFromDailySummaries", "getPreAggregatedDailySummary", "getReportMetricsCombined",
+  "getCheckHistory", "getUptimeFromDailySummaries", "getPreAggregatedDailySummary",
   "getCheckHistoryForStats", "listAccountsWithOldHistory", "listAccountsWithOldSummaries", "purgeOldCheckHistory",
   "purgeOldDailySummaries",
 ]) {
@@ -123,10 +125,19 @@ for (const name of [
 }
 const stubBigQuery = (name: string, answer: unknown) => answers.set(name, answer);
 
+/** What getCheckReportMetrics asked for: [websiteId, userId, window, options]. */
+const reportReads: Parameters<typeof reportMetrics.getReport>[] = [];
+(reportMetrics as Record<string, unknown>).getReport = async (...args: (typeof reportReads)[number]) => {
+  reportReads.push(args);
+  const [, , window, { timeZone, nowMs }] = args;
+  return buildReport({ window, timeZone, nowMs, rows: [], points: [] });
+};
+
 beforeEach(() => {
   store.clear();
   log.length = 0;
   bigQueryCalls.length = 0;
+  reportReads.length = 0;
   answers.clear();
   resetClerk();
 });
@@ -179,21 +190,53 @@ test("getCheckHistoryBigQuery: the owner passes after one read and BigQuery gets
   assert.deepEqual(bigQueryCalls[0].args.slice(0, 2), ["c1", "owner-a"]);
 });
 
-test("getCheckReportMetrics: the check's createdAt still bounds the start", async () => {
+test("getCheckReportMetrics: the check's createdAt still bounds the start, and the check is read once", async () => {
   const createdAt = RANGE.endDate - 2 * DAY;
-  put("checks", "c1", { userId: "owner-b", createdAt });
-  stubBigQuery("getReportMetricsCombined", { incidents: [], responseTimeBuckets: [] });
-  await call(history.getCheckReportMetrics, "owner-b", { websiteId: "c1", ...RANGE });
-  assert.deepEqual(log, ["get checks/c1"]);
-  assert.equal(bigQueryCalls.length, 1);
-  assert.deepEqual(bigQueryCalls[0].args.slice(0, 4), ["c1", "owner-b", createdAt, RANGE.endDate]);
+  put("checks", "c1", { userId: "owner-b", createdAt, checkFrequency: 1440 });
+  await call(history.getCheckReportMetrics, "owner-b", { websiteId: "c1", ...RANGE, timeZone: "Europe/Copenhagen" });
+  assert.deepEqual(checkReads(), ["get checks/c1"]);
+  const [websiteId, userId, window, opts] = reportReads[0];
+  assert.deepEqual([websiteId, userId, window.startMs, window.limitedBy], ["c1", "owner-b", createdAt, "created"]);
+  assert.deepEqual([opts.timeZone, opts.checkFrequency], ["Europe/Copenhagen", 1440]);
 });
 
-test("getCheckReportMetrics: a check without createdAt keeps the asked start", async () => {
+test("getCheckReportMetrics: an old tab sends no time zone and gets every old field, in UTC", async () => {
   put("checks", "c1", { userId: "owner-c" });
-  stubBigQuery("getReportMetricsCombined", { incidents: [], responseTimeBuckets: [] });
-  await call(history.getCheckReportMetrics, "owner-c", { websiteId: "c1", ...RANGE });
-  assert.deepEqual(bigQueryCalls[0].args.slice(0, 4), ["c1", "owner-c", RANGE.startDate, RANGE.endDate]);
+  const result = await call(history.getCheckReportMetrics, "owner-c", { websiteId: "c1", ...RANGE }) as { data: Doc };
+  assert.equal(reportReads[0][2].startMs, RANGE.startDate);
+  assert.equal(reportReads[0][3].timeZone, "UTC");
+  assert.deepEqual(Object.keys(result.data), ["stats", "incidents", "responseTimeBuckets", "bucketSizeMs", "report"]);
+  await call(history.getCheckReportMetrics, "owner-c", { websiteId: "c1", ...RANGE, timeZone: "Mars/Base" });
+  assert.equal(reportReads[1][3].timeZone, "UTC");
+});
+
+test("getCheckReportMetrics: the plan bounds the start, whatever the browser asks for", async () => {
+  put("checks", "c1", { userId: "owner-h" });
+  const now = Date.now();
+  // Clerk knows this account and it has no paid plan: Free, 60 days.
+  await call(history.getCheckReportMetrics, "owner-h", { websiteId: "c1", startDate: now - 900 * DAY, endDate: now });
+  const { startMs, limitedBy } = reportReads[0][2];
+  assert.equal(limitedBy, "plan");
+  assert.equal(startMs, Math.floor((now - 60 * DAY) / DAY) * DAY);
+});
+
+test("getCheckReportMetrics: a team member gets the owner's plan limit, not their own", async () => {
+  const now = Date.now();
+  put("users", "pro-owner", { tier: "pro", tierUpdatedAt: now });
+  put("users", "free-member", { tier: "free", tierUpdatedAt: now });
+  put("teamMembers", "pro-owner_free-member", { ownerUid: "pro-owner", memberUid: "free-member", role: "viewer" });
+  put("checks", "c1", { userId: "pro-owner" });
+  put("checks", "c2", { userId: "free-member" });
+  const range = { startDate: now - 900 * DAY, endDate: now };
+
+  await call(history.getCheckReportMetrics, "free-member", { websiteId: "c1", accountId: "pro-owner", ...range });
+  assert.deepEqual(reportReads[0].slice(0, 2), ["c1", "pro-owner"]);
+  assert.deepEqual([reportReads[0][2].startMs, reportReads[0][2].limitedBy], [range.startDate, null]);
+
+  // The same person in their own account is on Free.
+  await call(history.getCheckReportMetrics, "free-member", { websiteId: "c2", ...range });
+  assert.equal(reportReads[1][1], "free-member");
+  assert.equal(reportReads[1][2].limitedBy, "plan");
 });
 
 test("getCheckStatsBigQuery: createdAt reaches the cache key, and the check is read once", async () => {

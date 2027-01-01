@@ -30,7 +30,7 @@ const reads: Array<
 > = [];
 
 const project = (doc: Doc, fields: string[] | null): Doc =>
-  fields ? Object.fromEntries(Object.entries(doc).filter(([key]) => fields.includes(key))) : { ...doc };
+  fields ? Object.fromEntries(Object.entries(doc).filter(([key]) => fields.some((f) => f.split(".")[0] === key))) : { ...doc };
 
 const snapshotOf = (id: string, doc: Doc | undefined, fields: string[] | null) => {
   const data = doc ? project(doc, fields) : undefined;
@@ -96,7 +96,11 @@ beforeEach(() => {
   reads.length = 0;
 });
 
-const CHECK_FIELDS = ["userId", "name", "url", "folder", "type", "createdAt"];
+const CHECK_FIELDS = [
+  "userId", "name", "url", "folder", "type", "createdAt",
+  "sslCertificate.validTo", "sslCertificate.lastChecked",
+  "domainExpiry.enabled", "domainExpiry.expiryDate", "domainExpiry.lastCheckedAt", "domainExpiry.consecutiveErrors",
+];
 
 // ── sla-rollup.ts: buildCarryList ───────────────────────────────────────────
 
@@ -127,7 +131,7 @@ test("no slow checks is one query and an empty carry list", async () => {
 
 // ── sla-snapshot.ts: loadOwnerChecks ────────────────────────────────────────
 
-test("an owner's checks are one query by userId with the six SLA fields, in that order", async () => {
+test("an owner's checks are one query by userId with the SLA and expiry fields, in that order", async () => {
   checks.set("full", { userId: "u1", name: "Site", url: "https://a", folder: "Prod", type: "website", createdAt: 1700, status: "online" });
   checks.set("bare", { userId: "u1" });
   checks.set("odd", { userId: "u1", name: null, url: 7, folder: 0, type: null, createdAt: "1700", id: "stale" });
@@ -144,6 +148,27 @@ test("an owner's checks are one query by userId with the six SLA fields, in that
     { id: "odd", userId: "u1", name: null, url: "", folder: null, type: null, createdAt: null },
     // Empty strings and 0 are kept as they are.
     { id: "zero", userId: "u1", name: "", url: "", folder: "", type: "", createdAt: 0 },
+  ]);
+});
+
+test("expiry dates come along when known, and a passed date only when it was seen after", async () => {
+  const future = Date.now() + 40 * 24 * HOUR;
+  const past = Date.now() - 24 * HOUR;
+  const row = (id: string, sslCertificate: unknown, domainExpiry: unknown) => checks.set(id, { userId: "u1", name: id, sslCertificate, domainExpiry });
+  row("both", { validTo: future }, { enabled: true, expiryDate: future + 1, consecutiveErrors: 0 });
+  row("off", { validTo: "soon" }, { enabled: false, expiryDate: future });
+  row("expired", { validTo: past, lastChecked: past + HOUR }, { enabled: true, expiryDate: past, lastCheckedAt: past + HOUR });
+  row("stale", { validTo: past, lastChecked: past - HOUR }, { enabled: true, expiryDate: past, lastCheckedAt: past + HOUR, consecutiveErrors: 3 });
+  const near = Date.now() + 10 * 24 * HOUR;
+  row("paused", { validTo: near, lastChecked: Date.now() - 60 * 24 * HOUR }, { enabled: true, expiryDate: near, lastCheckedAt: Date.now() - HOUR });
+
+  const out = (await loadOwnerChecks("u1")).map((c) => [c.id, c.sslExpiresAt, c.domainExpiresAt]);
+  assert.deepEqual(out, [
+    ["both", future, future + 1],
+    ["off", undefined, undefined],
+    ["expired", past, past],
+    ["stale", undefined, undefined],
+    ["paused", undefined, near],
   ]);
 });
 

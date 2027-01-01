@@ -116,7 +116,7 @@ export const PLAN_MATRIX: PlanMatrixEntry[] = [
       { label: "3-year data retention" },
       { label: "Up to 10 team members, editor or viewer" },
       { label: "Custom status page domain" },
-      { label: "SLA reporting" },
+      { label: "Client and SLA reports" },
     ],
   },
 ]

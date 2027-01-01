@@ -121,11 +121,11 @@ export const pageItems: SearchItem[] = [
   },
   {
     id: 'page-sla',
-    name: 'SLA reports',
-    description: 'Monthly availability against client targets',
+    name: 'Client reports',
+    description: 'Branded monthly reports for clients, and SLA reports against a target',
     path: '/sla',
     iconName: 'Gauge',
-    keywords: ['sla', 'availability', 'error budget', 'contract', 'monthly report', 'client'],
+    keywords: ['sla', 'sla report', 'availability', 'error budget', 'contract', 'monthly report', 'client', 'agency', 'branded', 'white label', 'email'],
     category: 'page',
   },
   {

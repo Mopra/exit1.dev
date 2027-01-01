@@ -11,6 +11,20 @@ interface ReleaseNote {
 // Newest first. Edit here when shipping.
 const releaseNotes: ReleaseNote[] = [
   {
+    date: '2027-01-01',
+    title: 'Client Reports',
+    summary:
+      'A branded monthly email that shows a client what they got, without an SLA target. SLA reports moved to the same page. Included in Pro.',
+    items: [
+      'Two kinds of report: a client report shows what the client got this month, an SLA report shows whether you met the target you promised',
+      'Client reports show online percent, downtime, outages and average response time, plus response time, certificate expiry and domain expiry per website',
+      'Certificates and domains that expire within 30 days are marked',
+      'Add a note for the client to each month, and it goes in that month\'s email',
+      'Set a reply-to address, so replies from clients come to you',
+      'The SLA page is now called Client reports. Your existing SLA reports work as before',
+    ],
+  },
+  {
     date: '2026-11-09',
     title: 'Custom Status Page Domains & SLA Reports',
     summary:

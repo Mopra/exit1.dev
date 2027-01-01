@@ -81,7 +81,7 @@ const getNavData = (isAdmin: boolean, smsAlerts: boolean, hasShared: boolean) =>
       icon: ChartColumnIcon,
     },
     {
-      title: "SLA",
+      title: "Client reports",
       url: "/sla",
       icon: GaugeIcon,
     },

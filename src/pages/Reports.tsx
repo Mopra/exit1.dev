@@ -22,7 +22,6 @@ import { useChecks } from '../hooks/useChecks';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import type { TimeRange } from '../components/ui/TimeRangeSelector';
 import { useMobile } from '../hooks/useMobile';
-import { formatDuration } from '../utils/formatters.tsx';
 import {
   ChartContainer,
   ChartTooltip,
@@ -32,32 +31,25 @@ import {
 } from '../components/ui';
 import * as Recharts from 'recharts';
 import { apiClient } from '../api/client';
+import type { ReportMetrics } from '../api/types';
 import { usePlan } from '../hooks/usePlan';
 import { cheapestTierForRetentionDays, formatRetentionForTier, nextTierWithMore } from '../lib/subscription';
-
-/** Days each report preset spans; presets past the tier's window are hidden. */
-const REPORT_RANGE_DAYS: Record<string, number> = {
-  '1h': 1 / 24,
-  '24h': 1,
-  '7d': 7,
-  '30d': 30,
-  '60d': 60,
-  '90d': 90,
-};
+import {
+  isLonePoint,
+  NO_DATA,
+  REPORT_RANGE_DAYS,
+  reportBars,
+  reportFigures,
+  reportNotes,
+  reportRange,
+  type ReportBar,
+} from '../lib/report-view';
 
 type Metric = {
   key: string;
   label: string;
   value: string;
   helpText?: string;
-};
-
-type ChartDataPoint = {
-  label: string;
-  incidents: number;
-  downtimeMin: number;
-  uptimePct: number;
-  avgResponseTime: number | null;
 };
 
 const Reports: React.FC = () => {
@@ -67,13 +59,9 @@ const Reports: React.FC = () => {
   // Use non-realtime mode to reduce Firestore reads - Reports page only needs the check list for the dropdown
   const { checks, loading: checksLoading } = useChecks(accountId, log, { realtime: false });
   const hasNoChecks = !checksLoading && (!checks || checks.length === 0);
-  // The 60-day window is a paid-tier feature, not a Nano-or-better one — every
-  // paid tier (Indie included) retains 60 days of history.
   const { tier, retentionDays } = usePlan();
-  // Reports run on the stats path, which the backend caps at a 90-day lookback
-  // (MAX_STATS_LOOKBACK_MS in bigquery.ts), so the window is the smaller of the
-  // tier's retention and 90 days. Until 2026-09-07 it was hardcoded to 30 days
-  // (Free) or 60 (paid), short of what every tier is sold.
+  // The longest range the page offers. The backend itself reads as far back as
+  // the plan keeps history.
   const reportWindowDays = Math.min(retentionDays, 90);
   const nextRetentionTier = React.useMemo(() => nextTierWithMore(tier, 'retentionDays'), [tier]);
   const isMobile = useMobile();
@@ -81,7 +69,6 @@ const Reports: React.FC = () => {
 
   // v2: default to no selection so we don't accidentally load "All Websites" on first visit
   const [websiteFilter, setWebsiteFilter] = useLocalStorage<string>('reports-website-filter-v2', '');
-  const isAllWebsites = websiteFilter === 'all';
   // Presets past the window stay visible as locked options naming the tier that
   // unlocks them; picking one shows the upgrade banner instead of applying.
   const { allowedTimeRanges, lockedTimeRanges } = React.useMemo(() => {
@@ -107,6 +94,7 @@ const Reports: React.FC = () => {
     }
   }, [setTimeRange, timeRange]);
 
+  // 'all' was an option once and may still be stored.
   React.useEffect(() => {
     if (websiteFilter === 'all') {
       setWebsiteFilter('');
@@ -124,558 +112,81 @@ const Reports: React.FC = () => {
     setSearchParams(next, { replace: true });
   }, [checkParam, searchParams, setSearchParams, setWebsiteFilter]);
 
-  const [uptimeDisplay, setUptimeDisplay] = React.useState<string>('-');
   const [metricsLoading, setMetricsLoading] = React.useState<boolean>(false);
   const [metricsError, setMetricsError] = React.useState<string | null>(null);
-  const [incidentsDisplay, setIncidentsDisplay] = React.useState<string>('-');
-  const [incidentsError, setIncidentsError] = React.useState<string | null>(null);
-  const [downtimeDisplay, setDowntimeDisplay] = React.useState<string>('-');
-  const [downtimeError, setDowntimeError] = React.useState<string | null>(null);
-  const [mtbiDisplay, setMtbiDisplay] = React.useState<string>('-');
-  const [mtbiError, setMtbiError] = React.useState<string | null>(null);
-  const [incidentIntervals, setIncidentIntervals] = React.useState<Array<{ startedAt: number; endedAt: number }>>([]);
-  const [selectedSiteCount, setSelectedSiteCount] = React.useState<number>(0);
-  const [responseTimeBuckets, setResponseTimeBuckets] = React.useState<Array<{ bucketStart: number; avgResponseTime: number; sampleCount: number }>>([]);
-  const [reportBucketSizeMs, setReportBucketSizeMs] = React.useState<number | null>(null);
-  const [avgResponseTimeDisplay, setAvgResponseTimeDisplay] = React.useState<string>('-');
-  const [avgResponseTimeError, setAvgResponseTimeError] = React.useState<string | null>(null);
-  const [reportCoverageStartMs, setReportCoverageStartMs] = React.useState<number | null>(null);
-
-  const formatAvgResponseTime = (avgResponseTime: number) =>
-    avgResponseTime < 1000
-      ? `${Math.round(avgResponseTime)}ms`
-      : `${Math.round(avgResponseTime / 1000)}s`;
+  // The answer and the start it was asked for, kept together so they never mix.
+  const [loaded, setLoaded] = React.useState<{ data: ReportMetrics; askedStart: number } | null>(null);
 
   const websiteOptions = React.useMemo(
     () => checks?.map((w) => ({ value: w.id, label: w.name, folder: w.folder, type: w.type, url: w.url })) ?? [],
     [checks]
   );
 
-  // Create stable string representation of all check IDs for comparison
-  // This only changes when the actual IDs change, not when the array reference changes
-  const allCheckIdsKey = React.useMemo(() => {
-    if (!checks || checks.length === 0) return '';
-    return checks.map((w) => w.id).sort().join(',');
-  }, [checks]);
-
-  // Memoize selected check IDs to prevent unnecessary reloads when checks array reference changes
-  // but the actual selected IDs haven't changed. Use a stable string key for comparison.
-  const selectedCheckIdsKey = React.useMemo(() => {
-    if (!websiteFilter) return '';
-    if (websiteFilter === 'all') {
-      return `all:${allCheckIdsKey}`;
-    }
-    return `single:${websiteFilter}`;
-  }, [websiteFilter, allCheckIdsKey]);
-
-  // Get selected IDs from the key - this will only change when selectedCheckIdsKey changes
-  const selectedCheckIds = React.useMemo(() => {
-    if (!websiteFilter) return [];
-    if (websiteFilter === 'all') {
-      return checks?.map((w) => w.id) ?? [];
-    }
-    return [websiteFilter];
-  }, [websiteFilter, checks]);
-
-  // Compute start/end timestamps from selected time range or calendar range
-  const getStartEnd = React.useCallback((): { start: number; end: number } => {
-    const now = Date.now();
-    const oneDay = 24 * 60 * 60 * 1000;
-
-    if (calendarDateRange?.from || calendarDateRange?.to) {
-      const fromDate = calendarDateRange?.from ? new Date(calendarDateRange.from) : new Date(now - oneDay);
-      const toDate = calendarDateRange?.to ? new Date(calendarDateRange.to) : new Date();
-      fromDate.setHours(0, 0, 0, 0);
-      toDate.setHours(23, 59, 59, 999);
-      return { start: fromDate.getTime(), end: toDate.getTime() };
-    }
-
-    if (timeRange !== '1h' && timeRange !== '24h' && timeRange !== '7d' && timeRange !== '30d' && timeRange !== '60d' && timeRange !== '90d') {
-      return { start: now - 60 * 60 * 1000, end: now };
-    }
-
-    switch (timeRange) {
-      case '1h':
-        return { start: now - 60 * 60 * 1000, end: now };
-      case '24h':
-        return { start: now - oneDay, end: now };
-      case '7d':
-        return { start: now - 7 * oneDay, end: now };
-      case '30d':
-        return { start: now - 30 * oneDay, end: now };
-      case '60d':
-        return { start: now - 60 * oneDay, end: now };
-      case '90d':
-        return { start: now - 90 * oneDay, end: now };
-      default:
-        return { start: now - 60 * 60 * 1000, end: now };
-    }
-  }, [calendarDateRange, timeRange]);
-
-  const isLongRange = React.useMemo(() => {
-    const { start, end } = getStartEnd();
-    const spanMs = Math.max(0, end - start);
-    return spanMs > 30 * 24 * 60 * 60 * 1000;
-  }, [getStartEnd]);
-
-  // Fetch uptime stats (single site or aggregated across all)
   React.useEffect(() => {
     const requestId = ++requestIdRef.current;
     const isStale = () => requestId !== requestIdRef.current;
 
     const run = async () => {
       if (!accountId) return;
-      
-      // Don't fetch anything until the user selects a website (or All Websites).
-      if (!websiteFilter || selectedCheckIds.length === 0) {
-        if (!checks || checks.length === 0) {
-          setUptimeDisplay('-');
-          setIncidentsDisplay('-');
-        }
+      setMetricsError(null);
+      // Nothing is fetched until the user selects a check.
+      if (!websiteFilter || websiteFilter === 'all') {
         setMetricsLoading(false);
-        setMetricsError(null);
-        setIncidentsError(null);
-        setDowntimeError(null);
-        setMtbiError(null);
-        setAvgResponseTimeError(null);
-        setUptimeDisplay('-');
-        setIncidentsDisplay('-');
-        setDowntimeDisplay('-');
-        setMtbiDisplay('-');
-        setAvgResponseTimeDisplay('-');
-        setIncidentIntervals([]);
-        setResponseTimeBuckets([]);
-        setReportBucketSizeMs(null);
-        setReportCoverageStartMs(null);
-        setSelectedSiteCount(0);
+        setLoaded(null);
         return;
       }
 
-      const selectedIds = selectedCheckIds;
-
       setMetricsLoading(true);
-      setMetricsError(null);
-      setIncidentsError(null);
-      setDowntimeError(null);
-      setMtbiError(null);
-      setReportCoverageStartMs(null);
-      const { start, end } = getStartEnd();
-
-      try {
-        // Fast path: in "All Websites" mode we intentionally skip pulling full history
-        // (it's the biggest perf hit). Metrics that require incident windows stay unavailable.
-        // COST OPTIMIZATION: Use batch stats query instead of N individual queries
-        if (websiteFilter === 'all') {
-          // Use batch query to get stats for all websites in a single BigQuery request
-          // This reduces N queries to 1 query, significantly cutting BigQuery costs
-          const batchResult = await apiClient.getCheckStatsBatchBigQuery(selectedIds, start, end);
-          if (isStale()) return;
-
-          if (!batchResult.success || !batchResult.data || batchResult.data.length === 0) {
-            const errorMessage = batchResult.error || 'Failed to load uptime';
-            setMetricsError(errorMessage);
-            setUptimeDisplay('-');
-            setAvgResponseTimeDisplay('-');
-            setAvgResponseTimeError(errorMessage);
-          } else {
-            let totalDurationMs = 0;
-            let onlineDurationMs = 0;
-            // Weighted average response time across sites (by sample count)
-            let responseTimeWeightedSum = 0;
-            let responseTimeWeightTotal = 0;
-            let responseTimeFallbackSum = 0;
-            let responseTimeFallbackCount = 0;
-
-            batchResult.data.forEach((stats) => {
-              const siteTotalDuration = Number(stats.totalDurationMs ?? stats.totalChecks ?? 0);
-              const siteOnlineDuration = Number(stats.onlineDurationMs ?? stats.onlineChecks ?? 0);
-              totalDurationMs += siteTotalDuration;
-              onlineDurationMs += siteOnlineDuration;
-
-              const avg = stats.avgResponseTime;
-              const sampleCount = Number(stats.responseSampleCount ?? stats.totalChecks ?? 0);
-              if (typeof avg === 'number' && Number.isFinite(avg)) {
-                if (sampleCount > 0) {
-                  responseTimeWeightedSum += avg * sampleCount;
-                  responseTimeWeightTotal += sampleCount;
-                } else if (avg > 0) {
-                  responseTimeFallbackSum += avg;
-                  responseTimeFallbackCount += 1;
-                }
-              }
-            });
-
-            const uptimePct = totalDurationMs > 0 ? (onlineDurationMs / totalDurationMs) * 100 : 0;
-            const formatted = `${uptimePct.toFixed(2)}%`;
-            setUptimeDisplay(formatted);
-            setMetricsError(null);
-
-            const avgResponseTime =
-              responseTimeWeightTotal > 0
-                ? responseTimeWeightedSum / responseTimeWeightTotal
-                : responseTimeFallbackCount > 0
-                  ? responseTimeFallbackSum / responseTimeFallbackCount
-                  : null;
-            if (avgResponseTime && avgResponseTime > 0) {
-              setAvgResponseTimeDisplay(formatAvgResponseTime(avgResponseTime));
-              setAvgResponseTimeError(null);
-            } else {
-              setAvgResponseTimeDisplay('-');
-              setAvgResponseTimeError(null);
-            }
-          }
-
-          setIncidentsDisplay('N/A');
-          setDowntimeDisplay('N/A');
-          setMtbiDisplay('N/A');
-          setIncidentIntervals([]);
-          setResponseTimeBuckets([]);
-          setReportBucketSizeMs(null);
-          setReportCoverageStartMs(null);
-          setSelectedSiteCount(selectedIds.length);
-          return;
-        }
-
-        const reportResults = await Promise.all(
-          selectedIds.map((id) => apiClient.getReportMetrics(id, start, end))
-        );
-        if (isStale()) return;
-
-        const reportSuccess = reportResults.some((res) => res.success && res.data);
-        if (!reportSuccess) {
-          const reportError = reportResults.find((res) => !res.success)?.error || 'Failed to load report metrics';
-          setMetricsError(reportError);
-          setUptimeDisplay('-');
-          setAvgResponseTimeDisplay('-');
-          setAvgResponseTimeError(reportError);
-          setIncidentsError(reportError);
-          setIncidentsDisplay('-');
-          setDowntimeError(reportError);
-          setDowntimeDisplay('-');
-          setMtbiError(reportError);
-          setMtbiDisplay('-');
-          setIncidentIntervals([]);
-          setResponseTimeBuckets([]);
-          setReportBucketSizeMs(null);
-          setReportCoverageStartMs(null);
-          setSelectedSiteCount(selectedIds.length);
-          return;
-        }
-
-        let totalDurationMs = 0;
-        let onlineDurationMs = 0;
-        let responseTimeWeightedSum = 0;
-        let responseTimeWeightTotal = 0;
-        let responseTimeFallbackSum = 0;
-        let responseTimeFallbackCount = 0;
-        let incidentsTotal = 0;
-        let totalDowntimeMs = 0;
-        const incidents: Array<{ startedAt: number; endedAt: number }> = [];
-        const responseTimeAggregate = new Map<number, { sum: number; count: number }>();
-        let bucketSizeMs: number | null = null;
-
-        reportResults.forEach((res) => {
-          if (res.success && res.data) {
-            const { stats, incidents: intervals, responseTimeBuckets: buckets, bucketSizeMs: serverBucketSize } = res.data;
-            const siteTotalDuration = Number(stats.totalDurationMs ?? stats.totalChecks ?? 0);
-            const siteOnlineDuration = Number(stats.onlineDurationMs ?? stats.onlineChecks ?? 0);
-            totalDurationMs += siteTotalDuration;
-            onlineDurationMs += siteOnlineDuration;
-
-            const avg = stats.avgResponseTime;
-            const sampleCount = Number(stats.responseSampleCount ?? stats.totalChecks ?? 0);
-            if (typeof avg === 'number' && Number.isFinite(avg)) {
-              if (sampleCount > 0) {
-                responseTimeWeightedSum += avg * sampleCount;
-                responseTimeWeightTotal += sampleCount;
-              } else if (avg > 0) {
-                responseTimeFallbackSum += avg;
-                responseTimeFallbackCount += 1;
-              }
-            }
-
-            if (!bucketSizeMs && typeof serverBucketSize === 'number' && serverBucketSize > 0) {
-              bucketSizeMs = serverBucketSize;
-            }
-
-            if (Array.isArray(intervals)) {
-              intervals.forEach((interval) => {
-                const startedAt = interval.startedAt;
-                const endedAt = typeof interval.endedAt === 'number' ? interval.endedAt : end;
-                incidentsTotal += 1;
-                totalDowntimeMs += Math.max(0, endedAt - startedAt);
-                incidents.push({ startedAt, endedAt });
-              });
-            }
-
-            if (Array.isArray(buckets)) {
-              buckets.forEach((bucket) => {
-                const bucketStart = bucket.bucketStart;
-                const count = Number(bucket.sampleCount || 0);
-                const avgResponseTime = Number(bucket.avgResponseTime || 0);
-                const current = responseTimeAggregate.get(bucketStart) ?? { sum: 0, count: 0 };
-                responseTimeAggregate.set(bucketStart, {
-                  sum: current.sum + avgResponseTime * count,
-                  count: current.count + count,
-                });
-              });
-            }
-          }
-        });
-
-        const mergedResponseTimeBuckets = Array.from(responseTimeAggregate.entries())
-          .map(([bucketStart, agg]) => ({
-            bucketStart,
-            avgResponseTime: agg.count > 0 ? agg.sum / agg.count : 0,
-            sampleCount: agg.count,
-          }))
-          .sort((a, b) => a.bucketStart - b.bucketStart);
-
-        const uptimePct = totalDurationMs > 0 ? (onlineDurationMs / totalDurationMs) * 100 : 0;
-        setUptimeDisplay(`${uptimePct.toFixed(2)}%`);
-        setMetricsError(null);
-
-        const avgResponseTime =
-          responseTimeWeightTotal > 0
-            ? responseTimeWeightedSum / responseTimeWeightTotal
-            : responseTimeFallbackCount > 0
-              ? responseTimeFallbackSum / responseTimeFallbackCount
-              : null;
-        if (avgResponseTime && avgResponseTime > 0) {
-          setAvgResponseTimeDisplay(formatAvgResponseTime(avgResponseTime));
-          setAvgResponseTimeError(null);
-        } else {
-          setAvgResponseTimeDisplay('-');
-          setAvgResponseTimeError(null);
-        }
-
-        setIncidentsDisplay(String(incidentsTotal));
-        setDowntimeDisplay(formatDuration(totalDowntimeMs));
-        // Keep intervals for charting
-        const finalized = incidents
-          .filter((i) => typeof i.startedAt === 'number' && typeof i.endedAt === 'number')
-          .map((i) => ({ startedAt: i.startedAt, endedAt: i.endedAt as number }));
-        setIncidentIntervals(finalized);
-        setSelectedSiteCount(selectedIds.length);
-        setResponseTimeBuckets(mergedResponseTimeBuckets);
-        setReportBucketSizeMs(bucketSizeMs);
-        const coverageStartMs =
-          selectedIds.length === 1 && totalDurationMs > 0
-            ? Math.max(start, end - totalDurationMs)
-            : null;
-        setReportCoverageStartMs(coverageStartMs);
-
-        // Compute MTBI (Mean Time Between Incidents)
-        // For multiple selected sites, use aggregate window across all: (windowMs * numSites) / totalIncidents
-        const windowMs = Math.max(0, end - start);
-        const siteCount = Math.max(1, selectedIds.length);
-        if (incidentsTotal > 0 && windowMs > 0) {
-          const mtbiMs = Math.floor((windowMs * siteCount) / incidentsTotal);
-          setMtbiDisplay(formatDuration(mtbiMs));
-        } else {
-          setMtbiDisplay('-');
-        }
-
-      } catch {
-        if (isStale()) return;
-        setMetricsError('Failed to load uptime');
-        setUptimeDisplay('-');
-        setIncidentsError('Failed to load incidents');
-        setIncidentsDisplay('-');
-        setDowntimeError('Failed to load downtime');
-        setDowntimeDisplay('-');
-        setMtbiError('Failed to load MTBI');
-        setMtbiDisplay('-');
-        setAvgResponseTimeError('Failed to load response time');
-        setAvgResponseTimeDisplay('-');
-        setReportCoverageStartMs(null);
-      } finally {
-        if (!isStale()) {
-          setMetricsLoading(false);
-        }
-      }
+      const { start, end } = reportRange(timeRange, calendarDateRange, Date.now());
+      const result = await apiClient.getReportMetrics(websiteFilter, start, end);
+      if (isStale()) return;
+      setLoaded(result.success && result.data ? { data: result.data, askedStart: start } : null);
+      if (!result.success || !result.data) setMetricsError(result.error || 'Failed to load the report');
+      setMetricsLoading(false);
     };
 
-    run();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountId, selectedCheckIdsKey, timeRange, calendarDateRange, getStartEnd]);
+    void run();
+  }, [accountId, websiteFilter, timeRange, calendarDateRange]);
 
-  // Metrics: uptime wired to real data; others stay placeholders for now
-  const metrics: Metric[] = React.useMemo(
-    () => [
-      {
-        key: 'uptime',
-        label: 'Uptime',
-        value: metricsError ? '-' : uptimeDisplay,
-        helpText: metricsError ? metricsError : (metricsLoading ? 'Loading...' : 'Percentage of successful checks'),
-      },
-      {
-        key: 'incidents',
-        label: 'Incidents',
-        value: incidentsError ? '-' : incidentsDisplay,
-        helpText: incidentsError
-          ? incidentsError
-          : (isAllWebsites ? 'Select a single website to compute incidents' : 'Times the site was offline'),
-      },
-      {
-        key: 'downtime',
-        label: 'Total Downtime',
-        value: downtimeError ? '-' : downtimeDisplay,
-        helpText: downtimeError
-          ? downtimeError
-          : (isAllWebsites ? 'Select a single website to compute downtime' : 'Sum of offline durations'),
-      },
-      {
-        key: 'mtbi',
-        label: 'MTBI',
-        value: mtbiError ? '-' : mtbiDisplay,
-        helpText: mtbiError
-          ? mtbiError
-          : (isAllWebsites ? 'Select a single website to compute MTBI' : 'Mean Time Between Incidents'),
-      },
+  const metrics: Metric[] = React.useMemo(() => {
+    const figures = loaded && !metricsError ? reportFigures(loaded.data.report) : null;
+    const skippedDays = loaded?.data.report.response.skippedDays ?? 0;
+    const help = (text: string) => metricsError ?? text;
+    return [
+      { key: 'uptime', label: 'Uptime', value: figures?.uptime ?? '-', helpText: help('Time up, out of the time measured') },
+      { key: 'incidents', label: 'Incidents', value: figures?.incidents ?? '-', helpText: help('Times the site was offline') },
+      { key: 'downtime', label: 'Total Downtime', value: figures?.downtime ?? '-', helpText: help('Sum of offline durations') },
+      { key: 'mtbi', label: 'MTBI', value: figures?.mtbi ?? '-', helpText: help('Mean Time Between Incidents') },
       {
         key: 'responseTime',
         label: 'Avg Response',
-        value: avgResponseTimeError ? '-' : avgResponseTimeDisplay,
-        helpText: avgResponseTimeError ? avgResponseTimeError : 'Average response time across all checks',
+        value: figures?.response ?? '-',
+        helpText: help(skippedDays > 0
+          ? `Average of the successful checks, without ${skippedDays} ${skippedDays === 1 ? 'day' : 'days'} that had failures`
+          : 'Average of the successful checks'),
       },
-    ], [
-      uptimeDisplay,
-      incidentsDisplay,
-      downtimeDisplay,
-      mtbiDisplay,
-      metricsLoading,
-      metricsError,
-      incidentsError,
-      downtimeError,
-      mtbiError,
-      avgResponseTimeDisplay,
-      avgResponseTimeError,
-      isAllWebsites,
-    ]
+    ];
+  }, [loaded, metricsError]);
+
+  const notes = React.useMemo(
+    () => (loaded && !metricsError ? reportNotes(loaded.data.report, loaded.askedStart) : []),
+    [loaded, metricsError],
   );
 
-  const hasResponseTimeBuckets = React.useMemo(
-    () => responseTimeBuckets.some((bucket) => bucket.sampleCount > 0 || bucket.avgResponseTime > 0),
-    [responseTimeBuckets]
+  const chartData = React.useMemo(
+    () => (loaded && !metricsError ? reportBars(loaded.data, { shortHours: isMobile }) : []),
+    [loaded, metricsError, isMobile],
   );
+  const hasResponseTimes = chartData.some((bar) => bar.avgResponseTime !== null);
 
-  // Build incidents/uptime chart data
-  const chartData = React.useMemo(() => {
-    if (isAllWebsites) return [] as ChartDataPoint[];
-    const { start, end } = getStartEnd();
-    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
-      return [] as ChartDataPoint[];
-    }
-
-    if (
-      reportCoverageStartMs === null &&
-      incidentIntervals.length === 0 &&
-      responseTimeBuckets.length === 0
-    ) {
-      return [] as ChartDataPoint[];
-    }
-
-    let effectiveStart = start;
-    if (reportCoverageStartMs && reportCoverageStartMs > effectiveStart && reportCoverageStartMs < end) {
-      effectiveStart = reportCoverageStartMs;
-    }
-
-    let earliest = Infinity;
-    for (const interval of incidentIntervals) {
-      if (Number.isFinite(interval.startedAt) && interval.startedAt > 0) {
-        earliest = Math.min(earliest, interval.startedAt);
-      }
-    }
-    for (const bucket of responseTimeBuckets) {
-      if (Number.isFinite(bucket.bucketStart) && bucket.bucketStart > 0) {
-        earliest = Math.min(earliest, bucket.bucketStart);
-      }
-    }
-
-    if (Number.isFinite(earliest) && earliest > effectiveStart) {
-      effectiveStart = earliest;
-    }
-
-    if (effectiveStart >= end) {
-      return [] as ChartDataPoint[];
-    }
-
-    const spanMs = end - effectiveStart;
-    const hour = 60 * 60 * 1000;
-    const day = 24 * hour;
-    const week = 7 * day;
-
-    const bucketSize = reportBucketSizeMs ?? (spanMs <= 36 * hour ? hour : spanMs <= 14 * day ? day : spanMs <= 180 * day ? week : 30 * day);
-
-    const buckets: Array<{ t: number; label: string; incidents: number; downtimeMs: number }> = [];
-    const labelFor = (t: number) => {
-      const d = new Date(t);
-      if (bucketSize === hour) return d.toLocaleTimeString([], { hour: isMobile ? 'numeric' : '2-digit' });
-      if (bucketSize === day) return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
-      return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  // Lines have no dots, so a value between two gaps would not show at all.
+  const loneDot = (key: keyof Omit<ReportBar, 'label'>) =>
+    function LoneDot({ cx, cy, index }: { cx?: number; cy?: number; index?: number }) {
+      const shown = index !== undefined && cx !== undefined && cy !== undefined && isLonePoint(chartData, index, key);
+      return shown
+        ? <circle key={index} cx={cx} cy={cy} r={3} fill={`var(--color-${key})`} />
+        : <g key={index} />;
     };
-
-    const alignedStart = Math.floor(effectiveStart / bucketSize) * bucketSize;
-    for (let t = alignedStart; t < end; t += bucketSize) {
-      buckets.push({ t, label: labelFor(t), incidents: 0, downtimeMs: 0 });
-    }
-
-    // Count incidents and downtime overlap per bucket
-    for (const interval of incidentIntervals) {
-      const s = Math.max(interval.startedAt, effectiveStart);
-      const e = Math.min(interval.endedAt, end);
-      if (e <= s) continue;
-      // incident count at start bucket
-      const startBucketIndex = Math.floor((s - alignedStart) / bucketSize);
-      if (startBucketIndex >= 0 && startBucketIndex < buckets.length) {
-        buckets[startBucketIndex].incidents += 1;
-      }
-      // downtime spread across buckets
-      let bt = Math.floor(s / bucketSize) * bucketSize;
-      while (bt < e) {
-        const bucketEnd = bt + bucketSize;
-        const overlap = Math.max(0, Math.min(e, bucketEnd) - Math.max(s, bt));
-        const idx = Math.floor((bt - alignedStart) / bucketSize);
-        if (idx >= 0 && idx < buckets.length && overlap > 0) {
-          buckets[idx].downtimeMs += overlap;
-        }
-        bt = bucketEnd;
-      }
-    }
-
-    const responseTimeByBucket = new Map(
-      responseTimeBuckets.map((bucket) => [bucket.bucketStart, bucket.avgResponseTime])
-    );
-
-    return buckets.map((b) => {
-      const bucketStart = b.t;
-      const bucketEnd = Math.min(bucketStart + bucketSize, end);
-      const bucketWindowStart = Math.max(bucketStart, effectiveStart);
-      const bucketDuration = Math.max(0, bucketEnd - bucketWindowStart);
-      const denom = bucketDuration * Math.max(1, selectedSiteCount);
-      const boundedDowntimeMs = denom > 0 ? Math.min(b.downtimeMs, denom) : 0;
-      const downtimeMin = Math.round(boundedDowntimeMs / 60000);
-      const uptimePct = denom > 0 ? Math.min(100, Math.max(0, 100 - (boundedDowntimeMs / denom) * 100)) : 100;
-      const avgResponseTime = responseTimeByBucket.get(b.t);
-      return { 
-        label: b.label, 
-        incidents: b.incidents, 
-        downtimeMin, 
-        uptimePct: Number(uptimePct.toFixed(2)),
-        avgResponseTime: typeof avgResponseTime === 'number' ? Number(avgResponseTime.toFixed(0)) : null
-      };
-    });
-  }, [
-    incidentIntervals,
-    selectedSiteCount,
-    responseTimeBuckets,
-    reportBucketSizeMs,
-    reportCoverageStartMs,
-    getStartEnd,
-    isAllWebsites,
-    isMobile,
-  ]);
 
   const xAxisTickInterval = React.useMemo(() => {
     if (chartData.length <= 1) return 0;
@@ -757,7 +268,7 @@ const Reports: React.FC = () => {
             message={
               nextRetentionTier && reportWindowDays < 90
                 ? `Your plan keeps ${formatRetentionForTier(tier)} of history. Upgrade to ${nextRetentionTier.name} for ${formatRetentionForTier(nextRetentionTier.tier)}.`
-                : 'Reports cover the most recent 90 days. Older history is available on the Logs page.'
+                : 'One report covers at most 90 days. For older dates, use the calendar.'
             }
           />
         </div>
@@ -797,7 +308,7 @@ const Reports: React.FC = () => {
             <div className="flex-1">
               <p className="text-sm font-medium">Crunching data...</p>
               <p className="text-xs text-muted-foreground">
-                {isLongRange ? 'Large date ranges can take a minute or two.' : 'Analyzing check history and computing metrics'}
+                This usually takes a few seconds.
               </p>
             </div>
           </div>
@@ -841,6 +352,9 @@ const Reports: React.FC = () => {
             ))
           )}
         </div>
+        {!metricsLoading && notes.length > 0 && (
+          <p className="mt-4 text-sm text-muted-foreground">{notes.join(' ')}</p>
+        )}
         {/* Incidents Over Time Chart */}
         <div className="mt-12">
           <GlowCard className="pt-4 pb-4">
@@ -935,13 +449,9 @@ const Reports: React.FC = () => {
                     metricsLoading ? 'opacity-0 pointer-events-none' : 'opacity-100 pointer-events-auto'
                   }`}
                 >
-                  {isAllWebsites ? (
+                  {chartData.length === 0 ? (
                     <div className="h-full flex items-center justify-center">
-                      <p className="text-sm text-muted-foreground">Select a single website to see charts</p>
-                    </div>
-                  ) : chartData.length === 0 ? (
-                    <div className="h-full flex items-center justify-center">
-                      <p className="text-sm text-muted-foreground">No data available for the selected time range</p>
+                      <p className="text-sm text-muted-foreground">{metricsError ?? `${NO_DATA} for the selected time range`}</p>
                     </div>
                   ) : (
                     <ChartContainer
@@ -987,7 +497,7 @@ const Reports: React.FC = () => {
                           tick={{ fontSize: isMobile ? 10 : 12 }}
                           width={isMobile ? 40 : 60}
                         />
-                        {hasResponseTimeBuckets && (
+                        {hasResponseTimes && (
                           <Recharts.YAxis 
                             yAxisId="responseTime" 
                             orientation="right" 
@@ -1006,7 +516,7 @@ const Reports: React.FC = () => {
                           yAxisId="left" 
                           type="monotone" 
                           stroke="var(--color-incidents)" 
-                          dot={false} 
+                          dot={loneDot('incidents')} 
                           strokeWidth={isMobile ? 3 : 2} 
                         />
                         <Recharts.Line 
@@ -1015,7 +525,7 @@ const Reports: React.FC = () => {
                           yAxisId="left" 
                           type="monotone" 
                           stroke="var(--color-downtimeMin)" 
-                          dot={false} 
+                          dot={loneDot('downtimeMin')} 
                           strokeWidth={isMobile ? 3 : 2} 
                         />
                         <Recharts.Line 
@@ -1024,17 +534,17 @@ const Reports: React.FC = () => {
                           yAxisId="right" 
                           type="monotone" 
                           stroke="var(--color-uptimePct)" 
-                          dot={false} 
+                          dot={loneDot('uptimePct')} 
                           strokeWidth={isMobile ? 3 : 2} 
                         />
-                        {hasResponseTimeBuckets && (
+                        {hasResponseTimes && (
                           <Recharts.Line 
                             dataKey="avgResponseTime" 
                             name="Response Time (ms)" 
                             yAxisId="responseTime" 
                             type="monotone" 
                             stroke="var(--color-avgResponseTime)" 
-                            dot={false} 
+                            dot={loneDot('avgResponseTime')} 
                             strokeWidth={isMobile ? 3 : 2} 
                           />
                         )}

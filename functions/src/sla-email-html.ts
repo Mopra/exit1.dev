@@ -19,7 +19,7 @@ export const SLA_EMAIL_BUDGET_BYTES = 85 * 1024;
 export const SLA_EMAIL_MAX_CHECKS = 50;
 export const SLA_EMAIL_MAX_INCIDENTS = 25;
 export const SLA_EMAIL_MAX_EXCLUSIONS = 10;
-const SLA_EMAIL_MIN_LIMIT = 10;
+export const SLA_EMAIL_MIN_LIMIT = 10;
 
 export const SLA_DOCS_URL = "https://docs.exit1.dev/analytics/sla-reports";
 
@@ -55,10 +55,12 @@ export interface SlaEmail {
   shown: { checks: number; incidents: number; exclusions: number };
 }
 
-const FONT = "Arial, Helvetica, sans-serif";
-const TEXT = "#111827";
-const MUTED = "#4b5563";
-const BORDER = "#e5e7eb";
+// Look and building blocks below are shared with the client report mail
+// (sla-client-email-html.ts). A change here changes both.
+export const FONT = "Arial, Helvetica, sans-serif";
+export const TEXT = "#111827";
+export const MUTED = "#4b5563";
+export const BORDER = "#e5e7eb";
 const DEFAULT_BRAND = "#2563eb";
 
 export const STATUS_LABEL: Record<SlaStatus, string> = {
@@ -112,7 +114,7 @@ export function formatDuration(ms: number): string {
   return `${d}d${h % 24 ? ` ${h % 24}h` : ""}`;
 }
 
-const safeColor = (c: string | null | undefined) => (c && /^#[0-9a-fA-F]{3,6}$/.test(c) ? c : DEFAULT_BRAND);
+export const safeColor = (c: string | null | undefined) => (c && /^#[0-9a-fA-F]{3,6}$/.test(c) ? c : DEFAULT_BRAND);
 
 export function slaEmailSubject(reportName: string, period: SlaEmailPeriod, test = false): string {
   const status = STATUS_LABEL[period.overall.status];
@@ -127,24 +129,86 @@ function pill(status: SlaStatus): string {
   return `<span style="display:inline-block;padding:2px 8px;border-radius:10px;background-color:${c.bg};color:${c.fg};font-size:12px;font-weight:bold;font-family:${FONT}">${STATUS_LABEL[status]}</span>`;
 }
 
-const td = (content: string, extra = "") =>
+export const td = (content: string, extra = "") =>
   `<td style="padding:8px 6px;border-bottom:1px solid ${BORDER};font-family:${FONT};font-size:13px;color:${TEXT};font-variant-numeric:tabular-nums;${extra}">${content}</td>`;
-const th = (content: string, align = "left") =>
+export const th = (content: string, align = "left") =>
   `<th align="${align}" style="padding:8px 6px;border-bottom:2px solid ${BORDER};font-family:${FONT};font-size:12px;color:${MUTED};text-align:${align};font-weight:bold">${content}</th>`;
 
-function section(title: string, body: string): string {
+export function section(title: string, body: string): string {
   return `<tr><td style="padding:24px 32px 0 32px"><h2 style="margin:0 0 8px 0;font-family:${FONT};font-size:16px;color:${TEXT}">${escapeHtml(title)}</h2>${body}</td></tr>`;
 }
 
-function table(head: string, rows: string, footer = ""): string {
+export function table(head: string, rows: string, footer = ""): string {
   return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;width:100%"><tr>${head}</tr>${rows}${footer}</table>`;
 }
 
-function note(text: string): string {
+export function note(text: string): string {
   return `<p style="margin:8px 0 0 0;font-family:${FONT};font-size:12px;color:${MUTED}">${text}</p>`;
 }
 
-function statCell(label: string, value: string, sub = ""): string {
+/** The logo, or the company (else the report) name as text. */
+export function brandHeader(report: Pick<SlaEmailReport, "name" | "branding">): string {
+  const company = report.branding?.companyName?.trim() || null;
+  const logo = report.branding?.logoUrl?.trim() || null;
+  return logo
+    ? `<img src="${escapeHtml(logo)}" alt="${escapeHtml(company ?? report.name)}" width="160" height="40" style="display:block;border:0;outline:none;width:160px;height:40px;object-fit:contain">`
+    : `<div style="font-family:${FONT};font-size:18px;font-weight:bold;color:${TEXT}">${escapeHtml(company ?? report.name)}</div>`;
+}
+
+/** The yellow box under the header (test send, month in progress). `lines` are HTML. */
+export function bannerRow(lines: string[], side = "32px"): string {
+  return lines.length
+    ? `<tr><td style="padding:12px ${side} 0 ${side}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="#fef3c7" style="background-color:#fef3c7;padding:8px 12px;font-family:${FONT};font-size:13px;color:#92400e">${lines.join(" ")}</td></tr></table></td></tr>`
+    : "";
+}
+
+/** Lets a long name or address break anywhere, so it cannot widen the page. */
+export const WRAP = "word-break:break-word;overflow-wrap:anywhere";
+
+/**
+ * The page around a mail's rows: doctype, head, gray background and the 600 px
+ * column. `fluid` makes the column as narrow as the screen by itself, for mail
+ * apps that ignore the media query; Outlook gets its 600 px from the mso table.
+ */
+export function emailPage(title: string, rows: string, fluid = false): string {
+  const column = fluid
+    ? `width="100%" cellpadding="0" cellspacing="0" border="0" align="center" bgcolor="#ffffff" style="width:100%;max-width:600px;table-layout:fixed;${WRAP};background-color:#ffffff;border-radius:8px"`
+    : "width=\"600\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" align=\"center\" bgcolor=\"#ffffff\" style=\"width:600px;max-width:600px;background-color:#ffffff;border-radius:8px\"";
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="x-apple-disable-message-reformatting"><title>${escapeHtml(title)}</title>
+<style>@media only screen and (max-width:620px){.sla-container{width:100% !important}}</style></head>
+<body style="margin:0;padding:0;background-color:#f3f4f6">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f3f4f6" style="background-color:#f3f4f6"><tr><td align="center" style="padding:24px 8px">
+<!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
+<table role="presentation" class="sla-container" ${column}>
+${rows}
+</table>
+<!--[if mso]></td></tr></table><![endif]-->
+</td></tr></table>
+</body></html>`;
+}
+
+export interface SlaEmailRowLimits {
+  checks: number;
+  incidents: number;
+}
+
+/**
+ * Render, and while the HTML is over the 85 KB budget halve the row limits
+ * (down to 10 each). Changes `limits` in place, so the caller sees what was
+ * settled on.
+ */
+export function renderWithinBudget<T extends SlaEmailRowLimits>(limits: T, renderHtml: (limits: T) => string): string {
+  let html = renderHtml(limits);
+  while (Buffer.byteLength(html, "utf8") > SLA_EMAIL_BUDGET_BYTES && (limits.checks > SLA_EMAIL_MIN_LIMIT || limits.incidents > SLA_EMAIL_MIN_LIMIT)) {
+    limits.checks = Math.max(SLA_EMAIL_MIN_LIMIT, Math.floor(limits.checks / 2));
+    limits.incidents = Math.max(SLA_EMAIL_MIN_LIMIT, Math.floor(limits.incidents / 2));
+    html = renderHtml(limits);
+  }
+  return html;
+}
+
+export function statCell(label: string, value: string, sub = ""): string {
   return `<td width="50%" valign="top" style="padding:8px 8px 8px 0;width:50%"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border:1px solid ${BORDER};border-radius:6px"><tr><td style="padding:12px"><div style="font-family:${FONT};font-size:12px;color:${MUTED}">${label}</div><div style="font-family:${FONT};font-size:20px;font-weight:bold;color:${TEXT};font-variant-numeric:tabular-nums;margin-top:4px">${value}</div>${sub ? `<div style="font-family:${FONT};font-size:12px;color:${MUTED};margin-top:2px">${sub}</div>` : ""}</td></tr></table></td>`;
 }
 
@@ -161,24 +225,18 @@ function orderChecks(checks: SlaEmailPeriod["checks"]) {
 function render(report: SlaEmailReport, period: SlaEmailPeriod, opts: SlaEmailOptions, limits: { checks: number; incidents: number; exclusions: number }): string {
   const tz = period.timezone;
   const brand = safeColor(report.branding?.brandColor);
-  const company = report.branding?.companyName?.trim() || null;
-  const logo = report.branding?.logoUrl?.trim() || null;
   const month = periodLabel(period.period);
   const o = period.overall;
   const names = new Map(period.checks.map((c) => [c.checkId, c.name]));
   const docsUrl = opts.docsUrl ?? SLA_DOCS_URL;
   const target = `${period.targetPercent}%`;
 
-  const header = logo
-    ? `<img src="${escapeHtml(logo)}" alt="${escapeHtml(company ?? report.name)}" width="160" height="40" style="display:block;border:0;outline:none;width:160px;height:40px;object-fit:contain">`
-    : `<div style="font-family:${FONT};font-size:18px;font-weight:bold;color:${TEXT}">${escapeHtml(company ?? report.name)}</div>`;
+  const header = brandHeader(report);
 
   const banners: string[] = [];
   if (opts.test) banners.push("Test email. Only you received it.");
   if (period.status === "open") banners.push(`Preview, month in progress. Data through ${escapeHtml(formatInZone(period.dataThrough, tz))}.`);
-  const bannerHtml = banners.length
-    ? `<tr><td style="padding:12px 32px 0 32px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="#fef3c7" style="background-color:#fef3c7;padding:8px 12px;font-family:${FONT};font-size:13px;color:#92400e">${banners.join(" ")}</td></tr></table></td></tr>`
-    : "";
+  const bannerHtml = bannerRow(banners);
 
   // Summary
   const budgetPct = o.budgetMs > 0 ? `${Math.round(o.budgetUsed * 100)}% used` : "No budget yet";
@@ -230,14 +288,7 @@ function render(report: SlaEmailReport, period: SlaEmailPeriod, opts: SlaEmailOp
 <p style="margin:8px 0 0 0;font-family:${FONT};font-size:12px;color:${MUTED}"><a href="${escapeHtml(opts.unsubscribeUrl)}" style="color:${MUTED}">Unsubscribe from this report</a></p>
 </td></tr>`;
 
-  return `<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="x-apple-disable-message-reformatting"><title>${escapeHtml(report.name)}: ${escapeHtml(month)}</title>
-<style>@media only screen and (max-width:620px){.sla-container{width:100% !important}}</style></head>
-<body style="margin:0;padding:0;background-color:#f3f4f6">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f3f4f6" style="background-color:#f3f4f6"><tr><td align="center" style="padding:24px 8px">
-<!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
-<table role="presentation" class="sla-container" width="600" cellpadding="0" cellspacing="0" border="0" align="center" bgcolor="#ffffff" style="width:600px;max-width:600px;background-color:#ffffff;border-radius:8px">
-<tr><td style="padding:24px 32px 16px 32px;border-top:4px solid ${brand}">${header}
+  return emailPage(`${report.name}: ${month}`, `<tr><td style="padding:24px 32px 16px 32px;border-top:4px solid ${brand}">${header}
 <h1 style="margin:16px 0 4px 0;font-family:${FONT};font-size:22px;color:${TEXT}">${escapeHtml(report.name)}</h1>
 <p style="margin:0;font-family:${FONT};font-size:14px;color:${MUTED}">SLA report for ${escapeHtml(month)} (${escapeHtml(tz)}) ${pill(o.status)}</p></td></tr>
 ${bannerHtml}
@@ -246,11 +297,7 @@ ${section("Checks", checksTable)}
 ${section("Incidents", incidentsBody)}
 ${section("Exclusions", exclusionsBody)}
 <tr><td style="padding:24px 32px 0 32px">${note(methodology)}</td></tr>
-${footer}
-</table>
-<!--[if mso]></td></tr></table><![endif]-->
-</td></tr></table>
-</body></html>`;
+${footer}`);
 }
 
 function renderText(report: SlaEmailReport, period: SlaEmailPeriod, opts: SlaEmailOptions): string {
@@ -294,12 +341,7 @@ export function buildSlaEmail(report: SlaEmailReport, period: SlaEmailPeriod, op
     incidents: opts.limits?.incidents ?? SLA_EMAIL_MAX_INCIDENTS,
     exclusions: opts.limits?.exclusions ?? SLA_EMAIL_MAX_EXCLUSIONS,
   };
-  let html = render(report, period, opts, limits);
-  while (Buffer.byteLength(html, "utf8") > SLA_EMAIL_BUDGET_BYTES && (limits.checks > SLA_EMAIL_MIN_LIMIT || limits.incidents > SLA_EMAIL_MIN_LIMIT)) {
-    limits.checks = Math.max(SLA_EMAIL_MIN_LIMIT, Math.floor(limits.checks / 2));
-    limits.incidents = Math.max(SLA_EMAIL_MIN_LIMIT, Math.floor(limits.incidents / 2));
-    html = render(report, period, opts, limits);
-  }
+  const html = renderWithinBudget(limits, (l) => render(report, period, opts, l));
   return {
     subject: slaEmailSubject(report.name, period, opts.test),
     html,

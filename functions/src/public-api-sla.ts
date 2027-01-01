@@ -15,7 +15,7 @@ import { listCheckFieldsForAccount } from "./checks-repo";
 import type { KeyAccess } from "./public-api-access";
 import { SLA_FEATURE_ERROR, formatSlaPeriod, iso, periodWithinAccess } from "./public-api-sla-format";
 import { currentPeriod, isValidPeriod } from "./sla-time";
-import { SLA_REPORTS_COLLECTION, SLA_PERIODS_SUBCOLLECTION, type SlaPeriodDoc, type SlaReportDoc } from "./sla-types";
+import { SLA_REPORTS_COLLECTION, SLA_PERIODS_SUBCOLLECTION, reportKind, type SlaPeriodDoc, type SlaReportDoc } from "./sla-types";
 
 async function ownerHasSla(userId: string): Promise<boolean> {
   return TIER_LIMITS[await getUserTier(userId)]?.slaReporting === true;
@@ -49,6 +49,7 @@ export async function handleListSlaReports(res: Response, userId: string, access
     return {
       id: doc.id,
       name: r.name,
+      kind: reportKind(r),
       targetPercent: r.targetPercent,
       timezone: r.timezone,
       checkCount: p ? p.checks.length : null,

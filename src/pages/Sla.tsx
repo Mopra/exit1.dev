@@ -1,7 +1,8 @@
 import * as React from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { billingPlansHref } from '@/lib/billing-links';
-import { Gauge, Lock, Mail, Plus } from 'lucide-react';
+import { toast } from 'sonner';
+import { Eye, Gauge, Loader2, Lock, Mail, Plus } from 'lucide-react';
 import {
   Button,
   Card,
@@ -16,22 +17,27 @@ import {
 } from '@/components/ui';
 import EmptyState from '@/components/ui/EmptyState';
 import { PageContainer, PageHeader } from '@/components/layout';
+import { apiClient } from '@/api/client';
 import { useAccount } from '@/AccountProvider';
 import { usePlan } from '@/hooks/usePlan';
 import { useSlaPeriod, useSlaReports } from '@/hooks/useSlaReports';
+import { EmailPreviewDialog, type EmailPreview } from '@/components/sla/EmailPreviewDialog';
 import { SlaReportSheet } from '@/components/sla/SlaReportSheet';
 import { InsufficientDataPill, SlaStatusPill } from '@/components/sla/SlaStatusPill';
 import { ErrorBudgetBar } from '@/components/sla/ErrorBudgetBar';
 import {
   currentPeriod,
   formatAvailability,
+  formatAvgResponse,
   formatDayInZone,
+  formatSlaDuration,
   formatTarget,
   formatTimeInZone,
   periodLabel,
+  reportKind,
 } from '@/lib/sla';
 import { cn } from '@/lib/utils';
-import type { SlaReport } from '@/types';
+import type { SlaPeriod, SlaReport } from '@/types';
 
 const cardClass = 'bg-card border-0 shadow-lg';
 
@@ -52,7 +58,7 @@ export default function Sla() {
           <span tabIndex={0}>
             <Button size="sm" className="gap-2" disabled>
               <Plus className="size-4" />
-              New SLA report
+              New report
             </Button>
           </span>
         </TooltipTrigger>
@@ -61,7 +67,7 @@ export default function Sla() {
     ) : (
       <Button size="sm" className="gap-2 cursor-pointer" onClick={() => setSheetOpen(true)}>
         <Plus className="size-4" />
-        New SLA report
+        New report
       </Button>
     )
   ) : null;
@@ -69,8 +75,8 @@ export default function Sla() {
   return (
     <PageContainer>
       <PageHeader
-        title="SLA reports"
-        description="Monthly availability against the targets you promise clients"
+        title="Client reports"
+        description="Monthly reports your clients get by email"
         icon={Gauge}
         actions={newButton}
       />
@@ -95,9 +101,9 @@ export default function Sla() {
             slaReporting && !error ? (
               <EmptyState
                 icon={Gauge}
-                title="No SLA reports yet"
-                description="Group the checks behind a client contract, set the target you promised, and get a branded report on the 1st of every month."
-                action={canCreate ? { label: 'New SLA report', onClick: () => setSheetOpen(true), icon: Plus } : undefined}
+                title="No client reports yet"
+                description="Pick a client's checks and add your logo. Switch on the monthly email to send the report on the 1st of every month."
+                action={canCreate ? { label: 'New report', onClick: () => setSheetOpen(true), icon: Plus } : undefined}
               />
             ) : null
           ) : (
@@ -123,29 +129,52 @@ export default function Sla() {
 }
 
 function UpgradeCard({ hasReports }: { hasReports: boolean }) {
+  const [loading, setLoading] = React.useState(false);
+  const [example, setExample] = React.useState<EmailPreview | null>(null);
+
+  const openExample = async () => {
+    setLoading(true);
+    const res = await apiClient.previewSampleClientReport();
+    setLoading(false);
+    if (!res.success || !res.data?.html) {
+      toast.error(res.error ?? 'Could not load the example');
+      return;
+    }
+    setExample(res.data);
+  };
+
   return (
     <Card className={cardClass}>
       <CardHeader className="p-4 sm:p-6 lg:p-8">
         <CardTitle className="text-xl">
-          {hasReports ? 'Your SLA reports are read-only' : 'Prove you kept your promise'}
+          {hasReports ? 'Your reports are read-only' : 'Show clients what they pay you for'}
         </CardTitle>
         <CardDescription className="max-w-3xl">
           {hasReports
-            ? 'SLA reporting is part of Pro. Your past reports stay here to read, but they no longer update and no monthly emails go out. Upgrade to switch them back on.'
-            : 'On Pro, an SLA report tracks a set of checks against the availability you promised a client, like 99.9%. It shows the error budget left this month, every outage with exact times in your client\'s time zone, and sends a branded report on the 1st of each month. Maintenance and blocked probes are left out, the way contracts expect.'}
+            ? 'Client and SLA reports are part of Pro. Your past reports stay here to read, but they no longer update and no monthly emails go out. Upgrade to switch them back on.'
+            : 'On Pro, each client gets a monthly email with your logo and your note, sent on the 1st. It shows how much of the month their website was online, the outages, the response time, and when the certificate and domain expire. Did you promise a target, like 99.9%? Make it an SLA report instead.'}
         </CardDescription>
       </CardHeader>
-      <CardContent className="pt-0 pb-4 sm:pb-6 lg:pb-8 px-4 sm:px-6 lg:px-8">
+      <CardContent className="flex flex-wrap items-center gap-2 pt-0 pb-4 sm:pb-6 lg:pb-8 px-4 sm:px-6 lg:px-8">
         <Button asChild size="sm" className="cursor-pointer">
           <Link to={billingPlansHref('pro')}>Upgrade to Pro</Link>
         </Button>
+        {!hasReports && (
+          <Button size="sm" variant="outline" className="gap-2 cursor-pointer" onClick={openExample} disabled={loading}>
+            {loading ? <Loader2 className="size-4 animate-spin" /> : <Eye className="size-4" />}
+            See an example
+          </Button>
+        )}
       </CardContent>
+
+      <EmailPreviewDialog preview={example} onClose={() => setExample(null)} title="Example client report" />
     </Card>
   );
 }
 
 function ReportCard({ report, readOnly }: { report: SlaReport; readOnly: boolean }) {
   const tz = report.timezone;
+  const isClient = reportKind(report) === 'client';
   const period = React.useMemo(() => currentPeriod(Date.now(), tz), [tz]);
   const doc = useSlaPeriod(report.id, period);
   const stale = !!doc && doc.timezone !== tz;
@@ -168,12 +197,12 @@ function ReportCard({ report, readOnly }: { report: SlaReport; readOnly: boolean
             <div className="min-w-0">
               <div className="font-semibold truncate">{report.name}</div>
               <div className="mt-0.5 text-xs text-muted-foreground">
-                Target {formatTarget(report.targetPercent)} · {periodLabel(period)} so far
+                {!isClient && report.targetPercent ? `Target ${formatTarget(report.targetPercent)}` : 'Client report'} · {periodLabel(period)} so far
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               {readOnly && <Lock className="size-3.5 text-muted-foreground" aria-label="Read-only" />}
-              {o && <SlaStatusPill status={o.status} size="sm" />}
+              {o && !isClient && <SlaStatusPill status={o.status} size="sm" />}
             </div>
           </div>
 
@@ -186,10 +215,13 @@ function ReportCard({ report, readOnly }: { report: SlaReport; readOnly: boolean
                   className={cn(
                     'font-mono text-3xl sm:text-4xl font-semibold tracking-tight tabular-nums',
                     o.availability === null && 'text-muted-foreground text-2xl sm:text-2xl',
-                    o.status === 'breached' && 'text-destructive',
+                    !isClient && o.status === 'breached' && 'text-destructive',
                   )}
                 >
                   {formatAvailability(o.availability)}
+                  {isClient && o.availability !== null && (
+                    <span className="ml-2 font-sans text-sm font-normal tracking-normal text-muted-foreground">online</span>
+                  )}
                 </div>
                 {o.insufficientData && <InsufficientDataPill className="mt-2" />}
               </div>
@@ -200,7 +232,8 @@ function ReportCard({ report, readOnly }: { report: SlaReport; readOnly: boolean
             )}
           </div>
 
-          {o && o.availability !== null && <ErrorBudgetBar used={o.budgetUsed} />}
+          {o && !isClient && o.availability !== null && <ErrorBudgetBar used={o.budgetUsed} />}
+          {doc && o && isClient && <ClientFigures period={doc} />}
 
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
             <span>
@@ -218,6 +251,25 @@ function ReportCard({ report, readOnly }: { report: SlaReport; readOnly: boolean
         </CardContent>
       </Card>
     </Link>
+  );
+}
+
+function ClientFigures({ period }: { period: SlaPeriod }) {
+  const measured = period.overall.availability !== null;
+  const figures = [
+    { label: 'Downtime', value: measured ? formatSlaDuration(period.overall.downMs) : '-' },
+    { label: 'Outages', value: measured ? String(period.incidentsTotal) : '-' },
+    { label: 'Avg response', value: formatAvgResponse(period.extras?.avgResponseMs) },
+  ];
+  return (
+    <dl className="grid grid-cols-3 gap-4">
+      {figures.map((f) => (
+        <div key={f.label} className="min-w-0">
+          <dt className="text-xs text-muted-foreground">{f.label}</dt>
+          <dd className="mt-0.5 font-mono text-sm tabular-nums">{f.value}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 

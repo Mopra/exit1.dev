@@ -1,9 +1,9 @@
-// SLA report helpers for the app: calendar months in a report's IANA zone and
+// Client and SLA report helpers for the app: calendar months in a report's IANA zone and
 // display formatting. The month math is a trimmed copy of
 // functions/src/sla-time.ts so the page picks the same "current month" as the
 // backend; keep the two in step.
 
-import type { SlaPeriod, SlaStatus } from '@/types';
+import type { SlaCheckExtras, SlaPeriod, SlaReport, SlaReportKind, SlaStatus } from '@/types';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -11,14 +11,21 @@ const PERIOD_RE = /^(\d{4})-(\d{2})$/;
 
 /** Presets offered in the editor; any value from 90 to 99.999 is allowed. */
 export const SLA_TARGET_PRESETS = [99, 99.5, 99.9, 99.95, 99.99] as const;
+export const SLA_TARGET_DEFAULT = 99.9;
 export const SLA_TARGET_MIN = 90;
 export const SLA_TARGET_MAX = 99.999;
 export const SLA_MAX_RECIPIENTS = 10;
+export const SLA_NOTE_MAX_LENGTH = 1000;
+/** Certificates and domains that expire sooner than this are marked. */
+export const SLA_EXPIRY_SOON_DAYS = 30;
 export const SLA_MAX_CHECKS = 250;
 /** Check types with no availability; the backend skips them too. */
 export const SLA_EXCLUDED_CHECK_TYPES = ['dns', 'domain'];
 /** Months offered in the period picker: the current one plus 12 back (the backfill depth). */
 export const SLA_HISTORY_MONTHS = 13;
+
+/** A month is final, and its email due, this long after it ends. Same as the backend. */
+const SLA_FINALIZE_MARGIN_MS = 2 * HOUR_MS;
 
 const offsetFormatters = new Map<string, Intl.DateTimeFormat>();
 
@@ -247,4 +254,172 @@ export function budgetExhaustedDay(period: SlaPeriod): string | null {
 /** Excluded time of a check or report, in ms. */
 export function excludedMs(t: { maintenanceMs: number; blockedMs: number; noDataMs: number }): number {
   return (t.maintenanceMs || 0) + (t.blockedMs || 0) + (t.noDataMs || 0);
+}
+
+// ---- Client reports ----
+
+/** Reports saved before client reports existed carry no kind: they are SLA reports. */
+export function reportKind(report: Pick<SlaReport, 'kind'> | null | undefined): SlaReportKind {
+  return report?.kind === 'client' ? 'client' : 'sla';
+}
+
+/** Why a typed target cannot be used, or null. A client report shows no target field, so nothing to check. */
+export function targetError(kind: SlaReportKind, raw: string): string | null {
+  if (kind !== 'sla') return null;
+  const target = Number(raw);
+  if (!raw.trim() || !Number.isFinite(target)) return 'Enter a percentage.';
+  if (target < SLA_TARGET_MIN || target > SLA_TARGET_MAX) return `Between ${SLA_TARGET_MIN} and ${SLA_TARGET_MAX}.`;
+  if (Math.abs(target * 1000 - Math.round(target * 1000)) > 1e-6) return 'At most 3 decimals.';
+  return null;
+}
+
+/**
+ * The target to save. An SLA report always has one: the value in the field. A
+ * client report keeps the one it had, so switching back to SLA finds it again.
+ */
+export function targetToSave(kind: SlaReportKind, raw: string, stored: number | null | undefined): number | undefined {
+  return kind === 'sla' ? Math.round(Number(raw) * 1000) / 1000 : stored ?? undefined;
+}
+
+/** What the target field starts with: the stored target, else 99.9. */
+export function initialTarget(stored: number | null | undefined): string {
+  return String(stored ?? SLA_TARGET_DEFAULT);
+}
+
+/** 312.4 -> "312ms", 1240 -> "1.2s", null -> "-". */
+export function formatAvgResponse(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '-';
+  const rounded = Math.round(ms);
+  return rounded < 1000 ? `${rounded}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+/** "Mar 14, 2027" in the report's zone. */
+export function formatDateInZone(ms: number, tz: string): string {
+  return cachedFormatter('dy', tz, { month: 'short', day: 'numeric', year: 'numeric' }).format(new Date(ms));
+}
+
+/** "1 February" in the report's zone. */
+function formatLongDayInZone(ms: number, tz: string): string {
+  return new Intl.DateTimeFormat('en-GB', { timeZone: tz, day: 'numeric', month: 'long' }).format(new Date(ms));
+}
+
+export type ExpiryState = 'expired' | 'soon' | 'ok';
+
+export function expiryState(expiresAt: number, refMs: number): ExpiryState {
+  if (expiresAt <= refMs) return 'expired';
+  return expiresAt - refMs <= SLA_EXPIRY_SOON_DAYS * DAY_MS ? 'soon' : 'ok';
+}
+
+/** "Expired", "Today", "1 day left", "12 days left". Null when there is nothing to mark. */
+export function expiryMark(expiresAt: number, refMs: number): string | null {
+  const state = expiryState(expiresAt, refMs);
+  if (state === 'ok') return null;
+  if (state === 'expired') return 'Expired';
+  const days = Math.floor((expiresAt - refMs) / DAY_MS);
+  if (days === 0) return 'Under a day left';
+  return `${days} ${days === 1 ? 'day' : 'days'} left`;
+}
+
+export interface ExtraColumns {
+  response: boolean;
+  ssl: boolean;
+  domain: boolean;
+}
+
+/** Which per-website columns have at least one value. The others are left out. */
+export function visibleExtraColumns(period: Pick<SlaPeriod, 'checks' | 'extras'>): ExtraColumns {
+  const has = (key: keyof SlaCheckExtras) =>
+    period.checks.some((c) => typeof period.extras?.checks?.[c.checkId]?.[key] === 'number');
+  return { response: has('avgResponseMs'), ssl: has('sslExpiresAt'), domain: has('domainExpiresAt') };
+}
+
+/** How many certificates and domains have expired or expire within 30 days. */
+export function countExpiringSoon(period: Pick<SlaPeriod, 'checks' | 'extras'>, refMs: number): number {
+  let n = 0;
+  for (const c of period.checks) {
+    const e = period.extras?.checks?.[c.checkId];
+    for (const at of [e?.sslExpiresAt, e?.domainExpiresAt]) {
+      if (typeof at === 'number' && expiryState(at, refMs) !== 'ok') n++;
+    }
+  }
+  return n;
+}
+
+/** Months with typed text that is not saved, oldest first. `submitted` holds saves the live report does not show yet. */
+export function unsavedNoteMonths(
+  drafts: Record<string, string>,
+  notes: Record<string, string> | undefined,
+  submitted: Record<string, string>,
+): string[] {
+  return Object.keys(drafts)
+    .filter((p) => {
+      const text = drafts[p].trim();
+      return text !== (notes?.[p] ?? '').trim() && text !== submitted[p];
+    })
+    .sort();
+}
+
+/** Whether closing the tab should ask first: only while the note can still be saved. */
+export function warnsAboutNotes(
+  report: Pick<SlaReport, 'kind'> | null | undefined,
+  unsaved: string[],
+  canSave: boolean,
+): boolean {
+  return canSave && !!report && reportKind(report) === 'client' && unsaved.length > 0;
+}
+
+export type NoteDelivery =
+  | { kind: 'sent'; at: number }
+  | { kind: 'missed' }
+  | { kind: 'off' }
+  | { kind: 'no_recipients' }
+  | { kind: 'due' }
+  | { kind: 'scheduled'; at: number };
+
+/**
+ * What happens to a note written for `period`. Follows the send job
+ * (functions/src/sla-email-policy.ts): one mail per month, due two hours after
+ * the month ends, never sent twice and never sent for a month it moved past.
+ */
+export function noteDelivery(
+  report: Pick<SlaReport, 'timezone' | 'schedule' | 'unsubscribed' | 'nextSendAfter' | 'lastSentPeriod'>,
+  period: string,
+  sentAt: number | null | undefined,
+  nowMs: number,
+): NoteDelivery {
+  const tz = report.timezone;
+  if (sentAt) return { kind: 'sent', at: sentAt };
+
+  const sendAt = periodBounds(period, tz).endMs + SLA_FINALIZE_MARGIN_MS;
+  const nextDue = report.nextSendAfter
+    ? currentPeriod(report.nextSendAfter - SLA_FINALIZE_MARGIN_MS - 1, tz)
+    : currentPeriod(nowMs, tz);
+  // 'YYYY-MM' sorts as text.
+  // The send job also closes a month when it skipped every address. Then
+  // lastSentPeriod is set without a sent record: no mail went, and none will.
+  if (period < nextDue || report.lastSentPeriod === period) return { kind: 'missed' };
+
+  if (!report.schedule?.enabled) return { kind: 'off' };
+  const unsubscribed = new Set((report.unsubscribed ?? []).map((r) => r.toLowerCase()));
+  if (!report.schedule.recipients?.some((r) => !unsubscribed.has(r.toLowerCase()))) return { kind: 'no_recipients' };
+  return sendAt <= nowMs ? { kind: 'due' } : { kind: 'scheduled', at: sendAt };
+}
+
+/** The line under the note field. */
+export function noteDeliveryText(d: NoteDelivery, period: string, tz: string, canEdit = true): string {
+  const month = periodLabel(period);
+  switch (d.kind) {
+    case 'sent':
+      return `The mail for ${month} went out on ${formatLongDayInZone(d.at, tz)}. It will not be sent again${canEdit ? ', so changes here only show on this page' : ''}.`;
+    case 'missed':
+      return `No mail will be sent for ${month} any more. The note only shows on this page.`;
+    case 'off':
+      return 'The monthly email is off for this report, so the note is not sent.';
+    case 'no_recipients':
+      return 'This report has no one to mail, so the note is not sent.';
+    case 'due':
+      return `Goes in the mail for ${month}, which is about to be sent.`;
+    case 'scheduled':
+      return `Goes in the mail on ${formatLongDayInZone(d.at, tz)}.`;
+  }
 }

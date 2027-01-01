@@ -15,7 +15,7 @@ import { SLA_UNSUBSCRIBE_SECRET, getSlaUnsubscribeSecret } from "./env";
 import { normalizeEmail } from "./email-suppression-policy";
 import { escapeHtml } from "./sla-email-html";
 import { verifySlaUnsubscribe } from "./sla-unsubscribe-token";
-import { SLA_REPORTS_COLLECTION, type SlaReportDoc } from "./sla-types";
+import { SLA_REPORTS_COLLECTION, reportKind, type SlaReportDoc } from "./sla-types";
 
 function page(title: string, body: string): string {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${escapeHtml(title)}</title></head>
@@ -59,7 +59,7 @@ export const slaReportUnsubscribe = onRequest(
     if (req.method === "GET") {
       res.status(200).send(page(
         "Unsubscribe from this report?",
-        `<p style="font-size:14px">${escapeHtml(email)} will stop getting the monthly SLA report "${escapeHtml(report.name)}".</p>
+        `<p style="font-size:14px">${escapeHtml(email)} will stop getting the monthly ${reportKind(report) === "client" ? "website report" : "SLA report"} "${escapeHtml(report.name)}".</p>
 <form method="POST"><input type="hidden" name="r" value="${escapeHtml(reportId)}"><input type="hidden" name="e" value="${escapeHtml(email)}"><input type="hidden" name="t" value="${escapeHtml(token)}">
 <button type="submit" style="background:#111827;color:#fff;border:0;border-radius:6px;padding:10px 18px;font-size:14px;cursor:pointer">Unsubscribe</button></form>`,
       ));

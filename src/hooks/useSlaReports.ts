@@ -7,7 +7,7 @@ const REPORTS = 'sla_reports';
 const PERIODS = 'periods';
 
 /**
- * Live list of the account's SLA reports. Reads only: every write goes
+ * Live list of the account's client and SLA reports. Reads only: every write goes
  * through the callables. Uses the (userId, createdAt desc) index.
  */
 export function useSlaReports(accountId: string | null) {
@@ -32,7 +32,7 @@ export function useSlaReports(accountId: string | null) {
       },
       (err) => {
         console.error('[SLA] Failed to load reports:', err);
-        setError('Could not load SLA reports.');
+        setError('Could not load your reports.');
         setLoading(false);
       },
     );

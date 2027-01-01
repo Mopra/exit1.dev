@@ -24,8 +24,12 @@ import { ErrorBudgetBar } from '@/components/sla/ErrorBudgetBar';
 import {
   SLA_EXCLUSION_LABEL,
   budgetExhaustedDay,
+  countExpiringSoon,
   excludedMs,
+  expiryMark,
   formatAvailability,
+  formatAvgResponse,
+  formatDateInZone,
   formatDateTimeInZone,
   formatDayInZone,
   formatDayKey,
@@ -33,19 +37,38 @@ import {
   formatTarget,
   formatUtc,
   periodLabel,
+  reportKind,
+  visibleExtraColumns,
 } from '@/lib/sla';
 import { cn } from '@/lib/utils';
 import type { SlaCheckResult, SlaPeriod, SlaReport } from '@/types';
 
 const cardClass = 'bg-card border-0 shadow-lg';
 
-/** One month of an SLA report: headline, stats, daily chart, checks, incidents, exclusions. */
-export function SlaPeriodView({ report, period, isCurrent }: { report: SlaReport; period: SlaPeriod; isCurrent: boolean }) {
+/**
+ * One month of a report: headline, stats, daily chart, checks, incidents,
+ * exclusions. A client report has no target, so everything about meeting one
+ * is left out. `note` sits under the stats.
+ */
+export function SlaPeriodView({
+  report,
+  period,
+  isCurrent,
+  note,
+}: {
+  report: SlaReport;
+  period: SlaPeriod;
+  isCurrent: boolean;
+  note?: React.ReactNode;
+}) {
+  const isClient = reportKind(report) === 'client';
   const tz = period.timezone;
   const o = period.overall;
   const target = period.targetPercent;
   const open = period.status === 'open';
-  const exhaustedDay = open ? budgetExhaustedDay(period) : null;
+  // A client report never shows zero downtime for a month nothing was measured in.
+  const unmeasured = isClient && o.availability === null;
+  const exhaustedDay = open && !isClient ? budgetExhaustedDay(period) : null;
   const delta = o.availability === null ? null : o.availability * 100 - target;
   const longest = period.checks.reduce((m, c) => Math.max(m, c.longestIncidentMs || 0), 0);
   const names = React.useMemo(() => new Map(period.checks.map((c) => [c.checkId, c.name])), [period.checks]);
@@ -59,7 +82,7 @@ export function SlaPeriodView({ report, period, isCurrent }: { report: SlaReport
           <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
             <div className="min-w-0 space-y-3">
               <div className="flex flex-wrap items-center gap-2">
-                <SlaStatusPill status={o.status} />
+                {!isClient && <SlaStatusPill status={o.status} />}
                 {o.insufficientData && <InsufficientDataPill />}
                 <span className="text-xs text-muted-foreground">
                   {open
@@ -72,29 +95,35 @@ export function SlaPeriodView({ report, period, isCurrent }: { report: SlaReport
                   className={cn(
                     'font-mono text-5xl sm:text-6xl font-semibold tracking-tight tabular-nums',
                     o.availability === null && 'text-muted-foreground text-4xl sm:text-4xl',
-                    o.status === 'breached' && 'text-destructive',
+                    !isClient && o.status === 'breached' && 'text-destructive',
                   )}
                 >
                   {formatAvailability(o.availability)}
                 </span>
-                <span className="text-sm text-muted-foreground">
-                  target {formatTarget(target)}
-                  {delta !== null && (
-                    <span className={cn('ml-2 font-mono tabular-nums', delta >= 0 ? 'text-success' : 'text-destructive')}>
-                      {delta >= 0 ? '+' : ''}{delta.toFixed(3)} pts
-                    </span>
-                  )}
-                </span>
+                {isClient ? (
+                  o.availability !== null && <span className="text-sm text-muted-foreground">online</span>
+                ) : (
+                  <span className="text-sm text-muted-foreground">
+                    target {formatTarget(target)}
+                    {delta !== null && (
+                      <span className={cn('ml-2 font-mono tabular-nums', delta >= 0 ? 'text-success' : 'text-destructive')}>
+                        {delta >= 0 ? '+' : ''}{delta.toFixed(3)} pts
+                      </span>
+                    )}
+                  </span>
+                )}
               </div>
             </div>
-            <div className="w-full lg:max-w-sm space-y-2">
-              <ErrorBudgetBar used={o.budgetUsed} />
-              <p className="text-xs text-muted-foreground">
-                {formatSlaDuration(o.downMs)} down of {formatSlaDuration(o.projectedBudgetMs)} allowed
-                {open ? ' this month (projected)' : ''}.
-                {open && o.downMs < o.projectedBudgetMs && ` ${formatSlaDuration(budgetLeft)} left.`}
-              </p>
-            </div>
+            {!isClient && (
+              <div className="w-full lg:max-w-sm space-y-2">
+                <ErrorBudgetBar used={o.budgetUsed} />
+                <p className="text-xs text-muted-foreground">
+                  {formatSlaDuration(o.downMs)} down of {formatSlaDuration(o.projectedBudgetMs)} allowed
+                  {open ? ' this month (projected)' : ''}.
+                  {open && o.downMs < o.projectedBudgetMs && ` ${formatSlaDuration(budgetLeft)} left.`}
+                </p>
+              </div>
+            )}
           </div>
           {period.sentRecord && (
             <div className="mt-6 flex items-center gap-2 border-t border-border pt-4 text-xs text-muted-foreground">
@@ -119,7 +148,7 @@ export function SlaPeriodView({ report, period, isCurrent }: { report: SlaReport
           </p>
         </div>
       )}
-      {!exhaustedDay && open && o.status === 'at_risk' && (
+      {!isClient && !exhaustedDay && open && o.status === 'at_risk' && (
         <div className="flex items-start gap-3 rounded-xl border border-warning/30 bg-warning/10 p-4 text-sm">
           <AlertTriangle className="size-4 mt-0.5 shrink-0 text-warning" />
           <p className="text-muted-foreground">
@@ -130,18 +159,26 @@ export function SlaPeriodView({ report, period, isCurrent }: { report: SlaReport
 
       {/* Stats */}
       <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
-        <Stat label="Downtime" value={formatSlaDuration(o.downMs)} hint="Confirmed outages only" />
+        <Stat label="Downtime" value={unmeasured ? '-' : formatSlaDuration(o.downMs)} hint="Confirmed outages only" />
         <Stat
-          label="Incidents"
-          value={String(period.incidentsTotal)}
-          hint={period.incidentsTotal > 0 ? `Longest ${formatSlaDuration(longest)}` : 'None this month'}
+          label={isClient ? 'Outages' : 'Incidents'}
+          value={unmeasured ? '-' : String(period.incidentsTotal)}
+          hint={period.incidentsTotal > 0 ? `Longest ${formatSlaDuration(longest)}` : unmeasured ? 'No data this month' : 'None this month'}
         />
-        <Stat
-          label="Error budget"
-          value={formatSlaDuration(o.projectedBudgetMs)}
-          hint={o.downMs > o.projectedBudgetMs ? `Over by ${formatSlaDuration(o.downMs - o.projectedBudgetMs)}` : `${formatSlaDuration(budgetLeft)} left`}
-          tone={o.budgetUsed >= 1 ? 'destructive' : o.budgetUsed >= 0.75 ? 'warning' : undefined}
-        />
+        {isClient ? (
+          <Stat
+            label="Average response"
+            value={formatAvgResponse(period.extras?.avgResponseMs)}
+            hint={typeof period.extras?.avgResponseMs === 'number' ? 'Across all checks' : 'No data this month'}
+          />
+        ) : (
+          <Stat
+            label="Error budget"
+            value={formatSlaDuration(o.projectedBudgetMs)}
+            hint={o.downMs > o.projectedBudgetMs ? `Over by ${formatSlaDuration(o.downMs - o.projectedBudgetMs)}` : `${formatSlaDuration(budgetLeft)} left`}
+            tone={o.budgetUsed >= 1 ? 'destructive' : o.budgetUsed >= 0.75 ? 'warning' : undefined}
+          />
+        )}
         <Tooltip>
           <TooltipTrigger asChild>
             <div>
@@ -163,19 +200,21 @@ export function SlaPeriodView({ report, period, isCurrent }: { report: SlaReport
         </Tooltip>
       </div>
 
+      {note}
+
       <DailyChart period={period} isCurrent={isCurrent} />
 
-      <ChecksTable period={period} />
+      {isClient ? <ClientChecksTable period={period} /> : <ChecksTable period={period} />}
 
-      <IncidentLog period={period} names={names} />
+      <IncidentLog period={period} names={names} title={isClient ? 'Outages' : 'Incidents'} />
 
       <Exclusions period={period} names={names} />
 
       <p className="text-xs text-muted-foreground px-1">
-        Availability = up time / (up + down time). Only confirmed outages count as down. Maintenance, blocked probes and
-        unmonitored time are excluded{report.countBlockedAsDown ? ', except blocked probes, which this report counts as down' : ''}.{' '}
+        {isClient ? 'Online percent' : 'Availability'} = up time / (up + down time). Only confirmed outages count as down. Maintenance, blocked probes and
+        unmonitored time are excluded{(isClient ? period.countBlockedAsDown : report.countBlockedAsDown) ? ', except blocked probes, which this report counts as down' : ''}.{' '}
         <a href="https://docs.exit1.dev/analytics/sla-reports" target="_blank" rel="noopener noreferrer" className="underline hover:text-foreground">
-          How SLA reports are counted
+          How reports are counted
         </a>
       </p>
     </div>
@@ -330,7 +369,7 @@ function ChecksTable({ period }: { period: SlaPeriod }) {
                 {head('incidents', 'Incidents', 'text-right hidden md:table-cell')}
                 {head('longestIncidentMs', 'Longest', 'text-right hidden md:table-cell')}
                 {head('excluded', 'Excluded', 'text-right hidden lg:table-cell')}
-                {head('status', 'Status', 'pr-5 sm:pr-6')}
+                {head('status', 'Status', 'pl-6 pr-5 sm:pr-6')}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -358,7 +397,7 @@ function ChecksTable({ period }: { period: SlaPeriod }) {
                   <TableCell className="text-right font-mono tabular-nums hidden lg:table-cell text-muted-foreground">
                     {formatSlaDuration(excludedMs(c))}
                   </TableCell>
-                  <TableCell className="pr-5 sm:pr-6">
+                  <TableCell className="pl-6 pr-5 sm:pr-6">
                     <div className="flex items-center gap-1.5">
                       <SlaStatusPill status={c.status} size="sm" />
                       {c.insufficientData && c.status !== 'no_data' && <InsufficientDataPill />}
@@ -374,7 +413,139 @@ function ChecksTable({ period }: { period: SlaPeriod }) {
   );
 }
 
-function IncidentLog({ period, names }: { period: SlaPeriod; names: Map<string, string> }) {
+type ClientSortKey = 'name' | 'availability' | 'downMs' | 'incidents' | 'response' | 'ssl' | 'domain';
+
+/** Per website: online percent, downtime, outages, response time and expiry dates. Columns with no value at all are left out. */
+function ClientChecksTable({ period }: { period: SlaPeriod }) {
+  const navigate = useNavigate();
+  const tz = period.timezone;
+  // Counted from when the dates were read, like the email. Counted from now, a
+  // certificate renewed since would read as expired.
+  const refMs = period.computedAt;
+  const cols = visibleExtraColumns(period);
+  const expiring = countExpiringSoon(period, refMs);
+  const [sort, setSort] = React.useState<{ key: ClientSortKey; dir: 1 | -1 }>({ key: 'availability', dir: 1 });
+
+  const rows = React.useMemo(() => {
+    const valueOf = (c: SlaCheckResult): number | string | null => {
+      const e = period.extras?.checks?.[c.checkId];
+      switch (sort.key) {
+        case 'name': return c.name.toLowerCase();
+        case 'response': return e?.avgResponseMs ?? null;
+        case 'ssl': return e?.sslExpiresAt ?? null;
+        case 'domain': return e?.domainExpiresAt ?? null;
+        // Nothing measured: shown as a dash, so sorted as missing.
+        default: return c.availability === null ? null : c[sort.key];
+      }
+    };
+    return [...period.checks].sort((a, b) => {
+      const va = valueOf(a);
+      const vb = valueOf(b);
+      // A missing value goes last, whichever way the table is sorted.
+      if (va === null || vb === null) return Number(va === null) - Number(vb === null) || a.name.localeCompare(b.name);
+      const cmp = typeof va === 'string' ? va.localeCompare(vb as string) : va - (vb as number);
+      return cmp * sort.dir || a.name.localeCompare(b.name);
+    });
+  }, [period.checks, period.extras, sort]);
+
+  const head = (key: ClientSortKey, label: string, className?: string) => (
+    <TableHead
+      className={className}
+      aria-sort={sort.key === key ? (sort.dir === 1 ? 'ascending' : 'descending') : undefined}
+    >
+      <button
+        type="button"
+        className={cn('inline-flex items-center gap-1 cursor-pointer hover:text-foreground', sort.key === key && 'text-foreground')}
+        onClick={() =>
+          setSort((s) =>
+            s.key === key
+              ? { key, dir: s.dir === 1 ? -1 : 1 }
+              : { key, dir: key === 'downMs' || key === 'incidents' || key === 'response' ? -1 : 1 },
+          )
+        }
+      >
+        {label}
+        {sort.key === key && (sort.dir === 1 ? <ArrowUp className="size-3" /> : <ArrowDown className="size-3" />)}
+      </button>
+    </TableHead>
+  );
+
+  return (
+    <Card className={cardClass}>
+      <CardContent className="p-0">
+        <div className="px-5 sm:px-6 pt-5 sm:pt-6 pb-3">
+          <h3 className="text-sm font-semibold">Checks</h3>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            Click a check to open it in Reports.
+            {expiring > 0 && (
+              <span className="text-warning">
+                {' '}{expiring} expired or expiring within 30 days.
+              </span>
+            )}
+          </p>
+        </div>
+        <div className="overflow-x-auto">
+          <Table>
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                {head('name', 'Check', 'pl-5 sm:pl-6')}
+                {head('availability', 'Online', 'text-right')}
+                {head('downMs', 'Downtime', 'text-right')}
+                {head('incidents', 'Outages', 'text-right')}
+                {cols.response && head('response', 'Response', 'text-right')}
+                {cols.ssl && head('ssl', 'Certificate expires', 'pl-6')}
+                {cols.domain && head('domain', 'Domain expires', 'pl-6 pr-5 sm:pr-6')}
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((c) => {
+                const e = period.extras?.checks?.[c.checkId];
+                return (
+                  <TableRow
+                    key={c.checkId}
+                    className={cn(!c.deleted && 'cursor-pointer')}
+                    onClick={() => !c.deleted && navigate(`/reports?check=${encodeURIComponent(c.checkId)}`)}
+                  >
+                    <TableCell className="pl-5 sm:pl-6 max-w-[180px] sm:max-w-[260px]">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className={cn('truncate font-medium', c.deleted && 'text-muted-foreground')}>{c.name}</span>
+                        {!c.deleted && <ChevronRight className="size-3.5 shrink-0 text-muted-foreground/60" />}
+                      </div>
+                      {c.url && <div className="truncate text-xs text-muted-foreground">{c.url}</div>}
+                    </TableCell>
+                    <TableCell className="text-right font-mono tabular-nums">{formatAvailability(c.availability)}</TableCell>
+                    <TableCell className="text-right font-mono tabular-nums">{c.availability === null ? '-' : formatSlaDuration(c.downMs)}</TableCell>
+                    <TableCell className="text-right font-mono tabular-nums">{c.availability === null ? '-' : c.incidents}</TableCell>
+                    {cols.response && (
+                      <TableCell className="text-right font-mono tabular-nums">{formatAvgResponse(e?.avgResponseMs)}</TableCell>
+                    )}
+                    {cols.ssl && <ExpiryCell at={e?.sslExpiresAt} refMs={refMs} tz={tz} className="pl-6" />}
+                    {cols.domain && <ExpiryCell at={e?.domainExpiresAt} refMs={refMs} tz={tz} className="pl-6 pr-5 sm:pr-6" />}
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+/** An expiry date, with the days left under it when it is inside 30 days. Text as well as color. */
+function ExpiryCell({ at, refMs, tz, className }: { at: number | null | undefined; refMs: number; tz: string; className?: string }) {
+  if (typeof at !== 'number') return <TableCell className={cn('font-mono text-muted-foreground', className)}>-</TableCell>;
+  const mark = expiryMark(at, refMs);
+  const tone = at <= refMs ? 'text-destructive' : 'text-warning';
+  return (
+    <TableCell className={cn('whitespace-nowrap font-mono tabular-nums', className)} title={formatUtc(at)}>
+      <div className={cn(mark && tone)}>{formatDateInZone(at, tz)}</div>
+      {mark && <div className={cn('font-sans text-xs', tone)}>{mark}</div>}
+    </TableCell>
+  );
+}
+
+function IncidentLog({ period, names, title }: { period: SlaPeriod; names: Map<string, string>; title: string }) {
   const tz = period.timezone;
   const rows = React.useMemo(() => [...period.incidents].sort((a, b) => b.startMs - a.startMs), [period.incidents]);
 
@@ -382,7 +553,7 @@ function IncidentLog({ period, names }: { period: SlaPeriod; names: Map<string, 
     <Card className={cardClass}>
       <CardContent className="p-0">
         <div className="px-5 sm:px-6 pt-5 sm:pt-6 pb-3">
-          <h3 className="text-sm font-semibold">Incidents</h3>
+          <h3 className="text-sm font-semibold">{title}</h3>
           <p className="text-xs text-muted-foreground mt-0.5">
             Confirmed outages, in {tz}. Hover a time for UTC.
             {period.incidentsTotal > period.incidents.length && ` Showing the ${period.incidents.length} longest of ${period.incidentsTotal}.`}

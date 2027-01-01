@@ -2,6 +2,7 @@ import { httpsCallable } from "@/lib/callable";
 import { getErrorMessage, type CallableError, type ErrorWording } from "@/lib/callable-error";
 import { functions } from '../firebase';
 import { statsCache, historyCache, reportMetricsCache, cacheKeys } from '../utils/cache';
+import { reportCacheKey } from '../lib/report-view';
 import type {
   ApiResponse,
   AddWebsiteRequest,
@@ -30,7 +31,7 @@ import type {
   NoChannelNotifyResult,
   LifecycleSweepResult
 } from './types';
-import type { DomainExpiry, DomainIntelligenceItem, IncidentStatus, LinkedDowntime, SlaReportInput, StatusPageCustomDomain } from '../types';
+import type { DomainExpiry, DomainIntelligenceItem, IncidentStatus, LinkedDowntime, SlaPreviewDraft, SlaReportInput, StatusPageCustomDomain } from '../types';
 
 export type IncidentUpdateInput = { status: IncidentStatus; message: string; createdAt?: number };
 
@@ -433,22 +434,26 @@ export class Exit1ApiClient {
     return this.callCustomDomain('releaseStatusPageDomain', { statusPageId }, 'Failed to remove the domain');
   }
 
-  // ---- SLA reports (Pro) ----
+  // ---- Client and SLA reports (Pro) ----
   // Callables in functions/src/sla-reports.ts. Every write goes through them:
   // firestore.rules make sla_reports read-only for clients.
 
   /** Create (no reportId) or update a report. Returns its id. */
   async upsertSlaReport(input: SlaReportInput, reportId?: string): Promise<ApiResponse<{ reportId: string }>> {
     const res = await this.call<{ reportId?: string; id?: string }>(
-      'upsertSlaReport', reportId ? { reportId, ...input } : input, 'Failed to save the SLA report',
-      { 'functions/resource-exhausted': 'You have the most SLA reports your plan allows. Delete one to add another.' },
+      'upsertSlaReport', reportId ? { reportId, ...input } : input, 'Failed to save the report', 'server',
     );
     if (!res.success) return { success: false, error: res.error };
     return { success: true, data: { reportId: res.data?.reportId ?? res.data?.id ?? reportId ?? '' } };
   }
 
   deleteSlaReport(reportId: string) {
-    return this.callVoid('deleteSlaReport', { reportId }, 'Failed to delete the SLA report');
+    return this.callVoid('deleteSlaReport', { reportId }, 'Failed to delete the report');
+  }
+
+  /** Save the client note for one month ('YYYY-MM'). An empty note removes it. */
+  setSlaReportNote(reportId: string, period: string, note: string) {
+    return this.callVoid('setSlaReportNote', { reportId, period, note }, 'Failed to save the note', 'server');
   }
 
   /** Recompute one month now (missing month, or one computed in an old time zone). */
@@ -472,10 +477,19 @@ export class Exit1ApiClient {
     );
   }
 
-  /** HTML of the monthly email, for the editor preview. `draft` is the unsaved form. */
-  previewSlaReportEmail(reportId: string | null, draft: SlaReportInput) {
+  /** HTML of the monthly email. `draft` holds unsaved values, `period` picks a month of a saved report. */
+  previewSlaReportEmail(reportId: string | null, draft: SlaPreviewDraft, period?: string) {
     return this.call<{ html: string; subject?: string }>(
-      'previewSlaReportEmail', reportId ? { reportId, draft } : { draft }, 'Failed to build the email preview',
+      'previewSlaReportEmail',
+      { draft, ...(reportId ? { reportId } : {}), ...(period ? { period } : {}) },
+      'Failed to build the email preview',
+    );
+  }
+
+  /** The client report email with example data. Works on every plan. */
+  previewSampleClientReport() {
+    return this.call<{ html: string; subject?: string }>(
+      'previewSlaReportEmail', { sample: true }, 'Failed to load the example',
     );
   }
 
@@ -487,15 +501,16 @@ export class Exit1ApiClient {
     endDate: number,
   ): Promise<ApiResponse<ReportMetrics>> {
     try {
-      const timeRange = `${startDate}_${endDate}`;
-      const cacheKey = cacheKeys.reportMetrics(websiteId, timeRange);
+      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const cacheKey = cacheKeys.reportMetrics(websiteId, reportCacheKey(startDate, endDate, timeZone));
       const cachedData = reportMetricsCache.get(cacheKey);
       if (cachedData) return { success: true, data: cachedData as ReportMetrics };
 
       const fn = httpsCallable(this.functions, "getCheckReportMetrics");
-      const result = await fn({ websiteId, startDate, endDate });
+      const result = await fn({ websiteId, startDate, endDate, timeZone });
       const wrapped = result.data as { data?: ReportMetrics } | undefined;
-      if (wrapped?.data) {
+      // Without `report` the answer is from a backend that still counts wrong.
+      if (wrapped?.data?.report) {
         reportMetricsCache.set(cacheKey, wrapped.data);
         return { success: true, data: wrapped.data };
       }
@@ -504,7 +519,7 @@ export class Exit1ApiClient {
       return {
         success: false,
         error: getErrorMessage(error, 'Failed to get report metrics', {
-          'functions/deadline-exceeded': 'Request timed out. Large report ranges can take a few minutes. Please try again',
+          'functions/deadline-exceeded': 'The report took too long to load. Please try again',
         }),
       };
     }

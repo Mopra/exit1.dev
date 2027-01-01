@@ -1,13 +1,8 @@
 import * as React from 'react';
 import { toast } from 'sonner';
-import { Eye, Gauge, Loader2, Mail, X } from 'lucide-react';
+import { Eye, Gauge, Loader2, X } from 'lucide-react';
 import {
   Button,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -15,6 +10,8 @@ import {
   DropdownMenuTrigger,
   Input,
   Label,
+  RadioGroup,
+  RadioGroupItem,
   ScrollArea,
   Sheet,
   SheetContent,
@@ -23,6 +20,7 @@ import {
 } from '@/components/ui';
 import ConfirmationModal from '@/components/ui/ConfirmationModal';
 import { TimezonePicker } from '@/components/ui/TimezonePicker';
+import { EmailPreviewDialog, type EmailPreview } from '@/components/sla/EmailPreviewDialog';
 import KeyAccessPicker from '@/components/api-keys/KeyAccessPicker';
 import { apiClient } from '@/api/client';
 import { useAccountId } from '@/AccountProvider';
@@ -36,13 +34,22 @@ import {
   SLA_TARGET_MIN,
   SLA_TARGET_PRESETS,
   formatTarget,
+  initialTarget,
+  reportKind,
+  targetError,
+  targetToSave,
 } from '@/lib/sla';
-import type { SlaReport, SlaReportInput, StatusPage } from '@/types';
+import type { SlaReport, SlaReportInput, SlaReportKind, StatusPage } from '@/types';
 
 const fieldLabel = 'text-xs font-medium text-muted-foreground';
 const sectionTitle = 'text-sm font-semibold tracking-tight';
 const EMAIL_RE = /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/;
 const HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+const KINDS: Array<{ value: SlaReportKind; title: string; text: string }> = [
+  { value: 'client', title: 'Client report', text: 'What the client got this month.' },
+  { value: 'sla', title: 'SLA report', text: 'Did we meet our target?' },
+];
 
 interface SlaReportSheetProps {
   open: boolean;
@@ -53,6 +60,7 @@ interface SlaReportSheetProps {
 }
 
 interface FormState {
+  kind: SlaReportKind;
   name: string;
   target: string;
   checkIds: string[];
@@ -61,6 +69,7 @@ interface FormState {
   countBlockedAsDown: boolean;
   emailEnabled: boolean;
   recipients: string[];
+  replyTo: string;
   companyName: string;
   logoUrl: string;
   brandColor: string;
@@ -68,14 +77,16 @@ interface FormState {
 
 function initialState(report: SlaReport | null): FormState {
   return {
+    kind: report ? reportKind(report) : 'client',
     name: report?.name ?? '',
-    target: String(report?.targetPercent ?? 99.9),
+    target: initialTarget(report?.targetPercent),
     checkIds: report?.checkIds ?? [],
     folders: report?.folderPaths ?? [],
     timezone: report?.timezone ?? detectedTimeZone(),
     countBlockedAsDown: report?.countBlockedAsDown ?? false,
     emailEnabled: report?.schedule?.enabled ?? false,
     recipients: report?.schedule?.recipients ?? [],
+    replyTo: report?.replyTo ?? '',
     companyName: report?.branding?.companyName ?? '',
     logoUrl: report?.branding?.logoUrl ?? '',
     brandColor: report?.branding?.brandColor ?? '',
@@ -88,18 +99,19 @@ function normalizeEmail(raw: string): string {
 }
 
 /** Client-side mirror of validateSlaReportInput, so most mistakes never reach the server. */
-function validate(f: FormState): { input: SlaReportInput | null; errors: Partial<Record<keyof FormState, string>> } {
+function validate(f: FormState, storedTarget: number | null | undefined): { input: SlaReportInput | null; errors: Partial<Record<keyof FormState, string>> } {
   const errors: Partial<Record<keyof FormState, string>> = {};
   const name = f.name.trim().replace(/\s+/g, ' ');
   if (name.length < 2 || name.length > 80) errors.name = 'Use 2 to 80 characters.';
 
-  const target = Number(f.target);
-  if (!f.target.trim() || !Number.isFinite(target)) errors.target = 'Enter a percentage.';
-  else if (target < SLA_TARGET_MIN || target > SLA_TARGET_MAX) errors.target = `Between ${SLA_TARGET_MIN} and ${SLA_TARGET_MAX}.`;
-  else if (Math.abs(target * 1000 - Math.round(target * 1000)) > 1e-6) errors.target = 'At most 3 decimals.';
+  const isSla = f.kind === 'sla';
+  const badTarget = targetError(f.kind, f.target);
+  if (badTarget) errors.target = badTarget;
 
   if (f.checkIds.length === 0 && f.folders.length === 0) errors.checkIds = 'Pick at least one check or folder.';
   if (f.emailEnabled && f.recipients.length === 0) errors.recipients = 'Add at least one recipient, or switch the email off.';
+  const replyTo = normalizeEmail(f.replyTo);
+  if (replyTo && (!EMAIL_RE.test(replyTo) || replyTo.length > 254)) errors.replyTo = 'Enter one email address, or leave it empty.';
 
   const logoUrl = f.logoUrl.trim();
   if (logoUrl) {
@@ -118,19 +130,23 @@ function validate(f: FormState): { input: SlaReportInput | null; errors: Partial
 
   if (Object.keys(errors).length > 0) return { input: null, errors };
   const companyName = f.companyName.trim() || null;
+  const targetPercent = targetToSave(f.kind, f.target, storedTarget);
   return {
     errors,
     input: {
       name,
-      targetPercent: Math.round(target * 1000) / 1000,
+      kind: f.kind,
+      ...(targetPercent !== undefined ? { targetPercent } : {}),
       checkIds: f.checkIds,
       folderPaths: f.folders,
       timezone: f.timezone,
-      countBlockedAsDown: f.countBlockedAsDown,
+      // The option is only shown for SLA, so it must not count unseen in a client report.
+      countBlockedAsDown: isSla && f.countBlockedAsDown,
       schedule: { enabled: f.emailEnabled, recipients: f.recipients },
       branding: companyName || logoUrl || brandColor
         ? { companyName, logoUrl: logoUrl || null, brandColor: brandColor ? brandColor.toLowerCase() : null }
         : null,
+      replyTo: replyTo || null,
     },
   };
 }
@@ -143,7 +159,7 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
   const [confirmTz, setConfirmTz] = React.useState(false);
   const [recipientDraft, setRecipientDraft] = React.useState('');
   const [recipientError, setRecipientError] = React.useState<string | null>(null);
-  const [preview, setPreview] = React.useState<{ html: string; subject?: string } | null>(null);
+  const [preview, setPreview] = React.useState<EmailPreview | null>(null);
   const [previewing, setPreviewing] = React.useState(false);
 
   // Reset each time the sheet opens. Live snapshot updates to `report` while
@@ -162,7 +178,8 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
   const statusPages = useSlaBrandingStatusPages(open, accountId);
 
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm((f) => ({ ...f, [key]: value }));
-  const { input, errors } = validate(form);
+  const { input, errors } = validate(form, report?.targetPercent);
+  const isSla = form.kind === 'sla';
   const err = (key: keyof FormState) => (showErrors ? errors[key] : undefined);
   const unsubscribed = new Set(report?.unsubscribed ?? []);
   const tzChanged = !!report && report.timezone !== form.timezone;
@@ -212,7 +229,7 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
       toast.error(res.error ?? 'Could not save the report');
       return;
     }
-    toast.success(report ? 'SLA report saved' : 'SLA report created');
+    toast.success(report ? 'Report saved' : 'Report created');
     onOpenChange(false);
     if (res.data?.reportId) onSaved?.(res.data.reportId);
   };
@@ -245,7 +262,7 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
     <>
       <Sheet open={open} onOpenChange={onOpenChange}>
         <SheetContent side="right" className="w-full max-w-full sm:max-w-lg md:max-w-xl p-0 overflow-hidden flex flex-col">
-          <SheetTitle className="sr-only">{report ? 'Edit SLA report' : 'New SLA report'}</SheetTitle>
+          <SheetTitle className="sr-only">{report ? 'Edit report' : 'New report'}</SheetTitle>
           <ScrollArea className="flex-1 min-h-0 [&_[data-slot=scroll-viewport]]:!overflow-x-hidden [&_[data-slot=scroll-viewport]>div]:!block [&_[data-slot=scroll-viewport]>div]:!w-full">
             <div className="p-7 sm:p-8 min-w-0 space-y-8">
               <div className="flex items-center gap-3">
@@ -253,12 +270,40 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
                   <Gauge className="w-4 h-4 text-primary" />
                 </div>
                 <div className="min-w-0">
-                  <h2 className="text-lg font-semibold tracking-tight">{report ? 'Edit SLA report' : 'New SLA report'}</h2>
+                  <h2 className="text-lg font-semibold tracking-tight">{report ? 'Edit report' : 'New report'}</h2>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    Availability per calendar month, against a target you promise a client.
+                    One report per client, per calendar month.
                   </p>
                 </div>
               </div>
+
+              {/* Kind */}
+              <section className="space-y-3">
+                <h3 id="sla-kind" className={sectionTitle}>What should it show?</h3>
+                <RadioGroup
+                  value={form.kind}
+                  onValueChange={(v) => set('kind', v as SlaReportKind)}
+                  aria-labelledby="sla-kind"
+                  className="grid gap-2 sm:grid-cols-2"
+                >
+                  {KINDS.map((k) => (
+                    <label
+                      key={k.value}
+                      htmlFor={`sla-kind-${k.value}`}
+                      className={cn(
+                        'flex items-start gap-3 rounded-lg border p-3 cursor-pointer transition-colors',
+                        form.kind === k.value ? 'border-primary/60 bg-primary/10' : 'border-border/60 hover:bg-muted/40',
+                      )}
+                    >
+                      <RadioGroupItem id={`sla-kind-${k.value}`} value={k.value} className="mt-0.5" />
+                      <span className="min-w-0">
+                        <span className="block text-sm font-medium">{k.title}</span>
+                        <span className="block text-xs text-muted-foreground mt-0.5">{k.text}</span>
+                      </span>
+                    </label>
+                  ))}
+                </RadioGroup>
+              </section>
 
               {/* Basics */}
               <section className="space-y-4">
@@ -275,42 +320,44 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
                   {err('name') && <p className="text-xs text-destructive">{err('name')}</p>}
                 </div>
 
-                <div className="space-y-2">
-                  <Label htmlFor="sla-target" className={fieldLabel}>Availability target</Label>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {SLA_TARGET_PRESETS.map((t) => (
-                      <Button
-                        key={t}
-                        type="button"
-                        size="sm"
-                        variant={Number(form.target) === t ? 'default' : 'outline'}
-                        className="cursor-pointer font-mono h-8 px-3"
-                        onClick={() => set('target', String(t))}
-                      >
-                        {formatTarget(t)}
-                      </Button>
-                    ))}
-                    <div className="relative w-28 shrink-0">
-                      <Input
-                        id="sla-target"
-                        inputMode="decimal"
-                        value={form.target}
-                        onChange={(e) => set('target', e.target.value.replace(',', '.'))}
-                        className="h-8 pr-6 font-mono text-sm"
-                        aria-label="Custom target"
-                        aria-invalid={!!err('target')}
-                      />
-                      <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">%</span>
+                {isSla && (
+                  <div className="space-y-2">
+                    <Label htmlFor="sla-target" className={fieldLabel}>Availability target</Label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {SLA_TARGET_PRESETS.map((t) => (
+                        <Button
+                          key={t}
+                          type="button"
+                          size="sm"
+                          variant={Number(form.target) === t ? 'default' : 'outline'}
+                          className="cursor-pointer font-mono h-8 px-3"
+                          onClick={() => set('target', String(t))}
+                        >
+                          {formatTarget(t)}
+                        </Button>
+                      ))}
+                      <div className="relative w-28 shrink-0">
+                        <Input
+                          id="sla-target"
+                          inputMode="decimal"
+                          value={form.target}
+                          onChange={(e) => set('target', e.target.value.replace(',', '.'))}
+                          className="h-8 pr-6 font-mono text-sm"
+                          aria-label="Custom target"
+                          aria-invalid={!!err('target')}
+                        />
+                        <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">%</span>
+                      </div>
                     </div>
+                    {err('target') ? (
+                      <p className="text-xs text-destructive">{err('target')}</p>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        {allowedPerMonth(Number(form.target))}
+                      </p>
+                    )}
                   </div>
-                  {err('target') ? (
-                    <p className="text-xs text-destructive">{err('target')}</p>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">
-                      {allowedPerMonth(Number(form.target))}
-                    </p>
-                  )}
-                </div>
+                )}
 
                 <div className="space-y-2">
                   <Label className={fieldLabel}>Time zone</Label>
@@ -332,7 +379,7 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
                   <h3 className={sectionTitle}>Checks</h3>
                   <p className="text-xs text-muted-foreground mt-0.5">
                     {form.checkIds.length + form.folders.length === 0
-                      ? 'Pick the checks this contract covers. Folders work as tags.'
+                      ? 'Pick the checks for this client. Folders work as tags.'
                       : `${count(form.checkIds.length, 'check')} and ${count(form.folders.length, 'folder')} selected`}
                   </p>
                 </div>
@@ -346,25 +393,27 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
               </section>
 
               {/* Counting */}
-              <section className="space-y-3">
-                <h3 className={sectionTitle}>Counting</h3>
-                <label className="flex items-start justify-between gap-4 rounded-lg border border-border/60 p-3 cursor-pointer">
-                  <span className="min-w-0">
-                    <span className="block text-sm font-medium">Count blocked probes as down</span>
-                    <span className="block text-xs text-muted-foreground mt-0.5">
-                      Off by default. A firewall challenge means the probe never reached the server, so that time is excluded.
+              {isSla && (
+                <section className="space-y-3">
+                  <h3 className={sectionTitle}>Counting</h3>
+                  <label className="flex items-start justify-between gap-4 rounded-lg border border-border/60 p-3 cursor-pointer">
+                    <span className="min-w-0">
+                      <span className="block text-sm font-medium">Count blocked probes as down</span>
+                      <span className="block text-xs text-muted-foreground mt-0.5">
+                        Off by default. A firewall challenge means the probe never reached the server, so that time is excluded.
+                      </span>
                     </span>
-                  </span>
-                  <Switch
-                    checked={form.countBlockedAsDown}
-                    onCheckedChange={(v) => set('countBlockedAsDown', v)}
-                    className="shrink-0 mt-0.5"
-                  />
-                </label>
-                <p className="text-xs text-muted-foreground">
-                  Only confirmed outages count as down. Maintenance and unmonitored time are always excluded.
-                </p>
-              </section>
+                    <Switch
+                      checked={form.countBlockedAsDown}
+                      onCheckedChange={(v) => set('countBlockedAsDown', v)}
+                      className="shrink-0 mt-0.5"
+                    />
+                  </label>
+                  <p className="text-xs text-muted-foreground">
+                    Only confirmed outages count as down. Maintenance and unmonitored time are always excluded.
+                  </p>
+                </section>
+              )}
 
               {/* Email */}
               <section className="space-y-4">
@@ -372,7 +421,9 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
                   <span className="min-w-0">
                     <span className={cn(sectionTitle, 'block')}>Monthly email</span>
                     <span className="block text-xs text-muted-foreground mt-0.5">
-                      The full report, sent on the 1st in this time zone. Made to be forwarded to clients.
+                      {isSla
+                        ? 'The full report, sent on the 1st in this time zone. Made to be forwarded to clients.'
+                        : 'Sent to the client on the 1st in this time zone, with your logo and note.'}
                     </span>
                   </span>
                   <Switch checked={form.emailEnabled} onCheckedChange={(v) => set('emailEnabled', v)} className="shrink-0 mt-0.5" />
@@ -440,6 +491,24 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
                     <p className="text-xs text-muted-foreground">
                       Every email has an unsubscribe link. People outside your team can be added.
                     </p>
+                  </div>
+
+                  <div className="space-y-2">
+                    <Label htmlFor="sla-reply-to" className={fieldLabel}>Reply-to</Label>
+                    <Input
+                      id="sla-reply-to"
+                      type="email"
+                      value={form.replyTo}
+                      onChange={(e) => set('replyTo', e.target.value)}
+                      placeholder="you@youragency.com"
+                      className="h-9 text-sm"
+                      aria-invalid={!!err('replyTo')}
+                    />
+                    {err('replyTo') ? (
+                      <p className="text-xs text-destructive">{err('replyTo')}</p>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">When a client replies to the report, the reply goes here.</p>
+                    )}
                   </div>
 
                   <div className="space-y-3 rounded-lg border border-border/60 p-4">
@@ -551,25 +620,7 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
         variant="warning"
       />
 
-      <Dialog open={!!preview} onOpenChange={(o) => !o && setPreview(null)}>
-        <DialogContent className="sm:max-w-3xl p-0 overflow-hidden gap-0">
-          <DialogHeader className="p-5 border-b border-border">
-            <DialogTitle className="flex items-center gap-2 text-base">
-              <Mail className="size-4 shrink-0" />
-              Email preview
-            </DialogTitle>
-            <DialogDescription className="truncate">{preview?.subject ?? 'How the monthly email will look'}</DialogDescription>
-          </DialogHeader>
-          {preview && (
-            <iframe
-              title="SLA email preview"
-              srcDoc={preview.html}
-              sandbox=""
-              className="block h-[70vh] w-full bg-white"
-            />
-          )}
-        </DialogContent>
-      </Dialog>
+      <EmailPreviewDialog preview={preview} onClose={() => setPreview(null)} />
     </>
   );
 }

@@ -200,6 +200,7 @@ lazy((): typeof import('./sla-reports') => require('./sla-reports'), [
   'refreshSlaReport',
   'sendSlaReportTest',
   'previewSlaReportEmail',
+  'setSlaReportNote',
   'backfillSlaRollup',
 ]);
 lazy((): typeof import('./sla-unsubscribe') => require('./sla-unsubscribe'), ['slaReportUnsubscribe']);

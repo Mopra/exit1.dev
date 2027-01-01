@@ -17,16 +17,21 @@ import {
 import ConfirmationModal from '@/components/ui/ConfirmationModal';
 import { PageContainer, PageHeader } from '@/components/layout';
 import { apiClient } from '@/api/client';
+import { warnBeforeLeaving } from '@/lib/leave-warning';
 import { useAccount } from '@/AccountProvider';
 import { usePlan } from '@/hooks/usePlan';
 import { useSlaPeriod, useSlaReport } from '@/hooks/useSlaReports';
 import { SlaReportSheet } from '@/components/sla/SlaReportSheet';
+import { useNoteDrafts } from '@/components/sla/useNoteDrafts';
+import { ClientNoteCard } from '@/components/sla/ClientNoteCard';
 import { SlaPeriodView } from '@/components/sla/SlaPeriodView';
-import { currentPeriod, formatTarget, isValidPeriod, periodLabel, recentPeriods } from '@/lib/sla';
+import { currentPeriod, formatTarget, isValidPeriod, periodLabel, recentPeriods, reportKind, warnsAboutNotes } from '@/lib/sla';
 import type { SlaReport as SlaReportDoc } from '@/types';
 
 const cardClass = 'bg-card border-0 shadow-lg';
 const CURRENT_WAIT_MS = 90_000;
+
+const extrasKey = (reportId: string, period: string) => `${reportId}/${period}/extras`;
 
 export default function SlaReport() {
   const { reportId } = useParams<{ reportId: string }>();
@@ -59,6 +64,10 @@ export default function SlaReport() {
   const [confirmDelete, setConfirmDelete] = React.useState(false);
   const [sending, setSending] = React.useState(false);
 
+  const noteDrafts = useNoteDrafts(reportId, report?.notes);
+  const warn = warnsAboutNotes(report, noteDrafts.unsaved, account.canWrite && slaReporting && !deleting);
+  React.useEffect(() => (warn ? warnBeforeLeaving(window) : undefined), [warn]);
+
   const compute = React.useCallback(async (r: SlaReportDoc, p: string) => {
     setComputing(true);
     setComputeError(null);
@@ -81,9 +90,33 @@ export default function SlaReport() {
       return () => clearTimeout(t);
     }
     attempted.current.add(key);
+    // The same run fills in the client figures, so the effect below stays out of it.
+    if (reportKind(report) === 'client') attempted.current.add(extrasKey(report.id, period));
     setTriedKey(key);
     void compute(report, period);
   }, [needsCompute, report, period, current, slaReporting, compute, nonce, deleting]);
+
+  // A client month from before response times and expiry dates were kept: ask for
+  // them once. Quiet, since the month on screen is right without them, and the
+  // live listener shows them when they arrive.
+  const needsExtras = !!report && reportKind(report) === 'client' && !!doc && !stale && !doc.extras;
+  const savedAt = report?.updatedAt ?? 0;
+  const id = report?.id;
+  React.useEffect(() => {
+    if (!needsExtras || !id || !slaReporting || deleting) return;
+    const key = extrasKey(id, period);
+    if (attempted.current.has(key)) return;
+    const ask = () => {
+      if (attempted.current.has(key)) return;
+      attempted.current.add(key);
+      void apiClient.refreshSlaReport(id, period);
+    };
+    // Right after a save the server is already computing the current month.
+    const wait = period === current ? savedAt + CURRENT_WAIT_MS - Date.now() : 0;
+    if (wait <= 0) return ask();
+    const t = setTimeout(ask, wait);
+    return () => clearTimeout(t);
+  }, [needsExtras, id, period, current, savedAt, slaReporting, deleting]);
 
   const setPeriod = (p: string) => {
     setComputeError(null);
@@ -108,7 +141,7 @@ export default function SlaReport() {
     setDeleting(true);
     const res = await apiClient.deleteSlaReport(report.id);
     if (res.success) {
-      toast.success('SLA report deleted');
+      toast.success('Report deleted');
       navigate('/sla');
     } else {
       setDeleting(false);
@@ -119,13 +152,13 @@ export default function SlaReport() {
   if (report === null) {
     return (
       <PageContainer>
-        <PageHeader title="SLA report" icon={Gauge} />
+        <PageHeader title="Client report" icon={Gauge} />
         <div className="w-full mx-auto max-w-7xl px-2 sm:px-6 lg:px-8 py-4 sm:py-6 lg:py-8">
           <Card className={cardClass}>
             <CardContent className="p-6 sm:p-8 space-y-4">
               <p className="text-sm text-muted-foreground">This report does not exist, or you don't have access to it.</p>
               <Button asChild size="sm" variant="outline">
-                <Link to="/sla">All SLA reports</Link>
+                <Link to="/sla">All client reports</Link>
               </Button>
             </CardContent>
           </Card>
@@ -137,11 +170,25 @@ export default function SlaReport() {
   const canWrite = account.canWrite;
   const computeKey = report ? `${report.id}/${period}/${report.timezone}` : '';
   const view = doc && !stale ? doc : null;
+  const isClient = !!report && reportKind(report) === 'client';
 
+  const note = report && isClient ? (
+    <ClientNoteCard
+      key={`${report.id}/${period}`}
+      report={report}
+      period={period}
+      sentAt={doc?.sentRecord?.sentAt}
+      canEdit={canWrite && slaReporting}
+      sends={slaReporting}
+      drafts={noteDrafts}
+    />
+  ) : null;
+
+  // Full width on a phone, so the buttons get their own row and never squeeze the name.
   const actions = report ? (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="flex w-[calc(100vw-2.5rem)] flex-wrap items-center gap-2 sm:w-auto">
       <Select value={period} onValueChange={setPeriod}>
-        <SelectTrigger size="sm" className="h-8 w-[170px] cursor-pointer" aria-label="Month">
+        <SelectTrigger size="sm" className="h-8 min-w-0 flex-1 cursor-pointer sm:w-[190px] sm:flex-none" aria-label="Month">
           <SelectValue />
         </SelectTrigger>
         <SelectContent align="end">
@@ -152,17 +199,16 @@ export default function SlaReport() {
           ))}
         </SelectContent>
       </Select>
-      {slaReporting && (
-        <Button size="sm" variant="outline" className="h-8 gap-2 cursor-pointer" onClick={sendTest} disabled={sending || !view}>
+      {canWrite && slaReporting && (
+        <Button size="sm" variant="outline" className="h-8 gap-2 cursor-pointer" onClick={sendTest} disabled={sending || !view} aria-label="Send test email">
           {sending ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
           <span className="hidden sm:inline">Send test email</span>
-          <span className="sm:hidden">Test</span>
         </Button>
       )}
       {canWrite && slaReporting && (
-        <Button size="sm" variant="outline" className="h-8 gap-2 cursor-pointer" onClick={() => setEditOpen(true)}>
+        <Button size="sm" variant="outline" className="h-8 gap-2 cursor-pointer" onClick={() => setEditOpen(true)} aria-label="Edit report">
           <Pencil className="size-4" />
-          Edit
+          <span className="hidden sm:inline">Edit</span>
         </Button>
       )}
       {canWrite && (
@@ -183,8 +229,12 @@ export default function SlaReport() {
   return (
     <PageContainer>
       <PageHeader
-        title={report?.name ?? 'SLA report'}
-        description={report ? `Target ${formatTarget(report.targetPercent)} · All times in ${report.timezone}` : undefined}
+        title={report?.name ?? 'Client report'}
+        description={
+          report
+            ? `${!isClient && report.targetPercent ? `Target ${formatTarget(report.targetPercent)}` : 'Client report'} · All times in ${report.timezone}`
+            : undefined
+        }
         icon={Gauge}
         actions={actions}
       />
@@ -193,7 +243,7 @@ export default function SlaReport() {
         <div className="w-full mx-auto max-w-7xl px-2 sm:px-6 lg:px-8 py-4 sm:py-6 lg:py-8 space-y-6">
           <Link to="/sla" className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
             <ArrowLeft className="size-3.5" />
-            All SLA reports
+            All client reports
           </Link>
 
           {!slaReporting && !account.isMember && (
@@ -202,7 +252,7 @@ export default function SlaReport() {
                 <div className="flex items-start gap-3 min-w-0">
                   <Lock className="size-4 mt-0.5 shrink-0 text-muted-foreground" />
                   <p className="text-sm text-muted-foreground">
-                    Read-only. SLA reporting is part of Pro, so this report no longer updates and no emails go out.
+                    Read-only. Client and SLA reports are part of Pro, so this report no longer updates and no emails go out.
                   </p>
                 </div>
                 <Button asChild size="sm" className="shrink-0 cursor-pointer">
@@ -215,33 +265,36 @@ export default function SlaReport() {
           {report === undefined || doc === undefined ? (
             <LoadingBody />
           ) : !view ? (
-            <Card className={cardClass}>
-              <CardContent className="p-6 sm:p-8">
-                {computing || (needsCompute && slaReporting && !computeError && triedKey !== computeKey) ? (
-                  <div className="flex items-center gap-3 text-sm text-muted-foreground">
-                    <Loader2 className="size-4 animate-spin shrink-0" />
-                    Computing {periodLabel(period)}{stale ? ` in ${report.timezone}` : ''}. This takes a few seconds.
-                  </div>
-                ) : computeError ? (
-                  <div className="space-y-3">
-                    <p className="text-sm text-destructive">{computeError}</p>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="gap-2 cursor-pointer"
-                      onClick={() => void compute(report, period)}
-                    >
-                      <RefreshCw className="size-4" />
-                      Try again
-                    </Button>
-                  </div>
-                ) : (
-                  <p className="text-sm text-muted-foreground">No numbers for {periodLabel(period)}.</p>
-                )}
-              </CardContent>
-            </Card>
+            <>
+              <Card className={cardClass}>
+                <CardContent className="p-6 sm:p-8">
+                  {computing || (needsCompute && slaReporting && !computeError && triedKey !== computeKey) ? (
+                    <div className="flex items-center gap-3 text-sm text-muted-foreground">
+                      <Loader2 className="size-4 animate-spin shrink-0" />
+                      Computing {periodLabel(period)}{stale ? ` in ${report.timezone}` : ''}. This takes a few seconds.
+                    </div>
+                  ) : computeError ? (
+                    <div className="space-y-3">
+                      <p className="text-sm text-destructive">{computeError}</p>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="gap-2 cursor-pointer"
+                        onClick={() => void compute(report, period)}
+                      >
+                        <RefreshCw className="size-4" />
+                        Try again
+                      </Button>
+                    </div>
+                  ) : (
+                    <p className="text-sm text-muted-foreground">No numbers for {periodLabel(period)}.</p>
+                  )}
+                </CardContent>
+              </Card>
+              {note}
+            </>
           ) : (
-            <SlaPeriodView report={report} period={view} isCurrent={period === current} />
+            <SlaPeriodView report={report} period={view} isCurrent={period === current} note={note} />
           )}
         </div>
       </div>
@@ -253,8 +306,8 @@ export default function SlaReport() {
         isOpen={confirmDelete}
         onClose={() => setConfirmDelete(false)}
         onConfirm={remove}
-        title="Delete this SLA report?"
-        message="Its monthly numbers and the email schedule are removed. Your checks and their history are not touched."
+        title="Delete this report?"
+        message="Its monthly numbers, notes and email schedule are removed. Your checks and their history are not touched."
         confirmText="Delete report"
         variant="destructive"
       />

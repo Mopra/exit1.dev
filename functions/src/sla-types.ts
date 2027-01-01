@@ -12,7 +12,19 @@ export interface SlaBranding {
   brandColor?: string | null;
 }
 
+/**
+ * 'sla' says whether a contract target was met. 'client' is a plain monthly
+ * mail for an agency's client, without a target.
+ */
+export type SlaReportKind = "sla" | "client";
+
 export interface SlaReportDoc {
+  /** Absent on reports from before client reports: 'sla'. Read it with reportKind(). */
+  kind?: SlaReportKind;
+  /** Reply-To of the monthly and test mail. */
+  replyTo?: string | null;
+  /** The sender's note per month ('YYYY-MM'), shown in the client mail. Written by setSlaReportNote only. */
+  notes?: Record<string, string>;
   /** Account owner uid; team members act on it. */
   userId: string;
   name: string;
@@ -42,6 +54,18 @@ export interface SlaReportDoc {
   updatedBy?: string;
 }
 
+export const reportKind = (report: Pick<SlaReportDoc, "kind">): SlaReportKind => (report.kind === "client" ? "client" : "sla");
+
+/** What a client report's month holds on top of the SLA numbers. Null: unknown. Times are UTC ms. */
+export interface SlaClientExtras {
+  avgResponseMs: number | null;
+  checks: Record<string, {
+    avgResponseMs: number | null;
+    sslExpiresAt: number | null;
+    domainExpiresAt: number | null;
+  }>;
+}
+
 export interface SlaSentRecord {
   sentAt: number;
   timezone: string;
@@ -56,6 +80,8 @@ export interface SlaPeriodDoc extends SlaPeriodComputation {
   reportId: string;
   computedAt: number;
   sentRecord?: SlaSentRecord | null;
+  /** Only on months computed for a client report. */
+  extras?: SlaClientExtras;
   /** Set when a time zone change recomputed a final month (audit). */
   previousTimezone?: string | null;
 }
