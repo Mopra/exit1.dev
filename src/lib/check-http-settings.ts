@@ -12,6 +12,14 @@ import { getDefaultExpectedStatusCodes, getDefaultHttpMethod } from './check-def
 export const isHttpCheckType = (type: Website['type']): boolean =>
   type === 'website' || type === 'rest_endpoint' || type === 'llm' || type === 'redirect';
 
+/**
+ * May the check follow redirects? Not a redirect check: it judges the redirect
+ * itself (301 to 308). Following it would judge the page behind it, and a 200 there
+ * counts as down.
+ */
+export const canFollowRedirects = (type: Website['type']): boolean =>
+  isHttpCheckType(type) && type !== 'redirect';
+
 export interface HttpCheckSettings {
   httpMethod?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD';
   expectedStatusCodes?: number[];
@@ -34,6 +42,9 @@ export const httpCheckSettings = (data: HttpCheckSettings & { type: Website['typ
     responseValidation: data.responseValidation || {},
     cacheControlNoCache: data.cacheControlNoCache === true,
     ignoreSslErrors: data.ignoreSslErrors === true,
-    ...(data.maxRedirects != null ? { maxRedirects: data.maxRedirects } : {}),
+    // A redirect check always sends 0, which also clears a number left from another type.
+    ...(!canFollowRedirects(data.type)
+      ? { maxRedirects: 0 }
+      : data.maxRedirects != null ? { maxRedirects: data.maxRedirects } : {}),
   };
 };

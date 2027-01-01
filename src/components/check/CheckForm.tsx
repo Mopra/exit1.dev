@@ -72,7 +72,7 @@ import { copyToClipboard } from '../../utils/clipboard';
 import { toast } from 'sonner';
 import { getDefaultExpectedStatusCodesValue, getDefaultHttpMethod } from '../../lib/check-defaults';
 import { fillCheckForm } from '../../lib/check-form-prefill';
-import { isHttpCheckType } from '../../lib/check-http-settings';
+import { canFollowRedirects, isHttpCheckType } from '../../lib/check-http-settings';
 import { formatRequestHeaders, parseRequestHeaders } from '../../lib/request-headers';
 import { SEVERITY_LABELS } from '../../lib/severity';
 import { LLM_PRESETS, getLlmPreset } from '../../lib/llm-presets';
@@ -1940,44 +1940,46 @@ export default function CheckForm({
                           )}
                         />
 
-                        <FormField
-                          control={form.control}
-                          name="maxRedirects"
-                          render={({ field }) => (
-                            <FormItem>
-                              <div className="flex items-center justify-between gap-4">
-                                <FormLabel className="text-xs font-medium flex items-center gap-1.5">
-                                  Follow redirects
-                                  <Tooltip>
-                                    <TooltipTrigger asChild>
-                                      <Info className="h-3 w-3 text-muted-foreground cursor-help" />
-                                    </TooltipTrigger>
-                                    <TooltipContent side="top" className="max-w-[240px]">
-                                      <p className="text-xs">Follow up to N redirects and check the final response. Useful when your URL passes through load balancers or CDN redirects. Set to 0 to only check the first response.</p>
-                                    </TooltipContent>
-                                  </Tooltip>
-                                </FormLabel>
-                                <Select
-                                  value={String(field.value ?? 0)}
-                                  onValueChange={(v) => field.onChange(Number(v))}
-                                >
-                                  <FormControl>
-                                    <SelectTrigger className="h-8 text-xs w-auto min-w-[100px]">
-                                      <SelectValue />
-                                    </SelectTrigger>
-                                  </FormControl>
-                                  <SelectContent>
-                                    <SelectItem value="0">Don't follow</SelectItem>
-                                    {/* Every step: the API can store any of them, and a value with no item would show blank. */}
-                                    {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
-                                      <SelectItem key={n} value={String(n)}>{n === 1 ? '1 redirect' : `${n} redirects`}</SelectItem>
-                                    ))}
-                                  </SelectContent>
-                                </Select>
-                              </div>
-                            </FormItem>
-                          )}
-                        />
+                        {canFollowRedirects(watchType) && (
+                          <FormField
+                            control={form.control}
+                            name="maxRedirects"
+                            render={({ field }) => (
+                              <FormItem>
+                                <div className="flex items-center justify-between gap-4">
+                                  <FormLabel className="text-xs font-medium flex items-center gap-1.5">
+                                    Follow redirects
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <Info className="h-3 w-3 text-muted-foreground cursor-help" />
+                                      </TooltipTrigger>
+                                      <TooltipContent side="top" className="max-w-[240px]">
+                                        <p className="text-xs">Follow up to N redirects and check the final response. Useful when your URL passes through load balancers or CDN redirects. Set to 0 to only check the first response.</p>
+                                      </TooltipContent>
+                                    </Tooltip>
+                                  </FormLabel>
+                                  <Select
+                                    value={String(field.value ?? 0)}
+                                    onValueChange={(v) => field.onChange(Number(v))}
+                                  >
+                                    <FormControl>
+                                      <SelectTrigger className="h-8 text-xs w-auto min-w-[100px]">
+                                        <SelectValue />
+                                      </SelectTrigger>
+                                    </FormControl>
+                                    <SelectContent>
+                                      <SelectItem value="0">Don't follow</SelectItem>
+                                      {/* Every step: the API can store any of them, and a value with no item would show blank. */}
+                                      {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
+                                        <SelectItem key={n} value={String(n)}>{n === 1 ? '1 redirect' : `${n} redirects`}</SelectItem>
+                                      ))}
+                                    </SelectContent>
+                                  </Select>
+                                </div>
+                              </FormItem>
+                            )}
+                          />
+                        )}
 
                         {/* Sub-collapsibles for rarely-used fields */}
                         <Collapsible open={httpConfigOpen} onOpenChange={setHttpConfigOpen}>

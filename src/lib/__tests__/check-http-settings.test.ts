@@ -2,7 +2,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { httpCheckSettings, isHttpCheckType } from "../check-http-settings.ts"
+import { canFollowRedirects, httpCheckSettings, isHttpCheckType } from "../check-http-settings.ts"
 
 test("the types that send an HTTP request, LLM checks among them", () => {
   for (const type of ["website", "rest_endpoint", "llm", "redirect"] as const) assert.equal(isHttpCheckType(type), true, type)
@@ -32,12 +32,21 @@ test("an LLM check with nothing filled in gets the LLM defaults", () => {
 
 test("the number of redirects to follow is saved, 0 too, and left out when not given", () => {
   for (const maxRedirects of [0, 5]) {
-    for (const type of ["website", "rest_endpoint", "llm", "redirect"] as const) {
+    for (const type of ["website", "rest_endpoint", "llm"] as const) {
+      assert.equal(canFollowRedirects(type), true, type)
       assert.equal(httpCheckSettings({ type, maxRedirects }).maxRedirects, maxRedirects, type)
     }
   }
   assert.equal("maxRedirects" in httpCheckSettings({ type: "website" }), false)
   assert.deepEqual(httpCheckSettings({ type: "ping", maxRedirects: 5 }), {})
+})
+
+test("a redirect check never follows: 0 is sent whatever the form holds", () => {
+  assert.equal(canFollowRedirects("redirect"), false)
+  for (const maxRedirects of [undefined, null, 0, 5]) {
+    assert.equal(httpCheckSettings({ type: "redirect", maxRedirects }).maxRedirects, 0, String(maxRedirects))
+  }
+  assert.equal(canFollowRedirects("ping"), false)
 })
 
 test("a type without an HTTP request saves none of these fields", () => {
