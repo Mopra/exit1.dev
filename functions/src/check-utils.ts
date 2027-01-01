@@ -21,6 +21,7 @@ import {
   BODY_SILENCE_MS, BODY_SNIPPET_BYTES, bodyReadLimit, earlyOutcomeTest, evaluateResponseValidation,
   type BodyCut,
 } from "./response-validation";
+import { keepsCustomHeaders } from "./redirect-headers-policy";
 import type { RuleCheck } from "./unsettled-rule-policy";
 import { detectWafBlock, describeWafBlock, mayBeWafResponse } from "./waf-block";
 import {
@@ -1198,17 +1199,20 @@ export async function checkRestEndpoint(
     const defaultStatusCodes = getDefaultExpectedStatusCodes(websiteType);
     
     // Prepare request options
-    const requestHeaders: Record<string, string> = {
+    const ownHeaders: Record<string, string> = {
       'User-Agent': CONFIG.USER_AGENT,
       'Accept': '*/*',
       'Accept-Encoding': 'identity',
-      ...sanitizeProbeHeaders(website.requestHeaders)
     };
-
-    if (website.cacheControlNoCache === true) {
-      requestHeaders['Cache-Control'] = 'no-cache';
-      requestHeaders['Pragma'] = 'no-cache';
-    }
+    const cacheHeaders: Record<string, string> = website.cacheControlNoCache === true
+      ? { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' }
+      : {};
+    // With the customer's own headers until a redirect leaves their site.
+    let requestHeaders: Record<string, string> = {
+      ...ownHeaders,
+      ...sanitizeProbeHeaders(website.requestHeaders),
+      ...cacheHeaders,
+    };
 
     // A check doc can hold any value here: anything that is not a known
     // method falls back to the default instead of failing the probe.
@@ -1243,13 +1247,14 @@ export async function checkRestEndpoint(
       readBody: boolean,
       method: string,
       body?: string,
-      timeoutMs: number = totalTimeoutMs
+      timeoutMs: number = totalTimeoutMs,
+      headers: Record<string, string> = requestHeaders
     ) => {
       lastRequestIp = undefined;
       return performHttpRequest({
         url,
         method,
-        headers: requestHeaders,
+        headers,
         body,
         useRange,
         readBody,
@@ -1361,14 +1366,22 @@ export async function checkRestEndpoint(
         // Check wall-clock deadline before making another request
         const remaining = redirectDeadline - Date.now();
         if (remaining <= 0) break;
+        // The customer's headers can hold a login. They never go to another
+        // site, and do not come back when a later hop returns. The request body
+        // is not sent on any hop.
+        const hopHeaders = keepsCustomHeaders(currentResult.url, nextUrl)
+          ? requestHeaders
+          : { ...ownHeaders, ...cacheHeaders };
         let hopResult: HttpRequestResult;
         try {
-          hopResult = await runRequest(nextUrl, false, shouldReadBody, "GET");
+          hopResult = await runRequest(nextUrl, false, shouldReadBody, "GET", undefined, totalTimeoutMs, hopHeaders);
         } catch (hopError) {
           // The hop's hostname resolved to a private or local address.
           if (isBlockedAddressError(hopError)) break;
           throw hopError;
         }
+        // Also for the later hops and the block page request below.
+        requestHeaders = hopHeaders;
         redirectChain.push(nextUrl);
         hops++;
         currentResult = hopResult;
