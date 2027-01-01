@@ -3,7 +3,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { registerHooks } from "node:module"
 
-import { isList, limitNotes, listSummary, readSiteList, roomFor } from "../site-list.ts"
+import { addingLine, isList, limitNotes, listSummary, readSiteList, roomFor } from "../site-list.ts"
 
 // The server's own rules, not a copy. functions/src writes its imports without
 // an extension, which plain node needs.
@@ -57,7 +57,7 @@ test("addresses are kept as written, and commas inside one stay there", () => {
     "https://m\u00fcnchen.de",
     "http://93.184.216.34/status",
   ]) assert.deepEqual(urls(address), [address])
-  assert.deepEqual(urls("acme.dk/shop,beta.com/shop"), ["https://acme.dk/shop", "https://beta.com/shop"])
+  assert.deepEqual(urls("acme.dk/shop, beta.com/shop"), ["https://acme.dk/shop", "https://beta.com/shop"])
 })
 
 test("one address is not a list", () => {
@@ -134,4 +134,10 @@ test("the limit is told in numbers, and only when it matters", () => {
     "You can add 500 sites a day. There is room for the first 500, so 200 are left out.",
   ])
   assert.equal(roomFor(room(50, 60)), 0)
+})
+
+test("a screen reader hears the start and each quarter, not every batch", () => {
+  const heard = [...new Set([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100].map((done) => addingLine(done, 100)))]
+  assert.deepEqual(heard, ["Adding 100 sites.", "25 of 100 sites done.", "50 of 100 sites done.", "75 of 100 sites done."])
+  assert.equal(addingLine(10, 12), "Adding 12 sites.")
 })

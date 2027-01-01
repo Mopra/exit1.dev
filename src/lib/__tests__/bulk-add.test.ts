@@ -2,7 +2,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { addInBatches } from "../bulk-add.ts"
+import { addInBatches, settleLostReplies } from "../bulk-add.ts"
 
 const items = Array.from({ length: 23 }, (_, i) => ({ url: `https://site${i}.dk`, name: `Site ${i}` }))
 const allAdded = (batch: { url: string; name?: string }[]) => ({
@@ -39,4 +39,31 @@ test("a call that fails takes only its own rows with it", async () => {
 
 test("nothing to add sends nothing", async () => {
   assert.deepEqual(await addInBatches([], async () => { throw new Error("called") }), [])
+})
+
+test("a lost reply, then \"already exists\": the site was added", async () => {
+  const duplicate = async (batch: { url: string }[]) => ({
+    success: true,
+    data: { results: batch.map(({ url }) => ({ url, success: false, error: "A check already exists for this URL" })) },
+  })
+  const waiting = new Set<string>()
+  for (const lost of [
+    async () => ({ success: false, error: "internal", code: "functions/internal" }),
+    async () => ({ success: false, error: "timeout", code: "functions/deadline-exceeded" }),
+    async () => { throw new Error("offline") },
+  ]) {
+    waiting.clear()
+    const first = settleLostReplies(await addInBatches(items.slice(0, 2), lost), waiting)
+    assert.deepEqual(first.map((r) => [r.success, r.error]), Array(2).fill([false, "We got no answer. Try again, nothing is added twice."]))
+    const second = settleLostReplies(await addInBatches(items.slice(0, 3), duplicate), waiting)
+    assert.deepEqual(second.map((r) => r.success), [true, true, false])
+    assert.equal(waiting.size, 0)
+  }
+})
+
+test("a refusal is an answer, so a later duplicate is still one", async () => {
+  const waiting = new Set<string>()
+  const refused = await addInBatches(items.slice(0, 1), async () => ({ success: false, error: "Too many", code: "functions/resource-exhausted" }))
+  assert.equal(settleLostReplies(refused, waiting)[0].error, "Too many")
+  assert.equal(waiting.size, 0)
 })

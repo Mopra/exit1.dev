@@ -63,10 +63,12 @@ import {
 } from '@/components/billing/plan-matrix-data';
 import { DEFAULT_NOTIFICATION_EVENTS } from '@/lib/notification-shared';
 import { getMinCheckIntervalSecondsForTier, getTierLimits } from '@/lib/subscription';
-import { addInBatches } from '@/lib/bulk-add';
+import { addInBatches, settleLostReplies } from '@/lib/bulk-add';
 import { nameFromUrl, type LeftOutRow } from '@/lib/bulk-import';
 import { MAX_IMPORT_PER_DAY } from '@/lib/uptimerobot-import';
-import { countSites, isList, limitNotes, readSiteList, roomFor } from '@/lib/site-list';
+import { addingLine, countSites, isList, limitNotes, listSummary, readSiteList, roomFor } from '@/lib/site-list';
+import { warnBeforeLeaving } from '@/lib/leave-warning';
+import { speedUpSites } from '@/lib/speed-up';
 import { cn } from '@/lib/utils';
 import { safeRedirectPath } from '@/lib/safe-redirect';
 import { chosenPlanFromNext } from '@/lib/plan-link';
@@ -355,7 +357,7 @@ export default function Onboarding() {
   // added so far; `listOutcome` is the last list, shown until it is fixed.
   const siteList = useMemo(() => readSiteList(firstCheckUrl), [firstCheckUrl]);
   const pastedList = isList(siteList);
-  const [addedSites, setAddedSites] = useState<{ id: string; url: string; name: string }[]>([]);
+  const [addedSites, setAddedSites] = useState<{ id?: string; url: string; name: string }[]>([]);
   const [listProgress, setListProgress] = useState(0);
   const [listOutcome, setListOutcome] = useState<
     { added: number; problems: LeftOutRow[]; toFix: string[] } | null
@@ -366,6 +368,12 @@ export default function Onboarding() {
     added: addedSites.length + (firstCheckResult ? 1 : 0),
   };
   const sitesThatFit = roomFor(listRoom);
+  // Sent, but no answer came back. See settleLostReplies.
+  const noAnswerRef = useRef(new Set<string>());
+
+  // The browser sends the list in small calls. Closing the page drops the rest.
+  const addingList = firstCheckLoading && pastedList;
+  useEffect(() => (addingList ? warnBeforeLeaving(window) : undefined), [addingList]);
 
   // Alert step state. The recipient is seeded from the Clerk primary email, which
   // is the address they just verified to get here, so the common path is one click
@@ -458,7 +466,7 @@ export default function Onboarding() {
     setFirstCheckLoading(true);
     setFirstCheckError(null);
     setListProgress(0);
-    const results = await addInBatches(
+    const results = settleLostReplies(await addInBatches(
       // The settings a single address gets in runFirstCheck.
       sites.map((site) => ({
         ...site,
@@ -469,8 +477,8 @@ export default function Onboarding() {
       })),
       (batch) => apiClient.bulkAddChecks(batch),
       (_results, done) => setListProgress(done),
-    );
-    const added = results.flatMap((r) => (r.success && r.id ? [{ id: r.id, url: r.url, name: r.name ?? nameFromUrl(r.url) }] : []));
+    ), noAnswerRef.current);
+    const added = results.flatMap((r) => (r.success ? [{ id: r.id, url: r.url, name: r.name ?? nameFromUrl(r.url) }] : []));
     const failed = results.filter((r) => !r.success);
 
     setAddedSites((before) => [...before, ...added]);
@@ -501,6 +509,7 @@ export default function Onboarding() {
   const fixSiteList = () => {
     setFirstCheckUrl(listOutcome?.toFix.join('\n') ?? '');
     setListOutcome(null);
+    requestAnimationFrame(() => firstCheckInputRef.current?.focus());
   };
 
   const submitFirstCheck = () => {
@@ -509,9 +518,10 @@ export default function Onboarding() {
       void addSiteList();
       return;
     }
-    // Text that holds no address goes to the server as written, which says what is wrong.
+    // One address goes as it was typed. So does text with no address in it: the
+    // server says what is wrong.
     const [site] = siteList.sites;
-    if (site?.type !== 'website') void runFirstCheck();
+    if (siteList.asTyped || site?.type !== 'website') void runFirstCheck();
     else void runFirstCheck(site.url, site.name === nameFromUrl(site.url) ? undefined : site.name);
   };
 
@@ -638,33 +648,18 @@ export default function Onboarding() {
    */
   const upgradeFirstCheckInterval = useCallback(
     async (choice: Exclude<PlanKey, 'free'>) => {
-      const [first, ...others] = [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites];
-      if (!first) return;
+      // A site whose reply got lost has no id here, and keeps the interval it has.
+      const sites = [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites]
+        .flatMap(({ id, url, name }) => (id ? [{ id, url, name }] : []));
       const minSeconds = getMinCheckIntervalSecondsForTier(choice);
       // No improvement over what step 4 created at the free floor.
       if (minSeconds >= FREE_FLOOR_SECONDS) return;
       // `updateCheck` re-validates and rewrites url and name, so both have to be
-      // sent, as they were when the check was made.
-      const speedUp = async ({ id, url, name }: { id: string; url: string; name: string }) => {
-        try {
-          return (await apiClient.updateWebsite({ id, url, name, checkFrequency: minSeconds / 60 })).success;
-        } catch {
-          return false;
-        }
-      };
-      // The callable re-reads the tier from Clerk and clamps to that tier's floor.
-      // Right after checkout Clerk can briefly still report the old plan, so one
-      // retry after a short wait covers the common case. Still best-effort and
-      // swallowed: a failure here must never strand someone who has just paid.
-      if (!(await speedUp(first))) {
-        await new Promise((r) => setTimeout(r, 2500));
-        if (!(await speedUp(first))) return;
-      }
-      // The rest of a pasted list follows in the background, a few at a time, so
-      // a long one does not hold up the way out.
-      void (async () => {
-        for (let i = 0; i < others.length; i += 5) await Promise.all(others.slice(i, i + 5).map(speedUp));
-      })();
+      // sent, as they were when the check was made. It re-reads the tier from Clerk
+      // and clamps to that tier's floor, and Clerk can briefly still report the old
+      // plan, hence the second try each site gets. Only the first is waited for.
+      await speedUpSites(sites, async (site) =>
+        (await apiClient.updateWebsite({ ...site, checkFrequency: minSeconds / 60 })).success);
     },
     [firstCheckResult, addedSites],
   );
@@ -930,6 +925,12 @@ export default function Onboarding() {
 
         {step === STEP_FIRST_CHECK && (
           <div>
+            {/* Here from the start and never taken away, so a screen reader hears each change. */}
+            <p role="status" className="sr-only">
+              {addingList
+                ? addingLine(listProgress, Math.min(siteList.sites.length, sitesThatFit))
+                : pastedList && !listOutcome && !firstCheckResult ? listSummary(siteList) : ''}
+            </p>
             {!firstCheckResult && !listOutcome && (
               <div className="text-center mb-6 sm:mb-8">
                 <div className="mx-auto mb-3 flex size-12 items-center justify-center rounded-full bg-primary/10 text-primary">

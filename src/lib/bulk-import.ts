@@ -193,7 +193,7 @@ function parseCSVField(field: string): string {
 }
 
 // Parse a CSV line into fields (handles quoted fields with commas)
-function parseCSVLine(line: string, separator = ','): string[] {
+export function parseCSVLine(line: string, separator = ','): string[] {
   const fields: string[] = [];
   let current = '';
   let inQuotes = false;

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { AlertCircle, ArrowRight, CheckCircle2 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { nameFromUrl, type LeftOutRow, type ParsedCheck } from '@/lib/bulk-import';
@@ -47,7 +47,7 @@ function ProblemBox({ title, rows, className }: { title: string; rows: LeftOutRo
 export function SiteListPreview({ list, notes }: { list: SiteList; notes: string[] }) {
   return (
     <div className="space-y-3">
-      <p role="status" className="text-sm font-medium">{listSummary(list)}</p>
+      <p className="text-sm font-medium">{listSummary(list)}</p>
       {list.wrong.length > 0 && <ProblemBox title={list.wrong.length === 1 ? 'We could not read this one' : 'We could not read these'} rows={list.wrong} />}
       {notes.length > 0 && (
         <div className="space-y-1 text-sm text-muted-foreground">
@@ -81,10 +81,14 @@ interface SiteListAddedProps {
 }
 
 export function SiteListAdded({ added, problems, nextLine, onFix, onContinue }: SiteListAddedProps) {
+  // The button that was pressed is gone, so focus goes to what came of it.
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => headingRef.current?.focus(), []);
+
   return (
     <div className="space-y-4">
       <div className="rounded-2xl border border-border/50 bg-card p-6 sm:p-7 animate-in fade-in duration-500">
-        <h1 className="flex items-center gap-2.5 text-2xl sm:text-3xl font-bold tracking-tight">
+        <h1 ref={headingRef} tabIndex={-1} className="flex items-center gap-2.5 text-2xl sm:text-3xl font-bold tracking-tight outline-none">
           {added > 0 && <CheckCircle2 className="h-6 w-6 shrink-0 text-success" />}
           {added > 0 ? `${countSites(added)} added` : 'No sites were added'}
         </h1>

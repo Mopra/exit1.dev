@@ -1,4 +1,5 @@
 import type { AddWebsiteRequest } from '../api/types';
+import { addressKey } from './uptimerobot-import.ts';
 
 /**
  * Adding many checks: small calls one after another, so progress is real and a
@@ -15,12 +16,18 @@ export interface BulkAddResult {
   name?: string;
   success: boolean;
   error?: string;
+  /** The call got no answer, so the check may be there all the same. */
+  noAnswer?: boolean;
 }
+
+/** Codes the client gives when our handler never answered. A refusal has another code. */
+const NO_ANSWER_CODES = new Set(['internal', 'deadline-exceeded', 'unavailable', 'unknown', 'cancelled']);
 
 type SendBatch = (batch: AddWebsiteRequest[]) => Promise<{
   success: boolean;
   data?: { results?: BulkAddResult[] } | null;
   error?: string;
+  code?: string;
 }>;
 
 /** One result per item, in order. Never throws: a failed call becomes failed rows. */
@@ -32,17 +39,34 @@ export async function addInBatches(
   const results: BulkAddResult[] = [];
   for (let start = 0; start < items.length; start += BULK_ADD_BATCH_SIZE) {
     const batch = items.slice(start, start + BULK_ADD_BATCH_SIZE);
-    const allFailed = (error: string) =>
-      batch.map(({ url, name }): BulkAddResult => ({ url, name, success: false, error }));
+    const allFailed = (error: string, noAnswer: boolean) =>
+      batch.map(({ url, name }): BulkAddResult => ({ url, name, success: false, error, ...(noAnswer ? { noAnswer } : {}) }));
     try {
       const answer = await send(batch);
       results.push(...(answer.success && answer.data?.results
         ? answer.data.results.map(({ id, url, name, success, error }) => ({ id, url, name, success, error }))
-        : allFailed(answer.error || 'Bulk import failed')));
+        : allFailed(answer.error || 'Bulk import failed', NO_ANSWER_CODES.has(answer.code?.replace('functions/', '') ?? ''))));
     } catch (error) {
-      results.push(...allFailed(error instanceof Error ? error.message : 'Unknown error'));
+      results.push(...allFailed(error instanceof Error ? error.message : 'Unknown error', true));
     }
     onProgress?.([...results], Math.min(start + batch.length, items.length));
   }
   return results;
+}
+
+/**
+ * A call whose reply got lost may have added its sites. When they are sent again
+ * the server says they exist, and then they were added, not refused.
+ * `waiting` holds the addresses without an answer, and is kept between tries.
+ */
+export function settleLostReplies(results: BulkAddResult[], waiting: Set<string>): BulkAddResult[] {
+  return results.map((result) => {
+    const key = addressKey(result.url);
+    if (result.noAnswer) {
+      waiting.add(key);
+      return { ...result, error: 'We got no answer. Try again, nothing is added twice.' };
+    }
+    const wasAdded = waiting.delete(key) && !result.success && /already exists/i.test(result.error ?? '');
+    return wasAdded ? { url: result.url, name: result.name, success: true } : result;
+  });
 }
