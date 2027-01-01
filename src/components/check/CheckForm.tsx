@@ -71,6 +71,7 @@ import { NewCheckAlerts } from './NewCheckAlerts';
 import { copyToClipboard } from '../../utils/clipboard';
 import { toast } from 'sonner';
 import { getDefaultExpectedStatusCodesValue, getDefaultHttpMethod } from '../../lib/check-defaults';
+import { fillCheckForm } from '../../lib/check-form-prefill';
 import { isHttpCheckType } from '../../lib/check-http-settings';
 import { SEVERITY_LABELS } from '../../lib/severity';
 import { LLM_PRESETS, getLlmPreset } from '../../lib/llm-presets';
@@ -401,7 +402,7 @@ export default function CheckForm({
     const jsonAssertions = toFormJsonAssertions(source.responseValidation);
     setUrlProtocol(protocol);
 
-    form.reset({
+    fillCheckForm(form, {
       name: nameOverride ?? (source.name ?? ''),
       url: cleanUrl,
       type,
