@@ -30,6 +30,7 @@ import { emailSettingsRef } from "./email-settings-repo";
 import { smsSettingsRef } from "./sms-settings-repo";
 import { checkStatsRef } from "./check-stats-repo";
 import { userRef } from "./users-repo";
+import { reportCacheIds } from "./account-report-cache-ids";
 import { listUserLogRefs } from "./user-logs-repo";
 
 // Simple in-memory cache for user data
@@ -148,6 +149,12 @@ export async function deleteAllUserData(userId: string): Promise<{
     allRefs.slice(i, i + BATCH_MAX).forEach(ref => batch.delete(ref));
     await batch.commit();
   }
+
+  // 6. The report cache once more. A report loaded during the deletion can store
+  // its answer after step 3 looked. From here on it cannot: the write needs the user doc.
+  const reportCache = firestore.batch();
+  reportCacheIds(userId).forEach(id => reportCache.delete(firestore.collection("stats_cache").doc(id)));
+  await reportCache.commit();
 
   return {
     checks: checkRows.length,

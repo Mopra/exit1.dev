@@ -112,6 +112,7 @@ function seedAccount(uid: string, tag: string): void {
 const A = "user_a";
 const B = "user_b";
 const ADMIN = "user_admin";
+const REPORT_CACHE = ["stats_cache/user_a_report_short", "stats_cache/user_a_report_long"];
 
 beforeEach(() => {
   store = new Map();
@@ -186,8 +187,10 @@ test("deleteAllUserData reads the same queries and deletes the same references, 
     `${CONFIG.EMAIL_THROTTLE_COLLECTION}/user_a__c0__down__1`, `${CONFIG.EMAIL_THROTTLE_COLLECTION}/user_a__c1__down__1`,
     "stats_cache/user_a_0", "stats_cache/user_a_1",
     "status_page_cache/Asp0", "status_page_cache/Asp1",
+    // After everything else, the user doc included.
+    ...REPORT_CACHE,
   ]);
-  assert.deepEqual(commits, [40]);
+  assert.deepEqual(commits, [40, 2]);
   // Everything that was not A's is still there, and nothing else is.
   assert.equal(store.size, all - 40);
   assert.deepEqual([...store.keys()], others);
@@ -199,8 +202,8 @@ test("an account with nothing still gets its four single documents deleted", asy
   const before = [...store.keys()];
   const counts = await users.deleteAllUserData(A);
   assert.deepEqual(counts, { checks: 0, webhooks: 0, apiKeys: 0, statusPages: 0, notifications: 0 });
-  assert.deepEqual(deleted, ["emailSettings/user_a", "smsSettings/user_a", "user_check_stats/user_a", "users/user_a"]);
-  assert.deepEqual(commits, [4]);
+  assert.deepEqual(deleted, ["emailSettings/user_a", "smsSettings/user_a", "user_check_stats/user_a", "users/user_a", ...REPORT_CACHE]);
+  assert.deepEqual(commits, [4, 2]);
   assert.deepEqual([...store.keys()], before);
 });
 
@@ -213,10 +216,10 @@ test("the delete batches stay at 500", async () => {
     put("checks/b0", { userId: B });
     const counts = await users.deleteAllUserData(A);
     assert.equal(counts.checks, refs - 4);
-    assert.deepEqual(commits, expected);
+    assert.deepEqual(commits, [...expected, 2]);
     assert.equal(deleted[0], "checks/c0");
     assert.equal(deleted[refs - 5], `checks/c${refs - 5}`);
-    assert.deepEqual(deleted.slice(-4), ["emailSettings/user_a", "smsSettings/user_a", "user_check_stats/user_a", "users/user_a"]);
+    assert.deepEqual(deleted.slice(-6), ["emailSettings/user_a", "smsSettings/user_a", "user_check_stats/user_a", "users/user_a", ...REPORT_CACHE]);
     assert.deepEqual([...store.keys()], ["checks/b0"]);
   }
 });

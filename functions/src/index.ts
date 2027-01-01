@@ -138,6 +138,9 @@ lazy((): typeof import('./history') => require('./history'), [
   'getCheckHistoryDailySummary',
 ]);
 
+// Reports page: the whole account in one answer
+lazy((): typeof import('./account-report') => require('./account-report'), ['getAccountReport']);
+
 // Log notes
 lazy((): typeof import('./log-notes') => require('./log-notes'), [
   'getLogNotes',
