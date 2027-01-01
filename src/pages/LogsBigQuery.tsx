@@ -28,6 +28,7 @@ import { LogsSkeleton } from '../components/logs/LogsSkeleton';
 import { LogsEmptyState } from '../components/logs/LogsEmptyState';
 import { highlightSearchTerm } from '../utils/searchHighlight';
 import { type ManualLogStatus, ALLOWED_TIME_RANGES, type TimeRange, RANGE_DAYS, MANUAL_LOG_STATUS_OPTIONS, LAST_EVENT_CACHE_MS, getCacheDuration, getCacheTierDescription, getStatusBorderColor, formatTimeSinceUpdate, noop, getSlowStageTags, formatLogTime, formatLogDate, formatUtcDateTimeValue, parseUtcDateTimeValue, utcDayRange } from '../lib/logs-view';
+import { csvRow } from '../lib/csv';
 
 // Mutable copy for prop passing (avoids creating a new array every render)
 
@@ -987,17 +988,17 @@ const LogsBigQuery: React.FC = () => {
     
     const headers = ['Status', 'Name', 'URL', 'Date', 'Time', 'Status Code', 'Response Time (ms)', 'Error'];
     const csvContent = [
-      headers.join(','),
-      ...logEntries.map(entry => [
+      csvRow(headers),
+      ...logEntries.map(entry => csvRow([
         entry.status,
-        `"${entry.websiteName}"`, // Escape quotes in CSV
-        `"${entry.websiteUrl}"`, // Escape quotes in CSV
+        entry.websiteName,
+        entry.websiteUrl,
         entry.date,
         entry.time,
         entry.statusCode || 'N/A',
         entry.responseTime || 'N/A',
-        `"${(entry.error || 'N/A').replace(/"/g, '""')}"` // Escape quotes in CSV
-      ].join(','))
+        entry.error || 'N/A'
+      ]))
     ].join('\n');
     
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
