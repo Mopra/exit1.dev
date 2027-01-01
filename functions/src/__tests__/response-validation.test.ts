@@ -8,6 +8,7 @@ import {
   earlyOutcomeTest,
   effectiveJsonAssertions,
   evaluateResponseValidation,
+  type ResponseValidation,
 } from "../response-validation";
 import { assertJsonPath } from "../json-path";
 
@@ -116,21 +117,20 @@ test("invalid JSON fails JSON assertions but not text-only validation", () => {
   assert.match(res.reason ?? "", /not valid JSON/);
 });
 
-test("JSON that was cut off is called incomplete, not invalid, and the real limit is named", () => {
-  const rule = { jsonPath: "$.a", jsonPathOperator: "exists" as const };
-  const cut = evaluateResponseValidation('{"a": 1, "b": "', rule, 65536);
-  assert.equal(cut.passed, false);
-  assert.match(cut.reason ?? "", /only the first 65536 bytes/);
-  assert.doesNotMatch(cut.reason ?? "", /not valid/);
-  assert.doesNotMatch(evaluateResponseValidation("{oops", rule).reason ?? "", /first/);
-});
+const AT_LIMIT = { bytes: VALIDATION_BODY_BYTES, why: "limit" as const };
+const SLOW = { bytes: 70_000, why: "slow" as const };
+const BROKEN = { bytes: 70_000, why: "broken" as const };
 
-test("the hint does not depend on how many characters the bytes make", () => {
-  // Three bytes a character: far fewer characters than bytes.
-  const body = `{"a":"${"\u5168".repeat(20_000)}`;
-  assert.ok(body.length < 65536);
-  const res = evaluateResponseValidation(body, { jsonPath: "$.a", jsonPathOperator: "exists" }, 65536);
-  assert.match(res.reason ?? "", /only the first 65536 bytes/);
+test("JSON we stopped reading is not checked, JSON that broke off fails, and neither is called invalid", () => {
+  const rule = { jsonPath: "$.a", jsonPathOperator: "exists" as const };
+  const long = evaluateResponseValidation('{"a": 1, "b": "', rule, AT_LIMIT);
+  assert.deepEqual([long.passed, long.inconclusive], [false, true]);
+  assert.match(long.reason ?? "", /longer than 1 MB/);
+  const broken = evaluateResponseValidation('{"a": 1, "b": "', rule, BROKEN);
+  assert.deepEqual([broken.passed, broken.inconclusive], [false, undefined]);
+  assert.match(broken.reason ?? "", /only the first 70000 bytes arrived/);
+  for (const res of [long, broken]) assert.doesNotMatch(res.reason ?? "", /not valid/);
+  assert.match(evaluateResponseValidation("{oops", rule).reason ?? "", /not valid JSON$/);
 });
 
 test("earlyOutcomeTest: required text settles it only when the rest can not change the outcome", () => {
@@ -152,12 +152,50 @@ test("earlyOutcomeTest: required text settles it only when the rest can not chan
   }
 });
 
-test("text missing from a cut off response says how much was read", () => {
+test("text missing: whole response fails, our own stop is inconclusive, a broken response fails and says so", () => {
   for (const mode of ["all", "any"] as const) {
     const rule = { containsText: ["footer"], containsTextMode: mode };
-    assert.match(evaluateResponseValidation("<html>", rule, 65536).reason ?? "", /only the first 65536 bytes/);
-    assert.doesNotMatch(evaluateResponseValidation("<html>", rule).reason ?? "", /first/);
+    const whole = evaluateResponseValidation("<html>", rule);
+    assert.deepEqual([whole.passed, whole.inconclusive], [false, undefined]);
+    assert.doesNotMatch(whole.reason ?? "", /first/);
+    const cut = evaluateResponseValidation("<html>", rule, AT_LIMIT);
+    assert.deepEqual([cut.passed, cut.inconclusive], [false, true]);
+    assert.match(cut.reason ?? "", /"footer" is(?: not)? in the first 1 MB of the response/);
+    const broken = evaluateResponseValidation("<html>", rule, BROKEN);
+    assert.deepEqual([broken.passed, broken.inconclusive], [false, undefined]);
+    assert.match(broken.reason ?? "", /only the first 70000 bytes arrived/);
   }
+});
+
+test("a response that was slow but still coming is not checked, and its message never changes", () => {
+  for (const [body, rule] of [["<html>", { containsText: ["footer"] }], ['{"a": "', { jsonPath: "$.a" }]] as [string, ResponseValidation][]) {
+    const res = evaluateResponseValidation(body, rule, SLOW);
+    assert.equal(res.inconclusive, true);
+    assert.match(res.reason ?? "", /our time for reading it was up/);
+    assert.doesNotMatch(res.reason ?? "", /70000|68 KB/);
+  }
+});
+
+test("a JSON rule that certainly fails wins over a text rule that could not be checked", () => {
+  const rule = { containsText: ["footer"], jsonPath: "$.a", jsonPathOperator: "exists" as const };
+  for (const cut of [AT_LIMIT, SLOW]) {
+    const html = evaluateResponseValidation("<!DOCTYPE html><html>", rule, cut);
+    assert.deepEqual([html.passed, html.inconclusive], [false, undefined]);
+    assert.match(html.reason ?? "", /not valid JSON/);
+    const json = evaluateResponseValidation('{"b": "', rule, cut);
+    assert.equal(json.inconclusive, true);
+    assert.match(json.reason ?? "", /text rule could not be checked/);
+  }
+});
+
+test("forbidden text that was seen fails, also when we stopped before the required text", () => {
+  const res = evaluateResponseValidation("fatal error", { containsText: ["footer"], notContainsText: ["fatal"] }, AT_LIMIT);
+  assert.deepEqual([res.passed, res.inconclusive], [false, undefined]);
+  assert.match(res.reason ?? "", /forbidden text: "fatal"/);
+});
+
+test("forbidden text not seen in the part we read passes", () => {
+  assert.deepEqual(evaluateResponseValidation("fine", { notContainsText: ["fatal"] }, SLOW), { passed: true });
 });
 
 test("only a check with a text or JSON rule reads more than the snippet", () => {

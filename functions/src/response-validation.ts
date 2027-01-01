@@ -38,6 +38,26 @@ export interface ResponseValidation {
 export interface ResponseValidationResult {
   passed: boolean;
   reason?: string;
+  /**
+   * Set with passed: false when we stopped reading and the part we have does
+   * not settle the rule. Says nothing bad about the site, so it must not count
+   * as down.
+   */
+  inconclusive?: boolean;
+}
+
+/** A response that sent something this shortly before our time was up is slow, not silent. */
+export const BODY_SILENCE_MS = 1_000;
+
+/** Set when only the start of a response was read. */
+export interface BodyCut {
+  bytes: number;
+  /**
+   * limit: we stopped, at the most we read or because the outcome was settled.
+   * slow: our time for the body was up while bytes still came in.
+   * broken: the response went silent or broke off.
+   */
+  why: "limit" | "slow" | "broken";
 }
 
 /**
@@ -125,36 +145,49 @@ export function earlyOutcomeTest(
   };
 }
 
+const sizeLabel = (bytes: number): string =>
+  bytes >= 1024 * 1024 ? `${Math.round(bytes / (1024 * 1024))} MB` : `${Math.round(bytes / 1024)} KB`;
+
 /**
- * `cutAtBytes` is set when `body` is only the start of the response: the
- * number of bytes that were read. A failure then says so, because the missing
- * part may hold the text, or the end of perfectly valid JSON.
+ * `cut` is set when `body` is only the start of the response.
+ *
+ * A response we stopped reading ourselves (at our limit, or out of time while
+ * it still came in) is `inconclusive` when the missing part may hold the text,
+ * or the end of valid JSON. One that went silent or broke off is the site's
+ * doing and fails, with the reason in the message. So does any rule that
+ * certainly fails, whatever the other rules say.
  */
 export function evaluateResponseValidation(
   body: string,
   validation: ResponseValidation,
-  cutAtBytes?: number,
+  cut?: BodyCut,
 ): ResponseValidationResult {
-  const cutNote = cutAtBytes === undefined
-    ? ""
-    : ` (only the first ${cutAtBytes} bytes of the response were read)`;
+  const weStopped = cut !== undefined && cut.why !== "broken";
+  const cutNote = cut && !weStopped
+    ? ` (only the first ${cut.bytes} bytes arrived before the response stalled or broke off)`
+    : "";
   const includes = textFinder(body);
 
   // Required text (case-insensitive substring).
   const required = nonEmpty(validation.containsText);
-  if (required.length > 0) {
-    if (validation.containsTextMode === "any") {
-      if (!required.some(includes)) {
-        return {
-          passed: false,
-          reason: `Response did not contain any of the expected texts: ${required.map((t) => JSON.stringify(t)).join(", ")}${cutNote}`,
-        };
-      }
+  const anyMode = validation.containsTextMode === "any";
+  const missing = required.filter((t) => !includes(t));
+  let unsettled: string | undefined;
+  if (anyMode ? required.length > 0 && missing.length === required.length : missing.length > 0) {
+    if (weStopped) {
+      const wanted = anyMode
+        ? `none of ${missing.map((t) => JSON.stringify(t)).join(", ")} is`
+        : `${JSON.stringify(missing[0])} is not`;
+      unsettled = cut.why === "slow"
+        ? `The site answered, but the text rule could not be checked: ${wanted} in the part of the response that came in before our time for reading it was up. Use a text nearer the top, such as the page title.`
+        : `The site answered, but the text rule could not be checked: ${wanted} in the first ${sizeLabel(cut.bytes)} of the response, and we do not read further. Use a text nearer the top, such as the page title.`;
     } else {
-      const missing = required.find((t) => !includes(t));
-      if (missing !== undefined) {
-        return { passed: false, reason: `Response did not contain expected text: ${JSON.stringify(missing)}${cutNote}` };
-      }
+      return {
+        passed: false,
+        reason: anyMode
+          ? `Response did not contain any of the expected texts: ${required.map((t) => JSON.stringify(t)).join(", ")}${cutNote}`
+          : `Response did not contain expected text: ${JSON.stringify(missing[0])}${cutNote}`,
+      };
     }
   }
 
@@ -164,6 +197,18 @@ export function evaluateResponseValidation(
     return { passed: false, reason: `Response contained forbidden text: ${JSON.stringify(forbidden)}` };
   }
 
+  const textOutcome: ResponseValidationResult = unsettled === undefined
+    ? { passed: true }
+    : { passed: false, inconclusive: true, reason: unsettled };
+  const jsonOutcome = evaluateJsonRules(body, validation, cut);
+  return jsonOutcome.passed || (jsonOutcome.inconclusive && !textOutcome.passed) ? textOutcome : jsonOutcome;
+}
+
+function evaluateJsonRules(
+  body: string,
+  validation: ResponseValidation,
+  cut: BodyCut | undefined,
+): ResponseValidationResult {
   const assertions = effectiveJsonAssertions(validation);
   if (assertions.length === 0) return { passed: true };
 
@@ -171,11 +216,23 @@ export function evaluateResponseValidation(
   try {
     parsedBody = JSON.parse(body);
   } catch {
+    // A long web page where JSON was expected is a plain failure, cut off or not.
+    if (!cut || !/^\s*[{["]/.test(body)) {
+      return { passed: false, reason: "JSONPath validation failed: response body is not valid JSON" };
+    }
+    if (cut.why === "broken") {
+      return {
+        passed: false,
+        reason: `JSONPath validation could not run: only the first ${cut.bytes} bytes arrived before the response stalled or broke off, so the JSON is incomplete`,
+      };
+    }
+    const problem = cut.why === "slow"
+      ? "the response was still coming in when our time for reading it was up"
+      : `the response is longer than ${sizeLabel(cut.bytes)}, the most we read`;
     return {
       passed: false,
-      reason: cutAtBytes !== undefined
-        ? `JSONPath validation could not run: only the first ${cutAtBytes} bytes of the response were read, so the JSON is incomplete`
-        : "JSONPath validation failed: response body is not valid JSON",
+      inconclusive: true,
+      reason: `The site answered, but the JSON rule could not be checked: ${problem}. Point the check at a smaller response.`,
     };
   }
 

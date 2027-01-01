@@ -17,7 +17,10 @@ import { cachedLookup } from "./dns-cache";
 import dns from "dns/promises";
 import { DnsRecordType } from "./types";
 import { normalizeDnsValues } from "./dns-normalize";
-import { BODY_SNIPPET_BYTES, bodyReadLimit, earlyOutcomeTest, evaluateResponseValidation } from "./response-validation";
+import {
+  BODY_SILENCE_MS, BODY_SNIPPET_BYTES, bodyReadLimit, earlyOutcomeTest, evaluateResponseValidation,
+  type BodyCut,
+} from "./response-validation";
 import { detectWafBlock, describeWafBlock, mayBeWafResponse } from "./waf-block";
 import {
   describeProbeBlock,
@@ -68,8 +71,8 @@ type HttpRequestResult = {
   bodySnippet?: string;
   /** All that was read, for the text and JSON rules. Longer than bodySnippet only when asked for. */
   body?: string;
-  /** Set when `body` is only the start of the response: how many bytes were read. */
-  bodyCutAtBytes?: number;
+  /** Set when `body` is only the start of the response. */
+  bodyCut?: BodyCut;
   /** True when the body was read (bodySnippet may still be undefined for an empty body). */
   bodyRead: boolean;
   timings: CheckTimings;
@@ -218,7 +221,7 @@ const headersFromNode = (rawHeaders: http.IncomingHttpHeaders): Headers => {
 type BodyRead = {
   snippet?: string;
   body?: string;
-  cutAtBytes?: number;
+  cut?: BodyCut;
   firstByteAt: number;
   /** When the snippet was in. Response time counts to here, however much more is read. */
   snippetAt: number;
@@ -269,6 +272,7 @@ const readBodySnippet = (
     // Bytes as sent. Kept only until the decoder gives its first output.
     let undecoded: Buffer[] = [];
     let wireBytes = 0;
+    let lastDataAt = 0;
     let chunks: Buffer[] = [];
     let totalBytes = 0;
     // The rules look at the body each time it has doubled. That keeps the work
@@ -283,7 +287,7 @@ const readBodySnippet = (
       decoder?.destroy();
     };
 
-    const finish = (complete: boolean) => {
+    const finish = (end: "complete" | BodyCut["why"]) => {
       if (resolved) return;
       resolved = true;
       cleanup();
@@ -299,14 +303,14 @@ const readBodySnippet = (
         snippet: read.length > BODY_SNIPPET_BYTES
           ? new TextDecoder().decode(read.subarray(0, BODY_SNIPPET_BYTES))
           : body,
-        cutAtBytes: complete ? undefined : read.length,
+        cut: end === "complete" ? undefined : { bytes: read.length, why: end },
         firstByteAt: firstByteAt ?? fallbackFirstByteAt,
         snippetAt: snippetAt ?? finishedAt,
       });
     };
 
-    const stop = (complete: boolean) => {
-      finish(complete);
+    const stop = (end: "complete" | BodyCut["why"]) => {
+      finish(end);
       res.destroy();
     };
 
@@ -316,12 +320,13 @@ const readBodySnippet = (
       totalBytes += chunk.length;
       if (totalBytes >= maxBytes) {
         // A body of exactly maxBytes is whole, if the server said its length.
-        stop(!decoder && totalBytes === maxBytes && Number(res.headers["content-length"]) === maxBytes);
+        const whole = !decoder && totalBytes === maxBytes && Number(res.headers["content-length"]) === maxBytes;
+        stop(whole ? "complete" : "limit");
       } else if (isSettled && totalBytes >= nextLookAt) {
         nextLookAt = totalBytes * 2;
         const soFar = Buffer.concat(chunks);
         chunks = [soFar];
-        if (isSettled(new TextDecoder().decode(soFar))) stop(false);
+        if (isSettled(new TextDecoder().decode(soFar))) stop("limit");
       }
     };
 
@@ -336,18 +341,22 @@ const readBodySnippet = (
 
     const onData = (chunk: Buffer) => {
       if (resolved) return;
-      if (firstByteAt === undefined) firstByteAt = Date.now();
+      lastDataAt = Date.now();
+      if (firstByteAt === undefined) firstByteAt = lastDataAt;
       wireBytes += chunk.length;
       if (readsRest && wireBytes >= BODY_SNIPPET_BYTES && snippetAt === undefined) {
         snippetAt = Date.now();
-        restTimer = setTimeout(() => stop(false), onSnippet());
+        restTimer = setTimeout(
+          () => stop(Date.now() - lastDataAt < BODY_SILENCE_MS ? "slow" : "broken"),
+          onSnippet()
+        );
       }
       if (!decoder) {
         keep(chunk);
         return;
       }
       if (wireBytes > maxBytes) {
-        stop(false);
+        stop("limit");
         return;
       }
       if (totalBytes === 0) undecoded.push(chunk);
@@ -360,13 +369,13 @@ const readBodySnippet = (
     const onEnd = () => {
       endedAt = Date.now();
       if (decoder) decoder.end();
-      else finish(true);
+      else finish("complete");
     };
     const onError = () => {
       endedAt = Date.now();
       brokeOff = true;
       if (decoder) decoder.end();
-      else finish(false);
+      else finish("broken");
     };
 
     decoder?.on("data", (chunk: Buffer) => {
@@ -375,17 +384,17 @@ const readBodySnippet = (
     });
     decoder?.once("end", () => {
       if (totalBytes === 0) keepUndecoded();
-      finish(!brokeOff);
+      finish(brokeOff ? "broken" : "complete");
     });
     // Stays attached: an error after the read was settled must not be unhandled.
     decoder?.on("error", () => {
       if (resolved) return;
       if (totalBytes > 0) {
-        stop(false);
+        stop("broken");
         return;
       }
       keepUndecoded();
-      if (endedAt !== undefined) finish(!brokeOff);
+      if (endedAt !== undefined) finish(brokeOff ? "broken" : "complete");
       else res.resume();
     });
 
@@ -572,7 +581,7 @@ export const performHttpRequest = async ({
           headers: headersFromNode(res.headers),
           bodySnippet: bodyResult?.snippet,
           body: bodyResult?.body,
-          bodyCutAtBytes: bodyResult?.cutAtBytes,
+          bodyCut: bodyResult?.cut,
           bodyRead: readBody,
           timings,
           url,
@@ -1421,13 +1430,16 @@ export async function checkRestEndpoint(
     // Validate response body if specified.
     let bodyValidationPassed = true;
     let bodyValidationReason: string | undefined;
+    let ruleNotChecked = false;
     if (httpResult.body && website.responseValidation) {
       const result = evaluateResponseValidation(
         httpResult.body,
         website.responseValidation,
-        httpResult.bodyCutAtBytes
+        httpResult.bodyCut
       );
-      bodyValidationPassed = result.passed;
+      // We stopped reading and nothing is decided: no reason to call the site down.
+      bodyValidationPassed = result.passed || result.inconclusive === true;
+      ruleNotChecked = result.inconclusive === true;
       bodyValidationReason = result.reason;
     }
     
@@ -1540,6 +1552,10 @@ export async function checkRestEndpoint(
       error = `Unexpected status code: ${httpResult.statusCode}`;
     } else if (!bodyValidationPassed) {
       error = bodyValidationReason ?? 'Response validation failed: expected text not found in response';
+    } else if (isOnline && ruleNotChecked) {
+      // A note for the log entry of an online check. checks.ts stores lastError
+      // only for an offline one, so this never reaches an alert or the check itself.
+      error = bodyValidationReason;
     }
 
     return {
