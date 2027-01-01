@@ -1,5 +1,6 @@
 import { nameFromUrl, parseCSVLine, readAddress, type LeftOutRow, type ParsedCheck } from './bulk-import.ts';
 import { hostOf } from './monitor-host.ts';
+import { NOT_CERTAIN, markedRow, readMonitorRow, sheetTypes, type MonitorRow } from './site-list-types.ts';
 import { cleanAddress, hasScheme, isOneAddress, mentionsAddress, quotedAddress, readCells, type Cell } from './site-list-rows.ts';
 import { addressKey } from './uptimerobot-import.ts';
 import { CHECK_NAME_MAX_LENGTH } from '../../functions/src/check-name.ts';
@@ -30,7 +31,6 @@ const NAME_TITLES = new Set(['name', 'friendly name', 'client', 'clients', 'cust
 
 const NO_ADDRESS = 'There is no web address here.';
 const EMAIL_ADDRESS = 'This is an email address.';
-const NOT_CERTAIN = 'Put one address on each line, in quotes if it holds a comma.';
 
 /** The address as a check, or why it can't be one. */
 function readSite(word: string): { url: string; type: ParsedCheck['type'] } | { problem: string } {
@@ -63,7 +63,15 @@ interface ReadLine {
 
 const notRead = (line: string, reason: string): ReadLine => ({ sites: [], wrong: [{ address: line.trim(), reason }] });
 
+/** A row of a sheet that says what kind of monitor it is. */
+function readMonitor(row: MonitorRow): ReadLine {
+  const read = readMonitorRow(row);
+  return 'reason' in read ? { sites: [], wrong: [read] } : { sites: [{ address: read.url, name: asName(row.name) }], wrong: [] };
+}
+
 function readLine(line: string): ReadLine {
+  const marked = markedRow(line);
+  if (marked) return readMonitor(marked);
   const cells = readCells(line);
   if (!cells) return notRead(line, NOT_CERTAIN);
   const all = cells.filter(isAddress);
@@ -100,16 +108,24 @@ function readLine(line: string): ReadLine {
 }
 
 /** How to read the rows under a line with column titles, or null when it is no such line. */
-function readTitles(line: string): ((row: string) => ReadLine) | null {
+function readTitles([line, ...rows]: string[]): ((row: string) => ReadLine) | null {
   for (const separator of ['\t', ',', ';']) {
     const titles = parseCSVLine(line, separator).map((title) => title.toLowerCase().replace(/_/g, ' '));
     const site = titles.findIndex((title) => ADDRESS_TITLES.has(title));
     if (site < 0 || titles.some((title) => mentionsAddress(title))) continue;
     if (titles.length === 1) return readLine;
     const name = titles.findIndex((title) => NAME_TITLES.has(title));
+    const typeOf = sheetTypes(titles, rows.map((row) => parseCSVLine(row, separator)));
+    const port = titles.indexOf('port');
     return (row) => {
       const cells = parseCSVLine(row, separator);
       const cell = cells[site] ?? '';
+      const type = typeOf(cells);
+      if (type !== 'HTTP') {
+        // With more cells than titles, any of them can be in the wrong column. So all of them are shown.
+        const tooMany = cells.slice(titles.length).some(Boolean);
+        return readMonitor({ type, host: tooMany ? cells.filter(Boolean).join(', ') : cell, port: cells[port] ?? '', name: cells[name] ?? '' });
+      }
       const address = row.includes(`"${cell}"`) ? quotedAddress(cell) : cleanAddress(cell);
       if (!address || cells.slice(titles.length).some(Boolean)) return notRead(row, mentionsAddress(row) ? NOT_CERTAIN : NO_ADDRESS);
       const unused = cells.filter((other, i) => i !== site && (i === name ? other.includes('://') : mentionsAddress(other)));
@@ -125,7 +141,7 @@ function readTitles(line: string): ((row: string) => ReadLine) | null {
 export function readSiteList(content: string): SiteList {
   const list: SiteList = { sites: [], wrong: [], doubles: 0, asTyped: !content.trim() || isOneAddress(content.trim()) };
   const lines = content.split(/[\r\n]+/).filter((line) => /[\p{L}\p{N}]/u.test(line));
-  const underTitles = lines.length > 1 ? readTitles(lines[0]) : null;
+  const underTitles = lines.length > 1 ? readTitles(lines) : null;
   const seen = new Set<string>();
 
   for (const line of underTitles ? lines.slice(1) : lines) {

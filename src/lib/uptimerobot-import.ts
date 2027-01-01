@@ -45,7 +45,7 @@ export const MAX_IMPORT_PER_DAY = 500
 const DEFAULT_SECONDS = 300
 const SLOWEST_SECONDS = 24 * 60 * 60
 
-const TYPE_LABELS: Record<string, string> = {
+export const TYPE_LABELS: Record<string, string> = {
   HTTP: "Website",
   KEYWORD: "Keyword",
   API: "API",
@@ -59,7 +59,7 @@ const TYPE_LABELS: Record<string, string> = {
 }
 
 /** Types we don't create from a list, and why. */
-const TYPE_BLOCKS: Record<string, string> = {
+export const TYPE_BLOCKS: Record<string, string> = {
   DNS: "DNS checks can't be imported yet. Add it with Add Check.",
   HEARTBEAT: "A heartbeat needs a new ping address in your job. Add it with Add Check.",
   VISUAL_COMPARISON: "We don't compare how a page looks.",
