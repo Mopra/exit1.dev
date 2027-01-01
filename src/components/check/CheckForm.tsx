@@ -71,6 +71,7 @@ import { NewCheckAlerts } from './NewCheckAlerts';
 import { copyToClipboard } from '../../utils/clipboard';
 import { toast } from 'sonner';
 import { getDefaultExpectedStatusCodesValue, getDefaultHttpMethod } from '../../lib/check-defaults';
+import { isHttpCheckType } from '../../lib/check-http-settings';
 import { SEVERITY_LABELS } from '../../lib/severity';
 import { LLM_PRESETS, getLlmPreset } from '../../lib/llm-presets';
 import { CHECK_INTERVALS, heartbeatAlertText } from '../../lib/check-intervals';
@@ -286,7 +287,7 @@ export default function CheckForm({
   const jsonAssertionFields = useFieldArray({ control: form.control, name: 'jsonAssertions' });
   const watchJsonAssertions = form.watch('jsonAssertions');
   const isLlmType = watchType === 'llm';
-  const isHttpType = watchType === 'website' || watchType === 'rest_endpoint' || watchType === 'llm' || watchType === 'redirect';
+  const isHttpType = isHttpCheckType(watchType);
   const isSocketType = watchType === 'tcp' || watchType === 'udp';
   const isPingType = watchType === 'ping';
   const isWebSocketType = watchType === 'websocket';
@@ -376,11 +377,11 @@ export default function CheckForm({
     const safeSeconds = isValidInterval && clampedSeconds === seconds ? seconds :
                         validIntervals.includes(clampedSeconds) ? clampedSeconds : 3600;
 
-    const isHttpCheckType = type === 'website' || type === 'rest_endpoint' || type === 'llm' || type === 'redirect';
+    const isHttpSource = isHttpCheckType(type);
     const expectedStatusCodes =
-      isHttpCheckType && source.expectedStatusCodes?.length
+      isHttpSource && source.expectedStatusCodes?.length
         ? source.expectedStatusCodes.join(',')
-        : isHttpCheckType
+        : isHttpSource
           ? getDefaultExpectedStatusCodesValue(type)
           : '';
 
@@ -405,7 +406,7 @@ export default function CheckForm({
       url: cleanUrl,
       type,
       checkFrequency: safeSeconds as CheckFormData['checkFrequency'],
-      httpMethod: isHttpCheckType
+      httpMethod: isHttpSource
         ? (source.httpMethod as CheckFormData['httpMethod']) ?? getDefaultHttpMethod(type)
         : undefined,
       expectedStatusCodes,
@@ -701,7 +702,7 @@ export default function CheckForm({
   };
 
   const onFormSubmit = async (data: CheckFormData) => {
-    const isHttpCheck = data.type === 'website' || data.type === 'rest_endpoint' || data.type === 'llm' || data.type === 'redirect';
+    const isHttpCheck = isHttpCheckType(data.type);
     const isSocketCheck = data.type === 'tcp' || data.type === 'udp';
     const isPingCheck = data.type === 'ping';
     const isWebSocketCheck = data.type === 'websocket';

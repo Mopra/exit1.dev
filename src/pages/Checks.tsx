@@ -36,7 +36,8 @@ import {
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useUserPreferences } from "../hooks/useUserPreferences";
 import CheckFolderView from "../components/check/CheckFolderView";
-import { getDefaultExpectedStatusCodes, getDefaultHttpMethod } from '../lib/check-defaults';
+import { getDefaultExpectedStatusCodes } from '../lib/check-defaults';
+import { httpCheckSettings, isHttpCheckType } from '../lib/check-http-settings';
 import { generateFriendlyName } from '../lib/check-utils';
 import { describeRegionResult, planRegionMove } from '../lib/bulk-region';
 import BulkImportModal from '../components/check/BulkImportModal';
@@ -490,25 +491,14 @@ const Checks: React.FC = () => {
     try {
       const immediateRecheckEnabled =
         data.immediateRecheckEnabled === undefined ? undefined : data.immediateRecheckEnabled === true;
-      const isHttpCheck = data.type === 'website' || data.type === 'rest_endpoint' || data.type === 'redirect';
       const checkData = {
         ...(data.id ? { id: data.id } : {}),
         url: data.url,
         name: data.name,
         type: data.type,
         checkFrequency: data.checkFrequency || 5, // Default 5 min (backend expects minutes) — best the free tier allows
-        ...(isHttpCheck
-          ? {
-            httpMethod: data.httpMethod || getDefaultHttpMethod(data.type),
-            expectedStatusCodes: data.expectedStatusCodes || getDefaultExpectedStatusCodes(data.type),
-            requestHeaders: data.requestHeaders || {},
-            requestBody: data.requestBody || '',
-            responseValidation: data.responseValidation || {},
-            cacheControlNoCache: data.cacheControlNoCache === true,
-            ignoreSslErrors: data.ignoreSslErrors === true,
-            ...(data.redirectValidation !== undefined ? { redirectValidation: data.redirectValidation } : {}),
-          }
-          : {}),
+        ...httpCheckSettings(data),
+        ...(isHttpCheckType(data.type) && data.redirectValidation !== undefined ? { redirectValidation: data.redirectValidation } : {}),
         ...(immediateRecheckEnabled !== undefined ? { immediateRecheckEnabled } : {}),
         ...(data.downConfirmationAttempts !== undefined ? { downConfirmationAttempts: data.downConfirmationAttempts } : {}),
         ...(data.peerConfirmDisabled !== undefined ? { peerConfirmDisabled: data.peerConfirmDisabled } : {}),
@@ -529,16 +519,8 @@ const Checks: React.FC = () => {
           name: data.name,
           type: data.type,
           checkFrequency: data.checkFrequency || 5,
-          ...(isHttpCheck ? {
-            httpMethod: data.httpMethod || getDefaultHttpMethod(data.type),
-            expectedStatusCodes: data.expectedStatusCodes || getDefaultExpectedStatusCodes(data.type),
-            requestHeaders: data.requestHeaders || {},
-            requestBody: data.requestBody || '',
-            responseValidation: data.responseValidation || {},
-            cacheControlNoCache: data.cacheControlNoCache === true,
-            ignoreSslErrors: data.ignoreSslErrors === true,
-            ...(data.redirectValidation !== undefined ? { redirectValidation: data.redirectValidation ?? undefined } : {}),
-          } : {}),
+          ...httpCheckSettings(data),
+          ...(isHttpCheckType(data.type) && data.redirectValidation !== undefined ? { redirectValidation: data.redirectValidation ?? undefined } : {}),
           ...(immediateRecheckEnabled !== undefined ? { immediateRecheckEnabled } : {}),
           ...(data.downConfirmationAttempts !== undefined ? { downConfirmationAttempts: data.downConfirmationAttempts } : {}),
           ...(data.peerConfirmDisabled !== undefined ? { peerConfirmDisabled: data.peerConfirmDisabled } : {}),
