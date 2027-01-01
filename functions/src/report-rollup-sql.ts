@@ -28,8 +28,8 @@ export const REPORT_TABLE = "`exit1-dev.checks.check_report_daily`";
 /** Same as the history it is built from: the longest plan, 3 years. */
 export const REPORT_TABLE_EXPIRATION_MS = SLA_TABLE_EXPIRATION_MS;
 
-/** Raise when the meaning of a stored column changes. */
-export const REPORT_ROLLUP_VERSION = 1;
+/** Raise when the meaning of a stored column changes. 2: outage ips start with the address that was used. */
+export const REPORT_ROLLUP_VERSION = 2;
 
 /**
  * Failures of one check are the same episode until its carry runs out: 3 h, or
@@ -213,9 +213,13 @@ export function buildReportRollupSelectSql(): string {
         o.peer_status AS peer_status,
         UNIX_MILLIS(o.peer_checked_at) AS peer_checked_ms,
         o.alert_sent AS alert_sent,
+        # The address this check really used, then the stored list, which is refreshed
+        # in the background and can still name the server from before a move.
         ARRAY(
-          SELECT ip FROM UNNEST(COALESCE(JSON_VALUE_ARRAY(SAFE.PARSE_JSON(o.target_ips_json)), [o.target_ip])) AS ip WITH OFFSET pos
-          WHERE ip IS NOT NULL AND pos < @maxIps ORDER BY pos
+          SELECT ip
+          FROM UNNEST(ARRAY_CONCAT([o.target_ip], IFNULL(JSON_VALUE_ARRAY(SAFE.PARSE_JSON(o.target_ips_json)), []))) AS ip WITH OFFSET pos
+          WHERE ip != ''
+          GROUP BY ip ORDER BY MIN(pos) LIMIT @maxIps
         ) AS ips,
         o.target_org AS org,
         o.cdn_provider AS cdn

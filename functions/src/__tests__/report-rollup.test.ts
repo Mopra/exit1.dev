@@ -181,6 +181,13 @@ test("a stop longer than the healing days names the days it skips, and how to re
   assert.deepEqual(await run("2026-12-29"), []);
 });
 
+test("outage addresses: the one the check used comes first, the stored list after it, each once", () => {
+  const sql = buildReportRollupSelectSql();
+  assert.match(sql, /ARRAY_CONCAT\(\[o\.target_ip\], IFNULL\(JSON_VALUE_ARRAY\(SAFE\.PARSE_JSON\(o\.target_ips_json\)\), \[\]\)\)/);
+  assert.match(sql, /GROUP BY ip ORDER BY MIN\(pos\) LIMIT @maxIps/);
+  assert.deepEqual([reportRollupParams(0, DAY, []).params.maxIps, reportRollupParams(0, DAY, []).params.rollupVersion], [8, 2]);
+});
+
 test("an episode gap follows the carry of the check, up to the lookback", () => {
   const sql = buildReportRollupSelectSql();
   assert.match(sql, /LEAST\(COALESCE\(c\.carry_ms, @defaultCarryMs\), @maxEpisodeGapMs\) AS gap_ms/);
