@@ -181,8 +181,6 @@ export interface EmailSettings {
   recipient?: string; // @deprecated - use recipients array instead
   recipients?: string[]; // destination email addresses
   events: WebhookEvent[];
-  /** @deprecated No longer used — flap suppression is handled per-check by the Down-confirmation gate. */
-  minConsecutiveEvents?: number;
   perCheck?: {
     [checkId: string]: {
       enabled?: boolean;
@@ -211,8 +209,6 @@ export interface SmsSettings {
   whatsappRecipients?: string[]; // WhatsApp destination numbers (E.164)
   whatsappOptInAt?: number; // ms timestamp of the user's WhatsApp consent
   events: WebhookEvent[];
-  /** @deprecated No longer used. Flap suppression is handled per-check by the Down-confirmation gate. */
-  minConsecutiveEvents?: number;
   perCheck?: {
     [checkId: string]: {
       enabled?: boolean;
@@ -307,9 +303,13 @@ export interface ManualCheckRequest {
   websiteId: string;
 }
 
-export interface ManualCheckResponse {
+export interface ManualCheckResult {
   status: string;
   lastChecked: number;
+  /** On a failed try: true when the schedule checks again before the check goes down. */
+  confirming?: boolean;
+  /** Why the try failed, or why it could not run. */
+  error?: string;
 }
 
 // Check History API types

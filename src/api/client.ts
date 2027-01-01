@@ -17,6 +17,7 @@ import type {
   Website,
   LogNote,
   ManualLogEntry,
+  ManualCheckResult,
   ApiKey,
   CreateApiKeyResponse,
   CreateApiKeyOptions,
@@ -215,7 +216,7 @@ export class Exit1ApiClient {
   // ---- Manual Checks ----
 
   manualCheck(websiteId: string) {
-    return this.call<{ status: string; lastChecked: number }>(
+    return this.call<ManualCheckResult>(
       "manualCheck", { checkId: websiteId }, 'Failed to check website',
     );
   }

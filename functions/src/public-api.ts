@@ -15,7 +15,7 @@ import {
   type ReadRateLimits,
 } from "./public-api-rate-limits";
 import { getDefaultExpectedStatusCodes, getDefaultHttpMethod } from "./check-defaults";
-import { refuseMaxRedirects } from "./check-field-rules";
+import { refuseHeadWithBodyRules, refuseMaxRedirects } from "./check-field-rules";
 import { CheckRegion } from "./check-region";
 import { hasScope, API_SCOPES } from "./api-scopes";
 import { resolveBearerToken, buildWwwAuthenticate, MCP_TOKENS_COLLECTION } from "./mcp-oauth";
@@ -735,6 +735,13 @@ async function handleCreateCheck(
     return;
   }
   const validatedResponseValidation = rvResult.sanitized!;
+  const headRefusal = refuseHeadWithBodyRules({
+    type: resolvedType, httpMethod: resolvedHttpMethod, responseValidation: validatedResponseValidation,
+  });
+  if (headRefusal) {
+    res.status(400).json({ error: headRefusal.reason });
+    return;
+  }
 
   const bodyResult = validateRequestBody(requestBody);
   if (!bodyResult.valid) {
@@ -1066,6 +1073,19 @@ async function handleUpdateCheck(
   const rvResult = validateResponseValidation(responseValidation);
   if (!rvResult.valid) {
     res.status(400).json({ error: rvResult.error });
+    return;
+  }
+
+  const headRefusal = refuseHeadWithBodyRules(
+    {
+      type: targetType,
+      httpMethod: httpMethod ?? existing.httpMethod,
+      responseValidation: responseValidation === undefined ? existing.responseValidation : rvResult.sanitized,
+    },
+    { type: existingType, httpMethod: existing.httpMethod, responseValidation: existing.responseValidation },
+  );
+  if (headRefusal) {
+    res.status(400).json({ error: headRefusal.reason });
     return;
   }
 

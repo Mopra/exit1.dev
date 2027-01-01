@@ -268,7 +268,7 @@ export default function CheckForm({
       jsonAssertions: [EMPTY_JSON_ASSERTION],
       jsonAssertionsMode: 'all',
       immediateRecheckEnabled: true, // Default to enabled
-      downConfirmationAttempts: 4, // Default to 4 (matching CONFIG.DOWN_CONFIRMATION_ATTEMPTS)
+      downConfirmationAttempts: 4, // The form's own default. The API, MCP and bulk import use 3 (CONFIG.DOWN_CONFIRMATION_ATTEMPTS)
       peerConfirmDisabled: false, // Default off — peer confirmation ON for eligible checks
 
       responseTimeLimit: '', // Empty = disabled
@@ -1634,7 +1634,7 @@ export default function CheckForm({
                                     <Info className="h-3 w-3 text-muted-foreground cursor-help" />
                                   </TooltipTrigger>
                                   <TooltipContent side="top" className="max-w-[220px]">
-                                    <p className="text-xs">Number of consecutive failures required before marking as offline. Range: 1-99.</p>
+                                    <p className="text-xs">Failed checks in a row before it counts as down, from 1 to 99. After 5 minutes of failures, the next failed check is enough, whatever the number.</p>
                                   </TooltipContent>
                                 </Tooltip>
                               </FormLabel>
@@ -1765,7 +1765,7 @@ export default function CheckForm({
                                       <Info className="h-3 w-3 text-muted-foreground cursor-help" />
                                     </TooltipTrigger>
                                     <TooltipContent side="top" className="max-w-[220px]">
-                                      <p className="text-xs">ICMP packets per check (1-5). More packets reduce false alerts from transient packet loss.</p>
+                                      <p className="text-xs">ICMP packets per check (1 to 5). More packets reduce false alerts from transient packet loss.</p>
                                     </TooltipContent>
                                   </Tooltip>
                                 </FormLabel>

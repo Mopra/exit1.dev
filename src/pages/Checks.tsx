@@ -44,6 +44,7 @@ import BulkImportModal from '../components/check/BulkImportModal';
 import { ExportChecksModal, type ExportSubmitParams } from '../components/check/ExportChecksModal';
 import { MaintenanceDialog } from '../components/check/MaintenanceDialog';
 import { billingPlansHref } from '../lib/billing-links';
+import { checkNowNotice } from '../lib/check-now-notice';
 import { checksListView } from '../lib/checks-list-view';
 
 const CheckMapView = lazy(() => import("../components/check/CheckMapView"));
@@ -337,7 +338,10 @@ const Checks: React.FC = () => {
   }, [bulkMoveToFolder, restoreCheckFolders]);
 
   const handleCheckNow = useCallback((id: string) => {
-    manualCheck(id).catch((error: unknown) => {
+    manualCheck(id).then((result) => {
+      const notice = checkNowNotice(result);
+      if (notice) toast(notice.title, { description: notice.description });
+    }).catch((error: unknown) => {
       toast.error('Check failed to run', {
         description: error instanceof Error ? error.message : 'Please try again.',
       });

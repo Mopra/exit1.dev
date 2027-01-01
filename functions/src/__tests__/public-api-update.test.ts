@@ -69,13 +69,13 @@ afterEach(() => {
   firestore.runTransaction = real.runTransaction;
 });
 
-async function send(method: string, path: string, body: Row): Promise<{ status: number; body: { error?: string } }> {
+async function send(method: string, path: string, body: Row, extra: Record<string, string> = {}): Promise<{ status: number; body: { error?: string } }> {
   const out = { status: 200, body: {} as { error?: string } };
   const res: Record<string, unknown> = { getHeader: () => undefined };
   for (const name of ["set", "setHeader", "header", "on", "send", "end"]) res[name] = () => res;
   res.status = (code: number) => { out.status = code; return res; };
   res.json = (value: { error?: string }) => { out.body = value; return res; };
-  const headers: Record<string, string> = { "x-api-key": KEY };
+  const headers: Record<string, string> = { "x-api-key": KEY, ...extra };
   const header = (name: string) => headers[name.toLowerCase()];
   const req = { method, path, query: {}, body, headers, ip: `1.1.2.${user}`, socket: {}, get: header, header };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -161,4 +161,35 @@ test("an edit moves a check to the default region only when the plan is certain"
   stored.userId = `u${user}`;
   assert.equal((await patch({ name: "Again" })).status, 200);
   assert.deepEqual([stored.checkRegion, stored.checkRegionOverride], ["vps-eu-1", "vps-eu-1"]);
+});
+
+test("HEAD with text or JSON rules is refused, an older check that has both can still be edited", async () => {
+  const site = { type: "website", url: "https://acme-shop.dev", checkFrequency: 5, httpMethod: "GET", responseValidation: { containsText: ["ok"] } };
+  Object.assign(stored, site);
+  const refused = await patch({ httpMethod: "HEAD" });
+  assert.equal(refused.status, 400);
+  assert.match(String(refused.body.error), /HEAD request gets no response body/);
+  assert.equal(stored.httpMethod, "GET");
+
+  user++; // The rate limit is per user.
+  Object.assign(stored, { userId: `u${user}`, httpMethod: "HEAD", responseValidation: {} });
+  assert.equal((await patch({ responseValidation: { jsonPath: "$.ok" } })).status, 400);
+
+  user++;
+  Object.assign(stored, { userId: `u${user}`, responseValidation: { containsText: ["ok"] } });
+  const renamed = await patch({ name: "Shop" });
+  assert.equal(renamed.status, 200, renamed.body.error);
+  assert.equal(stored.name, "Shop");
+
+  user++;
+  stored.userId = `u${user}`;
+  assert.equal((await patch({ httpMethod: "HEAD", responseValidation: {} })).status, 200);
+});
+
+test("HEAD with rules is refused on create too", async () => {
+  const { status, body } = await send("POST", "/v1/public/checks", {
+    url: "https://acme-shop.dev", httpMethod: "HEAD", responseValidation: { containsText: ["ok"] },
+  }, { "idempotency-key": "head-1" });
+  assert.equal(status, 400);
+  assert.match(String(body.error), /HEAD request gets no response body/);
 });

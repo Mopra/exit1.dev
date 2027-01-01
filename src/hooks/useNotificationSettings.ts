@@ -35,8 +35,6 @@ export type NotificationSettings = {
   /** SMS only: when the user consented to WhatsApp alerts (ms). */
   whatsappOptInAt?: number;
   events: WebhookEvent[];
-  /** @deprecated No longer used. Flap suppression is handled per-check by the Down-confirmation gate. */
-  minConsecutiveEvents?: number;
   perCheck?: Record<string, { enabled?: boolean; events?: WebhookEvent[]; recipients?: string[] }>;
   perFolder?: Record<string, { enabled?: boolean; events?: WebhookEvent[]; recipients?: string[] }>;
   checkFilter?: { mode: 'all' | 'include'; defaultEvents?: WebhookEvent[] };

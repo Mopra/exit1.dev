@@ -1414,6 +1414,7 @@ export function useChecks(
       optimisticUpdatesRef.current.delete(id);
       manualChecksInProgressRef.current.delete(id);
       invalidateCache();
+      return result.data;
     } catch (caught) {
       const error = caught as ThrownError;
       // Revert optimistic update on failure
