@@ -173,7 +173,7 @@ const WebhooksContent = ({ scope = 'webhook' }: WebhooksContentProps) => {
       setShowForm(false);
       setEditingWebhook(null);
     } catch (error: unknown) {
-      console.error('Error saving webhook:', error);
+      toast.error(errorMessage(error, 'Failed to save webhook'));
     } finally {
       setFormLoading(false);
     }

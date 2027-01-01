@@ -4,6 +4,7 @@
 // method, the payload or the order of the calls fails here.
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { HttpsError } from "firebase-functions/v2/https";
 import { FakeFirestore } from "./fake-firestore";
 import { clerk, installFakeClerk, item, resetClerk } from "./fake-clerk";
 
@@ -109,6 +110,13 @@ const call = (fn: { run: (request: any) => unknown }, data: Doc) =>
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   fn.run({ data, auth: { uid: USER, token: {} }, rawRequest: { headers: {} } }) as Promise<any>;
 
+/** The callable refused with this code, and with a message the app can show. */
+const refusal = (code: string, message: string) => (err: unknown) => {
+  assert.ok(err instanceof HttpsError, `expected an HttpsError, got ${err}`);
+  assert.deepEqual([err.code, err.message], [code, message]);
+  return true;
+};
+
 const setTier = (tier: string) => {
   clerk.items = tier === "free" ? clerk.items : [item(tier, "active")];
   db.put("users", USER, { tier, subscribedPlanKey: tier === "free" ? "free_user" : tier, tierSource: "clerk", tierUpdatedAt: Date.now() });
@@ -167,7 +175,7 @@ test("save: the plan limit counts the account's webhooks, and stops before any w
   hook("theirs", { userId: OTHER });
   await assert.rejects(
     call(webhooks.saveWebhookSettings, NEW),
-    (err: Error) => err.constructor === Error && /^You have reached the maximum of 1 webhook for your plan\. /.test(err.message),
+    (err: HttpsError) => err instanceof HttpsError && err.code === "resource-exhausted" && /^You have reached the maximum of 1 webhook for your plan\. /.test(err.message),
   );
   assert.deepEqual(log, [["query", "webhooks", [["userId", "==", USER]]]]);
   assert.deepEqual(db.ids("webhooks"), ["mine", "theirs"]);
@@ -186,7 +194,7 @@ test("save: one below the limit passes, at the limit fails", async () => {
   assert.equal(db.ids("webhooks").length, max + 2);
   await assert.rejects(
     call(webhooks.saveWebhookSettings, { ...NEW, url: "https://second.example.com/hook" }),
-    (err: Error) => err.message.startsWith(`You have reached the maximum of ${max} webhooks for your plan. `),
+    (err: HttpsError) => err.code === "resource-exhausted" && err.message.startsWith(`You have reached the maximum of ${max} webhooks for your plan. `),
   );
   assert.equal(db.ids("webhooks").length, max + 2);
 });
@@ -198,9 +206,41 @@ test("save: a URL the account already has is refused, another account's is not",
   log = [];
   await assert.rejects(
     call(webhooks.saveWebhookSettings, NEW),
-    (err: Error) => err.constructor === Error && err.message === "Webhook URL already exists in your list",
+    refusal("already-exists", "Webhook URL already exists in your list"),
   );
   assert.deepEqual(log, [["query", "webhooks", [["userId", "==", USER]]]]);
+});
+
+const BAD_TARGET = "At least one check or folder is required when targeting specific checks";
+
+test("save: bad input is invalid-argument, before any read", async () => {
+  const cases: [Doc, string][] = [
+    [{ ...NEW, url: "not a url" }, "Invalid webhook URL"],
+    [{ ...NEW, url: undefined }, "Invalid webhook URL"],
+    [{ ...NEW, name: "" }, "Name and events are required"],
+    [{ ...NEW, events: [] }, "Name and events are required"],
+    [{ ...NEW, events: ["nonsense"] }, "At least one valid event is required"],
+    [{ ...NEW, checkFilter: { mode: "include" } }, BAD_TARGET],
+  ];
+  for (const [data, message] of cases) {
+    await assert.rejects(call(webhooks.saveWebhookSettings, data), refusal("invalid-argument", message));
+  }
+  assert.deepEqual(log, []);
+});
+
+test("update: bad input is invalid-argument, and nothing is written", async () => {
+  hook("w1");
+  const cases: [Doc, string][] = [
+    [{ url: "not a url" }, "Invalid webhook URL"],
+    [{ events: [] }, "At least one valid event is required"],
+    [{ checkFilter: { mode: "include" } }, BAD_TARGET],
+  ];
+  for (const [data, message] of cases) {
+    log = [];
+    await assert.rejects(call(webhooks.updateWebhookSettings, { id: "w1", ...data }), refusal("invalid-argument", message));
+    assert.deepEqual(log, [["get", "webhooks", "w1"]]);
+  }
+  await assert.rejects(call(webhooks.updateWebhookSettings, { id: 5 }), refusal("invalid-argument", "Webhook ID required"));
 });
 
 // ── updateWebhookSettings ───────────────────────────────────────────────────
@@ -236,26 +276,26 @@ const SINGLE = [
 
 for (const [label, fn, extra] of SINGLE) {
   test(`${label}: no id fails before any read`, async () => {
-    await assert.rejects(call(fn(), { ...extra }), (err: Error) => err.constructor === Error && err.message === "Webhook ID required");
+    await assert.rejects(call(fn(), { ...extra }), refusal("invalid-argument", "Webhook ID required"));
     assert.deepEqual(log, []);
   });
 
   test(`${label}: a missing webhook is "Webhook not found", after one get and no write`, async () => {
-    await assert.rejects(call(fn(), { id: "gone", ...extra }), (err: Error) => err.constructor === Error && err.message === "Webhook not found");
+    await assert.rejects(call(fn(), { id: "gone", ...extra }), refusal("not-found", "Webhook not found"));
     assert.deepEqual(log, [["get", "webhooks", "gone"]]);
   });
 
-  test(`${label}: another account's webhook is "Insufficient permissions", a plain Error, and nothing is written`, async () => {
+  test(`${label}: another account's webhook is "Insufficient permissions", and nothing is written`, async () => {
     hook("theirs", { userId: OTHER });
     const before = structuredClone(stored("theirs"));
-    await assert.rejects(call(fn(), { id: "theirs", ...extra }), (err: Error) => err.constructor === Error && err.message === "Insufficient permissions");
+    await assert.rejects(call(fn(), { id: "theirs", ...extra }), refusal("permission-denied", "Insufficient permissions"));
     assert.deepEqual(log, [["get", "webhooks", "theirs"]]);
     assert.deepEqual(stored("theirs"), before);
   });
 
   test(`${label}: a webhook with no userId is "Insufficient permissions"`, async () => {
     db.put("webhooks", "orphan", { url: "https://orphan.example.com", name: "o" });
-    await assert.rejects(call(fn(), { id: "orphan", ...extra }), (err: Error) => err.constructor === Error && err.message === "Insufficient permissions");
+    await assert.rejects(call(fn(), { id: "orphan", ...extra }), refusal("permission-denied", "Insufficient permissions"));
     assert.deepEqual(log, [["get", "webhooks", "orphan"]]);
   });
 }
@@ -314,14 +354,14 @@ test("bulk delete: only the first ten ids are looked at, in one chunk", async ()
 
 test("bulk delete: an empty or missing list fails before any read", async () => {
   for (const data of [{}, { ids: [] }, { ids: "a" }]) {
-    await assert.rejects(call(webhooks.bulkDeleteWebhooks, data), (err: Error) => err.constructor === Error && err.message === "Webhook IDs array required");
+    await assert.rejects(call(webhooks.bulkDeleteWebhooks, data), refusal("invalid-argument", "Webhook IDs array required"));
   }
   assert.deepEqual(log, []);
 });
 
 test("bulk delete: nothing owned fails after the query, with no batch", async () => {
   hook("theirs", { userId: OTHER });
-  await assert.rejects(call(webhooks.bulkDeleteWebhooks, { ids: ["theirs", "gone"] }), (err: Error) => err.constructor === Error && err.message === "No valid webhooks found to delete");
+  await assert.rejects(call(webhooks.bulkDeleteWebhooks, { ids: ["theirs", "gone"] }), refusal("not-found", "No valid webhooks found to delete"));
   assert.deepEqual(log, [["query", "webhooks", [["userId", "==", USER], ["__name__", "in", ["theirs", "gone"]]]]]);
   assert.deepEqual(db.ids("webhooks"), ["theirs"]);
 });
@@ -348,9 +388,9 @@ test("bulk status: one owned-ids query, one batch of updates with one clock, one
 });
 
 test("bulk status: bad input fails before any read, nothing owned fails after the query", async () => {
-  await assert.rejects(call(webhooks.bulkUpdateWebhookStatus, { ids: [], enabled: true }), (err: Error) => err.message === "Webhook IDs array required");
-  await assert.rejects(call(webhooks.bulkUpdateWebhookStatus, { ids: ["a"], enabled: "yes" }), (err: Error) => err.message === "Enabled status (boolean) required");
+  await assert.rejects(call(webhooks.bulkUpdateWebhookStatus, { ids: [], enabled: true }), refusal("invalid-argument", "Webhook IDs array required"));
+  await assert.rejects(call(webhooks.bulkUpdateWebhookStatus, { ids: ["a"], enabled: "yes" }), refusal("invalid-argument", "Enabled status (boolean) required"));
   assert.deepEqual(log, []);
-  await assert.rejects(call(webhooks.bulkUpdateWebhookStatus, { ids: ["gone"], enabled: true }), (err: Error) => err.constructor === Error && err.message === "No valid webhooks found to update");
+  await assert.rejects(call(webhooks.bulkUpdateWebhookStatus, { ids: ["gone"], enabled: true }), refusal("not-found", "No valid webhooks found to update"));
   assert.deepEqual(log, [["query", "webhooks", [["userId", "==", USER], ["__name__", "in", ["gone"]]]]]);
 });

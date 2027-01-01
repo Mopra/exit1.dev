@@ -2,7 +2,7 @@ import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { FixedWindowRateLimiter } from "./rate-limit";
 import * as logger from "firebase-functions/logger";
 import { getUserEmailFromClerk, getUserTierLive } from "./init";
-import { WebhookCheckFilter } from "./types";
+import { WebhookCheckFilter, WebhookSettings } from "./types";
 import { normalizeEventList } from "./webhook-events";
 import { CONFIG } from "./config";
 import { CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV, RESEND_API_KEY, TELEGRAM_BOT_TOKEN } from "./env";
@@ -33,6 +33,24 @@ import {
   updateWebhookFields,
 } from "./webhooks-repo";
 
+// Every refusal below is an HttpsError: a plain Error reaches the caller as a
+// bare "internal", with no message the app can show.
+
+/** The stored webhook, once it is known to exist and to belong to the account. One read. */
+async function requireOwnedWebhook(id: unknown, accountId: string): Promise<WebhookSettings> {
+  if (typeof id !== "string" || !id) {
+    throw new HttpsError("invalid-argument", "Webhook ID required");
+  }
+  const row = await getWebhookById(id);
+  if (!row) {
+    throw new HttpsError("not-found", "Webhook not found");
+  }
+  if (row.data?.userId !== accountId) {
+    throw new HttpsError("permission-denied", "Insufficient permissions");
+  }
+  return row.data;
+}
+
 // Callable function to save webhook settings
 export const saveWebhookSettings = onCall({
   secrets: [CLERK_SECRET_KEY_PROD, CLERK_SECRET_KEY_DEV, RESEND_API_KEY],
@@ -44,24 +62,24 @@ export const saveWebhookSettings = onCall({
   try {
     new URL(url);
   } catch {
-    throw new Error("Invalid webhook URL");
+    throw new HttpsError("invalid-argument", "Invalid webhook URL");
   }
   if (webhookType === 'telegram') await assertTelegramChatLinked(uid, url);
 
   if (!name || !events || events.length === 0) {
-    throw new Error("Name and events are required");
+    throw new HttpsError("invalid-argument", "Name and events are required");
   }
 
   const normalizedEvents = normalizeEventList(events);
   if (normalizedEvents.length === 0) {
-    throw new Error("At least one valid event is required");
+    throw new HttpsError("invalid-argument", "At least one valid event is required");
   }
 
   const normalizedCheckFilter = normalizeCheckFilter(checkFilter);
   const checkFilterIds = normalizedCheckFilter.checkIds ?? [];
   const checkFilterFolders = normalizedCheckFilter.folderPaths ?? [];
   if (normalizedCheckFilter.mode === 'include' && checkFilterIds.length === 0 && checkFilterFolders.length === 0) {
-    throw new Error("At least one check or folder is required when targeting specific checks");
+    throw new HttpsError("invalid-argument", "At least one check or folder is required when targeting specific checks");
   }
 
   // Get user tier for webhook limit enforcement
@@ -72,19 +90,19 @@ export const saveWebhookSettings = onCall({
   // This reduces 2 Firestore reads to 1
   const userWebhooks = await listWebhooksForAccount(uid);
   if (userWebhooks.length >= maxWebhooks) {
-    // Name the real next tier and its real cap rather than hardcoding one —
+    // Name the real next tier and its real cap rather than hardcoding one:
     // the cheapest upgrade differs by tier and moves whenever we reprice.
     const nextTier = CONFIG.nextTierWithMore(userTier, 'maxWebhooks');
     const upsell = nextTier
       ? `Upgrade to ${nextTier.name} for up to ${nextTier.max} webhooks.`
       : 'Please delete some webhooks before adding new ones.';
-    throw new Error(`You have reached the maximum of ${maxWebhooks} webhook${maxWebhooks === 1 ? '' : 's'} for your plan. ${upsell}`);
+    throw new HttpsError("resource-exhausted", `You have reached the maximum of ${maxWebhooks} webhook${maxWebhooks === 1 ? '' : 's'} for your plan. ${upsell}`);
   }
   
   // Check for duplicate URL in the same query results
   const hasDuplicate = userWebhooks.some(row => row.data.url === url);
   if (hasDuplicate) {
-    throw new Error("Webhook URL already exists in your list");
+    throw new HttpsError("already-exists", "Webhook URL already exists in your list");
   }
 
   const now = Date.now();
@@ -163,26 +181,14 @@ export const updateWebhookSettings = onCall(async (request) => {
   const { id, url, name, events, enabled, secret, headers, webhookType, checkFilter } = request.data || {};
   const uid = await resolveAccountId(request, "write");
 
-  if (!id) {
-    throw new Error("Webhook ID required");
-  }
-
-  // Check if webhook exists and belongs to user
-  const webhookRow = await getWebhookById(id);
-  if (!webhookRow) {
-    throw new Error("Webhook not found");
-  }
-  const webhookData = webhookRow.data;
-  if (webhookData?.userId !== uid) {
-    throw new Error("Insufficient permissions");
-  }
+  const webhookData = await requireOwnedWebhook(id, uid);
 
   // Validate URL if provided
   if (url) {
     try {
       new URL(url);
     } catch {
-      throw new Error("Invalid webhook URL");
+      throw new HttpsError("invalid-argument", "Invalid webhook URL");
     }
   }
   if ((url || webhookType) && (webhookType ?? webhookData.webhookType) === 'telegram') {
@@ -208,7 +214,7 @@ export const updateWebhookSettings = onCall(async (request) => {
     const normalizedEvents = normalizeEventList(events);
     // Allow empty events only when webhook is being disabled
     if (normalizedEvents.length === 0 && enabled !== false) {
-      throw new Error("At least one valid event is required");
+      throw new HttpsError("invalid-argument", "At least one valid event is required");
     }
     updateData.events = normalizedEvents;
   }
@@ -217,7 +223,7 @@ export const updateWebhookSettings = onCall(async (request) => {
     const checkFilterIds = normalizedCheckFilter.checkIds ?? [];
     const checkFilterFolders = normalizedCheckFilter.folderPaths ?? [];
     if (normalizedCheckFilter.mode === 'include' && checkFilterIds.length === 0 && checkFilterFolders.length === 0) {
-      throw new Error("At least one check or folder is required when targeting specific checks");
+      throw new HttpsError("invalid-argument", "At least one check or folder is required when targeting specific checks");
     }
     updateData.checkFilter = normalizedCheckFilter.mode === 'include'
       ? { mode: 'include', checkIds: checkFilterIds, folderPaths: checkFilterFolders }
@@ -237,19 +243,7 @@ export const updateWebhookSettings = onCall(async (request) => {
 export const deleteWebhook = onCall(async (request) => {
   const { id } = request.data || {};
   const uid = await resolveAccountId(request, "write");
-  if (!id) {
-    throw new Error("Webhook ID required");
-  }
-
-  // Check if webhook exists and belongs to user
-  const webhookRow = await getWebhookById(id);
-  if (!webhookRow) {
-    throw new Error("Webhook not found");
-  }
-  const webhookData = webhookRow.data;
-  if (webhookData?.userId !== uid) {
-    throw new Error("Insufficient permissions");
-  }
+  await requireOwnedWebhook(id, uid);
 
   await deleteWebhookDoc(id);
   await notifySettingsEdit(uid);
@@ -263,19 +257,7 @@ const testWebhookLimiter = new FixedWindowRateLimiter({ windowMs: 60_000 });
 export const testWebhook = onCall({ secrets: [TELEGRAM_BOT_TOKEN] }, async (request) => {
   const { id } = request.data || {};
   const uid = await resolveAccountId(request, "write");
-  if (!id) {
-    throw new Error("Webhook ID required");
-  }
-
-  // Check if webhook exists and belongs to user
-  const webhookRow = await getWebhookById(id);
-  if (!webhookRow) {
-    throw new Error("Webhook not found");
-  }
-  const webhookData = webhookRow.data;
-  if (webhookData?.userId !== uid) {
-    throw new Error("Insufficient permissions");
-  }
+  const webhookData = await requireOwnedWebhook(id, uid);
 
   // Each test makes an outbound request from our servers to a URL the user
   // chose, so it is limited per account.
@@ -528,7 +510,7 @@ export const bulkDeleteWebhooks = onCall(async (request) => {
   const { ids } = request.data || {};
   const uid = await resolveAccountId(request, "write");
   if (!Array.isArray(ids) || ids.length === 0) {
-    throw new Error("Webhook IDs array required");
+    throw new HttpsError("invalid-argument", "Webhook IDs array required");
   }
 
   // Limit batch size to prevent abuse
@@ -548,7 +530,7 @@ export const bulkDeleteWebhooks = onCall(async (request) => {
   }
 
   if (validIds.length === 0) {
-    throw new Error("No valid webhooks found to delete");
+    throw new HttpsError("not-found", "No valid webhooks found to delete");
   }
 
   // Batch delete all valid webhooks
@@ -567,10 +549,10 @@ export const bulkUpdateWebhookStatus = onCall(async (request) => {
   const { ids, enabled } = request.data || {};
   const uid = await resolveAccountId(request, "write");
   if (!Array.isArray(ids) || ids.length === 0) {
-    throw new Error("Webhook IDs array required");
+    throw new HttpsError("invalid-argument", "Webhook IDs array required");
   }
   if (typeof enabled !== 'boolean') {
-    throw new Error("Enabled status (boolean) required");
+    throw new HttpsError("invalid-argument", "Enabled status (boolean) required");
   }
 
   // Limit batch size to prevent abuse
@@ -590,7 +572,7 @@ export const bulkUpdateWebhookStatus = onCall(async (request) => {
   }
 
   if (validIds.length === 0) {
-    throw new Error("No valid webhooks found to update");
+    throw new HttpsError("not-found", "No valid webhooks found to update");
   }
 
   // Batch update all valid webhooks
