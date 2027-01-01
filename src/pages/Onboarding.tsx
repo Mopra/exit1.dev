@@ -71,6 +71,8 @@ import { warnBeforeLeaving } from '@/lib/leave-warning';
 import { speedUpSites } from '@/lib/speed-up';
 import { cn } from '@/lib/utils';
 import { safeRedirectPath } from '@/lib/safe-redirect';
+import { billingPlansHref } from '@/lib/billing-links';
+import { chosenPlanTooSmall, recommendForSites } from '@/lib/plan-for-sites';
 import { chosenPlanFromNext } from '@/lib/plan-link';
 import {
   trackBeginCheckout,
@@ -731,7 +733,8 @@ export default function Onboarding() {
   };
 
   const handlePaidFallback = (choice: Exclude<PlanKey, 'free'>) => {
-    void runSubmitAndFinish(choice, '/billing');
+    // Billing opens on the card and the period that were clicked here.
+    void runSubmitAndFinish(choice, `${billingPlansHref(choice)}&period=${billingPeriod}`);
   };
 
   const handleBeginCheckout = (choice: Exclude<PlanKey, 'free'>) => {
@@ -847,11 +850,13 @@ export default function Onboarding() {
     ? 'max-w-2xl'
     : 'max-w-7xl';
 
-  // Which card to badge as recommended, from the answers given two screens earlier.
-  const recommendation = recommendPlan({
-    useCases: answers.useCases,
-    teamSize: answers.teamSize,
-  });
+  // Which card to badge as recommended, from the survey answers and the sites
+  // added on the way here.
+  const sitesAdded = listRoom.added;
+  const recommendation = recommendForSites(
+    recommendPlan({ useCases: answers.useCases, teamSize: answers.teamSize }),
+    sitesAdded,
+  );
   const chosenEntry = chosen ? findPlanEntry(chosen.plan) : null;
   const highlightedPlan = chosen?.plan ?? recommendation.recommended;
 
@@ -1335,6 +1340,7 @@ export default function Onboarding() {
                         : `$${chosenEntry.priceMonthly}/month`
                     }.`
                   : recommendation.reason}{' '}
+                {chosenEntry && chosenPlanTooSmall(chosenEntry.key, sitesAdded)}{' '}
                 You can change this anytime.
               </p>
             </div>

@@ -173,9 +173,9 @@ export function paidCtaLabel(entry: PlanMatrixEntry, accountEligible: boolean): 
 export const TRIAL_TERMS = "Card needed, nothing charged today."
 
 /**
- * Reassurance line rendered under a trial CTA, e.g. "7 days free, then $20/mo."
- * plus the card terms. Returns null when this checkout gives no trial. The price
- * quoted matches what `PlanPrice` shows for the same period.
+ * Reassurance line rendered under a trial CTA, e.g. "7 days free, then $84 a
+ * year." plus the card terms. Returns null when this checkout gives no trial. It
+ * names the amount of the first charge, so a yearly plan never reads as monthly.
  */
 export function trialNote(
   entry: PlanMatrixEntry,
@@ -183,7 +183,8 @@ export function trialNote(
   accountEligible: boolean,
 ): string | null {
   if (!offersTrial(entry, accountEligible)) return null
-  return `${TRIAL_DAYS} days free, then $${effectiveMonthlyPrice(entry, period)}/mo. ${TRIAL_TERMS}`
+  const firstCharge = period === "annual" ? `$${entry.priceAnnual} a year` : `$${entry.priceMonthly} a month`
+  return `${TRIAL_DAYS} days free, then ${firstCharge}. ${TRIAL_TERMS}`
 }
 
 /**
@@ -198,14 +199,6 @@ export function trialPrompt(
   const entry = findPlanEntry(target)
   if (!offersTrial(entry, accountEligible)) return null
   return { label: `Try ${entry.name} free for ${TRIAL_DAYS} days`, terms: TRIAL_TERMS }
-}
-
-/** Monthly-equivalent price for a period, matching what `PlanPrice` renders. */
-export function effectiveMonthlyPrice(
-  entry: PlanMatrixEntry,
-  period: BillingPeriod,
-): number {
-  return period === "annual" ? Math.round(entry.priceAnnual / 12) : entry.priceMonthly
 }
 
 /** What a purchase is worth over twelve months. Used as the GA4 `value`. */

@@ -45,7 +45,12 @@ test("cards: trial wording only for an eligible account, and it names the card",
   assert.equal(paidCtaLabel(nano, false), "Get Nano")
   assert.equal(
     trialNote(nano, "month", true),
-    "7 days free, then $9/mo. Card needed, nothing charged today.",
+    "7 days free, then $9 a month. Card needed, nothing charged today.",
+  )
+  // Yearly names the whole first charge, not the price divided by twelve.
+  assert.equal(
+    trialNote(nano, "annual", true),
+    "7 days free, then $84 a year. Card needed, nothing charged today.",
   )
   assert.equal(trialNote(nano, "month", false), null)
   assert.equal(trialNote(findPlanEntry("free"), "month", true), null)
