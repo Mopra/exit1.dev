@@ -114,7 +114,7 @@ const answers = new Map<string, unknown>();
 for (const name of [
   "getCheckHistory", "getUptimeFromDailySummaries", "getPreAggregatedDailySummary",
   "getCheckHistoryForStats", "listAccountsWithOldHistory", "listAccountsWithOldSummaries", "purgeOldCheckHistory",
-  "purgeOldDailySummaries",
+  "purgeOldDailySummaries", "listAccountsWithOldReports", "purgeOldReports",
 ]) {
   assert.equal(typeof bigquery[name], "function", `bigquery.${name} exists`);
   bigquery[name] = async (...args: unknown[]) => {
@@ -309,6 +309,7 @@ test("the purge reads user docs in chunks of 300 with a field mask and asks for 
   const rows = candidates.map((userId) => ({ userId, oldestMs: fillers.includes(userId) ? now - DAY : old }));
   stubBigQuery("listAccountsWithOldHistory", rows);
   stubBigQuery("listAccountsWithOldSummaries", []);
+  stubBigQuery("listAccountsWithOldReports", []);
   stubBigQuery("purgeOldCheckHistory", 7);
   stubBigQuery("purgeOldDailySummaries", 0);
 

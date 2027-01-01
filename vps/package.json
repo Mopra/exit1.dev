@@ -9,7 +9,7 @@
     "prebuild": "node scripts/check-ws-protocol.mjs",
     "build": "tsc",
     "start": "node lib/runner.js",
-    "test": "tsx --test src/__tests__/*.test.ts",
+    "test": "tsx --require ../functions/scripts/test-offline.cjs --test src/__tests__/*.test.ts",
     "dev": "tsx src/runner.ts",
     "deploy:mode:on": "node scripts/deploy-mode.mjs enable",
     "deploy:mode:off": "node scripts/deploy-mode.mjs disable",

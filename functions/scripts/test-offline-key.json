@@ -1,0 +1,6 @@
+{
+  "type": "authorized_user",
+  "client_id": "offline-test.invalid",
+  "client_secret": "not-a-secret",
+  "refresh_token": "not-a-token"
+}

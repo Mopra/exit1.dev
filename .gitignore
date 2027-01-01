@@ -61,6 +61,8 @@ functions/scripts/*
 !functions/scripts/deploy-safety.mjs
 !functions/scripts/predeploy.mjs
 !functions/scripts/deploy-history-check.mjs
+!functions/scripts/test-offline.cjs
+!functions/scripts/test-offline-key.json
 !functions/scripts/__tests__/
 functions/scripts/__tests__/*
 !functions/scripts/__tests__/*.test.mjs
