@@ -95,7 +95,8 @@ export function readAddress(raw: string, wantedType: CheckType): { url: string; 
     url = `${scheme === 'ws' || scheme === 'http' ? 'ws' : 'wss'}://${bare}`;
   }
   try {
-    new URL(url);
+    // "https://https://acme.com" and "https:/acme.com" would watch a host called "https".
+    if (/^https?$/.test(new URL(url).hostname)) return { problem: 'Write https:// once, like https://acme.com.' };
     return { url, type };
   } catch {
     return { problem: 'This is not a valid address.' };

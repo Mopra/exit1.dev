@@ -64,9 +64,9 @@ import {
 import { DEFAULT_NOTIFICATION_EVENTS } from '@/lib/notification-shared';
 import { getMinCheckIntervalSecondsForTier, getTierLimits } from '@/lib/subscription';
 import { addInBatches, settleLostReplies } from '@/lib/bulk-add';
-import { nameFromUrl, type LeftOutRow } from '@/lib/bulk-import';
+import { nameFromUrl, readAddress, type LeftOutRow } from '@/lib/bulk-import';
 import { MAX_IMPORT_PER_DAY } from '@/lib/uptimerobot-import';
-import { addingLine, countSites, fieldValue, isList, limitNotes, listSummary, readSiteList, retryLine, roomFor } from '@/lib/site-list';
+import { addingLine, countSites, fieldValue, isList, limitNotes, listSummary, readSiteList, retryLine, roomFor, type FieldState } from '@/lib/site-list';
 import { warnBeforeLeaving } from '@/lib/leave-warning';
 import { speedUpSites } from '@/lib/speed-up';
 import { cn } from '@/lib/utils';
@@ -359,7 +359,8 @@ export default function Onboarding() {
   // What is left of a list is still a list, also when it is one site.
   const [retryingList, setRetryingList] = useState(false);
   const pastedList = isList(siteList) || (retryingList && firstCheckUrl.trim() !== '');
-  const schemeAddedRef = useRef(false);
+  // Read while typing, before React has drawn the last letter.
+  const fieldRef = useRef<FieldState>({ value: firstCheckUrl, added: false });
   const [addedSites, setAddedSites] = useState<{ id?: string; url: string; name: string }[]>([]);
   const [listProgress, setListProgress] = useState(0);
   const [listOutcome, setListOutcome] = useState<
@@ -394,8 +395,8 @@ export default function Onboarding() {
   const handleFirstCheckUrlChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const typed = e.target.value;
     const caret = e.target.selectionStart ?? typed.length;
-    const { value, added } = fieldValue(typed, schemeAddedRef.current);
-    schemeAddedRef.current = added;
+    fieldRef.current = fieldValue(typed, fieldRef.current);
+    const { value } = fieldRef.current;
 
     if (value !== typed) {
       const newCaret = Math.max(0, caret + value.length - typed.length);
@@ -415,6 +416,13 @@ export default function Onboarding() {
     if (!url) return;
     if (!/^https?:\/\//i.test(url)) {
       url = `https://${url}`;
+    }
+
+    // The server takes "https://https://acme.com" and then watches a host called "https".
+    const address = readAddress(url, 'website');
+    if ('problem' in address && /^https?:\/\/https?(?:[:/]|$)/i.test(url)) {
+      setFirstCheckError(address.problem);
+      return;
     }
 
     setFirstCheckLoading(true);
@@ -510,7 +518,8 @@ export default function Onboarding() {
   };
 
   const fixSiteList = () => {
-    setFirstCheckUrl(listOutcome?.toFix.join('\n') ?? '');
+    fieldRef.current = { value: listOutcome?.toFix.join('\n') ?? '', added: false };
+    setFirstCheckUrl(fieldRef.current.value);
     setListOutcome(null);
     setRetryingList(true);
     requestAnimationFrame(() => firstCheckInputRef.current?.focus());

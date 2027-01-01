@@ -93,13 +93,51 @@ test("a name that looks like a domain is never saved as a site", () => {
   ])
 })
 
-test("https:// that the field added is taken off again when a list is typed", () => {
-  assert.deepEqual(fieldValue("a", false), { value: "https://a", added: true })
-  assert.deepEqual(fieldValue("https://acme.dk", true), { value: "https://acme.dk", added: true })
-  assert.deepEqual(fieldValue("https://acme.dk,", true), { value: "acme.dk,", added: false })
-  assert.deepEqual(fieldValue("https://acme.dk/my page", false), { value: "https://acme.dk/my page", added: false })
-  assert.deepEqual(fieldValue("acme.dk, beta.com", false), { value: "acme.dk, beta.com", added: false })
-  assert.deepEqual(fieldValue("", true), { value: "", added: false })
+/** Every state of the field while `text` is typed letter by letter. */
+function type(text: string, from = { value: "", added: false }) {
+  let field = from
+  for (const letter of text) field = fieldValue(field.value + letter, field)
+  return field
+}
+
+test("typing by hand never gives a double https://", () => {
+  for (const [typed, value] of [
+    ["acme.com", "https://acme.com"],
+    ["https://acme.com", "https://acme.com"],
+    ["http://acme.com/a", "http://acme.com/a"],
+    ["HTTPS://acme.com", "HTTPS://acme.com"],
+    ["httpbin.org", "https://httpbin.org"],
+    ["acme.dk, beta.com", "acme.dk, beta.com"],
+    ["https://acme.dk, beta.com", "https://acme.dk, beta.com"],
+  ]) assert.equal(type(typed).value, value)
+  // Pasted after the https:// that stands there already.
+  assert.equal(fieldValue("https://https://acme.com", { value: "https://", added: true }).value, "https://acme.com")
+  // The first letter deleted and typed again.
+  const again = fieldValue("https://", type("a"))
+  assert.equal(type("beta.dk, acme.dk", again).value, "beta.dk, acme.dk")
+  // Half of it taken away with Backspace.
+  assert.equal(fieldValue("https:/acme.com", { value: "https://acme.com", added: true }).value, "https:/acme.com")
+  assert.equal(fieldValue("", { value: "https://a", added: true }).value, "")
+})
+
+test("a list pasted over what was typed keeps its own scheme", () => {
+  for (const list of ["http://acme.dk\nbeta.com", "https://acme.dk, Acme", "http://acme.dk/my page"]) {
+    assert.equal(fieldValue(list, type("x")).value, list)
+  }
+})
+
+test("the titles of an UptimeRobot sheet give the names", () => {
+  const rows = (titles: string) => read(`${titles}\nHTTP,https://acme.dk/a,Acme shop,300`)
+  for (const titles of ["Type,URL/IP,Friendly Name,Interval", "type,url_ip,friendly_name,interval", "Type,Website URL,Name,Interval", "Type,Website,Friendly Name,Interval", "Type,Domain,Name,Interval", "Type,Site,Client,Interval"]) {
+    assert.deepEqual(rows(titles), ["https://acme.dk/a (Acme shop)"], titles)
+  }
+})
+
+test("a list with capitals is read", () => {
+  check([
+    ["Acme.com, Beta.com", ["https://Acme.com (acme.com)", "https://Beta.com (beta.com)"]],
+    ["Hotels.com, hotels.dk", ["not read: Hotels.com, hotels.dk"]],
+  ])
 })
 
 test("a site that failed can be read again", () => {

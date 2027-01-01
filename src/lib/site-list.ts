@@ -23,10 +23,10 @@ export interface SiteList {
 
 /** Titles of a column with addresses. */
 const ADDRESS_TITLES = new Set([
-  'url', 'urls', 'website', 'websites', 'web site', 'site', 'sites', 'domain', 'domains', 'domain name',
+  'url', 'urls', 'url/ip', 'url ip', 'website url', 'website', 'websites', 'web site', 'site', 'sites', 'domain', 'domains', 'domain name',
   'address', 'web address', 'link', 'links', 'host', 'hostname',
 ]);
-const NAME_TITLES = new Set(['name', 'client', 'clients', 'customer', 'customers']);
+const NAME_TITLES = new Set(['name', 'friendly name', 'client', 'clients', 'customer', 'customers']);
 
 const NO_ADDRESS = 'There is no web address here.';
 const EMAIL_ADDRESS = 'This is an email address.';
@@ -71,7 +71,9 @@ function readLine(line: string): ReadLine {
   const sites = withScheme.length > 0 ? withScheme : all;
   if (sites.length === 0) return notRead(line, /[^\s@]@[^\s@]+\.\w/.test(line) ? EMAIL_ADDRESS : NO_ADDRESS);
   // "Hotels.com, hotels.dk" and "Hotels.com Group<tab>hotels.dk": no scheme tells the name from the site.
-  const canBeNames = all.length > 1 && all.some(({ address }) => /^[A-Z][^A-Z]*$/.test(address));
+  // When all are written that way, as in "Acme.com, Beta.com", it is just how they write.
+  const capitals = all.filter(({ address }) => /^[A-Z][^A-Z]*$/.test(address)).length;
+  const canBeNames = capitals > 0 && capitals < all.length;
   if (withScheme.length === 0 && (canBeNames || cells.some((cell) => !isAddress(cell) && mentionsAddress(cell.text)))) {
     return notRead(line, NOT_CERTAIN);
   }
@@ -100,7 +102,7 @@ function readLine(line: string): ReadLine {
 /** How to read the rows under a line with column titles, or null when it is no such line. */
 function readTitles(line: string): ((row: string) => ReadLine) | null {
   for (const separator of ['\t', ',', ';']) {
-    const titles = parseCSVLine(line, separator).map((title) => title.toLowerCase());
+    const titles = parseCSVLine(line, separator).map((title) => title.toLowerCase().replace(/_/g, ' '));
     const site = titles.findIndex((title) => ADDRESS_TITLES.has(title));
     if (site < 0 || titles.some((title) => mentionsAddress(title))) continue;
     if (titles.length === 1) return readLine;
@@ -150,15 +152,26 @@ export function readSiteList(content: string): SiteList {
 /** A single address goes the quick way with a live check. All else is shown before it is added. */
 export const isList = ({ asTyped }: SiteList): boolean => !asTyped;
 
+/** The text in the field, and whether the https:// in front of it is ours. */
+export interface FieldState {
+  value: string;
+  added: boolean;
+}
+
 /**
- * The field puts https:// before an address while it is typed, and takes its own
- * https:// off again when it turns out to be a list. `added` says it is there.
+ * The field puts https:// before an address while it is typed. It takes its own
+ * off again when someone types theirs, or when it turns out to be a list.
  */
-export function fieldValue(value: string, added: boolean): { value: string; added: boolean } {
-  const startsWithScheme = /^https?:\/\//i.test(value);
-  const isMore = /[\s,;|"<(]/.test(value);
-  if (startsWithScheme) return added && isMore ? { value: value.replace(/^https?:\/\//i, ''), added: false } : { value, added };
-  return value && !isMore ? { value: `https://${value}`, added: true } : { value, added: false };
+export function fieldValue(typed: string, before: FieldState): FieldState {
+  const isMore = /[\s,;|"<(]/.test(typed);
+  if (/^https?:\/\/https?:\/\//i.test(typed)) return { value: typed.replace(/^https?:\/\//i, ''), added: false };
+  // In a list pasted over what was there, the scheme is not ours. The first letter tells.
+  const added = before.added && /^https:\/\//.test(typed)
+    && (typed.length <= before.value.length + 1 || typed.startsWith(before.value.slice(0, 'https://'.length + 1)));
+  if (added) return isMore ? { value: typed.slice('https://'.length), added: false } : { value: typed, added };
+  // "https:/" is one that is being changed by hand.
+  if (!typed || isMore || /^https?:/i.test(typed)) return { value: typed, added: false };
+  return { value: `https://${typed}`, added: true };
 }
 
 /** A site that was not added, as a line that reads back to the same site. */

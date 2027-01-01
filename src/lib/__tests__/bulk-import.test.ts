@@ -242,3 +242,11 @@ test("websites, API checks and redirects are read as before", () => {
   assert.deepEqual(api.requestHeaders, { Authorization: "Bearer TOKEN" })
   assert.ok(contentLooksLikeCSV("name,url\nA,example.com"))
 })
+
+test("a scheme written twice is refused, for its host would be \"https\"", () => {
+  for (const raw of ["https://https://acme.com", "https://http://acme.com", "https:/acme.com", "https//acme.com"]) {
+    assert.ok("problem" in readAddress(raw, "website"), raw)
+  }
+  assert.deepEqual(readAddress("https://httpbin.org", "website"), { url: "https://httpbin.org", type: "website" })
+  assert.deepEqual(parsePlainText("https://https://acme.com\nacme.dk", "website").leftOut.map((row) => row.address), ["https://https://acme.com"])
+})
