@@ -11,6 +11,7 @@ import { Website } from "./types";
 import { CONFIG } from "./config";
 import { getDefaultExpectedStatusCodes, getDefaultHttpMethod } from "./check-defaults";
 import { insertCheckHistory, BigQueryCheckHistory } from './bigquery';
+import { certificateValidity } from './certificate-validity';
 import { checkSecurityAndExpiry } from './security-utils.js';
 import { buildTargetMetadataBestEffort, extractEdgeHints, TargetMetadata } from "./target-metadata";
 import { cachedLookup } from "./dns-cache";
@@ -19,7 +20,7 @@ import { DnsRecordType } from "./types";
 import { normalizeDnsValues } from "./dns-normalize";
 import {
   BODY_SILENCE_MS, BODY_SNIPPET_BYTES, bodyReadLimit, earlyOutcomeTest, evaluateResponseValidation,
-  type BodyCut,
+  hasBodyRules, whyNoBodyPossible, type BodyCut,
 } from "./response-validation";
 import { keepsCustomHeaders } from "./redirect-headers-policy";
 import type { RuleCheck } from "./unsettled-rule-policy";
@@ -101,20 +102,18 @@ const processPeerCertificate = (
   error?: string;
 } | null => {
   if (!cert || Object.keys(cert).length === 0) return null;
-  const now = Date.now();
   const validFrom = new Date(cert.valid_from).getTime();
   const validTo = new Date(cert.valid_to).getTime();
-  const daysUntilExpiry = Math.ceil((validTo - now) / (1000 * 60 * 60 * 24));
-  const isValid = now >= validFrom && now <= validTo;
+  const { valid, daysUntilExpiry, error } = certificateValidity(validFrom, validTo, Date.now());
 
   return {
-    valid: isValid,
+    valid,
     issuer: cert.issuer?.CN || cert.issuer?.O || "Unknown",
     subject: cert.subject?.CN || cert.subject?.O || hostname,
     validFrom,
     validTo,
     daysUntilExpiry,
-    ...(!isValid ? { error: `Certificate expired ${Math.abs(daysUntilExpiry)} days ago` } : {}),
+    ...(error ? { error } : {}),
   };
 };
 
@@ -297,8 +296,9 @@ const readBodySnippet = (
       const finishedAt = endedAt ?? Date.now();
       if (chunks.length === 0) {
         // Compressed bytes came in but none of them could be unpacked before we
-        // stopped: an empty start of a response, which settles no rule.
-        const nothingUnpacked = end !== "complete" && wireBytes > 0;
+        // stopped, or the connection broke off right after the headers: an
+        // empty start of a response, not an empty response.
+        const nothingUnpacked = end !== "complete";
         resolve({
           ...(nothingUnpacked ? { body: "", cut: { bytes: wireBytes, why: end } } : {}),
           firstByteAt: firstByteAt ?? fallbackFirstByteAt,
@@ -881,6 +881,23 @@ export const createCheckHistoryRecord = (website: Website, checkResult: {
   };
 };
 
+/**
+ * Turns an online result offline when it came slower than the check allows.
+ * Every place that judges a probe applies it: the schedule, "check now" and the
+ * runner that answers a peer.
+ */
+export const applyResponseTimeLimit = (
+  check: { responseTimeLimit?: unknown },
+  result: { status: string; responseTime: number; detailedStatus?: string; error?: string },
+): boolean => {
+  const limitMs = check.responseTimeLimit;
+  if (result.status !== 'online' || typeof limitMs !== 'number' || limitMs <= 0 || !(result.responseTime > limitMs)) return false;
+  result.status = 'offline';
+  result.detailedStatus = 'DOWN';
+  result.error = `Response time ${result.responseTime}ms exceeded limit of ${limitMs}ms`;
+  return true;
+};
+
 // Store a check history record in BigQuery (caller controls frequency)
 export const storeCheckHistory = async (website: Website, checkResult: {
   status: 'online' | 'offline' | 'degraded';
@@ -912,10 +929,10 @@ export const storeCheckHistory = async (website: Website, checkResult: {
   edgeRayId?: string;
   edgeHeadersJson?: string;
   responseBodySample?: string;
-}) => {
+}, maintenance?: boolean, opts?: Parameters<typeof createCheckHistoryRecord>[3]) => {
   try {
     // Use helper to create record (DRY principle)
-    const record = createCheckHistoryRecord(website, checkResult);
+    const record = createCheckHistoryRecord(website, checkResult, maintenance, opts);
     // Enqueue to BigQuery buffer - retries happen during flush, not here
     await insertCheckHistory(record);
   } catch (error) {
@@ -1334,6 +1351,19 @@ export async function checkRestEndpoint(
       httpResult = await runRequest(requestUrl, false, false, "HEAD");
     }
 
+    // OPTIMIZATION (Step 5): Extract SSL cert from HTTP socket for HTTPS URLs with stale cache.
+    // This avoids opening a separate TLS connection just to read the certificate.
+    // Before any redirect is followed: the certificate of the check is that of
+    // its own host, not of the site it ends up at.
+    if (!sslFresh && isHttpsUrl && CONFIG.ENABLE_SECURITY_LOOKUPS && !securityChecks.sslCertificate && httpResult.peerCertificate) {
+      const urlHostname = new URL(website.url).hostname;
+      const processed = processPeerCertificate(httpResult.peerCertificate, urlHostname);
+      if (processed) {
+        securityChecks = { sslCertificate: processed };
+        securityMetadataLastChecked = now;
+      }
+    }
+
     // Step 11b: Follow redirect chain when maxRedirects > 0.
     // Uses a wall-clock deadline so the total time for all hops is bounded.
     const maxRedirects = website.maxRedirects ?? 0;
@@ -1428,16 +1458,6 @@ export async function checkRestEndpoint(
     }
     const wafBlock = detectWafBlock(httpResult.statusCode, httpResult.headers, httpResult.bodySnippet);
 
-    // OPTIMIZATION (Step 5): Extract SSL cert from HTTP socket for HTTPS URLs with stale cache.
-    // This avoids opening a separate TLS connection just to read the certificate.
-    if (!sslFresh && isHttpsUrl && CONFIG.ENABLE_SECURITY_LOOKUPS && !securityChecks.sslCertificate && httpResult.peerCertificate) {
-      const urlHostname = new URL(website.url).hostname;
-      const processed = processPeerCertificate(httpResult.peerCertificate, urlHostname);
-      if (processed) {
-        securityChecks = { sslCertificate: processed };
-        securityMetadataLastChecked = now;
-      }
-    }
     const sslCertificate = securityChecks.sslCertificate;
 
     const responseTime = httpResult.timings.totalMs;
@@ -1460,7 +1480,15 @@ export async function checkRestEndpoint(
     let bodyValidationPassed = true;
     let bodyValidationReason: string | undefined;
     let ruleCheck: RuleCheck | undefined;
-    if ((httpResult.body || httpResult.bodyCut) && website.responseValidation) {
+    const noBodyReason = hasBodyRules(website.responseValidation)
+      ? whyNoBodyPossible(httpResult.usedMethod, httpResult.statusCode)
+      : null;
+    if (noBodyReason) {
+      // Not checked, so no reason to call the site down. The next probe ends the same way.
+      ruleCheck = "unsettled_limit";
+      bodyValidationReason = noBodyReason;
+    } else if (httpResult.bodyRead && website.responseValidation) {
+      // An empty body that really arrived is judged like any other.
       const result = evaluateResponseValidation(
         httpResult.body ?? "",
         website.responseValidation,

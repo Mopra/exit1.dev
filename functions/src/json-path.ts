@@ -2,9 +2,10 @@
  * Minimal, dependency-free JSONPath resolver + assertion helper.
  *
  * Deliberately supports only the subset needed to validate LLM / REST API JSON
- * responses: dot paths (`$.a.b`), numeric array indices (`$.a[0].b`), and
- * bracket-quoted keys (`$['a-b'].c`). It does NOT support wildcards, recursive
- * descent (`..`), filters, or slices.
+ * responses: dot paths (`$.a.b`), numeric array indices (`$.a[0].b`),
+ * bracket-quoted keys (`$['a-b'].c`) and the length of an array
+ * (`$.items.length`). It does NOT support wildcards, recursive descent (`..`),
+ * filters, or slices.
  *
  * Why a hand-rolled subset instead of a JSONPath library: this code runs against
  * untrusted upstream response bodies on both Cloud Functions and the VPS runner
@@ -123,8 +124,11 @@ export function resolveJsonPath(root: unknown, path: string): unknown {
     if (typeof seg === "number") {
       if (!Array.isArray(current)) return undefined;
       current = current[seg];
+    } else if (Array.isArray(current)) {
+      if (seg !== "length") return undefined;
+      current = current.length;
     } else {
-      if (typeof current !== "object" || Array.isArray(current)) return undefined;
+      if (typeof current !== "object") return undefined;
       current = (current as Record<string, unknown>)[seg];
     }
   }

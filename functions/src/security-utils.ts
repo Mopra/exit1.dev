@@ -2,6 +2,7 @@ import * as logger from "firebase-functions/logger";
 import * as tls from "tls";
 import { URL } from "url";
 import { CONFIG } from "./config";
+import { certificateValidity } from "./certificate-validity";
 import { assertPublicHost, guardedSystemLookupOption } from "./ssrf-guard";
 
 export async function checkSSLCertificate(url: string): Promise<{
@@ -56,12 +57,9 @@ export async function checkSSLCertificate(url: string): Promise<{
           return;
         }
 
-        const now = Date.now();
         const validFrom = new Date(cert.valid_from).getTime();
         const validTo = new Date(cert.valid_to).getTime();
-        const daysUntilExpiry = Math.ceil((validTo - now) / (1000 * 60 * 60 * 24));
-
-        const isValid = now >= validFrom && now <= validTo;
+        const { valid, daysUntilExpiry, error } = certificateValidity(validFrom, validTo, Date.now());
 
         socket.destroy();
 
@@ -74,7 +72,7 @@ export async function checkSSLCertificate(url: string): Promise<{
           daysUntilExpiry: number;
           error?: string;
         } = {
-          valid: isValid,
+          valid,
           issuer: cert.issuer?.CN || cert.issuer?.O || "Unknown",
           subject: cert.subject?.CN || cert.subject?.O || hostname,
           validFrom,
@@ -82,9 +80,7 @@ export async function checkSSLCertificate(url: string): Promise<{
           daysUntilExpiry,
         };
 
-        if (!isValid) {
-          sslData.error = `Certificate expired ${Math.abs(daysUntilExpiry)} days ago`;
-        }
+        if (error) sslData.error = error;
 
         resolve(sslData);
       });

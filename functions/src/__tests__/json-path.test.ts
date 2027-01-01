@@ -83,3 +83,16 @@ test("assertJsonPath: invalid path fails closed with a reason", () => {
   assert.equal(r.passed, false);
   assert.match(r.reason ?? "", /Unsupported or invalid JSONPath/);
 });
+
+test("the length of an array", () => {
+  const body = { items: [1, 2], data: { length: 7 }, name: "abc" };
+  assert.equal(assertJsonPath(body, "$.items.length", "equals", "2").passed, true);
+  assert.equal(assertJsonPath(body, "$.items.length", "greater_than", 0).passed, true);
+  assert.equal(assertJsonPath({ items: [] }, "$.items.length", "greater_than", 0).passed, false);
+  assert.equal(assertJsonPath([1, 2, 3], "$.length", "equals", 3).passed, true);
+  assert.equal(assertJsonPath(body, "$['items']['length']", "equals", 2).passed, true);
+  // A key of that name still wins on an object, and text has no length here.
+  assert.equal(assertJsonPath(body, "$.data.length", "equals", 7).passed, true);
+  assert.equal(assertJsonPath(body, "$.name.length", "exists").passed, false);
+  assert.equal(assertJsonPath(body, "$.items.size", "exists").passed, false);
+});

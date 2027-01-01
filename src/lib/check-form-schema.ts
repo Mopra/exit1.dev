@@ -102,6 +102,18 @@ export function toFormJsonAssertions(rv: ResponseValidation | undefined): FormJs
   return rows.length ? rows : [EMPTY_JSON_ASSERTION];
 }
 
+export const HEAD_WITH_RULES_MESSAGE =
+  "A HEAD request gets no response body, so your text and JSON rules can't be checked. Use GET, or remove the rules.";
+
+/** True when the check would send HEAD and also look for something in the body. */
+export const asksBodyOfHead = (httpMethod: string | undefined, validation: ResponseValidation | undefined): boolean =>
+  httpMethod === 'HEAD' && Boolean(
+    validation?.containsText?.length ||
+    validation?.notContainsText?.length ||
+    validation?.jsonPath ||
+    validation?.jsonAssertions?.length
+  );
+
 export const splitCommaList = (v: string | undefined): string[] =>
   (v ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 

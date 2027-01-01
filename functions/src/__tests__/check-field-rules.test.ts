@@ -11,6 +11,7 @@ import {
   readPublicFields,
   readRedirectValidation,
   refusal,
+  refuseHeadWithBodyRules,
   refuseMaxRedirects,
   refuseSeverity,
 } from "../check-field-rules";
@@ -132,8 +133,24 @@ test("a check starts its DNS state empty, with the record types it was asked to 
 
 // ── Layering ────────────────────────────────────────────────────────────────
 
-test("the field rules import nothing at all", () => {
+test("the field rules import only the pure body rules", () => {
   const compiled = readFileSync(join(__dirname, "..", "check-field-rules.js"), "utf8");
-  assert.deepEqual([...compiled.matchAll(/require\("([^"]+)"\)/g)], []);
+  assert.deepEqual([...compiled.matchAll(/require\("([^"]+)"\)/g)].map((m) => m[1]), ["./response-validation"]);
   assert.ok(!compiled.includes("HttpsError"));
+});
+
+test("HEAD with a text or JSON rule is refused, unless the check already had both", () => {
+  const rule = { containsText: ["ok"] };
+  const both = { type: "website" as const, httpMethod: "HEAD", responseValidation: rule };
+  assert.equal(refuseHeadWithBodyRules(both)?.code, "invalid-argument");
+  assert.match(refuseHeadWithBodyRules({ ...both, httpMethod: "head", responseValidation: { jsonPath: "$.a" } })?.reason ?? "", /Use GET/);
+  // Allowed: no rules, another method, a type that sends no HTTP request.
+  assert.equal(refuseHeadWithBodyRules({ ...both, responseValidation: {} }), null);
+  assert.equal(refuseHeadWithBodyRules({ ...both, responseValidation: null }), null);
+  assert.equal(refuseHeadWithBodyRules({ ...both, httpMethod: "GET" }), null);
+  assert.equal(refuseHeadWithBodyRules({ ...both, type: "ping" }), null);
+  // An edit.
+  assert.equal(refuseHeadWithBodyRules(both, both), null);
+  assert.ok(refuseHeadWithBodyRules(both, { ...both, httpMethod: "GET" }));
+  assert.ok(refuseHeadWithBodyRules(both, { ...both, type: "ping" }));
 });

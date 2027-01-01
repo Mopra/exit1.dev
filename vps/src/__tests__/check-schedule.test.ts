@@ -474,3 +474,26 @@ test('the schedule and processOneCheck share one resume tracker', async () => {
   const required = createRequire(import.meta.url)('../../../functions/lib/server-resume.js');
   assert.equal(required.serverResume, serverResume);
 });
+
+test('recheckNow brings a run forward, and only when the check is up, ours and enabled', async () => {
+  const restore = silence();
+  try {
+    const schedule = await scheduleWith(new Map<string, Doc>([
+      ['up', checkDoc()],
+      ['down', checkDoc({ status: 'offline' })],
+      ['off', checkDoc({ disabled: true })],
+      ['due', checkDoc()],
+    ]));
+    const now = T0 + MIN;
+    for (const id of ['up', 'down', 'off']) schedule.updateNextCheckAt(id, now + 10 * MIN, now);
+    schedule.updateNextCheckAt('due', now - 1, now);
+
+    assert.equal(schedule.recheckNow('up', now), true);
+    for (const id of ['down', 'off', 'due', 'elsewhere']) assert.equal(schedule.recheckNow(id, now), false, id);
+
+    assert.deepEqual(schedule.getDueChecks(now).map((c) => c.id).sort(), ['due', 'up']);
+    assert.equal(schedule.getCheck('down')!.nextCheckAt, now + 10 * MIN);
+  } finally {
+    restore();
+  }
+});

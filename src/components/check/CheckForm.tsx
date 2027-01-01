@@ -89,6 +89,8 @@ import {
   formSchema,
   toFormJsonAssertions,
   toResponseValidation,
+  asksBodyOfHead,
+  HEAD_WITH_RULES_MESSAGE,
   type CheckFormData,
 } from '../../lib/check-form-schema';
 import {
@@ -788,6 +790,15 @@ export default function CheckForm({
 
     const validation: ResponseValidation = isHttpCheck ? toResponseValidation(data) : {};
 
+    // A stored check that already has both can still be edited, as in the backend.
+    const hadBoth = mode === 'edit' && asksBodyOfHead(effectiveCheck?.httpMethod, effectiveCheck?.responseValidation);
+    if (isHttpCheck && !hadBoth && asksBodyOfHead(data.httpMethod, validation)) {
+      form.setError('httpMethod', { type: 'manual', message: HEAD_WITH_RULES_MESSAGE });
+      // The method sits in a section that can be folded, so say it at the button too.
+      setRefusal(HEAD_WITH_RULES_MESSAGE);
+      return;
+    }
+
     const submitData = {
       id: effectiveCheck?.id,
       name: data.name,
@@ -1023,9 +1034,6 @@ export default function CheckForm({
                                 {value === 'dns' && !dnsLocked && (
                                   <span className="text-[9px] leading-none font-semibold px-1 py-0.5 rounded-full bg-success/15 text-success">New</span>
                                 )}
-                                {value === 'heartbeat' && (
-                                  <span className="text-[9px] leading-none font-semibold px-1 py-0.5 rounded-full bg-warning/15 text-warning">Preview</span>
-                                )}
                                 {value === 'llm' && (
                                   <span className="text-[9px] leading-none font-semibold px-1 py-0.5 rounded-full bg-warning/15 text-warning">Preview</span>
                                 )}
@@ -1079,11 +1087,6 @@ export default function CheckForm({
                   {isHeartbeatType ? (
                     heartbeatPingUrl ? (
                       <div className="space-y-3 rounded-lg border p-3">
-                        <div className="rounded-lg border border-warning/30 bg-warning/10 p-3">
-                          <p className="text-xs text-warning">
-                            Heartbeat checks are still under development and may not behave reliably yet.
-                          </p>
-                        </div>
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-medium text-muted-foreground">Ping URL</span>
                           <Button
@@ -1121,11 +1124,6 @@ export default function CheckForm({
                       </div>
                     ) : (
                       <div className="space-y-3 rounded-lg border border-dashed p-3">
-                        <div className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-left">
-                          <p className="text-xs text-warning">
-                            Heartbeat checks are still under development and may not behave reliably yet.
-                          </p>
-                        </div>
                         <div className="text-center text-xs text-muted-foreground">
                           A unique ping URL will be generated after creation
                         </div>
@@ -1858,6 +1856,7 @@ export default function CheckForm({
                                     </SelectContent>
                                   </Select>
                                 </div>
+                                <FormMessage className="text-xs" />
                               </FormItem>
                             )}
                           />

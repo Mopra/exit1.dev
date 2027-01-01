@@ -11,6 +11,7 @@ import {
   JSON_PATH_OPERATORS,
   JSON_PATH_OPERATOR_LABELS,
   NUMERIC_JSON_PATH_OPERATORS,
+  asksBodyOfHead,
   formSchema,
   isNumericText,
   splitCommaList,
@@ -534,4 +535,14 @@ test("odd cases in the round trip: a missing operator becomes equals, values tha
     roundTrip({ jsonAssertions: [{ path: "$.x", operator: "contains", expectedValue: "ab" }], jsonAssertionsMode: "any" }),
     { jsonPath: "$.x", jsonPathOperator: "contains", expectedValue: "ab" },
   )
+})
+
+test("HEAD together with a text or JSON rule is spotted", () => {
+  const rules = (extra: Partial<CheckFormData>) => toResponseValidation({ ...BASE, ...extra } as CheckFormData)
+  assert.equal(asksBodyOfHead("HEAD", rules({ containsText: "ok" })), true)
+  assert.equal(asksBodyOfHead("HEAD", rules({ notContainsText: "error" })), true)
+  assert.equal(asksBodyOfHead("HEAD", rules({ jsonAssertions: [{ path: "$.a", operator: "exists", expectedValue: "" }] })), true)
+  assert.equal(asksBodyOfHead("HEAD", rules({})), false)
+  assert.equal(asksBodyOfHead("HEAD", undefined), false)
+  assert.equal(asksBodyOfHead("GET", rules({ containsText: "ok" })), false)
 })

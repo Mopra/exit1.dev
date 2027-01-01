@@ -28,7 +28,7 @@ config({ path: resolve(__dirname, '../.env') });
 // @ts-expect-error — functions/lib/ has no .d.ts files; types are verified at the source level
 const { processOneCheck } = await import('../../functions/lib/checks.js');
 // @ts-expect-error — functions/lib/ has no .d.ts files; types are verified at the source level
-const { checkRestEndpoint, checkTcpEndpoint, checkUdpEndpoint, checkPingEndpoint, checkWebSocketEndpoint, checkDnsEndpoint } = await import('../../functions/lib/check-utils.js');
+const { checkRestEndpoint, checkTcpEndpoint, checkUdpEndpoint, checkPingEndpoint, checkWebSocketEndpoint, checkDnsEndpoint, applyResponseTimeLimit } = await import('../../functions/lib/check-utils.js');
 // @ts-expect-error — functions/lib/ has no .d.ts files; types are verified at the source level
 const { firestore, getUserTierDetailed, auth } = await import('../../functions/lib/init.js');
 // @ts-expect-error — functions/lib/ has no .d.ts files; types are verified at the source level
@@ -293,6 +293,12 @@ async function handleManualCheck(req: IncomingMessage, res: ServerResponse) {
       : checkType === 'heartbeat' ? evaluateHeartbeatManualCheck(website)
       : await checkRestEndpoint(website);
 
+    applyResponseTimeLimit(website, result);
+    const verdict = result as { status: string; noVerdict?: boolean; probeBlocked?: boolean };
+    if (verdict.status === 'offline' && !verdict.noVerdict && !verdict.probeBlocked && typeof website.id === 'string') {
+      schedule.recheckNow(website.id);
+    }
+
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(result));
   } catch (err) {
@@ -368,22 +374,11 @@ async function handlePeerConfirm(req: IncomingMessage, res: ServerResponse) {
       ruleCheck?: 'failed' | 'unsettled_limit' | 'unsettled_slow';
     };
 
-    // Mirror the responseTimeLimit flip from processOneCheck
-    // (checks.ts:1303-1314). The dispatcher returns "online" for any
+    // The same responseTimeLimit flip as processOneCheck. The dispatcher returns "online" for any
     // 2xx-or-expected response; the primary then flips it to offline if
     // it exceeded the user's response-time SLA. Without this mirror, the
     // peer would falsely disagree on slow-but-reachable targets.
-    const responseTimeLimitMs =
-      typeof website.responseTimeLimit === 'number' ? website.responseTimeLimit : undefined;
-    if (
-      result.status === 'online' &&
-      typeof responseTimeLimitMs === 'number' &&
-      responseTimeLimitMs > 0 &&
-      result.responseTime > responseTimeLimitMs
-    ) {
-      result.status = 'offline';
-      result.error = `Response time ${result.responseTime}ms exceeded limit of ${responseTimeLimitMs}ms`;
-    }
+    applyResponseTimeLimit(website, result);
 
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({

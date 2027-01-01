@@ -20,7 +20,7 @@ import {
   VPS_MANUAL_CHECK_SECRET,
 } from "./env";
 import { statusFlushInterval, initializeStatusFlush, flushStatusUpdates, addStatusUpdate, StatusUpdateData, statusUpdateBuffer } from "./status-buffer";
-import { checkRestEndpoint, checkTcpEndpoint, checkUdpEndpoint, checkPingEndpoint, checkWebSocketEndpoint, checkDnsEndpoint, checkTcpQuick, storeCheckHistory, createCheckHistoryRecord } from "./check-utils";
+import { checkRestEndpoint, checkTcpEndpoint, checkUdpEndpoint, checkPingEndpoint, checkWebSocketEndpoint, checkDnsEndpoint, checkTcpQuick, applyResponseTimeLimit, storeCheckHistory, createCheckHistoryRecord } from "./check-utils";
 import { getDefaultExpectedStatusCodes, getDefaultHttpMethod } from "./check-defaults";
 import { compareDnsResults } from "./dns-normalize";
 import { triggerAlert, triggerSSLAlert, triggerDownReminderEmail, AlertSettingsCache, AlertContext, drainQueuedWebhookRetries, enableDeferredBudgetWrites, disableDeferredBudgetWrites, flushDeferredBudgetWrites } from "./alert";
@@ -59,7 +59,7 @@ import {
   type NewCheck,
 } from "./check-helpers";
 import { bulkAddLimits, decideNewCheck, refuseAdd, refuseBulkType, singleAddLimits, type AddRefusal } from "./check-limits-policy";
-import { duplicateUrlRefusal, namesPublicFields, newDnsMonitoring, readPublicFields, refuseMaxRedirects, refuseSeverity } from "./check-field-rules";
+import { duplicateUrlRefusal, namesPublicFields, newDnsMonitoring, readPublicFields, refuseHeadWithBodyRules, refuseMaxRedirects, refuseSeverity } from "./check-field-rules";
 import {
   NO_DOMAIN_IN_INPUT,
   addRefusal,
@@ -1472,17 +1472,7 @@ async function runOneCheck(
     }
 
     // Response time limit enforcement
-    const responseTimeLimitMs = check.responseTimeLimit;
-    const responseTimeLimitExceeded =
-      checkResult.status === 'online' &&
-      typeof responseTimeLimitMs === 'number' &&
-      responseTimeLimitMs > 0 &&
-      checkResult.responseTime > responseTimeLimitMs;
-    if (responseTimeLimitExceeded) {
-      checkResult.status = 'offline';
-      checkResult.detailedStatus = 'DOWN';
-      checkResult.error = `Response time ${checkResult.responseTime}ms exceeded limit of ${responseTimeLimitMs}ms`;
-    }
+    applyResponseTimeLimit(check, checkResult);
 
     // ── Post-deploy DNS grace ──
     // Within DNS_GRACE_AFTER_DEPLOY_MS of deploy_mode lifting, treat
@@ -1703,10 +1693,14 @@ async function runOneCheck(
       historySampleIntervalMs > 0 && typeof check.lastHistoryAt === "number"
         ? Math.floor(check.lastHistoryAt / historySampleIntervalMs)
         : 0;
+    // Hourly while up, and hourly while confirmed down. A history row counts
+    // for at most 3 hours in the uptime figures (sla-rollup-sql.ts), and a
+    // heartbeat or a check without peer confirmation writes no other row during
+    // an outage: one row would turn the rest of it into "no data".
     const shouldSampleHistory =
       historySampleIntervalMs > 0 &&
-      status === "online" &&
-      checkResult.status === "online" &&
+      (status === "online" || status === "offline") &&
+      checkResult.status === status &&
       historyBucket > lastHistoryBucket;
     // Force a history record on any probe that called the peer (regardless
     // of agreement). Without this, a peer-suppressed probe would be lost
@@ -2611,7 +2605,12 @@ async function runOneCheck(
       ? errBufferedUpdate.status
       : (check.status || "unknown");
     const isErrorTransitionRow = errPreviousStatus !== "offline";
-    const pendingErrorHistoryRow = isErrorTransitionRow
+    // And one an hour while it stays down, as on the main path.
+    const errSampleMs = CONFIG.HISTORY_SAMPLE_INTERVAL_MS;
+    const isErrorSampleDue = errSampleMs > 0 &&
+      Math.floor(now / errSampleMs) > Math.floor(Number(check.lastHistoryAt || 0) / errSampleMs);
+    const shouldRecordErrorRow = isErrorTransitionRow || isErrorSampleDue;
+    const pendingErrorHistoryRow = shouldRecordErrorRow
       ? createCheckHistoryRecord(check, {
           status: "offline", responseTime: 0, statusCode: 0,
           error: errorMessage, timings: { totalMs: 0 },
@@ -2627,7 +2626,7 @@ async function runOneCheck(
     };
     // Set once the alert below told the customer something (see alertAnnounced).
     let errAlertAnnounced = false;
-    const historyRecordedAt = isErrorTransitionRow ? now : undefined;
+    const historyRecordedAt = shouldRecordErrorRow ? now : undefined;
 
     const hasChanges = check.status !== "offline" || check.lastError !== errorMessage;
 
@@ -2636,6 +2635,7 @@ async function runOneCheck(
         lastChecked: now,
         updatedAt: now,
         nextCheckAt: CONFIG.getNextCheckAtMs(check.checkFrequency || CONFIG.CHECK_INTERVAL_MINUTES, now),
+        ...(historyRecordedAt ? { lastHistoryAt: historyRecordedAt } : {}),
       });
       await finalizeErrorHistoryRow();
       return { id: check.id, status: "offline", error: errorMessage, skipped: true, reason: "no-changes" };
@@ -2816,7 +2816,8 @@ export const addCheck = onCall({
       domainExpirySeed = newDomainExpiry(inputDomain, now, DEFAULT_ALERT_THRESHOLDS);
     }
 
-    const fieldRefusal = refuseMaxRedirects(input.maxRedirects) ?? refuseSeverity(severity);
+    const fieldRefusal = refuseMaxRedirects(input.maxRedirects) ?? refuseSeverity(severity) ??
+      refuseHeadWithBodyRules({ type: resolvedType, httpMethod, responseValidation: input.responseValidation });
     if (fieldRefusal) throw refused(fieldRefusal);
 
     // OPTIMIZATION: Use URL hash index for O(1) duplicate detection
@@ -3086,6 +3087,11 @@ export const bulkAddChecks = onCall({
           results.push({ url, name, success: false, error: decision.reason });
           continue;
         }
+        const headRefusal = refuseHeadWithBodyRules({ type: resolvedType, httpMethod, responseValidation });
+        if (headRefusal) {
+          results.push({ url, name, success: false, error: headRefusal.reason });
+          continue;
+        }
 
         // Duplicate detection via hash index
         const canonicalUrl = getCanonicalUrlKey(url);
@@ -3285,6 +3291,15 @@ export const updateCheck = onCall({
     heartbeatUrl: targetType === 'heartbeat' ? heartbeatUrlOf(checkData) : null,
   });
   if (!target.ok) throw refused(target);
+  const headRefusal = refuseHeadWithBodyRules(
+    {
+      type: targetType,
+      httpMethod: input.httpMethod === undefined ? checkData.httpMethod : input.httpMethod,
+      responseValidation: input.responseValidation === undefined ? checkData.responseValidation : input.responseValidation,
+    },
+    { type: existingType, httpMethod: checkData.httpMethod, responseValidation: checkData.responseValidation },
+  );
+  if (headRefusal) throw refused(headRefusal);
 
   // Read 2 of 4: duplicate detection through the URL hash index, and only when
   // the url changes. An update that leaves the url alone cannot create a
@@ -3732,13 +3747,37 @@ export const manualCheck = onCall({
         logger.warn(`Manual check: host may be blocking us for ${checkId}: ${checkResult.error}`);
         return { status: website.status ?? 'unknown', lastChecked: Date.now() };
       }
+      // The same limit the schedule holds it to. Without it a check that is down
+      // for being slow came up here, and went down again on the next run.
+      applyResponseTimeLimit(website, checkResult);
       const status = checkResult.status;
       const responseTime = checkResult.responseTime;
       const prevConsecutiveFailures = Number(website.consecutiveFailures || 0);
       const nextConsecutiveFailures = status === 'online' ? 0 : prevConsecutiveFailures + 1;
 
-      // Store check history using optimized approach
-      await storeCheckHistory(website, checkResult);
+      // CRITICAL: Check buffer first to get the most recent status before determining oldStatus
+      // This prevents duplicate alerts when status updates are buffered
+      // Must check BEFORE adding update to buffer
+      const bufferedUpdate = statusUpdateBuffer.get(checkId);
+      const oldStatus = bufferedUpdate?.status && bufferedUpdate.status.trim().length > 0
+        ? bufferedUpdate.status
+        : (website.status || 'unknown');
+
+      // One failure is no verdict. The runner that owns this check saw it too and
+      // checks again at once (recheckNow in vps/src/check-schedule.ts), with the
+      // check's own rules: its failure count, second region and recheck delay.
+      const needsConfirmation = status === 'offline' && oldStatus !== 'offline';
+
+      // Store check history using optimized approach. An unconfirmed failure is
+      // stored as such, as the schedule does.
+      if (!needsConfirmation) {
+        await storeCheckHistory(website, checkResult);
+      } else if (!website.disabled) {
+        await storeCheckHistory(website, checkResult, website.maintenanceMode === true, {
+          region: website.checkRegion as CheckRegion | undefined,
+          confirmed: false,
+        });
+      }
 
       const now = Date.now();
       // Use live tier to avoid stale cached tier on the check doc (e.g., after upgrades).
@@ -3807,6 +3846,23 @@ export const manualCheck = onCall({
       }
 
 
+      if (needsConfirmation) {
+        // A certificate that was read is a fact of its own. The rest waits.
+        if (updateData.sslCertificate) {
+          await updateCheckFields(checkId, {
+            sslCertificate: updateData.sslCertificate,
+            ...(updateData.sslAlertedState !== undefined ? { sslAlertedState: updateData.sslAlertedState } : {}),
+            updatedAt: now,
+          });
+        }
+        return {
+          status: oldStatus,
+          lastChecked: now,
+          confirming: !website.disabled && website.maintenanceMode !== true,
+          error: checkResult.error,
+        };
+      }
+
       if (status === 'offline') {
         updateData.downtimeCount = (Number(website.downtimeCount) || 0) + 1;
         updateData.lastDowntime = now;
@@ -3821,16 +3877,6 @@ export const manualCheck = onCall({
           updateData.lastFailureTime = null;
         }
       }
-
-      // CRITICAL: Check buffer first to get the most recent status before determining oldStatus
-      // This prevents duplicate alerts when status updates are buffered
-      // Must check BEFORE adding update to buffer
-      const bufferedUpdate = statusUpdateBuffer.get(checkId);
-      const effectiveOldStatus = bufferedUpdate?.status && bufferedUpdate.status.trim().length > 0
-        ? bufferedUpdate.status
-        : (website.status || 'unknown');
-
-      const oldStatus = effectiveOldStatus;
 
       await addStatusUpdate(checkId, updateData);
 
@@ -3873,104 +3919,12 @@ export const manualCheck = onCall({
       }
       return { status, lastChecked: Date.now() };
     } catch (error) {
+      // Our own failure, or a check the probe can not even start on. Neither is
+      // a reading of the site, so nothing is stored and nobody is alerted. The
+      // schedule judges a check it can not probe (check-exception.ts).
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      const now = Date.now();
-      const prevConsecutiveFailures = Number(website.consecutiveFailures || 0);
-      const nextConsecutiveFailures = prevConsecutiveFailures + 1;
-      const failureStartTime =
-        prevConsecutiveFailures > 0 && website.lastFailureTime
-          ? website.lastFailureTime
-          : now;
-
-      // ── Down confirmation for exceptions (DNS EREFUSED, network errors, etc.) ──
-      // Mirror the scheduler's confirmation logic so transient errors don't
-      // immediately declare offline.
-      const requiredAttempts = (website as Website & { downConfirmationAttempts?: number }).downConfirmationAttempts ?? CONFIG.DOWN_CONFIRMATION_ATTEMPTS;
-      const withinConfirmationWindow =
-        failureStartTime ? now - failureStartTime <= CONFIG.DOWN_CONFIRMATION_WINDOW_MS : true;
-      const shouldConfirmDown = withinConfirmationWindow && nextConsecutiveFailures < requiredAttempts;
-      const immediateRecheckEnabled = (website as Website & { immediateRecheckEnabled?: boolean }).immediateRecheckEnabled !== false;
-
-      if (shouldConfirmDown) {
-        const nextCheckAt = immediateRecheckEnabled
-          ? now + CONFIG.IMMEDIATE_RECHECK_DELAY_MS
-          : CONFIG.getNextCheckAtMs(website.checkFrequency || CONFIG.CHECK_INTERVAL_MINUTES, now);
-        await addStatusUpdate(checkId, {
-          lastChecked: now,
-          updatedAt: now,
-          nextCheckAt,
-          consecutiveFailures: nextConsecutiveFailures,
-          consecutiveSuccesses: 0,
-          lastFailureTime: failureStartTime,
-        } as StatusUpdateData);
-        return { status: website.status || 'online', error: errorMessage };
-      }
-
-      // ── Confirmed down: enough consecutive failures ──
-
-      // Store check history for error case using optimized approach
-      await storeCheckHistory(website, {
-        status: 'offline',
-        responseTime: 0,
-        statusCode: 0,
-        error: errorMessage,
-        // Include timing data for consistency - only totalMs is meaningful for errors
-        timings: { totalMs: 0 },
-      });
-
-        const updateData: StatusUpdateData = {
-          status: 'offline',
-          lastChecked: now,
-          lastHistoryAt: now,
-          updatedAt: now,
-          lastError: errorMessage,
-        downtimeCount: (Number(website.downtimeCount) || 0) + 1,
-        lastDowntime: now,
-        lastFailureTime: failureStartTime,
-        consecutiveFailures: nextConsecutiveFailures,
-        detailedStatus: 'DOWN'
-      };
-
-      // CRITICAL: Check buffer first to get the most recent status before determining oldStatus
-      // Must check BEFORE adding update to buffer
-      const bufferedUpdate = statusUpdateBuffer.get(checkId);
-      const effectiveOldStatus = bufferedUpdate?.status && bufferedUpdate.status.trim().length > 0
-        ? bufferedUpdate.status
-        : (website.status || 'unknown');
-
-      const oldStatus = effectiveOldStatus;
-      const newStatus = 'offline';
-
-      await addStatusUpdate(checkId, updateData);
-
-      if (oldStatus !== newStatus && oldStatus !== 'unknown' && !deployModeActive) {
-        statusChangedInManualCheck = true;
-        // Current consecutive counts for the alert (flap suppression is handled per-check, not here)
-        const counters = {
-          consecutiveFailures: nextConsecutiveFailures,
-          consecutiveSuccesses: 0,
-        };
-        const errorWebsite: Website = {
-          ...website,
-          status: 'offline',
-          responseTime: 0,
-          detailedStatus: 'DOWN',
-          lastStatusCode: 0,
-          lastError: errorMessage,
-          consecutiveFailures: nextConsecutiveFailures,
-          consecutiveSuccesses: 0,
-        };
-        const result = await triggerAlert(errorWebsite, oldStatus, newStatus, counters, alertContext);
-        // Same retry-flag bookkeeping as the manual success path — a deferred
-        // DOWN alert from a manual check must survive to the next scheduled
-        // probe instead of being dropped.
-        applyPendingRetryFlags(
-          updateData as StatusUpdateData & Record<string, unknown>, result, newStatus, Date.now(),
-          website as Website & { pendingDownSince?: number | null; pendingUpSince?: number | null }
-        );
-        await addStatusUpdate(checkId, updateData);
-      }
-      return { status: 'offline', error: errorMessage };
+      logger.error(`Manual check of ${checkId} failed: ${errorMessage}`);
+      return { status: website.status || 'unknown', lastChecked: Date.now(), error: errorMessage };
     } finally {
       await flushBigQueryInserts();
       await flushStatusUpdates();

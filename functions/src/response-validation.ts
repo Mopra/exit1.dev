@@ -110,14 +110,38 @@ const textFinder = (body: string) => {
   return (text: string): boolean => lowerBody.includes(text.toLowerCase());
 };
 
-/** How many bytes of the response this check may read. */
-export function bodyReadLimit(validation: ResponseValidation | undefined | null): number {
-  if (!validation) return BODY_SNIPPET_BYTES;
-  const hasRule =
+/** True when there is at least one text or JSON rule that looks at the response body. */
+export function hasBodyRules(validation: ResponseValidation | undefined | null): boolean {
+  if (!validation) return false;
+  return (
     nonEmpty(validation.containsText).length > 0 ||
     nonEmpty(validation.notContainsText).length > 0 ||
-    effectiveJsonAssertions(validation).length > 0;
-  return hasRule ? VALIDATION_BODY_BYTES : BODY_SNIPPET_BYTES;
+    effectiveJsonAssertions(validation).length > 0
+  );
+}
+
+/** How many bytes of the response this check may read. */
+export function bodyReadLimit(validation: ResponseValidation | undefined | null): number {
+  return hasBodyRules(validation) ? VALIDATION_BODY_BYTES : BODY_SNIPPET_BYTES;
+}
+
+/** Status codes whose response has no body by definition of HTTP. */
+const BODILESS_STATUS_CODES: ReadonlySet<number> = new Set([204, 205, 304]);
+
+/**
+ * Why this response can not hold a body at all, or null when it can. An empty
+ * body that could have held something is a failed rule. One that HTTP forbids
+ * says nothing about the rule, so the rule was not checked and the check stays
+ * online.
+ */
+export function whyNoBodyPossible(method: string, statusCode: number): string | null {
+  if (method.toUpperCase() === "HEAD") {
+    return "The site answered, but the text and JSON rules could not be checked: a HEAD request gets no response body. Use GET to check the content.";
+  }
+  if (BODILESS_STATUS_CODES.has(statusCode)) {
+    return `The site answered, but the text and JSON rules could not be checked: a response with status ${statusCode} has no body.`;
+  }
+  return null;
 }
 
 /**
@@ -145,6 +169,8 @@ export function earlyOutcomeTest(
   };
 }
 
+const EMPTY_NOTE = " (the response was empty)";
+
 const sizeLabel = (bytes: number): string =>
   bytes >= 1023.5 * 1024 ? `${Math.round(bytes / (1024 * 1024))} MB` : `${Math.round(bytes / 1024)} KB`;
 
@@ -165,7 +191,7 @@ export function evaluateResponseValidation(
   const weStopped = cut !== undefined && cut.why !== "broken";
   const cutNote = cut && !weStopped
     ? ` (only the first ${cut.bytes} bytes arrived before the response stalled or broke off)`
-    : "";
+    : body === "" && !cut ? EMPTY_NOTE : "";
   const includes = textFinder(body);
 
   // Required text (case-insensitive substring).
@@ -227,7 +253,7 @@ function evaluateJsonRules(
     // A long web page where JSON was expected is a plain failure, cut off or not.
     // A start with nothing in it yet can still become JSON.
     if (!cut || !/^\s*(?:$|[{["])/.test(body)) {
-      return { passed: false, reason: "JSONPath validation failed: response body is not valid JSON" };
+      return { passed: false, reason: `JSONPath validation failed: response body is not valid JSON${body === "" && !cut ? EMPTY_NOTE : ""}` };
     }
     if (cut.why === "broken") {
       return {

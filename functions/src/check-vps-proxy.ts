@@ -8,11 +8,13 @@ import { type CheckType } from "./check-helpers";
 import { heartbeatNoVerdict } from "./heartbeat-policy";
 
 // ── VPS proxy for manual checks ──
-// Routes check execution through the VPS so the request comes from a static IP
-// that users can allowlist. Falls back to local execution if the VPS is
+// Routes check execution through the VPS that runs the check's schedule, so the
+// request comes from a static IP that users can allowlist. Falls back to local execution if the VPS is
 // unreachable or not configured.
 export async function executeCheckViaVps(website: Website, checkType: CheckType) {
-  const vpsUrl = CONFIG.VPS_MANUAL_CHECK_URL;
+  // The region that owns the check: it answers from the address the customer
+  // allowed, holds a heartbeat's pings, and can check again at once.
+  const vpsUrl = CONFIG.VPS_REGION_URLS[website.checkRegion ?? ""] ?? CONFIG.VPS_MANUAL_CHECK_URL;
   let vpsSecret: string | undefined;
   try { vpsSecret = VPS_MANUAL_CHECK_SECRET.value(); } catch { vpsSecret = process.env.VPS_MANUAL_CHECK_SECRET; }
 

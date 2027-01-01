@@ -5,6 +5,7 @@
  * exact words the caller sees) and the handler turns it into an HttpsError.
  */
 import type { CheckType } from "./check-helpers";
+import { hasBodyRules, type ResponseValidation } from "./response-validation";
 
 export type RefusalCode =
   | "invalid-argument"
@@ -38,6 +39,29 @@ export const refuseMaxRedirects = (maxRedirects: unknown): Refusal | null => {
   }
   return null;
 };
+
+interface RequestSettings {
+  type: CheckType;
+  httpMethod?: unknown;
+  responseValidation?: unknown;
+}
+
+const HTTP_TYPES: readonly CheckType[] = ["website", "rest_endpoint", "llm", "redirect"];
+
+const wantsBodyOfHead = ({ type, httpMethod, responseValidation }: RequestSettings): boolean =>
+  HTTP_TYPES.includes(type) &&
+  typeof httpMethod === "string" && httpMethod.trim().toUpperCase() === "HEAD" &&
+  hasBodyRules(responseValidation as ResponseValidation | null | undefined);
+
+/**
+ * A HEAD request gets no response body, so a text or JSON rule can never be
+ * checked with it. `before` is the stored check on an edit: one that already
+ * has this combination can still be edited.
+ */
+export const refuseHeadWithBodyRules = (after: RequestSettings, before?: RequestSettings): Refusal | null =>
+  wantsBodyOfHead(after) && !(before && wantsBodyOfHead(before))
+    ? refusal("invalid-argument", "A HEAD request gets no response body, so text and JSON rules can't be checked. Use GET, or remove the rules.")
+    : null;
 
 /** The refusal for a URL the account already monitors. */
 export const duplicateUrlRefusal = (type: CheckType): Refusal => {

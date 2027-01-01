@@ -631,6 +631,19 @@ export class CheckSchedule {
   }
 
   /**
+   * Run a check at once, because "check now" just saw it fail. Only brings the
+   * run forward: the run itself decides, with the usual confirmation. Does
+   * nothing for a check that is already down, is disabled, or is not ours.
+   */
+  recheckNow(checkId: string, now: number = Date.now()): boolean {
+    const check = this.checks.get(checkId);
+    if (!check || check.disabled || check.status === 'offline') return false;
+    if (check.nextCheckAt == null || check.nextCheckAt <= now) return false;
+    this.updateNextCheckAt(checkId, now, now);
+    return true;
+  }
+
+  /**
    * Return the in-memory check object (or undefined if not tracked).
    * Used by the status buffer hook to read current dnsMonitoring before merging sub-fields.
    */
