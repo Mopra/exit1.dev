@@ -24,7 +24,7 @@ export default function Terms() {
                 <FileText className="h-6 w-6 text-muted-foreground" />
                 <h1 className="text-2xl sm:text-3xl font-bold">Terms of Service</h1>
               </div>
-              <p className="text-sm text-muted-foreground">Last updated: March 7, 2026</p>
+              <p className="text-sm text-muted-foreground">Last updated: January 2, 2027</p>
             </div>
 
             <section className="space-y-4">
@@ -40,7 +40,8 @@ export default function Terms() {
               <p className="text-muted-foreground leading-relaxed">
                 Exit1.dev is a website monitoring service that checks the availability, performance,
                 and SSL certificate status of websites you configure. We provide alerts via email,
-                SMS text messages, and webhooks when issues are detected.
+                SMS, WhatsApp, webhooks, and connected apps when issues are detected. Which of them you can
+                use depends on your plan.
               </p>
             </section>
 
@@ -58,7 +59,7 @@ export default function Terms() {
               <h2 className="text-xl font-semibold">4. Acceptable Use</h2>
               <p className="text-muted-foreground leading-relaxed">You agree not to:</p>
               <ul className="list-disc pl-6 space-y-2 text-muted-foreground">
-                <li>Use the Service to monitor websites you do not own or have authorization to monitor.</li>
+                <li>Use the Service to overload, attack, or get around the protection of websites you do not own. Normal uptime checks of public pages you depend on are fine.</li>
                 <li>Use the Service to conduct denial-of-service attacks or other malicious activities.</li>
                 <li>Attempt to gain unauthorized access to the Service or its infrastructure.</li>
                 <li>Resell or redistribute the Service without our written consent.</li>
@@ -88,7 +89,7 @@ export default function Terms() {
                 <li>The Service offers free and paid plans with different feature sets and limits.</li>
                 <li>Paid plans are billed on a recurring basis according to the plan you select.</li>
                 <li>You may upgrade, downgrade, or cancel your plan at any time.</li>
-                <li>Refunds are handled on a case-by-case basis at our discretion.</li>
+                <li>Write to connect@exit1.dev within 14 days of a charge and we will look at your refund request.</li>
               </ul>
             </section>
 
@@ -133,8 +134,8 @@ export default function Terms() {
               <h2 className="text-xl font-semibold">11. Termination</h2>
               <p className="text-muted-foreground leading-relaxed">
                 We reserve the right to suspend or terminate your account if you violate these
-                terms. You may terminate your account at any time by contacting us. Upon
-                termination, your data will be deleted in accordance with our Privacy Policy.
+                terms. You may delete your account at any time on your Profile page, or by contacting us.
+                Your data is then deleted as described in our Privacy Policy.
               </p>
             </section>
 

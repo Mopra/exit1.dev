@@ -24,7 +24,7 @@ export default function Privacy() {
                 <Shield className="h-6 w-6 text-muted-foreground" />
                 <h1 className="text-2xl sm:text-3xl font-bold">Privacy Policy</h1>
               </div>
-              <p className="text-sm text-muted-foreground">Last updated: May 2, 2026</p>
+              <p className="text-sm text-muted-foreground">Last updated: January 2, 2027</p>
             </div>
 
             <section className="space-y-4">
@@ -38,13 +38,17 @@ export default function Privacy() {
 
             <section className="space-y-4">
               <h2 className="text-xl font-semibold">2. Information We Collect</h2>
-              <p className="text-muted-foreground leading-relaxed">We collect the following types of information:</p>
+              <p className="text-muted-foreground leading-relaxed">
+                We collect the following types of information:
+              </p>
               <ul className="list-disc pl-6 space-y-2 text-muted-foreground">
-                <li><strong className="text-foreground">Account information:</strong> Your name, email address, and authentication credentials when you create an account.</li>
-                <li><strong className="text-foreground">Phone numbers:</strong> If you opt in to SMS alerts, we collect the phone number(s) you provide to deliver text message notifications.</li>
-                <li><strong className="text-foreground">Website URLs:</strong> The URLs you configure for monitoring.</li>
-                <li><strong className="text-foreground">Usage data:</strong> Check results, response times, status codes, and SSL certificate information for your monitored websites.</li>
-                <li><strong className="text-foreground">Billing information:</strong> Payment details are processed by our third-party payment provider and are not stored on our servers.</li>
+                <li><strong className="text-foreground">Account information:</strong> Your name, email address, and sign-in details when you create an account.</li>
+                <li><strong className="text-foreground">Alert contacts:</strong> The email addresses, phone numbers (SMS and WhatsApp), Telegram chats, Pushover keys, and webhook addresses you add, and the addresses of teammates and report recipients you enter.</li>
+                <li><strong className="text-foreground">Monitors:</strong> The addresses you monitor and their settings, including any custom headers and request bodies you add.</li>
+                <li><strong className="text-foreground">Check results:</strong> Response times, status codes, error messages, SSL certificate information, and details about the server that answered. If a content rule fails, we also keep a short sample of the response.</li>
+                <li><strong className="text-foreground">How you found and use us:</strong> The page or campaign that first brought you here, your answers to the questions at sign-up, and how you use the app.</li>
+                <li><strong className="text-foreground">Visitors of public pages:</strong> If you put our status badge on your site, we log the IP address, browser, and referring page of those who load it. If someone follows a service on exit1.dev/status by email, we keep that address until they unfollow.</li>
+                <li><strong className="text-foreground">Billing information:</strong> Payments and company details are handled by our billing provider. Card numbers are not stored on our servers.</li>
               </ul>
             </section>
 
@@ -52,7 +56,7 @@ export default function Privacy() {
               <h2 className="text-xl font-semibold">3. How We Use Your Information</h2>
               <ul className="list-disc pl-6 space-y-2 text-muted-foreground">
                 <li>To provide and maintain our website monitoring service.</li>
-                <li>To send you alerts via email, SMS, or webhooks when your monitored websites experience issues.</li>
+                <li>To send you alerts via email, SMS, WhatsApp, Telegram, Pushover, or webhooks when your monitored websites experience issues.</li>
                 <li>To process your payments and manage your subscription.</li>
                 <li>To communicate with you about service updates, security alerts, and support.</li>
                 <li>To improve our service and develop new features.</li>
@@ -80,46 +84,68 @@ export default function Privacy() {
               <h2 className="text-xl font-semibold">5. Product and Marketing Emails</h2>
               <p className="text-muted-foreground leading-relaxed">
                 In addition to transactional emails (account, billing, security, and monitoring alerts), we
-                occasionally send you emails about our own service — for example, new features, product
-                updates, changes to your plan, and plan offers relating to exit1.dev. We do this on the
-                basis of our legitimate interest in keeping existing customers informed about the service
-                they use, in line with EU ePrivacy rules on similar products and services (the "soft
-                opt-in").
+                sometimes email you about our own service: new features, trials, and plan offers. We do this
+                on the basis of our legitimate interest in telling customers about the service they use.
               </p>
               <ul className="list-disc pl-6 space-y-2 text-muted-foreground">
                 <li><strong className="text-foreground">Scope:</strong> We only email you about exit1.dev itself. We do not send third-party advertising and we do not share your email with third parties for their marketing.</li>
-                <li><strong className="text-foreground">Frequency:</strong> Infrequent — typically when we ship a notable feature or change a plan. We do not run high-volume promotional campaigns.</li>
-                <li><strong className="text-foreground">Opt-out:</strong> Every product and marketing email contains a one-click unsubscribe link. You can opt out at any time, free of charge, and we will stop sending these messages without affecting your account or transactional emails.</li>
-                <li><strong className="text-foreground">Email provider:</strong> These emails are sent via Resend, our email delivery provider.</li>
+                <li><strong className="text-foreground">Frequency:</strong> New users get a few emails in their first weeks. After that, mostly when we ship something or change a plan.</li>
+                <li><strong className="text-foreground">Opt-out:</strong> Reply "stop" to the email or write to connect@exit1.dev, and we stop sending these messages, free of charge. You still get emails about your account itself, such as alerts, billing, and changes to your plan.</li>
+                <li><strong className="text-foreground">Email provider:</strong> We send email through Day3, with Resend as backup. Both hold your name and email address.</li>
               </ul>
             </section>
 
             <section className="space-y-4">
-              <h2 className="text-xl font-semibold">6. Data Sharing</h2>
+              <h2 className="text-xl font-semibold">6. Who Processes Your Data</h2>
               <p className="text-muted-foreground leading-relaxed">
-                We do not sell your personal information. We may share your information with:
+                We do not sell your personal information. These companies process data for us:
               </p>
               <ul className="list-disc pl-6 space-y-2 text-muted-foreground">
-                <li><strong className="text-foreground">Service providers:</strong> Third-party services that help us operate our platform (e.g., cloud hosting, email delivery, SMS delivery, payment processing).</li>
-                <li><strong className="text-foreground">Legal requirements:</strong> When required by law, court order, or governmental authority.</li>
+                <li><strong className="text-foreground">Google (Firebase and Google Cloud):</strong> Runs the app and our databases. Google Analytics is described in section 10.</li>
+                <li><strong className="text-foreground">Clerk, with Stripe:</strong> Sign-in, billing, payments, and receipts.</li>
+                <li><strong className="text-foreground">Hostinger:</strong> The servers in Frankfurt and Boston that run the checks and send the alerts.</li>
+                <li><strong className="text-foreground">Day3 and Resend:</strong> Sending email and keeping the contact list.</li>
+                <li><strong className="text-foreground">Twilio and Meta:</strong> Twilio delivers SMS alerts and Meta delivers WhatsApp alerts, if you turn them on.</li>
+                <li><strong className="text-foreground">Microsoft Clarity:</strong> Shows us how the app is used. See section 10.</li>
+                <li><strong className="text-foreground">Cloudflare:</strong> Serves status pages on your own domain, if you use one.</li>
+                <li><strong className="text-foreground">ipwho.is:</strong> Looks up the location of a monitored server from its IP address.</li>
               </ul>
-            </section>
-
-            <section className="space-y-4">
-              <h2 className="text-xl font-semibold">7. Data Security</h2>
               <p className="text-muted-foreground leading-relaxed">
-                We implement appropriate technical and organizational measures to protect your personal
-                information. All data is transmitted over encrypted connections (TLS/SSL) and stored
-                in secure cloud infrastructure.
+                Services you connect yourself, such as Slack, Discord, Microsoft Teams, Telegram, Pushover, or
+                PagerDuty, receive the alerts you send them. We also share data when the law, a court order,
+                or an authority requires it.
               </p>
             </section>
 
             <section className="space-y-4">
-              <h2 className="text-xl font-semibold">8. Data Retention</h2>
+              <h2 className="text-xl font-semibold">7. Data Storage and Security</h2>
               <p className="text-muted-foreground leading-relaxed">
-                We retain your account information for as long as your account is active. Monitoring
-                data (check results, logs) is retained according to your plan's data retention policy.
-                When you delete your account, we will remove your personal information within 30 days.
+                Your account, monitor settings, alert contacts, and status pages are stored in Europe (Google
+                Firestore). Check history, uptime totals, sign-up answers, and badge views are stored in the
+                United States (Google BigQuery).
+              </p>
+              <p className="text-muted-foreground leading-relaxed">
+                Our website, app, and API use encrypted connections (TLS), and Google encrypts the stored data.
+              </p>
+            </section>
+
+            <section className="space-y-4">
+              <h2 className="text-xl font-semibold">8. Data Retention and Deletion</h2>
+              <ul className="list-disc pl-6 space-y-2 text-muted-foreground">
+                <li><strong className="text-foreground">Account data:</strong> Kept for as long as you have an account.</li>
+                <li><strong className="text-foreground">Check history:</strong> Kept for 60 days on Free, 90 days on Indie, one year on Nano, and three years on Pro. Older history is deleted automatically. Deleting a single monitor does not delete its history sooner. Write to us if you need that.</li>
+                <li><strong className="text-foreground">Daily uptime totals:</strong> Kept for up to three years on every plan. They hold no error messages or page content.</li>
+                <li><strong className="text-foreground">Badge views:</strong> Kept for 90 days.</li>
+              </ul>
+              <p className="text-muted-foreground leading-relaxed">
+                You can delete your account on your Profile page. Your account, monitors, alert settings, status
+                pages, reports, and email contact are then deleted. Your check history, uptime totals, sign-up
+                answers, and badge views follow within 30 days.
+              </p>
+              <p className="text-muted-foreground leading-relaxed">
+                We keep emails you sent us and a list of addresses that bounced, complained, or opted out, so we
+                do not email them again. Clerk and Stripe keep payment records. Data already sent to Google
+                Analytics and Microsoft Clarity is not deleted with your account.
               </p>
             </section>
 
@@ -131,15 +157,25 @@ export default function Privacy() {
                 <li>Request correction of inaccurate information.</li>
                 <li>Request deletion of your account and associated data.</li>
                 <li>Opt out of SMS alerts at any time by replying STOP or adjusting your settings.</li>
-                <li>Opt out of marketing communications.</li>
+                <li>Opt out of marketing communications by replying "stop" or writing to us.</li>
               </ul>
             </section>
 
             <section className="space-y-4">
-              <h2 className="text-xl font-semibold">10. Cookies</h2>
+              <h2 className="text-xl font-semibold">10. Cookies and Tracking</h2>
               <p className="text-muted-foreground leading-relaxed">
-                We use essential cookies required for authentication and session management. We do not
-                use third-party advertising or tracking cookies.
+                We use cookies and similar storage in your browser:
+              </p>
+              <ul className="list-disc pl-6 space-y-2 text-muted-foreground">
+                <li><strong className="text-foreground">Sign-in:</strong> Cookies needed to sign you in and keep you signed in.</li>
+                <li><strong className="text-foreground">Google Analytics:</strong> Shows us how the app and website are used. Your first payment is also reported to it, with your account ID.</li>
+                <li><strong className="text-foreground">Microsoft Clarity:</strong> Records how pages are used, such as clicks and scrolling.</li>
+                <li><strong className="text-foreground">Our own source cookies:</strong> Two cookies remember for up to 400 days which page or campaign first and last brought you here.</li>
+                <li><strong className="text-foreground">Meta Pixel:</strong> An advertising tool on our website, exit1.dev. It is not in the app.</li>
+              </ul>
+              <p className="text-muted-foreground leading-relaxed">
+                Status pages on a customer's own domain load no analytics. Our checks add no script or cookie to
+                the sites they monitor.
               </p>
             </section>
 
