@@ -66,7 +66,9 @@ export function settleLostReplies(results: BulkAddResult[], waiting: Set<string>
       waiting.add(key);
       return { ...result, error: 'We got no answer. Try again, nothing is added twice.' };
     }
-    const wasAdded = waiting.delete(key) && !result.success && /already exists/i.test(result.error ?? '');
+    // Any other refusal says nothing about the first try, so the address stays remembered.
+    const wasAdded = waiting.has(key) && /already exists/i.test(result.error ?? '');
+    if (wasAdded || result.success) waiting.delete(key);
     return wasAdded ? { url: result.url, name: result.name, success: true } : result;
   });
 }

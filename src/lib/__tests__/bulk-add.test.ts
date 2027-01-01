@@ -61,6 +61,19 @@ test("a lost reply, then \"already exists\": the site was added", async () => {
   }
 })
 
+test("a lost reply is remembered over several tries", async () => {
+  const waiting = new Set<string>()
+  const one = items.slice(0, 1)
+  const answers = [
+    { success: false, error: "internal", code: "functions/internal" },
+    { success: false, error: "Too many", code: "functions/resource-exhausted" },
+    { success: true, data: { results: [{ url: one[0].url, success: false, error: "A check already exists for this URL" }] } },
+  ]
+  const added: boolean[] = []
+  for (const answer of answers) added.push(settleLostReplies(await addInBatches(one, async () => answer), waiting)[0].success)
+  assert.deepEqual(added, [false, false, true])
+})
+
 test("a refusal is an answer, so a later duplicate is still one", async () => {
   const waiting = new Set<string>()
   const refused = await addInBatches(items.slice(0, 1), async () => ({ success: false, error: "Too many", code: "functions/resource-exhausted" }))

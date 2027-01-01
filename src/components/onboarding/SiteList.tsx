@@ -8,16 +8,12 @@ import { countSites, listSummary, type SiteList } from '@/lib/site-list';
 // The two views of a pasted list in onboarding: what was understood before it is
 // added, and what happened after. Both only show what they are given.
 
-/** Enough to check a list by eye without drawing thousands of rows. */
-const MAX_ROWS = 100;
-
 function Rows<T>({ items, children }: { items: T[]; children: (item: T) => ReactNode }) {
   return (
     <ul className="max-h-28 space-y-1 overflow-y-auto text-xs">
-      {items.slice(0, MAX_ROWS).map((item, i) => (
+      {items.map((item, i) => (
         <li key={i} className="break-words">{children(item)}</li>
       ))}
-      {items.length > MAX_ROWS && <li>and {items.length - MAX_ROWS} more</li>}
     </ul>
   );
 }

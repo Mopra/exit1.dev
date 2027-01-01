@@ -1,26 +1,24 @@
-import { nameFromUrl, readAddress, type LeftOutRow, type ParsedCheck } from './bulk-import.ts';
+import { nameFromUrl, parseCSVLine, readAddress, type LeftOutRow, type ParsedCheck } from './bulk-import.ts';
 import { hostOf } from './monitor-host.ts';
-import { hasScheme, isEmail, readRow, readTitleRow, type Cell, type Row, type TitleRow } from './site-list-rows.ts';
+import { cleanAddress, hasScheme, isOneAddress, mentionsAddress, quotedAddress, readCells, type Cell } from './site-list-rows.ts';
 import { addressKey } from './uptimerobot-import.ts';
 import { CHECK_NAME_MAX_LENGTH } from '../../functions/src/check-name.ts';
 
 /**
  * The address field in onboarding: from whatever was pasted to the sites in it.
  * Looser than Bulk Import, which reads one address per line: here a line can
- * hold several, or one address among the other cells of a sheet. Pure rules.
- * The server has the last word.
+ * hold several, or one address among the other cells of a sheet. What is not
+ * certain is shown as not read. Pure rules. The server has the last word.
  */
 
 export interface SiteList {
   sites: ParsedCheck[];
-  /** What looks like it was meant as an address but is not one. */
+  /** What looks like it was meant as an address but can't be read as one. */
   wrong: LeftOutRow[];
   /** Addresses that were on the list more than once. */
   doubles: number;
-  /** One line with one address, or with none we can find: send it as it was written. */
+  /** The whole field is one address. It is sent as it was written, with no list to look at first. */
   asTyped: boolean;
-  /** At least one line could be read in two ways, so it is in `wrong`. */
-  unclear: boolean;
 }
 
 /** Titles of a column with addresses. */
@@ -29,14 +27,13 @@ const ADDRESS_TITLES = new Set([
   'address', 'web address', 'link', 'links', 'host', 'hostname',
 ]);
 const NAME_TITLES = new Set(['name', 'client', 'clients', 'customer', 'customers']);
-const COLUMN_TITLES = new Set([...ADDRESS_TITLES, ...NAME_TITLES]);
 
 const NO_ADDRESS = 'There is no web address here.';
-const NAME_OR_SITE = "We can't tell a name from a site here. Put each site on its own line.";
+const EMAIL_ADDRESS = 'This is an email address.';
+const NOT_CERTAIN = 'Put one address on each line, in quotes if it holds a comma.';
 
 /** The address as a check, or why it can't be one. */
 function readSite(word: string): { url: string; type: ParsedCheck['type'] } | { problem: string } {
-  if (isEmail(word)) return { problem: 'This is an email address.' };
   const address = readAddress(word, 'website');
   if ('problem' in address) return address;
   const host = hostOf(address.url);
@@ -51,141 +48,88 @@ function readSite(word: string): { url: string; type: ParsedCheck['type'] } | { 
 }
 
 const isAddress = (cell: Cell): cell is { address: string } => 'address' in cell;
-/** A sheet often has a contact beside the site. That is no mistake. */
-const isWeb = (cell: Cell): boolean => isAddress(cell) && !isEmail(cell.address);
 const textOf = (cell: Cell): string => (isAddress(cell) ? cell.address : cell.text);
 
-/** Per column: in how many rows it holds an address, and in how many a text. */
-function countColumns(rows: Row[]): { addresses: number; texts: number }[] {
-  const columns: { addresses: number; texts: number }[] = [];
-  for (const { cells } of rows) {
-    cells.forEach((cell, i) => {
-      columns[i] ??= { addresses: 0, texts: 0 };
-      if (isWeb(cell)) columns[i].addresses++;
-      else if (!isAddress(cell) && /\p{L}/u.test(cell.text)) columns[i].texts++;
-    });
-  }
-  return columns;
+/** A cell as the name of a check, or null. */
+function asName(cell: string): string | null {
+  const name = cell.trim().replace(/^(?:[-*\u2022\u2013\u2014]+|\d+[.)])(?:\s+|$)/, '').replace(/[\s:\u2013\u2014-]+$/, '');
+  return /\p{L}/u.test(name) && name.length <= CHECK_NAME_MAX_LENGTH ? name : null;
 }
 
-/**
- * Which cells of a row are its sites. A name can look like a domain, like
- * "Hotels.com", so an address with https:// wins, and then the column that
- * holds addresses in most rows.
- */
-function sitesIn(
-  row: Row,
-  titleRow: TitleRow | null,
-  columns: ReturnType<typeof countColumns>,
-  /** The field put https:// before the first address, so that says nothing about the others. */
-  ownScheme: boolean,
-  sameShape: boolean,
-): number[] | 'unclear' {
-  const { cells } = row;
-  const all = cells.flatMap((cell, i) => (isWeb(cell) ? [i] : []));
-  if (all.length < 2 && !(titleRow && row.sheet)) return all;
-
-  if (titleRow && row.sheet) {
-    const titled = cells.flatMap((_, i) => (ADDRESS_TITLES.has(titleRow.titles[i]) ? [i] : []));
-    const found = titled.filter((i) => all.includes(i));
-    if (found.length > 0) return found;
-    // An empty address cell is a missing address. One with text in it is a swapped column.
-    if (titled.length > 0) return all.length === 1 && titled.some((i) => textOf(cells[i]).trim()) ? all : [];
-    if (titleRow.titles.some((title) => ADDRESS_TITLES.has(title))) return [];
-  }
-
-  const address = (i: number) => textOf(cells[i]);
-  const withScheme = all.filter((i) => hasScheme(address(i)));
-  const bare = all.filter((i) => !hasScheme(address(i)));
-  if (withScheme.length > 0 && bare.length > 0) {
-    if (row.sheet) return withScheme;
-    if (withScheme.length === 1 && bare.length === 1) {
-      const sameSite = nameFromUrl(address(withScheme[0])) === nameFromUrl(`https://${address(bare[0])}`)
-        && !/[^/]\/[^/]/.test(address(withScheme[0]));
-      const canBeName = !/[/?#]/.test(address(bare[0]));
-      if (canBeName && sameSite) return withScheme;
-      if (canBeName && row.columns && !ownScheme) return sameShape ? withScheme : 'unclear';
-    }
-    return all;
-  }
-  // Commas only make columns when every line has the same number of them.
-  if (!row.columns || (!row.sheet && !sameShape)) return all;
-  const most = Math.max(...all.map((i) => columns[i].addresses));
-  return all.filter((i) => columns[i].texts === 0 || columns[i].addresses === most);
+interface ReadLine {
+  sites: { address: string; name: string | null }[];
+  wrong: LeftOutRow[];
 }
 
-/** The first text beside the site that can be a name, or null. */
-function nameBeside(cells: Cell[], site: number, titleRow: TitleRow | null): string | null {
-  const beside = cells.filter((cell, i) => i !== site && !(isAddress(cell) && isEmail(cell.address)));
-  const titled = titleRow ? cells.filter((_, i) => i !== site && NAME_TITLES.has(titleRow.titles[i])) : [];
-  for (const cell of [...titled, ...beside].flatMap((c) => textOf(c).split('|'))) {
-    const text = cell
-      .trim()
-      .replace(/^(?:[-*\u2022\u2013\u2014]+|\d+[.)])(?:\s+|$)/, '')
-      .replace(/[\s:\u2013\u2014-]+$/, '')
-      .replace(/^["'(\s]+|["')\s]+$/g, '');
-    if (/\p{L}/u.test(text) && text.length <= CHECK_NAME_MAX_LENGTH) return text;
+const notRead = (line: string, reason: string): ReadLine => ({ sites: [], wrong: [{ address: line.trim(), reason }] });
+
+function readLine(line: string): ReadLine {
+  const cells = readCells(line);
+  if (!cells) return notRead(line, NOT_CERTAIN);
+  const all = cells.filter(isAddress);
+  const withScheme = all.filter(({ address }) => hasScheme(address));
+  const sites = withScheme.length > 0 ? withScheme : all;
+  if (sites.length === 0) return notRead(line, /[^\s@]@[^\s@]+\.\w/.test(line) ? EMAIL_ADDRESS : NO_ADDRESS);
+  // "Hotels.com, hotels.dk" and "Hotels.com Group<tab>hotels.dk": no scheme tells the name from the site.
+  const canBeNames = all.length > 1 && all.some(({ address }) => /^[A-Z][^A-Z]*$/.test(address));
+  if (withScheme.length === 0 && (canBeNames || cells.some((cell) => !isAddress(cell) && mentionsAddress(cell.text)))) {
+    return notRead(line, NOT_CERTAIN);
+  }
+
+  // Beside one site, other text is its name. So is its own domain, as in
+  // "Hotels.com, https://www.hotels.com".
+  const canBeName = (cell: Cell): boolean => {
+    if (!isAddress(cell)) return asName(cell.text) !== null;
+    const own = nameFromUrl(sites[0].address);
+    return !sites.includes(cell) && !cell.address.includes('/') && cell.address !== own && nameFromUrl(`https://${cell.address}`) === own;
+  };
+  const named = sites.length === 1 ? cells.find(canBeName) : undefined;
+  const isSheet = line.includes('\t');
+  const unused = cells.filter((cell) => cell !== named && (isAddress(cell)
+    ? !sites.includes(cell)
+    : mentionsAddress(cell.text) || (sites.length > 1 && !isSheet && asName(cell.text) !== null)));
+  return {
+    sites: sites.map(({ address }) => ({ address, name: named ? asName(textOf(named)) : null })),
+    wrong: unused.map((cell) => ({
+      address: textOf(cell).trim(),
+      reason: isAddress(cell) || mentionsAddress(cell.text) ? NOT_CERTAIN : NO_ADDRESS,
+    })),
+  };
+}
+
+/** How to read the rows under a line with column titles, or null when it is no such line. */
+function readTitles(line: string): ((row: string) => ReadLine) | null {
+  for (const separator of ['\t', ',', ';']) {
+    const titles = parseCSVLine(line, separator).map((title) => title.toLowerCase());
+    const site = titles.findIndex((title) => ADDRESS_TITLES.has(title));
+    if (site < 0 || titles.some((title) => mentionsAddress(title))) continue;
+    if (titles.length === 1) return readLine;
+    const name = titles.findIndex((title) => NAME_TITLES.has(title));
+    return (row) => {
+      const cells = parseCSVLine(row, separator);
+      const cell = cells[site] ?? '';
+      const address = row.includes(`"${cell}"`) ? quotedAddress(cell) : cleanAddress(cell);
+      if (!address || cells.slice(titles.length).some(Boolean)) return notRead(row, mentionsAddress(row) ? NOT_CERTAIN : NO_ADDRESS);
+      const unused = cells.filter((other, i) => i !== site && (i === name ? other.includes('://') : mentionsAddress(other)));
+      return {
+        sites: [{ address, name: asName(cells[name] ?? '') }],
+        wrong: unused.map((other) => ({ address: other, reason: NOT_CERTAIN })),
+      };
+    };
   }
   return null;
 }
 
-/** "acme.com, Acme" or "acme.com/shop, Acme" on every line: here a comma stands between columns. */
-const hasCommaColumns = (lines: string[]): boolean =>
-  lines.length > 1 && (
-    lines.every((line) => /[,;]\s+\S/.test(line))
-    || lines.some((line) => {
-      const row = /^\s*(?:https?:\/\/)?[^\s,;/?#]+\/?\s*[,;]/i.test(line) ? readRow(line, null, { alone: false, commaIsColumn: false }) : null;
-      return row !== null && 'cells' in row && row.columns && row.cells.length > 1 && isAddress(row.cells[0]) && !isAddress(row.cells[1]);
-    })
-  );
-
 export function readSiteList(content: string): SiteList {
-  const list: SiteList = { sites: [], wrong: [], doubles: 0, asTyped: false, unclear: false };
+  const list: SiteList = { sites: [], wrong: [], doubles: 0, asTyped: !content.trim() || isOneAddress(content.trim()) };
+  const lines = content.split(/[\r\n]+/).filter((line) => /[\p{L}\p{N}]/u.test(line));
+  const underTitles = lines.length > 1 ? readTitles(lines[0]) : null;
   const seen = new Set<string>();
-  // A tab at the start is an empty first cell, so only spaces go.
-  const lines = content.split(/[\r\n]+/).map((line) => line.replace(/^[^\S\t]+|[^\S\t]+$/g, '')).filter((line) => /[\p{L}\p{N}]/u.test(line));
-  const alone = lines.length === 1;
-  const titleRow = alone || lines.length === 0 ? null : readTitleRow(lines[0], COLUMN_TITLES);
-  const body = titleRow ? lines.slice(1) : lines;
 
-  const commaIsColumn = hasCommaColumns(body);
-  const read = body.map((line) => readRow(line, titleRow, { alone, commaIsColumn }));
-  const columns = countColumns(read.filter((row): row is Row => 'cells' in row && row.columns));
-  const sameShape = !alone && read.every((row) => 'cells' in row && row.columns && row.cells.length === (read[0] as Row).cells.length);
-  const ownScheme = /^https:\/\/[^\s]/i.test(content.trim()) && content.indexOf('://') === content.lastIndexOf('://');
-
-  read.forEach((row, index) => {
-    const line = body[index].trim();
-    if ('unclear' in row) {
-      list.wrong.push({ address: line, reason: row.unclear });
-      list.unclear = true;
-      return;
-    }
-    const { cells } = row;
-    const emails = cells.filter((cell) => isAddress(cell) && isEmail(cell.address));
-    const sites = sitesIn(row, titleRow, columns, ownScheme && index === 0, sameShape);
-    if (sites === 'unclear') {
-      list.wrong.push({ address: line, reason: NAME_OR_SITE });
-      list.unclear = true;
-      return;
-    }
-    const addresses = sites.length > 0 ? sites.map((i) => textOf(cells[i])) : cells.some(isWeb) ? [] : emails.map(textOf);
-    if (alone && (row.whole || addresses.length === 0)) list.asTyped = true;
-
-    if (addresses.length === 0) {
-      list.wrong.push({ address: line, reason: NO_ADDRESS });
-      return;
-    }
-    // Beside one address, other text is its name. Between several it is one that
-    // went wrong, unless these are the cells of a sheet.
-    if (addresses.length > 1 && !row.sheet) {
-      for (const cell of cells) {
-        if (!isAddress(cell) && /\p{L}/u.test(cell.text)) list.wrong.push({ address: cell.text.trim(), reason: NO_ADDRESS });
-      }
-    }
-    const name = sites.length === 1 ? nameBeside(cells, sites[0], row.sheet ? titleRow : null) : null;
-
-    for (const address of addresses) {
+  for (const line of underTitles ? lines.slice(1) : lines) {
+    const { sites, wrong } = (underTitles ?? readLine)(line);
+    list.wrong.push(...wrong);
+    for (const { address, name } of sites) {
       const site = readSite(address);
       if ('problem' in site) {
         list.wrong.push({ address, reason: site.problem });
@@ -199,13 +143,30 @@ export function readSiteList(content: string): SiteList {
       seen.add(key);
       list.sites.push({ ...site, name: name ?? nameFromUrl(site.url) });
     }
-  });
-
+  }
   return list;
 }
 
-/** One address, as most people write, goes the quick way with a live check. */
-export const isList = ({ sites, wrong, unclear }: SiteList): boolean => unclear || sites.length + wrong.length > 1;
+/** A single address goes the quick way with a live check. All else is shown before it is added. */
+export const isList = ({ asTyped }: SiteList): boolean => !asTyped;
+
+/**
+ * The field puts https:// before an address while it is typed, and takes its own
+ * https:// off again when it turns out to be a list. `added` says it is there.
+ */
+export function fieldValue(value: string, added: boolean): { value: string; added: boolean } {
+  const startsWithScheme = /^https?:\/\//i.test(value);
+  const isMore = /[\s,;|"<(]/.test(value);
+  if (startsWithScheme) return added && isMore ? { value: value.replace(/^https?:\/\//i, ''), added: false } : { value, added };
+  return value && !isMore ? { value: `https://${value}`, added: true } : { value, added: false };
+}
+
+/** A site that was not added, as a line that reads back to the same site. */
+export function retryLine({ url, name }: { url: string; name?: string }): string {
+  const quote = (text: string) => `"${text.replace(/"/g, '""')}"`;
+  const address = cleanAddress(url) === url ? url : quote(url);
+  return name && name !== nameFromUrl(url) ? `${/["\t]/.test(name) ? quote(name) : name}\t${address}` : address;
+}
 
 export const countSites = (count: number): string => `${count} ${count === 1 ? 'site' : 'sites'}`;
 

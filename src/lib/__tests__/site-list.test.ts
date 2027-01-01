@@ -38,8 +38,8 @@ test("the same three sites, however they are separated", () => {
     "- acme.dk\n* beta.com\n3. gamma.co.uk",
     '"acme.dk"\n"beta.com"\n<gamma.co.uk>',
     "Website\nacme.dk\nbeta.com\ngamma.co.uk",
-    // The field puts https:// in front of what is typed.
-    "https://acme.dk, beta.com, gamma.co.uk.",
+    "acme.dk, beta.com, gamma.co.uk.",
+    "acme.dk|beta.com | gamma.co.uk",
   ]) {
     const list = readSiteList(pasted)
     assert.deepEqual(list.sites.map((site) => site.url), THREE, pasted)
@@ -48,7 +48,7 @@ test("the same three sites, however they are separated", () => {
   }
 })
 
-test("addresses are kept as written, and commas inside one stay there", () => {
+test("addresses are kept as written, and in quotes commas stay there", () => {
   for (const address of [
     "https://acme.dk/map/@55.67,12.56,11z",
     "https://acme.dk/list?ids=1,2;3&next=beta.com,gamma.com",
@@ -56,14 +56,8 @@ test("addresses are kept as written, and commas inside one stay there", () => {
     "https://user:secret@acme.dk/login",
     "https://m\u00fcnchen.de",
     "http://93.184.216.34/status",
-  ]) assert.deepEqual(urls(address), [address])
+  ]) assert.deepEqual(urls(`"${address}"`), [address])
   assert.deepEqual(urls("acme.dk/shop, beta.com/shop"), ["https://acme.dk/shop", "https://beta.com/shop"])
-})
-
-test("one address is not a list", () => {
-  for (const one of ["acme.dk", "https://acme.dk", " acme.dk\n", "acme.dk\nacme.dk", "Acme acme.dk", "", "localhost", "hello there"]) {
-    assert.equal(isList(readSiteList(one)), false, one)
-  }
 })
 
 test("a list with nothing usable is still shown as a list", () => {
@@ -83,7 +77,7 @@ test("rows from a sheet: the name beside the address is used, a contact is left 
   assert.deepEqual(urls(sheet), ["https://acme.dk", "https://www.beta.com"])
   assert.deepEqual(names(sheet), ["Acme Ltd", "beta.com"])
   assert.deepEqual(wrong(sheet), [])
-  assert.deepEqual(names('name,url\n"Acme Ltd",https://acme.dk\nbeta.com, Beta shop\nGamma: gamma.co.uk'), ["Acme Ltd", "Beta shop", "Gamma"])
+  assert.deepEqual(names('"Acme Ltd",https://acme.dk\nbeta.com, Beta shop\nGamma: gamma.co.uk'), ["Acme Ltd", "Beta shop", "Gamma"])
   assert.deepEqual(names(`acme.dk\t${"x".repeat(201)}`), ["acme.dk"])
   assert.deepEqual(wrong("Acme\tacme.dk\tstaging.acme.dk"), [])
 })

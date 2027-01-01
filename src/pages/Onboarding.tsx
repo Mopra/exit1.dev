@@ -66,7 +66,7 @@ import { getMinCheckIntervalSecondsForTier, getTierLimits } from '@/lib/subscrip
 import { addInBatches, settleLostReplies } from '@/lib/bulk-add';
 import { nameFromUrl, type LeftOutRow } from '@/lib/bulk-import';
 import { MAX_IMPORT_PER_DAY } from '@/lib/uptimerobot-import';
-import { addingLine, countSites, isList, limitNotes, listSummary, readSiteList, roomFor } from '@/lib/site-list';
+import { addingLine, countSites, fieldValue, isList, limitNotes, listSummary, readSiteList, retryLine, roomFor } from '@/lib/site-list';
 import { warnBeforeLeaving } from '@/lib/leave-warning';
 import { speedUpSites } from '@/lib/speed-up';
 import { cn } from '@/lib/utils';
@@ -356,7 +356,10 @@ export default function Onboarding() {
   // The same field takes a pasted list. `addedSites` are the ones a list has
   // added so far; `listOutcome` is the last list, shown until it is fixed.
   const siteList = useMemo(() => readSiteList(firstCheckUrl), [firstCheckUrl]);
-  const pastedList = isList(siteList);
+  // What is left of a list is still a list, also when it is one site.
+  const [retryingList, setRetryingList] = useState(false);
+  const pastedList = isList(siteList) || (retryingList && firstCheckUrl.trim() !== '');
+  const schemeAddedRef = useRef(false);
   const [addedSites, setAddedSites] = useState<{ id?: string; url: string; name: string }[]>([]);
   const [listProgress, setListProgress] = useState(0);
   const [listOutcome, setListOutcome] = useState<
@@ -389,13 +392,13 @@ export default function Onboarding() {
   const [alertsError, setAlertsError] = useState<string | null>(null);
 
   const handleFirstCheckUrlChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    let value = e.target.value;
-    const caret = e.target.selectionStart ?? value.length;
+    const typed = e.target.value;
+    const caret = e.target.selectionStart ?? typed.length;
+    const { value, added } = fieldValue(typed, schemeAddedRef.current);
+    schemeAddedRef.current = added;
 
-    // Not for a list: each address in it gets its own.
-    if (value && !/^https?:\/\//i.test(value) && !/[\s,;]/.test(value)) {
-      value = `https://${value}`;
-      const newCaret = caret + 8;
+    if (value !== typed) {
+      const newCaret = Math.max(0, caret + value.length - typed.length);
       // Restore cursor after React's re-render so the user keeps typing in place.
       requestAnimationFrame(() => {
         firstCheckInputRef.current?.setSelectionRange(newCaret, newCaret);
@@ -403,10 +406,11 @@ export default function Onboarding() {
     }
 
     setFirstCheckUrl(value);
+    if (!value.trim()) setRetryingList(false);
     if (firstCheckError) setFirstCheckError(null);
   };
 
-  const runFirstCheck = useCallback(async (overrideUrl?: string, givenName?: string) => {
+  const runFirstCheck = useCallback(async (overrideUrl?: string) => {
     let url = (overrideUrl ?? firstCheckUrl).trim();
     if (!url) return;
     if (!/^https?:\/\//i.test(url)) {
@@ -423,7 +427,7 @@ export default function Onboarding() {
     const phaseTimer = window.setTimeout(() => setFirstCheckPhase('running'), 600);
 
     try {
-      const friendlyName = givenName ?? generateFriendlyName(url);
+      const friendlyName = generateFriendlyName(url);
       const addRes = await apiClient.addWebsite({
         url,
         name: friendlyName,
@@ -489,9 +493,8 @@ export default function Onboarding() {
         ...siteList.wrong,
         ...overLimit.map((site) => ({ address: site.url, reason: 'There was no more room.' })),
       ],
-      // A tab keeps the name with its address when the field is read again.
       toFix: [
-        ...failed.map((r) => (r.name && r.name !== nameFromUrl(r.url) ? `${r.name}\t${r.url}` : r.url)),
+        ...failed.map(retryLine),
         ...siteList.wrong.map((row) => row.address),
       ],
     });
@@ -509,6 +512,7 @@ export default function Onboarding() {
   const fixSiteList = () => {
     setFirstCheckUrl(listOutcome?.toFix.join('\n') ?? '');
     setListOutcome(null);
+    setRetryingList(true);
     requestAnimationFrame(() => firstCheckInputRef.current?.focus());
   };
 
@@ -518,11 +522,7 @@ export default function Onboarding() {
       void addSiteList();
       return;
     }
-    // One address goes as it was typed. So does text with no address in it: the
-    // server says what is wrong.
-    const [site] = siteList.sites;
-    if (siteList.asTyped || site?.type !== 'website') void runFirstCheck();
-    else void runFirstCheck(site.url, site.name === nameFromUrl(site.url) ? undefined : site.name);
+    void runFirstCheck();
   };
 
   // Marketing-site handoff: the prefilled URL is already in the input above. As
