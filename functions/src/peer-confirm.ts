@@ -36,6 +36,8 @@ export type PeerConfirmResult = {
   statusCode: number | null;
   checkedAt: number | null;
   error: string | null;
+  /** The peer reached the site but could not settle the text or JSON rule. */
+  inconclusive?: boolean;
 };
 
 type CircuitState = 'closed' | 'open' | 'half_open';
@@ -176,6 +178,8 @@ export async function callPeerConfirm(
       statusCode?: number | null;
       checkedAt?: number;
       error?: string;
+      // Missing from a peer that runs older code: its answer counts as before.
+      inconclusive?: boolean;
     };
 
     if (body.status !== 'online' && body.status !== 'offline') {
@@ -200,6 +204,7 @@ export async function callPeerConfirm(
       statusCode: typeof body.statusCode === 'number' ? body.statusCode : null,
       checkedAt: typeof body.checkedAt === 'number' ? body.checkedAt : Date.now(),
       error: typeof body.error === 'string' ? body.error.slice(0, 500) : null,
+      ...(body.status === 'online' && body.inconclusive === true ? { inconclusive: true } : {}),
     };
   } catch (err) {
     const errStr = err instanceof Error ? err.message : String(err);

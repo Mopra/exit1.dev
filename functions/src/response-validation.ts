@@ -197,6 +197,14 @@ export function evaluateResponseValidation(
     return { passed: false, reason: `Response contained forbidden text: ${JSON.stringify(forbidden)}` };
   }
 
+  const forbiddenRules = nonEmpty(validation.notContainsText);
+  if (weStopped && unsettled === undefined && forbiddenRules.length > 0) {
+    const where = cut.why === "slow"
+      ? "in the part of the response that came in before our time for reading it was up"
+      : `in the first ${sizeLabel(cut.bytes)} of the response, and we do not read further`;
+    unsettled = `The site answered, but the forbidden text rule was checked in part only: none of ${forbiddenRules.map((t) => JSON.stringify(t)).join(", ")} is ${where}.`;
+  }
+
   const textOutcome: ResponseValidationResult = unsettled === undefined
     ? { passed: true }
     : { passed: false, inconclusive: true, reason: unsettled };

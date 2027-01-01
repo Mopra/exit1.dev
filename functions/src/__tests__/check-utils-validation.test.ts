@@ -479,6 +479,24 @@ test("when the 5 seconds are up: bytes still coming is not down, silence is down
   }));
 });
 
+test("a stall is not slow when little of the total time is left", async () => {
+  const { port, close } = await startServer((req, res) => {
+    res.writeHead(200);
+    res.flushHeaders();
+    setTimeout(() => res.write("x".repeat(20 * KB)), 700);
+  });
+  try {
+    // 1.05 s in total: the 8 KB are in with about 0.3 s left, then silence.
+    const site = { ...makeWebsite(port, { containsText: ["absent"] }), checkFrequency: 0.025 };
+    const result = await checkRestEndpoint(site);
+    assert.equal(result.status, "offline");
+    assert.match(result.error ?? "", /stalled or broke off/);
+    assert.equal(result.ruleCheck, "failed");
+  } finally {
+    close();
+  }
+});
+
 test("a body slower than the check timeout is not down and does not raise response time", async () => {
   const { port, close } = await startServer((req, res) => {
     res.write(`needle${"x".repeat(70 * KB)}`);

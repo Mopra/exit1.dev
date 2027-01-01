@@ -194,8 +194,15 @@ test("forbidden text that was seen fails, also when we stopped before the requir
   assert.match(res.reason ?? "", /forbidden text: "fatal"/);
 });
 
-test("forbidden text not seen in the part we read passes", () => {
-  assert.deepEqual(evaluateResponseValidation("fine", { notContainsText: ["fatal"] }, SLOW), { passed: true });
+test("forbidden text not seen in a part only is not settled, and the note says so", () => {
+  const rule = { containsText: ["fine"], notContainsText: ["fatal"] };
+  for (const [cut, where] of [[SLOW, /our time for reading it was up/], [AT_LIMIT, /first 1 MB/]] as const) {
+    const res = evaluateResponseValidation("fine", rule, cut);
+    assert.equal(res.inconclusive, true);
+    assert.match(res.reason ?? "", /forbidden text rule was checked in part only: none of "fatal"/);
+    assert.match(res.reason ?? "", where);
+  }
+  assert.deepEqual(evaluateResponseValidation("fine", rule), { passed: true });
 });
 
 test("only a check with a text or JSON rule reads more than the snippet", () => {

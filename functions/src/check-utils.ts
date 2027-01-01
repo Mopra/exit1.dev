@@ -21,6 +21,7 @@ import {
   BODY_SILENCE_MS, BODY_SNIPPET_BYTES, bodyReadLimit, earlyOutcomeTest, evaluateResponseValidation,
   type BodyCut,
 } from "./response-validation";
+import type { RuleCheck } from "./unsettled-rule-policy";
 import { detectWafBlock, describeWafBlock, mayBeWafResponse } from "./waf-block";
 import {
   describeProbeBlock,
@@ -273,6 +274,7 @@ const readBodySnippet = (
     let undecoded: Buffer[] = [];
     let wireBytes = 0;
     let lastDataAt = 0;
+    let moreAfterSnippet = false;
     let chunks: Buffer[] = [];
     let totalBytes = 0;
     // The rules look at the body each time it has doubled. That keeps the work
@@ -349,12 +351,15 @@ const readBodySnippet = (
     const onData = (chunk: Buffer) => {
       if (resolved) return;
       lastDataAt = Date.now();
+      moreAfterSnippet = snippetAt !== undefined;
       if (firstByteAt === undefined) firstByteAt = lastDataAt;
       wireBytes += chunk.length;
       if (readsRest && wireBytes >= BODY_SNIPPET_BYTES && snippetAt === undefined) {
         snippetAt = Date.now();
         restTimer = setTimeout(
-          () => stop(Date.now() - lastDataAt < BODY_SILENCE_MS ? "slow" : "broken"),
+          // With little of the total time left the snippet itself is recent, so
+          // only bytes that came after it show that the page is still coming.
+          () => stop(moreAfterSnippet && Date.now() - lastDataAt < BODY_SILENCE_MS ? "slow" : "broken"),
           onSnippet()
         );
       }
@@ -1087,6 +1092,8 @@ export async function checkRestEndpoint(
   // The target is known to drop our probes and this one never connected.
   // Not evidence of downtime: callers must not flip status or alert on it.
   probeBlocked?: boolean;
+  // Set when the text or JSON rules did not pass, see unsettled-rule-policy.ts.
+  ruleCheck?: RuleCheck;
 }> {
   // Initialize with empty values to ensure safety
   let securityChecks: {
@@ -1439,7 +1446,7 @@ export async function checkRestEndpoint(
     // Validate response body if specified.
     let bodyValidationPassed = true;
     let bodyValidationReason: string | undefined;
-    let ruleNotChecked = false;
+    let ruleCheck: RuleCheck | undefined;
     if ((httpResult.body || httpResult.bodyCut) && website.responseValidation) {
       const result = evaluateResponseValidation(
         httpResult.body ?? "",
@@ -1448,7 +1455,7 @@ export async function checkRestEndpoint(
       );
       // We stopped reading and nothing is decided: no reason to call the site down.
       bodyValidationPassed = result.passed || result.inconclusive === true;
-      ruleNotChecked = result.inconclusive === true;
+      if (result.inconclusive) ruleCheck = httpResult.bodyCut?.why === "slow" ? "unsettled_slow" : "unsettled_limit";
       bodyValidationReason = result.reason;
     }
     
@@ -1561,7 +1568,8 @@ export async function checkRestEndpoint(
       error = `Unexpected status code: ${httpResult.statusCode}`;
     } else if (!bodyValidationPassed) {
       error = bodyValidationReason ?? 'Response validation failed: expected text not found in response';
-    } else if (isOnline && ruleNotChecked) {
+      ruleCheck = "failed";
+    } else if (isOnline && ruleCheck) {
       // A note for the log entry of an online check. checks.ts stores lastError
       // only for an offline one, so this never reaches an alert or the check itself.
       error = bodyValidationReason;
@@ -1597,6 +1605,7 @@ export async function checkRestEndpoint(
       edgeRayId: edge.edgeRayId,
       edgeHeadersJson: edge.headersJson,
       redirectLocation,
+      ...(ruleCheck && isOnline === (ruleCheck !== "failed") ? { ruleCheck } : {}),
       ...(redirectChain.length > 0 ? { redirectChain } : {}),
       // Persist what the checker saw, but only when content validation failed —
       // successful bodies would bloat history for no diagnostic value.
