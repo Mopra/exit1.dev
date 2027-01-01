@@ -73,6 +73,7 @@ import { toast } from 'sonner';
 import { getDefaultExpectedStatusCodesValue, getDefaultHttpMethod } from '../../lib/check-defaults';
 import { fillCheckForm } from '../../lib/check-form-prefill';
 import { isHttpCheckType } from '../../lib/check-http-settings';
+import { formatRequestHeaders, parseRequestHeaders } from '../../lib/request-headers';
 import { SEVERITY_LABELS } from '../../lib/severity';
 import { LLM_PRESETS, getLlmPreset } from '../../lib/llm-presets';
 import { CHECK_INTERVALS, heartbeatAlertText } from '../../lib/check-intervals';
@@ -386,12 +387,7 @@ export default function CheckForm({
           ? getDefaultExpectedStatusCodesValue(type)
           : '';
 
-    const requestHeaders =
-      source.requestHeaders
-        ? Object.entries(source.requestHeaders)
-          .map(([k, v]) => `${k}: ${v}`)
-          .join('\n')
-        : '';
+    const requestHeaders = formatRequestHeaders(source.requestHeaders);
 
     const containsText = source.responseValidation?.containsText?.length
       ? source.responseValidation.containsText.join(',')
@@ -790,16 +786,6 @@ export default function CheckForm({
       ? parseStatusCodes(data.expectedStatusCodes)
       : undefined;
 
-    const headers: { [key: string]: string } = {};
-    if (isHttpCheck && data.requestHeaders?.trim()) {
-      data.requestHeaders.split('\n').forEach((line: string) => {
-        const [key, value] = line.split(':').map((s: string) => s.trim());
-        if (key && value) {
-          headers[key] = value;
-        }
-      });
-    }
-
     const validation: ResponseValidation = isHttpCheck ? toResponseValidation(data) : {};
 
     const submitData = {
@@ -812,7 +798,7 @@ export default function CheckForm({
         ? {
           httpMethod: data.httpMethod,
           expectedStatusCodes: statusCodes,
-          requestHeaders: headers,
+          requestHeaders: parseRequestHeaders(data.requestHeaders),
           requestBody: data.requestBody,
           responseValidation: validation,
           cacheControlNoCache: data.cacheControlNoCache === true,
