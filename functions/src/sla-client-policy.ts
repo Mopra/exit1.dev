@@ -35,6 +35,28 @@ export const SLA_NOTE_MAX = 1000;
 /** A note can be written for the current local month and the 12 before it. */
 export const SLA_NOTE_MONTHS = 13;
 
+// ── Sender ──────────────────────────────────────────────────────────────────
+
+/** Characters of the company name kept in the sender. Mail apps show about 30. */
+const SENDER_COMPANY_MAX = 50;
+
+/**
+ * "Acme Studio via exit1.dev", or undefined when the company name has no letter
+ * or digit left once everything unsafe in a mail header is taken out.
+ */
+export function clientSenderName(companyName: string | null | undefined): string | undefined {
+  const clean = (companyName ?? "")
+    .normalize("NFC")
+    // Control characters, line breaks, quotes, brackets, backslash and at, also in full width.
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}"\u201c-\u201f\u00ab\u00bb`<>\\@\uff02\uff1c\uff1e\uff20\ufe6b]/gu, " ")
+    // Invisible characters, such as the ones that reverse text. The two joiners some scripts need stay.
+    .replace(/(?![\u200c\u200d])[\p{Cf}\p{Cs}]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const short = [...clean].slice(0, SENDER_COMPANY_MAX).join("").trim();
+  return /[\p{L}\p{N}]/u.test(short) ? `${short} via exit1.dev` : undefined;
+}
+
 // ── Notes ───────────────────────────────────────────────────────────────────
 
 /** Plain text, trimmed, line breaks as \n. Empty means: no note. */

@@ -32,6 +32,7 @@ import {
   type SlaEmailReport,
   type SlaEmailRowLimits,
 } from "./sla-email-html";
+import { formatUptimePercent } from "./badge-svg";
 import { EXPIRY_WARN_DAYS } from "./sla-client-policy";
 import { computeStatus, type SlaCheckResult, type SlaTotals } from "./sla-math";
 import { formatInZone, periodBounds, periodLabel } from "./sla-time";
@@ -64,11 +65,11 @@ export interface ClientEmailOptions extends Pick<SlaEmailOptions, "unsubscribeUr
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-/** "99.98%". Cut, not rounded, so 99.996% never reads as 100%. */
-export function clientPercent(availability: number): string {
-  if (availability >= 1) return "100%";
-  return `${(Math.floor(availability * 10_000 + 1e-6) / 100).toFixed(2)}%`;
-}
+/**
+ * "99.98%". Cut, not rounded, and "100%" only for a true 100. The report page
+ * uses the same rule: formatClientPercent in src/lib/sla.ts.
+ */
+export const clientPercent = (availability: number): string => formatUptimePercent(availability * 100) ?? "No data";
 
 /** "1 hour 23 minutes": the two largest units, in words. */
 export function clientDuration(ms: number): string {

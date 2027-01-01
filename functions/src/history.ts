@@ -87,7 +87,7 @@ const BIGQUERY_HISTORY_LIMITS = {
   perWebsitePerMinute: 30,
 };
 
-// Separate rate limiter for expensive aggregate queries (stats, report metrics)
+// Separate rate limiter for expensive aggregate queries (stats)
 // These queries scan large amounts of data and are more costly
 const bigQueryStatsLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, maxKeys: 10_000 });
 const BIGQUERY_STATS_LIMITS = {
@@ -95,6 +95,36 @@ const BIGQUERY_STATS_LIMITS = {
   perUserPerMinute: 10, // 10 stats queries per user per minute
   perWebsitePerMinute: 5, // 5 stats queries per website per minute
 };
+
+// The Reports page has its own budget. One person clicking through six ranges in
+// two tabs makes 12 calls per check, so a minute has room for two checks and
+// some going back and forth. The hour and the day stop a script.
+// Cost: a call reads at most about 750 MB (usually far less), so one account
+// reads at most 90 GB an hour and 150 GB a day, about 0.85 USD a day at list
+// price. Counted per instance, like the other limiters here.
+const REPORT_METRICS_LIMITS = { perMinute: 30, perHour: 120, perDay: 200 };
+const reportMinuteLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, maxKeys: 10_000 });
+const reportHourLimiter = new FixedWindowRateLimiter({ windowMs: 60 * 60_000, maxKeys: 10_000 });
+const reportDayLimiter = new FixedWindowRateLimiter({ windowMs: 24 * 60 * 60_000, maxKeys: 10_000 });
+
+function enforceReportMetricsRateLimit(accountId: string): void {
+  const now = Date.now();
+  const minute = reportMinuteLimiter.consume(accountId, REPORT_METRICS_LIMITS.perMinute, now);
+  if (!minute.allowed) {
+    // The page waits this long and asks again by itself.
+    const retryAfterSeconds = Math.max(1, minute.resetAfterSeconds);
+    throw new HttpsError("resource-exhausted", `Rate limit exceeded. Try again in ${retryAfterSeconds}s.`, { retryAfterSeconds });
+  }
+  // A refused call does not count against the longer windows.
+  const hour = reportHourLimiter.consume(accountId, REPORT_METRICS_LIMITS.perHour, now);
+  const long = hour.allowed ? reportDayLimiter.consume(accountId, REPORT_METRICS_LIMITS.perDay, now) : hour;
+  if (!long.allowed) {
+    // No retryAfterSeconds: this wait is too long for the page to sit out.
+    const minutes = Math.max(1, Math.ceil(long.resetAfterSeconds / 60));
+    const wait = minutes < 120 ? `${minutes} ${minutes === 1 ? "minute" : "minutes"}` : `${Math.ceil(minutes / 60)} hours`;
+    throw new HttpsError("resource-exhausted", `This account has loaded too many reports. Try again in ${wait}.`);
+  }
+}
 
 function enforceBigQueryHistoryRateLimit(userId: string, websiteId: string): void {
   const now = Date.now();
@@ -121,7 +151,7 @@ function enforceBigQueryHistoryRateLimit(userId: string, websiteId: string): voi
   }
 }
 
-// Enforce stricter rate limits for expensive aggregate queries (stats, report metrics)
+// Enforce stricter rate limits for expensive aggregate queries (stats)
 function enforceBigQueryStatsRateLimit(userId: string, websiteId?: string): void {
   const now = Date.now();
   const userDecision = bigQueryStatsLimiter.consume(
@@ -655,8 +685,7 @@ export const getCheckReportMetrics = onCall({
     throw new HttpsError("invalid-argument", "End date must be after start date");
   }
 
-  // Enforce stricter rate limits for expensive report metrics queries
-  enforceBigQueryStatsRateLimit(uid, websiteId);
+  enforceReportMetricsRateLimit(uid);
 
   try {
     const websiteData = await getCheckById(websiteId);

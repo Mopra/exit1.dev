@@ -1,5 +1,5 @@
 import { httpsCallable } from "@/lib/callable";
-import { getErrorMessage, type CallableError, type ErrorWording } from "@/lib/callable-error";
+import { getErrorMessage, serverReason, type CallableError, type ErrorWording } from "@/lib/callable-error";
 import { functions } from '../firebase';
 import { statsCache, historyCache, reportMetricsCache, cacheKeys } from '../utils/cache';
 import { reportCacheKey } from '../lib/report-view';
@@ -499,7 +499,7 @@ export class Exit1ApiClient {
     websiteId: string,
     startDate: number,
     endDate: number,
-  ): Promise<ApiResponse<ReportMetrics>> {
+  ): Promise<ApiResponse<ReportMetrics> & { retryAfterSeconds?: number }> {
     try {
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       const cacheKey = cacheKeys.reportMetrics(websiteId, reportCacheKey(startDate, endDate, timeZone));
@@ -520,7 +520,9 @@ export class Exit1ApiClient {
         success: false,
         error: getErrorMessage(error, 'Failed to get report metrics', {
           'functions/deadline-exceeded': 'The report took too long to load. Please try again',
+          'functions/resource-exhausted': serverReason(error) ?? 'Too many reports at once. Please try again in a moment',
         }),
+        retryAfterSeconds: (error as CallableError | null)?.details?.retryAfterSeconds,
       };
     }
   }

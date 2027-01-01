@@ -54,6 +54,11 @@ export interface TransactionalEmailInput {
    */
   from?: string;
   /**
+   * Display name in front of the sender address, which stays the same. Must
+   * already be safe for a header (see clientSenderName in sla-client-policy.ts).
+   */
+  fromName?: string;
+  /**
    * Stable key so a replay is a no-op at the provider. Sent to Day3 and, on
    * Resend, as the Idempotency-Key header (Resend keeps it 24 hours). The two
    * providers keep separate key stores, so a Day3 send and its Resend fallback
@@ -87,13 +92,35 @@ export class TransactionalEmailError extends Error {
   }
 }
 
+/** The address of `from` with another display name. Without a name, `from` as it is. */
+export function withSenderName(from: string, name: string | undefined): string {
+  if (!name) return from;
+  const address = /<([^<>]+)>\s*$/.exec(from)?.[1] ?? from.trim();
+  return `"${name}" <${address}>`;
+}
+
+/** Bytes of text in one encoded word, so that with its frame it stays within 75 characters. */
+const ENCODED_WORD_BYTES = 45;
+
+/** The name as RFC 2047 encoded words when it is not plain ASCII, never split inside a character. */
+export function encodeSenderName(name: string): string {
+  if (/^[\x20-\x7e]*$/.test(name)) return name;
+  const chunks = [""];
+  for (const char of name) {
+    const last = chunks.length - 1;
+    if (Buffer.byteLength(chunks[last] + char) > ENCODED_WORD_BYTES) chunks.push(char);
+    else chunks[last] += char;
+  }
+  return chunks.map((c) => `=?UTF-8?B?${Buffer.from(c).toString("base64")}?=`).join(" ");
+}
+
 // ----------------------------------------------------------------------------
 // Provider adapters — each either resolves with a message id or throws.
 // ----------------------------------------------------------------------------
 
 async function sendViaResend(input: TransactionalEmailInput): Promise<string | null> {
   const { resend, fromAddress } = getResendClient();
-  const from = input.from || fromAddress;
+  const from = withSenderName(input.from || fromAddress, input.fromName);
   const requestOptions = input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : undefined;
 
   // The SDK's union types reject `html: string | undefined`, so the two body
@@ -132,7 +159,9 @@ async function sendViaDay3(input: TransactionalEmailInput): Promise<string | nul
   }
 
   const result = await sendDay3Email(apiKey, {
-    from: input.from || fromAddress,
+    // Day3 hands the name to Amazon SES as it is, and SES refuses anything but
+    // ASCII. It does so after Day3 accepted the mail, too late for the fallback.
+    from: withSenderName(input.from || fromAddress, input.fromName && encodeSenderName(input.fromName)),
     to: input.to,
     subject: input.subject,
     html: input.html,

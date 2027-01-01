@@ -42,6 +42,7 @@ import {
   reportFigures,
   reportNotes,
   reportRange,
+  retryDelayMs,
   type ReportBar,
 } from '../lib/report-view';
 
@@ -65,7 +66,6 @@ const Reports: React.FC = () => {
   const reportWindowDays = Math.min(retentionDays, 90);
   const nextRetentionTier = React.useMemo(() => nextTierWithMore(tier, 'retentionDays'), [tier]);
   const isMobile = useMobile();
-  const requestIdRef = React.useRef(0);
 
   // v2: default to no selection so we don't accidentally load "All Websites" on first visit
   const [websiteFilter, setWebsiteFilter] = useLocalStorage<string>('reports-website-filter-v2', '');
@@ -113,6 +113,8 @@ const Reports: React.FC = () => {
   }, [checkParam, searchParams, setSearchParams, setWebsiteFilter]);
 
   const [metricsLoading, setMetricsLoading] = React.useState<boolean>(false);
+  // Seconds until the page asks again by itself, after the server said to wait.
+  const [retryWait, setRetryWait] = React.useState<number | null>(null);
   const [metricsError, setMetricsError] = React.useState<string | null>(null);
   // The answer and the start it was asked for, kept together so they never mix.
   const [loaded, setLoaded] = React.useState<{ data: ReportMetrics; askedStart: number } | null>(null);
@@ -123,29 +125,49 @@ const Reports: React.FC = () => {
   );
 
   React.useEffect(() => {
-    const requestId = ++requestIdRef.current;
-    const isStale = () => requestId !== requestIdRef.current;
+    if (!accountId) return;
+    setMetricsError(null);
+    setRetryWait(null);
+    // Nothing is fetched until the user selects a check.
+    if (!websiteFilter || websiteFilter === 'all') {
+      setMetricsLoading(false);
+      setLoaded(null);
+      return;
+    }
 
-    const run = async () => {
-      if (!accountId) return;
-      setMetricsError(null);
-      // Nothing is fetched until the user selects a check.
-      if (!websiteFilter || websiteFilter === 'all') {
-        setMetricsLoading(false);
-        setLoaded(null);
-        return;
-      }
-
-      setMetricsLoading(true);
+    let stale = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const load = async (retried: boolean) => {
+      setRetryWait(null);
       const { start, end } = reportRange(timeRange, calendarDateRange, Date.now());
       const result = await apiClient.getReportMetrics(websiteFilter, start, end);
-      if (isStale()) return;
+      if (stale) return;
+      const waitMs = retryDelayMs(result.retryAfterSeconds, retried);
+      if (waitMs !== null) {
+        setRetryWait(waitMs / 1000);
+        retryTimer = setTimeout(() => void load(true), waitMs);
+        return;
+      }
       setLoaded(result.success && result.data ? { data: result.data, askedStart: start } : null);
       if (!result.success || !result.data) setMetricsError(result.error || 'Failed to load the report');
       setMetricsLoading(false);
     };
 
-    void run();
+    // The filters live in localStorage, so every open tab follows a choice made
+    // in one of them. A hidden tab waits with its own request until it is shown.
+    const loadWhenVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      document.removeEventListener('visibilitychange', loadWhenVisible);
+      void load(false);
+    };
+    setMetricsLoading(true);
+    document.addEventListener('visibilitychange', loadWhenVisible);
+    loadWhenVisible();
+    return () => {
+      stale = true;
+      clearTimeout(retryTimer);
+      document.removeEventListener('visibilitychange', loadWhenVisible);
+    };
   }, [accountId, websiteFilter, timeRange, calendarDateRange]);
 
   const metrics: Metric[] = React.useMemo(() => {
@@ -308,7 +330,9 @@ const Reports: React.FC = () => {
             <div className="flex-1">
               <p className="text-sm font-medium">Crunching data...</p>
               <p className="text-xs text-muted-foreground">
-                This usually takes a few seconds.
+                {retryWait === null
+                  ? 'This usually takes a few seconds.'
+                  : `Many reports at once. Trying again in ${retryWait} seconds.`}
               </p>
             </div>
           </div>
@@ -468,7 +492,7 @@ const Reports: React.FC = () => {
                         margin={{ 
                           left: isMobile ? 10 : 5, 
                           right: isMobile ? 10 : 5, 
-                          bottom: isMobile ? 40 : 10, 
+                          bottom: isMobile ? 20 : 10, 
                           top: isMobile ? 20 : 10 
                         }}
                       >
@@ -509,7 +533,7 @@ const Reports: React.FC = () => {
                           />
                         )}
                         <ChartTooltip content={<ChartTooltipContent />} />
-                        <ChartLegend content={<ChartLegendContent />} />
+                        <ChartLegend content={<ChartLegendContent className="flex-wrap gap-y-1 whitespace-nowrap" />} />
                         <Recharts.Line 
                           dataKey="incidents" 
                           name="Incidents" 

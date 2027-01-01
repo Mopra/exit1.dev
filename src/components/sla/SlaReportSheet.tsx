@@ -15,6 +15,7 @@ import {
   ScrollArea,
   Sheet,
   SheetContent,
+  SheetDescription,
   SheetTitle,
   Switch,
 } from '@/components/ui';
@@ -263,6 +264,7 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
       <Sheet open={open} onOpenChange={onOpenChange}>
         <SheetContent side="right" className="w-full max-w-full sm:max-w-lg md:max-w-xl p-0 overflow-hidden flex flex-col">
           <SheetTitle className="sr-only">{report ? 'Edit report' : 'New report'}</SheetTitle>
+          <SheetDescription className="sr-only">Choose what the report covers, how it looks and who gets the monthly email.</SheetDescription>
           <ScrollArea className="flex-1 min-h-0 [&_[data-slot=scroll-viewport]]:!overflow-x-hidden [&_[data-slot=scroll-viewport]>div]:!block [&_[data-slot=scroll-viewport]>div]:!w-full">
             <div className="p-7 sm:p-8 min-w-0 space-y-8">
               <div className="flex items-center gap-3">

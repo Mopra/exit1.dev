@@ -254,3 +254,17 @@ test("numbers in words", () => {
   assert.equal(clientDuration(59.8 * MIN), "1 hour");
   assert.equal(clientDuration(51 * HOUR), "2 days 3 hours");
 });
+
+test("the online figure never rounds up to 100, in the HTML, the text and the subject", () => {
+  // 1 ms down in a month of 250 checks.
+  assert.equal(clientPercent(1 - 1.5e-12), "99.99%");
+  assert.equal(clientPercent(0.9995), "99.95%");
+  const period = sampleClientPeriod();
+  const e = buildClientEmail(
+    { id: "r1", name: "Shop", timezone: "UTC" },
+    { ...period, overall: { ...period.overall, availability: 0.9999896 } },
+    { unsubscribeUrl: "https://u.example", senderLabel: "Acme" },
+  );
+  for (const part of [e.subject, e.html, e.text]) assert.ok(part.includes("99.99%") && !part.includes("99.999%"));
+  assert.ok(e.text.includes("Online: 99.99%"));
+});

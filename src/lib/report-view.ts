@@ -59,6 +59,18 @@ export function formatResponseMs(ms: number | null): string {
   return whole < 1000 ? `${whole}ms` : `${(whole / 1000).toFixed(1)}s`;
 }
 
+/** "0m" for none, as on client reports. */
+const duration = (ms: number) => (ms > 0 ? formatDowntime(ms) : '0m');
+
+/** The longest wait the page sits out. The server's short window is a minute. */
+const MAX_RETRY_WAIT_S = 60;
+
+/** How long to wait before asking once more, or null to show the error. A second over, so the window has passed. */
+export const retryDelayMs = (retryAfterSeconds: number | undefined, retried: boolean): number | null =>
+  !retried && retryAfterSeconds !== undefined && retryAfterSeconds > 0 && retryAfterSeconds <= MAX_RETRY_WAIT_S
+    ? (retryAfterSeconds + 1) * 1000
+    : null;
+
 export interface ReportFigures {
   uptime: string;
   incidents: string;
@@ -73,8 +85,8 @@ export function reportFigures(report: CheckReport): ReportFigures {
   return {
     uptime: formatUptimePercent(report.uptimePercentage) ?? NO_DATA,
     incidents: measured ? String(report.outages.length) : NO_DATA,
-    downtime: measured ? formatDowntime(report.totals.downMs) : NO_DATA,
-    mtbi: report.mtbiMs === null ? '-' : formatDowntime(report.mtbiMs),
+    downtime: measured ? duration(report.totals.downMs) : NO_DATA,
+    mtbi: report.mtbiMs === null ? '-' : duration(report.mtbiMs),
     response: formatResponseMs(report.response.avgMs),
   };
 }

@@ -28,6 +28,7 @@ import { ErrorBudgetBar } from '@/components/sla/ErrorBudgetBar';
 import {
   currentPeriod,
   formatAvailability,
+  formatClientPercent,
   formatAvgResponse,
   formatDayInZone,
   formatSlaDuration,
@@ -218,7 +219,7 @@ function ReportCard({ report, readOnly }: { report: SlaReport; readOnly: boolean
                     !isClient && o.status === 'breached' && 'text-destructive',
                   )}
                 >
-                  {formatAvailability(o.availability)}
+                  {isClient ? formatClientPercent(o.availability) : formatAvailability(o.availability)}
                   {isClient && o.availability !== null && (
                     <span className="ml-2 font-sans text-sm font-normal tracking-normal text-muted-foreground">online</span>
                   )}

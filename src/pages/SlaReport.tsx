@@ -19,6 +19,7 @@ import { PageContainer, PageHeader } from '@/components/layout';
 import { apiClient } from '@/api/client';
 import { warnBeforeLeaving } from '@/lib/leave-warning';
 import { useAccount } from '@/AccountProvider';
+import { useMobile } from '@/hooks/useMobile';
 import { usePlan } from '@/hooks/usePlan';
 import { useSlaPeriod, useSlaReport } from '@/hooks/useSlaReports';
 import { SlaReportSheet } from '@/components/sla/SlaReportSheet';
@@ -39,6 +40,7 @@ export default function SlaReport() {
   const navigate = useNavigate();
   const account = useAccount();
   const { slaReporting } = usePlan();
+  const isNarrow = useMobile();
   // True from the delete call until the page is left (or the delete fails), so
   // no listener is open on a report that is going away.
   const [deleting, setDeleting] = React.useState(false);
@@ -184,11 +186,13 @@ export default function SlaReport() {
     />
   ) : null;
 
-  // Full width on a phone, so the buttons get their own row and never squeeze the name.
+  // Below lg this is a row of its own in the page: the header's action slot is
+  // as wide as its content, which pushed the last button off a phone. The
+  // month gets its own line when the buttons leave it too little room.
   const actions = report ? (
-    <div className="flex w-[calc(100vw-2.5rem)] flex-wrap items-center gap-2 sm:w-auto">
+    <div className="flex flex-wrap items-center gap-2">
       <Select value={period} onValueChange={setPeriod}>
-        <SelectTrigger size="sm" className="h-8 min-w-0 flex-1 cursor-pointer sm:w-[190px] sm:flex-none" aria-label="Month">
+        <SelectTrigger size="sm" className="h-8 w-auto flex-1 basis-36 cursor-pointer sm:w-[190px] sm:flex-none" aria-label="Month">
           <SelectValue />
         </SelectTrigger>
         <SelectContent align="end">
@@ -199,29 +203,31 @@ export default function SlaReport() {
           ))}
         </SelectContent>
       </Select>
-      {canWrite && slaReporting && (
-        <Button size="sm" variant="outline" className="h-8 gap-2 cursor-pointer" onClick={sendTest} disabled={sending || !view} aria-label="Send test email">
-          {sending ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
-          <span className="hidden sm:inline">Send test email</span>
-        </Button>
-      )}
-      {canWrite && slaReporting && (
-        <Button size="sm" variant="outline" className="h-8 gap-2 cursor-pointer" onClick={() => setEditOpen(true)} aria-label="Edit report">
-          <Pencil className="size-4" />
-          <span className="hidden sm:inline">Edit</span>
-        </Button>
-      )}
       {canWrite && (
-        <Button
-          size="sm"
-          variant="ghost"
-          className="h-8 px-2 cursor-pointer text-muted-foreground hover:text-destructive"
-          onClick={() => setConfirmDelete(true)}
-          disabled={deleting}
-          aria-label="Delete report"
-        >
-          <Trash2 className="size-4" />
-        </Button>
+        <div className="flex items-center gap-2">
+          {slaReporting && (
+            <Button size="sm" variant="outline" className="h-8 gap-2 cursor-pointer" onClick={sendTest} disabled={sending || !view} aria-label="Send test email">
+              {sending ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
+              <span className="hidden sm:inline">Send test email</span>
+            </Button>
+          )}
+          {slaReporting && (
+            <Button size="sm" variant="outline" className="h-8 gap-2 cursor-pointer" onClick={() => setEditOpen(true)} aria-label="Edit report">
+              <Pencil className="size-4" />
+              <span className="hidden sm:inline">Edit</span>
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-8 px-2 cursor-pointer text-muted-foreground hover:text-destructive"
+            onClick={() => setConfirmDelete(true)}
+            disabled={deleting}
+            aria-label="Delete report"
+          >
+            <Trash2 className="size-4" />
+          </Button>
+        </div>
       )}
     </div>
   ) : null;
@@ -236,7 +242,7 @@ export default function SlaReport() {
             : undefined
         }
         icon={Gauge}
-        actions={actions}
+        actions={isNarrow ? undefined : actions}
       />
 
       <div className="flex-1 w-full">
@@ -245,6 +251,8 @@ export default function SlaReport() {
             <ArrowLeft className="size-3.5" />
             All client reports
           </Link>
+
+          {isNarrow && actions}
 
           {!slaReporting && !account.isMember && (
             <Card className={cardClass}>

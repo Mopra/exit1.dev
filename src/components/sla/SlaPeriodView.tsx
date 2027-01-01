@@ -29,6 +29,7 @@ import {
   expiryMark,
   formatAvailability,
   formatAvgResponse,
+  formatClientPercent,
   formatDateInZone,
   formatDateTimeInZone,
   formatDayInZone,
@@ -62,6 +63,7 @@ export function SlaPeriodView({
   note?: React.ReactNode;
 }) {
   const isClient = reportKind(report) === 'client';
+  const percent = isClient ? formatClientPercent : formatAvailability;
   const tz = period.timezone;
   const o = period.overall;
   const target = period.targetPercent;
@@ -98,7 +100,7 @@ export function SlaPeriodView({
                     !isClient && o.status === 'breached' && 'text-destructive',
                   )}
                 >
-                  {formatAvailability(o.availability)}
+                  {percent(o.availability)}
                 </span>
                 {isClient ? (
                   o.availability !== null && <span className="text-sm text-muted-foreground">online</span>
@@ -131,7 +133,7 @@ export function SlaPeriodView({
               <span>
                 Emailed {formatDayInZone(period.sentRecord.sentAt, period.sentRecord.timezone)}
                 {period.sentRecord.recipients ? ` to ${period.sentRecord.recipients} ${period.sentRecord.recipients === 1 ? 'recipient' : 'recipients'}` : ''}:
-                {' '}{formatAvailability(period.sentRecord.availability)}
+                {' '}{percent(period.sentRecord.availability)}
                 {period.sentRecord.timezone !== tz ? ` (counted in ${period.sentRecord.timezone})` : ''}
               </span>
             </div>
@@ -513,7 +515,7 @@ function ClientChecksTable({ period }: { period: SlaPeriod }) {
                       </div>
                       {c.url && <div className="truncate text-xs text-muted-foreground">{c.url}</div>}
                     </TableCell>
-                    <TableCell className="text-right font-mono tabular-nums">{formatAvailability(c.availability)}</TableCell>
+                    <TableCell className="text-right font-mono tabular-nums">{formatClientPercent(c.availability)}</TableCell>
                     <TableCell className="text-right font-mono tabular-nums">{c.availability === null ? '-' : formatSlaDuration(c.downMs)}</TableCell>
                     <TableCell className="text-right font-mono tabular-nums">{c.availability === null ? '-' : c.incidents}</TableCell>
                     {cols.response && (

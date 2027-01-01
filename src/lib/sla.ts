@@ -4,6 +4,7 @@
 // backend; keep the two in step.
 
 import type { SlaCheckExtras, SlaPeriod, SlaReport, SlaReportKind, SlaStatus } from '@/types';
+import { formatUptimePercent } from './uptime-format.ts';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -203,15 +204,19 @@ export function formatAvailability(value: number | null | undefined, decimals = 
   return `${floored.toFixed(decimals)}%`;
 }
 
+/** A client report's percent: two decimals, cut. The same rule as the mail, clientPercent in functions/src/sla-client-email-html.ts. */
+export const formatClientPercent = (value: number | null | undefined): string =>
+  (typeof value === 'number' ? formatUptimePercent(value * 100) : null) ?? 'No data';
+
 /** 99.9 -> "99.9%". */
 export function formatTarget(target: number): string {
   return `${Number(target.toFixed(3))}%`;
 }
 
-/** "1h 12m", "45s", "0s". Seconds matter for tight budgets. */
+/** "1h 12m", "45s", "0m" only for a true 0. Seconds matter for tight budgets. */
 export function formatSlaDuration(ms: number): string {
-  if (!ms || ms <= 0) return '0s';
-  const totalSec = Math.round(ms / 1000);
+  if (!ms || ms <= 0) return '0m';
+  const totalSec = Math.max(1, Math.round(ms / 1000));
   const days = Math.floor(totalSec / 86400);
   const hours = Math.floor((totalSec % 86400) / 3600);
   const minutes = Math.floor((totalSec % 3600) / 60);

@@ -11,6 +11,7 @@ import {
   reportFigures,
   reportNotes,
   reportRange,
+  retryDelayMs,
 } from "../report-view.ts"
 
 const MIN = 60_000
@@ -50,7 +51,7 @@ test("a response time over a second keeps its decimal", () => {
 
 test("durations in the cards", () => {
   const downtime = (downMs: number) => reportFigures(report({ totals: { ...nothing, upMs: DAY, downMs } })).downtime
-  assert.deepEqual([0, 42_000, 5 * MIN, 65 * MIN, 53 * HOUR].map(downtime), ["0h", "42s", "5m", "1h 5m", "2d 5h"])
+  assert.deepEqual([0, 42_000, 5 * MIN, 65 * MIN, 53 * HOUR].map(downtime), ["0m", "42s", "5m", "1h 5m", "2d 5h"])
 })
 
 test("nothing measured says so, and a fully down check says 0%", () => {
@@ -154,4 +155,13 @@ test("an empty report says why", () => {
   assert.match(empty({ ...at0, limitedBy: "created" })[0], /did not exist yet/)
   // No rows: paused, or from before we kept daily figures. We cannot tell which.
   assert.deepEqual(empty({}), ["We have no data for this check in this range."])
+})
+
+test("the page asks once more after a short wait, never after a long one", () => {
+  assert.equal(retryDelayMs(12, false), 13_000)
+  assert.equal(retryDelayMs(60, false), 61_000)
+  assert.equal(retryDelayMs(12, true), null)
+  assert.equal(retryDelayMs(61, false), null)
+  assert.equal(retryDelayMs(undefined, false), null)
+  assert.equal(retryDelayMs(0, false), null)
 })

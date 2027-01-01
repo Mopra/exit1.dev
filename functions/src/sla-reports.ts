@@ -55,7 +55,7 @@ import { comparePeriods, currentPeriod, isValidPeriod, isValidTimeZone, previous
 import { noteChanges, normalizeNote } from "./sla-client-policy";
 import { CLIENT_SITE_URL, buildClientEmail } from "./sla-client-email-html";
 import { SAMPLE_COMPANY, SAMPLE_NOTE, SAMPLE_REPORT_NAME, sampleClientPeriod } from "./sla-client-sample";
-import { buildReportEmail, buildSlaEmailFor, slaSenderLabel } from "./sla-email";
+import { buildReportEmail, buildSlaEmailFor, reportSender, slaSenderLabel } from "./sla-email";
 import { sendPointAfterZoneChange } from "./sla-email-policy";
 import {
   SLA_PERIODS_SUBCOLLECTION,
@@ -398,6 +398,7 @@ export const sendSlaReportTest = onCall({ cors: true, maxInstances: 5, secrets: 
       subject: email.subject,
       html: email.html,
       text: email.text,
+      ...reportSender(report),
       ...(report.replyTo ? { replyTo: report.replyTo } : {}),
       category: "reports",
       meta: { reportId, period: period.period, uid: ctx.accountId, test: true },

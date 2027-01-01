@@ -332,3 +332,42 @@ test("the purge reads user docs in chunks of 300 with a field mask and asks for 
   const request = deletes[0].args[0] as { groups: Array<{ tier: string; userIds: string[] }> };
   assert.deepEqual(request.groups.map((g) => [g.tier, g.userIds]), [["nano", ["paid"]]]);
 });
+
+type Refusal = Error & { code?: string; details?: { retryAfterSeconds?: number } };
+
+test("getCheckReportMetrics: two tabs clicking through every range twice pass, a script does not", async () => {
+  put("checks", "c1", { userId: "owner-rate" });
+  const ask = () => call(history.getCheckReportMetrics, "owner-rate", { websiteId: "c1", ...RANGE });
+  for (let i = 0; i < 30; i++) await ask();
+  await assert.rejects(ask(), (error: Refusal) => {
+    assert.equal(error.code, "resource-exhausted");
+    const wait = error.details?.retryAfterSeconds ?? 0;
+    assert.ok(wait >= 1 && wait <= 60);
+    return true;
+  });
+  assert.equal(reportReads.length, 30);
+});
+
+test("getCheckReportMetrics: the hour and the day have a ceiling, without a short retry", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  put("checks", "c1", { userId: "owner-script" });
+  const ask = () => call(history.getCheckReportMetrics, "owner-script", { websiteId: "c1", ...RANGE });
+  /** One call every 10 seconds for an hour, which the minute limit lets through. */
+  const hour = async () => {
+    let passed = 0;
+    let refused: Refusal | null = null;
+    for (let i = 0; i < 360; i++) {
+      await ask().then(() => passed++, (error: Refusal) => { refused ??= error; });
+      t.mock.timers.tick(10_000);
+    }
+    return { passed, refused: refused as Refusal | null };
+  };
+  const first = await hour();
+  assert.equal(first.passed, 120);
+  assert.match(first.refused!.message, /too many reports\. Try again in \d+ minutes?\./);
+  assert.equal(first.refused!.details?.retryAfterSeconds, undefined);
+  t.mock.timers.tick(1);
+  const second = await hour();
+  assert.equal(second.passed, 80);
+  assert.match(second.refused!.message, /Try again in \d+ hours\./);
+});

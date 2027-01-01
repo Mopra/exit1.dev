@@ -17,6 +17,7 @@ import { isEmailSuppressedCached } from "./email-suppression";
 import { getSlaUnsubscribeSecret } from "./env";
 import { buildSlaEmail, type SlaEmail, type SlaEmailReport } from "./sla-email-html";
 import { buildClientEmail, type ClientEmailOptions, type ClientEmailPeriod } from "./sla-client-email-html";
+import { clientSenderName } from "./sla-client-policy";
 import { decideSlaSends, slaAppUrl, slaEntitlementOf } from "./sla-email-policy";
 import { slaUnsubscribeUrl } from "./sla-unsubscribe-token";
 import { periodDocRef } from "./sla-snapshot";
@@ -36,6 +37,12 @@ export async function slaSenderLabel(report: SlaReportDoc): Promise<string> {
     // Fall through to the report name.
   }
   return report.name;
+}
+
+/** The sender name of a client report mail. An SLA report, or no company name, keeps the default sender. */
+export function reportSender(report: Pick<SlaReportDoc, "kind" | "branding">): { fromName?: string } {
+  const fromName = reportKind(report) === "client" ? clientSenderName(report.branding?.companyName) : undefined;
+  return fromName ? { fromName } : {};
 }
 
 /** The mail of a report's kind. The only place that chooses between the two builders. */
@@ -167,6 +174,7 @@ export async function runSlaMonthlyEmails(nowMs: number = Date.now()): Promise<S
             subject: email.subject,
             html: email.html,
             text: email.text,
+            ...reportSender(report),
             ...(report.replyTo ? { replyTo: report.replyTo } : {}),
             category: "reports",
             meta: { reportId: doc.id, period: decision.period, uid: report.userId },

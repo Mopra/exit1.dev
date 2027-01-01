@@ -6,7 +6,10 @@ import {
   countExpiringSoon,
   expiryMark,
   expiryState,
+  formatAvailability,
   formatAvgResponse,
+  formatClientPercent,
+  formatSlaDuration,
   initialTarget,
   noteDelivery,
   noteDeliveryText,
@@ -169,4 +172,19 @@ test("a note that no mail will carry says so", () => {
   const off = report({ schedule: { enabled: false, recipients: ["a@b.dk"] }, nextSendAfter: null })
   assert.equal(noteDelivery(off, "2027-01", null, NOW).kind, "off")
   assert.equal(noteDelivery(report({ unsubscribed: ["Client@example.com"] }), "2027-01", null, NOW).kind, "no_recipients")
+})
+
+test("a client report's percent is cut to two decimals, as in the mail", () => {
+  // The same cases as clientPercent in functions/src/__tests__/sla-client-email-html.test.ts.
+  const cases: Array<[number, string]> = [
+    [1, "100%"], [0.999999, "99.99%"], [0.9999896, "99.99%"], [1 - 1.5e-12, "99.99%"], [0.9998, "99.98%"], [0.9995, "99.95%"], [0, "0.00%"],
+  ]
+  for (const [value, text] of cases) assert.equal(formatClientPercent(value), text)
+  for (const none of [null, undefined, Number.NaN]) assert.equal(formatClientPercent(none), "No data")
+  // An SLA report keeps its three decimals.
+  assert.equal(formatAvailability(0.9999896), "99.998%")
+})
+
+test("no downtime is 0m, and a split second is not none", () => {
+  assert.deepEqual([0, 300, 45_000, 61_000, 72 * 60_000].map(formatSlaDuration), ["0m", "1s", "45s", "1m 1s", "1h 12m"])
 })
