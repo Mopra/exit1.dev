@@ -170,7 +170,7 @@ test("user.deleted: the number of queries does not grow with the number of monit
   clerk.users = "not_found";
   db.reads.length = 0;
   await send("user.deleted", deleted);
-  assert.ok(db.reads.length < 30, `${db.reads.length} queries`);
+  assert.ok(db.reads.length < 40, `${db.reads.length} queries`);
 });
 
 // ── Buying while a cut-back runs ────────────────────────────────────────────

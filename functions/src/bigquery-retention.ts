@@ -12,20 +12,25 @@ import {
   ensureDailySummaryTableSchema,
 } from './bigquery-shared';
 import { REPORT_TABLE_ID } from './report-rollup-sql';
+import { SLA_TABLE_ID } from './sla-rollup-sql';
+
+// Written by badge-analytics.ts and onboarding.ts, which keep the names to themselves.
+const BADGE_VIEWS_TABLE_ID = 'badge_views';
+const ONBOARDING_TABLE_ID = 'onboarding_responses';
 
 // The candidate scan reads two columns of every partition older than the shortest
 // retention, which grows with Pro history, so it gets more room than the default.
 const PURGE_MAX_BYTES_BILLED = String(20 * 1024 * 1024 * 1024); // 20 GiB
 
-/** Accounts with rows in [floorMs, olderThanMs), and the oldest such row of each. */
-export const listAccountsWithOldHistory = async (
+const listAccountsByTimestamp = async (
+  tableId: string,
   olderThanMs: number,
   floorMs: number,
 ): Promise<PurgeCandidate[]> => {
   const [rows] = await bigquery.query({
     query: `
       SELECT user_id, UNIX_MILLIS(MIN(timestamp)) AS oldest_ms
-      FROM \`${bigquery.projectId}.${DATASET_ID}.${TABLE_ID}\`
+      FROM \`${bigquery.projectId}.${DATASET_ID}.${tableId}\`
       WHERE timestamp >= @floor
         AND timestamp < @olderThan
       GROUP BY user_id
@@ -37,6 +42,10 @@ export const listAccountsWithOldHistory = async (
     .filter((r) => r.user_id)
     .map((r) => ({ userId: r.user_id as string, oldestMs: Number(r.oldest_ms) }));
 };
+
+/** Accounts with rows in [floorMs, olderThanMs), and the oldest such row of each. */
+export const listAccountsWithOldHistory = (olderThanMs: number, floorMs: number): Promise<PurgeCandidate[]> =>
+  listAccountsByTimestamp(TABLE_ID, olderThanMs, floorMs);
 
 /** The same for a table with one row per UTC day. */
 const listAccountsWithOldDays = async (
@@ -97,6 +106,23 @@ export const purgeOldDailySummaries = async (request: PurgeRequest): Promise<num
 /** The same for check_report_daily: its rows hold error texts and addresses from the raw history. */
 export const purgeOldReports = (request: PurgeRequest): Promise<number> =>
   runPurgeStatement(buildPurgeStatement(`${bigquery.projectId}.${DATASET_ID}.${REPORT_TABLE_ID}`, request, 'day'));
+
+// The last three tables are not cut per plan. Only the purge of deleted accounts
+// (deleted-account-purge.ts) lists and deletes from them.
+const purgeTable = (tableId: string, request: PurgeRequest, column: 'timestamp' | 'day'): Promise<number> =>
+  runPurgeStatement(buildPurgeStatement(`${bigquery.projectId}.${DATASET_ID}.${tableId}`, request, column));
+
+export const listAccountsInSlaDaily = (olderThanMs: number, floorMs: number): Promise<PurgeCandidate[]> =>
+  listAccountsWithOldDays(SLA_TABLE_ID, olderThanMs, floorMs);
+export const purgeSlaDaily = (request: PurgeRequest): Promise<number> => purgeTable(SLA_TABLE_ID, request, 'day');
+
+export const listAccountsInBadgeViews = (olderThanMs: number, floorMs: number): Promise<PurgeCandidate[]> =>
+  listAccountsByTimestamp(BADGE_VIEWS_TABLE_ID, olderThanMs, floorMs);
+export const purgeBadgeViews = (request: PurgeRequest): Promise<number> => purgeTable(BADGE_VIEWS_TABLE_ID, request, 'timestamp');
+
+export const listAccountsInOnboarding = (olderThanMs: number, floorMs: number): Promise<PurgeCandidate[]> =>
+  listAccountsByTimestamp(ONBOARDING_TABLE_ID, olderThanMs, floorMs);
+export const purgeOnboarding = (request: PurgeRequest): Promise<number> => purgeTable(ONBOARDING_TABLE_ID, request, 'timestamp');
 
 const runPurgeStatement = async (statement: ReturnType<typeof buildPurgeStatement>): Promise<number> => {
   const [job] = await bigquery.createQueryJob({ ...statement, maximumBytesBilled: PURGE_MAX_BYTES_BILLED });

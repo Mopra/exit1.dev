@@ -16,7 +16,8 @@
 
 import * as logger from "firebase-functions/logger";
 import { Resend } from "resend";
-import { upsertContactProperties } from "./resend-sync";
+import { sleep } from "./contact-model";
+import { deleteResendContact, RESEND_RATE_LIMIT_MS, upsertContactProperties } from "./resend-sync";
 import { deleteDay3Contact, upsertDay3Contact } from "./day3-sync";
 
 export interface ProviderResult {
@@ -115,30 +116,45 @@ async function syncToDay3(input: ContactSyncInput): Promise<ProviderResult> {
   }
 }
 
-/**
- * Remove a user's contact record on account deletion.
- *
- * Day3 only, deliberately. Resend's existing behaviour leaves the contact in
- * place on account deletion (a pre-existing gap, unchanged here so this
- * migration doesn't alter live Resend behaviour). Day3 gets the correct
- * behaviour from the start because we're about to send marketing campaigns from
- * it, and deleted users must not receive them.
- */
-export async function deleteContactFromDay3(
-  day3ApiKey: string | undefined,
-  email: string,
+/** A failed delete would leave a name and an address behind, so it is tried again. */
+const DELETE_ATTEMPTS = 3;
+
+async function eraseContact(
+  provider: "Resend" | "Day3",
+  apiKey: string | undefined,
+  remove: (apiKey: string) => Promise<{ success: boolean; error?: string }>,
   userId?: string,
 ): Promise<ProviderResult> {
-  if (!day3ApiKey) return skipped;
-  try {
-    const result = await deleteDay3Contact(day3ApiKey, email);
-    if (!result.success) {
-      logger.warn("Day3 contact delete failed", { userId, email, error: result.error });
+  if (!apiKey) return skipped;
+  let error: string | undefined;
+  for (let attempt = 1; attempt <= DELETE_ATTEMPTS; attempt++) {
+    if (attempt > 1) await sleep(RESEND_RATE_LIMIT_MS);
+    try {
+      const result = await remove(apiKey);
+      if (result.success) return { attempted: true, success: true };
+      error = result.error;
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
     }
-    return { attempted: true, success: result.success, error: result.error };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    logger.warn("Day3 contact delete threw", { userId, email, error: message });
-    return { attempted: true, success: false, error: message };
   }
+  logger.error(`${provider} contact of a deleted account is still there`, { userId, error });
+  return { attempted: true, success: false, error };
+}
+
+/**
+ * Remove a deleted user's contact from both email providers. Never throws: the
+ * account is gone by now, and a failure is logged as an error with the user id.
+ */
+export async function deleteContactFromProviders(input: {
+  email: string;
+  resendApiKey: string | undefined;
+  day3ApiKey: string | undefined;
+  userId?: string;
+}): Promise<ContactSyncResult> {
+  const { email, userId } = input;
+  const [resend, day3] = await Promise.all([
+    eraseContact("Resend", input.resendApiKey, (key) => deleteResendContact(key, email), userId),
+    eraseContact("Day3", input.day3ApiKey, (key) => deleteDay3Contact(key, email), userId),
+  ]);
+  return { resend, day3 };
 }

@@ -23,7 +23,7 @@ import { PLAN_CUT_TIER_FIELD } from "./plan-cut-policy";
 import { storeTierIfUnchanged, tierVersion } from "./tier-store";
 import { fetchEntitlement, isGoneFromClerk } from "./clerk-entitlement";
 import { cleanUpDeletedUser } from "./deleted-user-cleanup";
-import { deleteAllUserData } from "./users";
+import { deleteDataOfGoneUser } from "./users";
 import { syncSubscription, type SubscriptionSyncDeps } from "./subscription-sync";
 import { endedPlanHint, eventPayer, justEndedPlan } from "./subscription-tier-policy";
 import { readReverseTrial } from "./reverse-trial-policy";
@@ -670,7 +670,7 @@ export const clerkWebhook = onRequest({
   }
 
   if (payload.type === 'user.deleted') {
-    const result = await cleanUpDeletedUser(payload.data, { isGone: isGoneFromClerk, deleteData: deleteAllUserData });
+    const result = await cleanUpDeletedUser(payload.data, { isGone: isGoneFromClerk, deleteData: deleteDataOfGoneUser });
     if (result.status === 'retry') {
       logger.error('user.deleted webhook: not finished, will retry', { userId: result.uid, reason: result.reason });
       res.status(500).json({ received: true, processed: false });

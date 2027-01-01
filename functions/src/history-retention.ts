@@ -160,7 +160,8 @@ async function judgeAccount(
     // Account deletion removes the user doc, the checks and the Clerk user, and
     // leaves the history to this purge. Only when all three are gone, the last
     // one confirmed by a lookup of that user, is the account known to be
-    // deleted; its rows then go at the Free cutoff.
+    // deleted; its rows then go at the Free cutoff. The weekly
+    // purge in deleted-account-purge-policy.ts takes the rest of them.
     if (account || (await deps.ownsChecks(userId))) return { keep: "no_user_doc" };
     try {
       return (await deps.isMissingInClerk(userId)) ? { tier: "free" } : { keep: "no_user_doc" };

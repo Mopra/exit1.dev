@@ -81,7 +81,7 @@ Object.assign(firestore, {
 
 const put = (path: string, doc: Doc) => store.set(path, doc);
 
-/** Two documents in every collection the deletion touches, plus the four single ones. */
+/** Two documents in every collection the deletion touches, plus the six single ones. */
 function seedAccount(uid: string, tag: string): void {
   for (const i of [0, 1]) {
     put(`checks/${tag}c${i}`, { userId: uid, ...(i === 1 ? { id: "a-stored-id" } : {}) });
@@ -102,16 +102,29 @@ function seedAccount(uid: string, tag: string): void {
     put(`mcp_oauth_codes/${tag}oc${i}`, { userId: uid });
     put(`${CONFIG.EMAIL_THROTTLE_COLLECTION}/${uid}__c${i}__down__1`, {});
     put(`stats_cache/${uid}_${i}`, {});
+    put(`sla_reports/${tag}r${i}`, { userId: uid });
+    put(`sla_reports/${tag}r${i}/periods/2026-12`, { userId: uid });
+    put(`status_page_incidents/${tag}in${i}`, { userId: uid });
+    put(`telegramChats/${tag}tc${i}`, { userId: uid });
+    put(`telegramLinks/${tag}tl${i}`, { userId: uid });
+    put(`public_monitor_follows/${tag}f${i}`, { userId: uid });
+    put(`webhookRetryQueue/${tag}q${i}`, { userId: uid });
+    put(`paymentFailedEmails/${tag}p${i}`, { userId: uid });
+    put(`ga4Purchases/${tag}g${i}`, { payer: uid });
+    put(`domainRefreshRateLimits/${uid}__c${i}__1`, {});
   }
   put(`emailSettings/${uid}`, {});
   put(`smsSettings/${uid}`, {});
   put(`user_check_stats/${uid}`, {});
   put(`users/${uid}`, {});
+  put(`userPreferences/${uid}`, {});
+  put(`exportRateLimits/${uid}`, {});
 }
 
 const A = "user_a";
 const B = "user_b";
 const ADMIN = "user_admin";
+const SINGLES = ["emailSettings", "smsSettings", "user_check_stats", "users", "userPreferences", "exportRateLimits"].map((c) => `${c}/user_a`);
 const REPORT_CACHE = ["stats_cache/user_a_report_short", "stats_cache/user_a_report_long"];
 
 beforeEach(() => {
@@ -134,6 +147,15 @@ test("deleteAllUserData reads the same queries and deletes the same references, 
   put("apiKeys/id-field-says-a", { userId: B, id: A });
   put(`users/${B}/manualLogs/${A}`, { userId: A });
   put(`users/${B}/logNotes/${A}`, { userId: A });
+  // A near miss on every added collection: another id, a longer id, or A named in another field.
+  put("sla_reports/not-a", { userId: B, createdBy: A });
+  put("sla_reports/not-a/periods/2026-12", { userId: A });
+  put("sla_reports/longer-id", { userId: `${A}2` });
+  put("status_page_incidents/not-a", { userId: B, createdBy: A });
+  put(`telegramChats/${A}_1`, { userId: B });
+  put("ga4Purchases/not-a", { payer: `${A}2`, userId: A });
+  put(`domainRefreshRateLimits/${A}2__c0__1`, {});
+  put(`userPreferences/${A}2`, {});
   const others = [...store.keys()];
   seedAccount(A, "A");
   const all = store.size;
@@ -157,6 +179,16 @@ test("deleteAllUserData reads the same queries and deletes the same references, 
     'teamFolderInvites ownerUid == "user_a"',
     'mcp_oauth_tokens userId == "user_a"',
     'mcp_oauth_codes userId == "user_a"',
+    'sla_reports userId == "user_a"',
+    'status_page_incidents userId == "user_a"',
+    'telegramChats userId == "user_a"',
+    'telegramLinks userId == "user_a"',
+    'public_monitor_follows userId == "user_a"',
+    'webhookRetryQueue userId == "user_a"',
+    'paymentFailedEmails userId == "user_a"',
+    'ga4Purchases payer == "user_a"',
+    "sla_reports/Ar0/periods",
+    "sla_reports/Ar1/periods",
     ...[
       [CONFIG.EMAIL_THROTTLE_COLLECTION, "__"],
       [CONFIG.SMS_THROTTLE_COLLECTION, "__"],
@@ -164,6 +196,7 @@ test("deleteAllUserData reads the same queries and deletes the same references, 
       [CONFIG.EMAIL_USER_MONTHLY_BUDGET_COLLECTION, "__"],
       [CONFIG.SMS_USER_BUDGET_COLLECTION, "__"],
       [CONFIG.SMS_USER_MONTHLY_BUDGET_COLLECTION, "__"],
+      ["domainRefreshRateLimits", "__"],
       ["stats_cache", "_"],
     ].map(([name, sep]) => `${name} __name__ >= "user_a${sep}" & __name__ <= ${JSON.stringify(`user_a${sep}\uf8ff`)}`),
   ]);
@@ -183,27 +216,32 @@ test("deleteAllUserData reads the same queries and deletes the same references, 
     "teamFolderMembers/Afo0", "teamFolderMembers/Afo1",
     "teamFolderMembers/Afj0", "teamFolderMembers/Afj1",
     "teamFolderInvites/Afi0", "teamFolderInvites/Afi1",
-    "emailSettings/user_a", "smsSettings/user_a", "user_check_stats/user_a", "users/user_a",
+    // A report's months go before the report.
+    "sla_reports/Ar0/periods/2026-12", "sla_reports/Ar0", "sla_reports/Ar1/periods/2026-12", "sla_reports/Ar1",
+    ...["status_page_incidents/Ain", "telegramChats/Atc", "telegramLinks/Atl", "public_monitor_follows/Af", "webhookRetryQueue/Aq",
+      "paymentFailedEmails/Ap", "ga4Purchases/Ag"].flatMap((p) => [`${p}0`, `${p}1`]),
+    ...SINGLES,
     `${CONFIG.EMAIL_THROTTLE_COLLECTION}/user_a__c0__down__1`, `${CONFIG.EMAIL_THROTTLE_COLLECTION}/user_a__c1__down__1`,
+    "domainRefreshRateLimits/user_a__c0__1", "domainRefreshRateLimits/user_a__c1__1",
     "stats_cache/user_a_0", "stats_cache/user_a_1",
     "status_page_cache/Asp0", "status_page_cache/Asp1",
     // After everything else, the user doc included.
     ...REPORT_CACHE,
   ]);
-  assert.deepEqual(commits, [40, 2]);
+  assert.deepEqual(commits, [62, 2]);
   // Everything that was not A's is still there, and nothing else is.
-  assert.equal(store.size, all - 40);
+  assert.equal(store.size, all - 62);
   assert.deepEqual([...store.keys()], others);
   assert.ok(store.has(`checks/${A}`) && store.has("checks/id-field-says-a") && store.has(`users/${B}`));
 });
 
-test("an account with nothing still gets its four single documents deleted", async () => {
+test("an account with nothing still gets its six single documents deleted", async () => {
   seedAccount(B, "B");
   const before = [...store.keys()];
   const counts = await users.deleteAllUserData(A);
   assert.deepEqual(counts, { checks: 0, webhooks: 0, apiKeys: 0, statusPages: 0, notifications: 0 });
-  assert.deepEqual(deleted, ["emailSettings/user_a", "smsSettings/user_a", "user_check_stats/user_a", "users/user_a", ...REPORT_CACHE]);
-  assert.deepEqual(commits, [4, 2]);
+  assert.deepEqual(deleted, [...SINGLES, ...REPORT_CACHE]);
+  assert.deepEqual(commits, [6, 2]);
   assert.deepEqual([...store.keys()], before);
 });
 
@@ -212,14 +250,14 @@ test("the delete batches stay at 500", async () => {
     store = new Map();
     deleted = [];
     commits = [];
-    for (let i = 0; i < refs - 4; i++) put(`checks/c${i}`, { userId: A });
+    for (let i = 0; i < refs - 6; i++) put(`checks/c${i}`, { userId: A });
     put("checks/b0", { userId: B });
     const counts = await users.deleteAllUserData(A);
-    assert.equal(counts.checks, refs - 4);
+    assert.equal(counts.checks, refs - 6);
     assert.deepEqual(commits, [...expected, 2]);
     assert.equal(deleted[0], "checks/c0");
-    assert.equal(deleted[refs - 5], `checks/c${refs - 5}`);
-    assert.deepEqual(deleted.slice(-6), ["emailSettings/user_a", "smsSettings/user_a", "user_check_stats/user_a", "users/user_a", ...REPORT_CACHE]);
+    assert.equal(deleted[refs - 7], `checks/c${refs - 7}`);
+    assert.deepEqual(deleted.slice(-8), [...SINGLES, ...REPORT_CACHE]);
     assert.deepEqual([...store.keys()], ["checks/b0"]);
   }
 });

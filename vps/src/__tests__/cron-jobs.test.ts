@@ -37,3 +37,11 @@ test('the SLA jobs are where they were', () => {
     assert.equal(job(name).minute, minute);
   }
 });
+
+test('the purge of deleted accounts never overlaps the nightly history purge', () => {
+  const nightly = job('bigQueryHistoryPurge');
+  const deleted = job('deletedAccountPurge');
+  assert.deepEqual(deleted.hours, nightly.hours);
+  assert.ok((deleted.minute - nightly.minute) * 60_000 >= nightly.leaseMs);
+  assert.equal(deleted.perHost, undefined);
+});

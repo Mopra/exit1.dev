@@ -196,6 +196,24 @@ export async function upsertContactProperties(
   }
 }
 
+/**
+ * Erase one contact. A contact that does not exist is a success, so it can be
+ * repeated. The address is part of the request path, so characters that would
+ * change the path are encoded.
+ */
+export async function deleteResendContact(
+  apiKey: string,
+  email: string,
+): Promise<{ success: boolean; error?: string }> {
+  const address = email.trim();
+  if (!address.includes("@")) return { success: false, error: "not an email address" };
+  const { error } = await new Resend(apiKey).contacts.remove({
+    email: address.replace(/[/?#%\\]/g, encodeURIComponent),
+  });
+  if (!error || /not found|does not exist/i.test(error.message || "")) return { success: true };
+  return { success: false, error: error.message };
+}
+
 interface SyncTopicsOptions {
   /**
    * When true, preserves any existing subscription state — only topics without

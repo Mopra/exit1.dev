@@ -80,6 +80,13 @@ export const JOBS: readonly JobSpec[] = [
     run: async () => (await import('../../functions/lib/history.js')).runBigQueryHistoryPurge(),
   },
   {
+    // What deleted accounts left in BigQuery. Comes by every night, works on
+    // Sundays. Half an hour after the purge above, so the two never overlap.
+    name: 'deletedAccountPurge', hours: [4], minute: 45, leaseMs: 30 * MIN,
+    // @ts-expect-error: functions/lib has no .d.ts
+    run: async () => (await import('../../functions/lib/deleted-account-purge.js')).runDeletedAccountDataPurge(),
+  },
+  {
     name: 'lifecycleSweep', hours: [7], minute: 0, leaseMs: 60 * MIN,
     // @ts-expect-error: functions/lib has no .d.ts
     run: async () => (await import('../../functions/lib/lifecycle.js')).runScheduledLifecycleSweep(),

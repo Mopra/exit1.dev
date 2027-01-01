@@ -14,7 +14,7 @@ import {
 import { createClerkClient } from '@clerk/backend';
 import { CONFIG } from "./config";
 import { triggerResendEvent } from "./resend-sync";
-import { deleteContactFromDay3 } from "./contact-sync";
+import { deleteContactFromProviders } from "./contact-sync";
 import { requireAdmin } from "./require-admin";
 import { sendFeedbackMail } from "./feedback";
 import {
@@ -26,12 +26,13 @@ import {
 import { checkRef, listCheckRowsForAccount, listCheckRowsForAccounts } from "./checks-repo";
 import { listWebhooksForAccount, listWebhooksForAccounts, webhookRef } from "./webhooks-repo";
 import { apiKeyRef, listApiKeysForAccount } from "./api-keys-repo";
-import { emailSettingsRef } from "./email-settings-repo";
+import { emailSettingsRef, getEmailSettings } from "./email-settings-repo";
 import { smsSettingsRef } from "./sms-settings-repo";
 import { checkStatsRef } from "./check-stats-repo";
 import { userRef } from "./users-repo";
 import { reportCacheIds } from "./account-report-cache-ids";
 import { listUserLogRefs } from "./user-logs-repo";
+import { SLA_PERIODS_SUBCOLLECTION, SLA_REPORTS_COLLECTION } from "./sla-types";
 
 // Simple in-memory cache for user data
 const userCache = new Map<string, { data: Record<string, unknown>; timestamp: number }>();
@@ -47,7 +48,37 @@ const invalidateUserCache = () => {
 const BATCH_MAX = 500;
 
 /**
- * Delete all Firestore data associated with a user.
+ * More collections that hold an account's documents, with the field that names
+ * the account. Documents go only when that field is exactly this user's id.
+ */
+const OWNED_COLLECTIONS: ReadonlyArray<[collection: string, field: string]> = [
+  ["status_page_incidents", "userId"],
+  ["telegramChats", "userId"],
+  ["telegramLinks", "userId"],
+  // Services on exit1.dev/status the user follows. Holds their email address.
+  ["public_monitor_follows", "userId"],
+  // Alerts waiting for a retry would still be sent to the user's webhook.
+  [CONFIG.WEBHOOK_RETRY_COLLECTION, "userId"],
+  // Send-once markers. The first holds an email address.
+  ["paymentFailedEmails", "userId"],
+  ["ga4Purchases", "payer"],
+];
+
+/** The user's SLA and client reports, each after its months, so a run that stops halfway finds them again. */
+async function listReportRefs(userId: string): Promise<FirebaseFirestore.DocumentReference[]> {
+  const reports = await firestore.collection(SLA_REPORTS_COLLECTION).where("userId", "==", userId).get();
+  const refs = await Promise.all(reports.docs.map(async (report) => {
+    const periods = await report.ref.collection(SLA_PERIODS_SUBCOLLECTION).get();
+    return [...periods.docs.map((doc) => doc.ref), report.ref];
+  }));
+  return refs.flat();
+}
+
+/**
+ * Delete all Firestore data associated with a user. What they have in BigQuery
+ * goes with the weekly purge (deleted-account-purge-policy.ts), and a custom
+ * status page domain with the daily sweep (custom-domains.ts), which also takes
+ * it down at Cloudflare.
  * Shared by self-service deleteUserAccount and admin deleteUser/bulkDeleteUsers.
  */
 export async function deleteAllUserData(userId: string): Promise<{
@@ -113,11 +144,21 @@ export async function deleteAllUserData(userId: string): Promise<{
   teamInvitesSnap.docs.forEach(doc => allRefs.push(doc.ref));
   [guestsSnap, guestOfSnap, guestInvitesSnap].forEach(snap => snap.docs.forEach(doc => allRefs.push(doc.ref)));
 
+  const [reportRefs, ...ownedSnaps] = await Promise.all([
+    listReportRefs(userId),
+    ...OWNED_COLLECTIONS.map(([collection, field]) =>
+      firestore.collection(collection).where(field, "==", userId).get()),
+  ]);
+  allRefs.push(...reportRefs);
+  ownedSnaps.forEach(snap => snap.docs.forEach(doc => allRefs.push(doc.ref)));
+
   // Single-doc collections keyed by userId
   allRefs.push(emailSettingsRef(userId));
   allRefs.push(smsSettingsRef(userId));
   allRefs.push(checkStatsRef(userId));
   allRefs.push(userRef(userId));
+  allRefs.push(firestore.collection("userPreferences").doc(userId));
+  allRefs.push(firestore.collection("exportRateLimits").doc(userId));
 
   // 3. Rate-limit, budget and stats cache docs of this user.
   // All keyed by a uid prefix: `uid__checkId__event__window` for the throttles,
@@ -129,6 +170,7 @@ export async function deleteAllUserData(userId: string): Promise<{
     [CONFIG.EMAIL_USER_MONTHLY_BUDGET_COLLECTION, '__'],
     [CONFIG.SMS_USER_BUDGET_COLLECTION, '__'],
     [CONFIG.SMS_USER_MONTHLY_BUDGET_COLLECTION, '__'],
+    ['domainRefreshRateLimits', '__'],
     ['stats_cache', '_'],
   ];
   const prefixedSnaps = await Promise.all(uidPrefixed.map(([collection, separator]) =>
@@ -271,6 +313,55 @@ async function deleteClerkUser(uid: string, clerk: ClerkInstance): Promise<boole
   }
 }
 
+const readResendApiKey = (): string | undefined => {
+  try { return RESEND_API_KEY.value()?.trim(); }
+  catch { return process.env.RESEND_API_KEY?.trim(); }
+};
+
+/** Erase the contact at Resend and Day3, and the old sign-in note keyed by the address. */
+async function eraseContact(uid: string, email: string): Promise<void> {
+  await deleteContactFromProviders({
+    email,
+    resendApiKey: readResendApiKey(),
+    day3ApiKey: getDay3ApiKey(),
+    userId: uid,
+  });
+  const id = email.trim().toLowerCase();
+  if (!id || id.includes("/")) return;
+  await firestore.collection("userMigrations").doc(id).delete().catch((error: unknown) => {
+    logger.error("Could not delete the userMigrations doc of a deleted account", { uid, error });
+  });
+}
+
+/** More addresses than this are an alert list, not one person. */
+const MAX_LEFTOVER_ADDRESSES = 20;
+
+/**
+ * For a user deleted in the Clerk dashboard. Clerk no longer tells us their
+ * address, so it is taken from their alert settings before those go. That list
+ * can hold other people, so a contact is erased only when Clerk answers that no
+ * user has the address. After an in-app deletion the settings are gone already
+ * and this does nothing more than deleteAllUserData.
+ */
+export async function deleteDataOfGoneUser(uid: string): Promise<Awaited<ReturnType<typeof deleteAllUserData>>> {
+  const settings = await getEmailSettings(uid);
+  const counts = await deleteAllUserData(uid);
+  const addresses = [...new Set([...(settings?.recipients ?? []), settings?.recipient]
+    .filter((a): a is string => typeof a === "string" && a.includes("@"))
+    .map((a) => a.trim().toLowerCase()))].slice(0, MAX_LEFTOVER_ADDRESSES);
+  if (addresses.length === 0) return counts;
+  try {
+    const client = createClerkClient({ secretKey: CLERK_SECRET_KEY_PROD.value() });
+    for (const email of addresses) {
+      const { data, totalCount } = await client.users.getUserList({ emailAddress: [email], limit: 1 });
+      if (data.length === 0 && totalCount === 0) await eraseContact(uid, email);
+    }
+  } catch (error) {
+    logger.error("The email contact of a deleted account may still be there", { uid, error });
+  }
+  return counts;
+}
+
 /**
  * Fire the user.deleted Resend automation event. Runs before the Clerk delete
  * so that any automation that wants to reach the contact still can.
@@ -280,10 +371,7 @@ async function sendUserDeletedEvent(uid: string, userEmail: string | null): Prom
     logger.info("Skipped user.deleted event, email not resolvable", { uid });
     return;
   }
-  const resendApiKey = (() => {
-    try { return RESEND_API_KEY.value()?.trim(); }
-    catch { return process.env.RESEND_API_KEY?.trim(); }
-  })();
+  const resendApiKey = readResendApiKey();
   if (!resendApiKey) return;
   const eventResult = await triggerResendEvent(resendApiKey, userEmail, "user.deleted", { userId: uid });
   if (!eventResult.success) {
@@ -331,20 +419,21 @@ export const deleteUserAccount = onCall({
       deleteLogin: () => deleteClerkUser(uid, clerk),
     });
 
-    // Erase the Day3 contact so a deleted user can't receive marketing
-    // campaigns. Day3-only on purpose: Resend's existing behaviour leaves the
-    // contact in place, and this migration doesn't change that. Runs after the
-    // Clerk delete: ending a plan makes clerkWebhook upsert the contact with
-    // the new tier, and it can no longer look up the email once the user is gone.
+    // Erase the contact at both email providers. Runs after the Clerk delete:
+    // ending a plan makes clerkWebhook upsert the contact with the new tier, and
+    // it can no longer look up the email once the user is gone. When the login
+    // could not be deleted the person is still a user and can try again.
     if (userEmail) {
-      await deleteContactFromDay3(getDay3ApiKey(), userEmail, uid);
+      await eraseContact(uid, userEmail);
+    } else {
+      logger.error("Deleted an account without a known email, its contact may still be there", { uid });
     }
 
     return {
       success: true,
       clerkDeleted,
       deletedCounts: counts,
-      message: 'Account and all associated data have been deleted.'
+      message: 'Your account is deleted. What is left of your check history is removed within 30 days.'
     };
   } catch (error) {
     if (error instanceof BillingNotEndedError) {
