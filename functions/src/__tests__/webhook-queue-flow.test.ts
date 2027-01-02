@@ -412,6 +412,32 @@ test("two runners on one queue send each alert once, in order", async () => {
   for (let i = 0; i < 8; i++) assert.ok(got.indexOf(`DOWN c${i}`) < got.indexOf(`UP c${i}`));
 });
 
+test("an alert the other runner parked while the old head was on its way goes out right behind it", async () => {
+  const path = require.resolve("../alert-webhook");
+  const first = require.cache[path];
+  delete require.cache[path];
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const other = require("../alert-webhook") as typeof import("../alert-webhook");
+  require.cache[path] = first;
+
+  hook("w");
+  answer = () => 503;
+  await down("a");
+  await run(180);
+  let asked = false;
+  answer = async () => {
+    if (!asked) {
+      asked = true;
+      await up("a");
+      await other.drainQueuedWebhookRetries();
+    }
+    return 200;
+  };
+  await run(60);
+  assert.deepEqual(arrived(), ["DOWN a", "UP a"]);
+  assert.equal(waiting(), 0);
+});
+
 test("a webhook that is switched off while alerts wait gets none of them", async () => {
   const id = hook("w");
   answer = () => 503;

@@ -711,7 +711,7 @@ export const runCheckScheduler = async (region: CheckRegion, opts?: { backfillMi
 
           const email = emailDoc.exists ? (emailDoc.data() as EmailSettings) : null;
           const sms = smsDoc.exists ? (smsDoc.data() as SmsSettings) : null;
-          const webhooks = webhooksSnapshot.docs.map(d => d.data() as WebhookSettings);
+          const webhooks = webhooksSnapshot.docs.map(d => ({ ...(d.data() as WebhookSettings), id: d.id }));
 
           return { email, sms, webhooks };
         } catch (err) {
@@ -3703,7 +3703,8 @@ export const manualCheck = onCall({
       settings: {
         email: emailDoc.exists ? (emailDoc.data() as EmailSettings) : null,
         sms: smsDoc.exists ? (smsDoc.data() as SmsSettings) : null,
-        webhooks: webhooksSnapshot.docs.map(d => d.data() as WebhookSettings),
+        // With the id: the retry queue keeps the alerts of one webhook in order by it.
+        webhooks: webhooksSnapshot.docs.map(d => ({ ...(d.data() as WebhookSettings), id: d.id })),
       },
       throttleCache: new Set<string>(),
       budgetCache: new Map<string, number>(),

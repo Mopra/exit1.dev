@@ -678,7 +678,10 @@ const drainWebhook = async (webhookKey: string, knock: boolean): Promise<{ waitF
     const data = head.data();
     const now = Date.now();
     const nextAttemptAt = data.nextAttemptAt.toMillis();
-    if (nextAttemptAt > now) {
+    // After a delivery the receiver is known to be up, so one that was parked
+    // behind the last head goes now. The other runner may have parked it while
+    // that head was on its way, and then nobody else wakes it for hours.
+    if (nextAttemptAt > now && (sent === 0 || isTakenOrSoon(head, now))) {
       if (!knock || isTakenOrSoon(head, now)) return { waitFor: head.id };
       const knockAt = data.updatedAt.toMillis() + KNOCK_AGAIN_MS;
       if (knockAt > now) {

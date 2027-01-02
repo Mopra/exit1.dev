@@ -13,8 +13,10 @@ const { firestore } = require("../init") as typeof import("../init");
 const bigquery = require("../bigquery") as Record<string, unknown>;
 const alerts = require("../alert") as Record<string, unknown>;
 const sent: string[] = [];
-alerts.triggerAlert = async (_check: unknown, from: string, to: string) => {
+let webhookIds: unknown[] = [];
+alerts.triggerAlert = async (_check: unknown, from: string, to: string, _counters: unknown, context: { settings: { webhooks: { id?: string }[] } }) => {
   sent.push(`${from} to ${to}`);
+  webhookIds = context.settings.webhooks.map((webhook) => webhook.id);
   return { delivered: true };
 };
 const { manualCheck } = require("../checks") as typeof import("../checks");
@@ -89,6 +91,14 @@ test("down and it answers: up at once, with the alert", async () => {
   const { result, stored } = await checkNow({ status: "offline", consecutiveFailures: 4 });
   assert.deepEqual([result.status, stored?.status], ["online", "online"]);
   assert.deepEqual(sent, ["offline to online"]);
+});
+
+test("a webhook keeps its id, so the UP waits in the same queue as the DOWN from the runner", async () => {
+  // A stored webhook has no id field of its own.
+  db.put("webhooks", "w1", { userId: user, url: "https://hook.test", enabled: true, events: ["website_up"] });
+  answer = { ...UP };
+  await checkNow({ status: "offline", consecutiveFailures: 4 });
+  assert.deepEqual(webhookIds, ["w1"]);
 });
 
 test("down for being slow and still slow: no false UP", async () => {
