@@ -22,7 +22,9 @@ let day3Down = false;
 let clerkDown = false;
 let loginDeleteFails = false;
 let resendStatus: number[] = [];
-let suppressedAtDelete: number[] = [];
+let optOutsAtDelete: number[] = [];
+/** Bodies of what was sent to the providers, by host. */
+let sent: Record<string, Array<Record<string, unknown>>> = {};
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -68,7 +70,8 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
     return json({ id: "1", email: address, status: c.status ?? "subscribed", attributes: c.signup ? { signup_date: c.signup } : {} });
   }
   // The opt-out is kept before the contact goes.
-  if (method === "DELETE") suppressedAtDelete.push(db.ids("emailSuppressions").length);
+  if (method === "DELETE") optOutsAtDelete.push(db.ids("marketingOptOuts").length);
+  if (typeof init?.body === "string") (sent[url.hostname] ??= []).push(JSON.parse(init.body) as Record<string, unknown>);
   calls.push(`${method} ${url.hostname}${url.pathname}`);
   if (url.hostname === "api.resend.com") {
     const status = resendStatus.shift() ?? 200;
@@ -86,7 +89,8 @@ const { deleteContactFromProviders } = require("../contact-sync") as typeof impo
 const { deleteResendContact } = require("../resend-sync") as typeof import("../resend-sync");
 const { deleteDataOfGoneUser, deleteUserAccount } = require("../users") as typeof import("../users");
 const { erasePendingContacts, retryPendingErasures, savePendingErasure } = require("../contact-erasure") as typeof import("../contact-erasure");
-const { clearSuppressionCacheForTests } = require("../email-suppression") as typeof import("../email-suppression");
+const { clearSuppressionCacheForTests, isEmailSuppressedCached } = require("../email-suppression") as typeof import("../email-suppression");
+const { syncSignupToEmailProviders } = require("../clerk-webhook") as typeof import("../clerk-webhook");
 /* eslint-enable @typescript-eslint/no-require-imports */
 
 const resendCalls = () => calls.filter((c) => c.includes("resend"));
@@ -101,7 +105,8 @@ beforeEach(() => {
   clerkDown = false;
   loginDeleteFails = false;
   resendStatus = [];
-  suppressedAtDelete = [];
+  optOutsAtDelete = [];
+  sent = {};
   resendContacts = {};
   day3Contacts = {};
   day3Down = false;
@@ -160,7 +165,7 @@ test("deleted in the app: the contact goes after the login, and nothing stays pe
   assert.equal(order.length, 3);
   assert.ok(order.slice(1).every((c) => /ada(@|%40)a\.com$/.test(c)));
   assert.deepEqual(db.ids(PENDING), []);
-  assert.deepEqual(db.ids("emailSuppressions"), []);
+  assert.deepEqual(db.ids("marketingOptOuts"), []);
   assert.deepEqual([db.ids("users"), db.ids("userMigrations")], [["user_bob"], ["bob@a.com"]]);
 });
 
@@ -216,10 +221,10 @@ for (const [where, set] of [
     resendStatus = [500, 500, 500];
     await erasePendingContacts("user_ada");
     await erasePendingContacts("user_ada");
-    assert.ok(suppressedAtDelete.every((n) => n === 1));
-    assert.deepEqual(db.ids("emailSuppressions"), ["ada%40a.com"]);
-    const state = db.peek("emailSuppressions", "ada%40a.com")!;
-    assert.deepEqual([state.permanent, state.totalBounces], [true, 1]);
+    assert.ok(optOutsAtDelete.length > 0 && optOutsAtDelete.every((n) => n === 1));
+    assert.deepEqual(db.ids("marketingOptOuts"), ["ada%40a.com"]);
+    // The bounce list blocks alerts, so an opt-out may never end up there.
+    assert.deepEqual(db.ids("emailSuppressions"), []);
     assert.deepEqual(db.ids(PENDING), []);
   });
 }
@@ -230,7 +235,7 @@ test("when the opt-out can't be read or kept, the contact stays and is pending",
   assert.match((await erasePendingContacts("user_ada")).errors[0], /Day3 lookup failed/);
   day3Down = false;
   day3Contacts = { "ada@a.com": { status: "unsubscribed" } };
-  db.beforeNextCommitTo("emailSuppressions", async () => { throw new Error("no Firestore"); });
+  db.beforeNextCommitTo("marketingOptOuts", async () => { throw new Error("no Firestore"); });
   assert.match((await erasePendingContacts("user_ada")).errors[0], /no Firestore/);
   assert.deepEqual(calls, []);
   assert.deepEqual(pendingEmails("user_ada"), ["ada@a.com"]);
@@ -269,4 +274,43 @@ test("their own address in use again: asked for three days, then it is the new a
   assert.equal((await retryPendingErasures(Date.now() + 4 * DAY)).dropped, 1);
   assert.deepEqual(calls, []);
   assert.deepEqual(db.ids(PENDING), []);
+});
+
+const signUp = (email: string) =>
+  syncSignupToEmailProviders({ userId: "user_new", email, firstName: null, lastName: null, createdAt: SIGNUP });
+
+test("back after an opt-out: alerts are sent, and the new contact starts opted out of marketing", async () => {
+  day3Contacts = { "ada@a.com": { status: "unsubscribed" } };
+  await savePendingErasure("user_ada", own("ada@a.com"), null);
+  await erasePendingContacts("user_ada");
+  assert.equal(await isEmailSuppressedCached("ada@a.com"), false);
+  calls = [];
+  sent = {};
+  await signUp("Ada@a.com");
+  assert.deepEqual(resendCalls(), ["POST api.resend.com/contacts"]);
+  assert.equal(sent["api.resend.com"][0].unsubscribed, true);
+  const day3Host = Object.keys(sent).find((host) => host.includes("day3"))!;
+  assert.equal(sent[day3Host][0].status, "unsubscribed");
+});
+
+test("any other new signup gets no opt-out and no opt-in written", async () => {
+  await signUp("new@a.com");
+  for (const bodies of Object.values(sent)) for (const body of bodies) {
+    assert.equal("unsubscribed" in body, false);
+    assert.equal("status" in body, false);
+  }
+  assert.ok(resendCalls().length > 1, "topics and the sign-up event");
+});
+
+test("deleted on the admin page first, in Clerk later: the contact is still found", async () => {
+  clerkUsers = ["user_ada"];
+  clerkHas = ["ada@a.com"];
+  db.put("users", "user_ada", {});
+  await deleteDataOfGoneUser("user_ada", "ada@a.com");
+  assert.equal((await retryPendingErasures()).waiting, 1);
+  clerkUsers = [];
+  clerkHas = [];
+  await deleteDataOfGoneUser("user_ada");
+  assert.equal((await retryPendingErasures()).erased, 1);
+  assert.deepEqual(resendCalls(), ["DELETE api.resend.com/contacts/ada@a.com"]);
 });

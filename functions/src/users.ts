@@ -331,12 +331,13 @@ async function listKnownAddresses(uid: string): Promise<unknown[]> {
  * address, so the ones we know are noted before the data goes, and the nightly
  * job erases the contacts that are theirs (contact-erasure.ts). After an in-app
  * deletion the note is there already and there is nothing to add.
+ * `ownEmail` is for the admin page, where Clerk can still name it.
  */
-export async function deleteDataOfGoneUser(uid: string): Promise<Awaited<ReturnType<typeof deleteAllUserData>>> {
+export async function deleteDataOfGoneUser(uid: string, ownEmail: string | null = null): Promise<Awaited<ReturnType<typeof deleteAllUserData>>> {
   const [settings, user, known] = await Promise.all([getEmailSettings(uid), getUserById(uid), listKnownAddresses(uid)]);
   await savePendingErasure(
     uid,
-    collectErasureAddresses(known, [settings?.recipient, ...(settings?.recipients ?? [])]),
+    collectErasureAddresses([ownEmail, ...known], [settings?.recipient, ...(settings?.recipients ?? [])]),
     formatSignupDate((user?.acquisition as { signedUpAt?: number } | undefined)?.signedUpAt),
   );
   return deleteAllUserData(uid);
@@ -735,6 +736,13 @@ export const getAllUsers = onCall({
   }
 });
 
+/**
+ * The admin page deletes the data here and the login in the Clerk dashboard.
+ * Once the settings are gone nothing names the address, so it is noted first.
+ */
+const deleteDataForAdmin = async (userId: string) =>
+  deleteDataOfGoneUser(userId, await getUserEmailFromClerk(userId).catch(() => null));
+
 // Delete user (admin only)
 export const deleteUser = onCall({
   cors: true,
@@ -756,7 +764,7 @@ export const deleteUser = onCall({
       throw new Error("Cannot delete your own account");
     }
 
-    const counts = await deleteAllUserData(userId);
+    const counts = await deleteDataForAdmin(userId);
 
     logger.info(`Admin ${uid} deleted user ${userId} and all associated data:`, counts);
 
@@ -802,7 +810,7 @@ export const bulkDeleteUsers = onCall({
     // Delete each user using the shared helper
     for (const userId of userIds) {
       try {
-        const counts = await deleteAllUserData(userId);
+        const counts = await deleteDataForAdmin(userId);
         results.push({ userId, success: true, deletedCounts: counts });
       } catch (error) {
         const msg = error instanceof Error ? error.message : 'Unknown error';

@@ -66,6 +66,7 @@ import { sendTransactionalEmail, isTransactionalEmailConfigured } from "./email-
 import { TRIAL_INVITE_FROM, TRIAL_INVITE_REPLY_TO } from "./trial-invite-email";
 import { fetchClerkUserFacts } from "./clerk-users";
 import { getActiveSuppressions } from "./email-suppression";
+import { hasMarketingOptOut } from "./marketing-opt-out";
 import { buildPurchaseEvent, payerKey, sendMeasurementProtocol, shouldSendPurchase } from "./ga4-purchase";
 
 // Generic Clerk webhook payload — we handle multiple event types
@@ -118,6 +119,7 @@ async function addContactToResend(
   lastName?: string | null,
   clerkUserId?: string,
   properties?: Record<string, string>,
+  optedOut = false,
 ): Promise<{ success: boolean; contactId?: string; error?: string }> {
   const apiKey = getResendApiKey();
 
@@ -129,18 +131,23 @@ async function addContactToResend(
   const resend = new Resend(apiKey);
 
   try {
-    // Don't set unsubscribed - let Resend use default (false) for new contacts
-    // This avoids overriding existing contacts' subscription preferences
+    // Only ever write the opt-out. Without it Resend uses its default (false) for
+    // new contacts, and an existing contact keeps its own preference.
     const { data, error } = await resend.contacts.create({
       email,
       firstName: firstName || undefined,
       lastName: lastName || undefined,
       ...(properties && Object.keys(properties).length > 0 ? { properties } : {}),
+      ...(optedOut ? { unsubscribed: true } : {}),
     });
 
     if (error) {
       if (error.message?.includes('already exists')) {
         logger.info('Contact already exists in Resend', { email });
+        if (optedOut) {
+          const { error: optOutError } = await resend.contacts.update({ email, unsubscribed: true });
+          if (optOutError) logger.error('Failed to carry an opt-out to Resend', { clerkUserId, error: optOutError.message });
+        }
         if (properties && Object.keys(properties).length > 0) {
           const updateResult = await upsertContactProperties(resend, email, properties, {
             firstName,
@@ -289,12 +296,23 @@ export async function syncSignupToEmailProviders(params: {
     onboarding: null,
   });
 
+  // Somebody who opted out of marketing, deleted their account and is back. The
+  // new contact starts opted out; their alerts are not touched. When the list
+  // can't be read, no marketing is the safe side.
+  const optedOut = await hasMarketingOptOut(email).catch((e) => {
+    logger.error('Marketing opt-outs unreadable, the new contact starts opted out', {
+      userId, error: e instanceof Error ? e.message : String(e),
+    });
+    return true;
+  });
+
   const result = await addContactToResend(
     email,
     firstName,
     lastName,
     userId,
     signupProperties,
+    optedOut,
   );
 
   // Mirror the new contact into Day3. Independent of the Resend result — a
@@ -309,6 +327,7 @@ export async function syncSignupToEmailProviders(params: {
         firstName: firstName,
         lastName: lastName,
         attributes: signupProperties,
+        ...(optedOut ? { unsubscribed: true } : {}),
       });
       day3Ok = day3Result.success;
       if (!day3Result.success) {
@@ -334,8 +353,8 @@ export async function syncSignupToEmailProviders(params: {
 
   // Opt new users into every topic. Resend topic defaults already cover this
   // for new contacts, but explicit records give the future preference center
-  // real data to render.
-  if (result.success) {
+  // real data to render. Not for somebody who opted out, and no automation either.
+  if (result.success && !optedOut) {
     const apiKey = getResendApiKey();
     if (apiKey) {
       const resend = new Resend(apiKey);

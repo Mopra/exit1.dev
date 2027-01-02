@@ -140,7 +140,8 @@ export default function Privacy() {
               <p className="text-muted-foreground leading-relaxed">
                 You can delete your account on your Profile page. Your account, monitors, alert settings, status
                 pages, reports, and email contact are then deleted. Your check history, uptime totals, sign-up
-                answers, and badge views follow within 30 days.
+                answers, and badge views follow within 30 days. If you opted out of marketing emails, we keep your
+                email address on our opt-out list, so you do not get them if you sign up again.
               </p>
               <p className="text-muted-foreground leading-relaxed">
                 We keep emails you sent us and a list of addresses that bounced, complained, or opted out, so we

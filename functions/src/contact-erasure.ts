@@ -21,17 +21,15 @@ import {
 } from "./contact-erasure-policy";
 import { deleteContactFromProviders } from "./contact-sync";
 import { getDay3Contact } from "./day3-sync";
-import { getActiveSuppressions, recordEmailBounce } from "./email-suppression";
 import { RESEND_API_KEY, getDay3ApiKey } from "./env";
 import { firestore } from "./init";
+import { keepMarketingOptOut } from "./marketing-opt-out";
 import { getResendContact } from "./resend-sync";
 
 export const PENDING_ERASURES_COLLECTION = "pendingContactErasures";
 
 /** Accounts per nightly run. The rest waits a day. */
 const MAX_PER_RUN = 200;
-
-const OPT_OUT_REASON = "Unsubscribed before the account was deleted";
 
 interface PendingErasure {
   addresses: ErasureAddress[];
@@ -94,12 +92,6 @@ async function readContacts(email: string, resendApiKey: string, day3ApiKey: str
   ];
 }
 
-/** Put an opt-out on our own list. A block that is there for good already is not counted twice. */
-async function keepOptOut(email: string): Promise<void> {
-  if ((await getActiveSuppressions([email])).some((s) => s.permanent)) return;
-  await recordEmailBounce(email, "permanent", OPT_OUT_REASON);
-}
-
 async function settleAddress(
   uid: string,
   address: ErasureAddress,
@@ -125,7 +117,7 @@ async function settleAddress(
     return "dropped";
   }
   // First the opt-out, then the contact: once the contact is gone nobody can tell.
-  if (decision.keepOptOut) await keepOptOut(email);
+  if (decision.keepOptOut) await keepMarketingOptOut(email);
   const { resend, day3 } = await deleteContactFromProviders({ email, resendApiKey, day3ApiKey, userId: uid });
   if (!resend.success) throw new Error(`Resend delete failed: ${resend.error}`);
   if (!day3.success) throw new Error(`Day3 delete failed: ${day3.error}`);
