@@ -46,8 +46,9 @@ export type StoredProgress = {
 const isCount = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0;
 
 function readSites(raw: unknown): SiteCount {
-  const { added, leftOut } = (raw ?? {}) as Partial<SiteCount>;
-  return isCount(added) && isCount(leftOut) ? { added, leftOut } : NO_SITES;
+  const { added, leftOut, failed } = (raw ?? {}) as Partial<SiteCount>;
+  if (!isCount(added) || !isCount(leftOut)) return NO_SITES;
+  return { added, leftOut, ...(isCount(failed) && failed > 0 ? { failed } : {}) };
 }
 
 export function readProgress(userId: string | null | undefined): StoredProgress | null {

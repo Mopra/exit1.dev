@@ -12,9 +12,19 @@ export interface SiteCount {
   added: number
   /** Not added because there was no more room. */
   leftOut: number
+  /** Sent but not added, for example when the connection dropped. */
+  failed?: number
 }
 
 export const NO_SITES: SiteCount = { added: 0, leftOut: 0 }
+
+/**
+ * How many sites they have. The failed ones only count next to sites that were
+ * left out: a list of 255 that fails is then not a list of 5. Otherwise the text
+ * speaks about the sites that were added, and a failed one is not.
+ */
+const totalSites = ({ added, leftOut, failed = 0 }: SiteCount) =>
+  leftOut > 0 ? added + leftOut + failed : added
 
 const PAID_PLANS = ["indie", "nano", "pro"] as const satisfies readonly PlanKey[]
 
@@ -33,10 +43,10 @@ function smallestPlanFor(sites: number): PlanKey | null {
 }
 
 /**
- * The addresses that found no room, each once. Pasting the list again must not
- * count them twice, and one that got in after all is not left out.
+ * The addresses that are not in, each once. Pasting the list again must not count
+ * them twice, and one that got in after all is no longer missing.
  */
-export function noRoomFor(before: string[], now: string[], added: string[]): string[] {
+export function stillMissing(before: string[], now: string[], added: string[]): string[] {
   const gotIn = new Set(added.map(addressKey))
   return [...new Set([...before, ...now].map(addressKey))].filter((key) => !gotIn.has(key))
 }
@@ -45,13 +55,16 @@ export function noRoomFor(before: string[], now: string[], added: string[]): str
  * The plan step for someone who just added a list. The survey picks the plan, and
  * then its own reason stays. The count is the reason when it moved the plan up, or
  * when the survey picked nothing and Indie is only the default. Above the Free cap
- * the count is always told, because Free pauses the rest.
+ * the count is always told, because Free pauses the rest: when the free week ends,
+ * or already, for someone who comes back after it (`onReverseTrial` is false).
  */
 export function recommendForSites(
   survey: PlanRecommendation,
-  { added, leftOut }: SiteCount,
+  count: SiteCount,
+  onReverseTrial: boolean,
 ): PlanRecommendation {
-  const sites = added + leftOut
+  const { added, leftOut, failed = 0 } = count
+  const sites = totalSites(count)
   if (sites < 2) return survey
 
   const fits = smallestPlanFor(sites) ?? "pro"
@@ -61,20 +74,25 @@ export function recommendForSites(
   const free = getMaxChecksForTier("free")
   const surveyPicked = !moved && survey.recommended !== "indie"
 
+  const theirSites = leftOut === 0
+    ? `You added ${number(sites)} sites.`
+    : failed > 0
+      ? `You have ${number(sites)} sites.`
+      : `You have ${number(sites)} sites, and there was room to add ${number(added)}.`
+
   if (sites <= free) {
     return surveyPicked ? survey : {
       recommended,
-      reason: `You added ${sites} sites. Free checks them all ${fastestCheck("free")}. ` +
+      reason: `${theirSites} Free checks them all ${fastestCheck("free")}. ` +
         `${name} can check them ${fastestCheck(recommended)}.`,
     }
   }
 
-  const count = leftOut > 0
-    ? `You have ${number(sites)} sites, and there was room to add ${number(added)}.`
-    : `You added ${number(added)} sites.`
-  const onFree = added > free
-    ? `Free keeps ${free} of them running and pauses the rest when your free week ends.`
-    : `Free covers ${free}.`
+  const onFree = added <= free
+    ? `Free covers ${free}.`
+    : onReverseTrial
+      ? `Free keeps ${free} of them running and pauses the rest when your free week ends.`
+      : `On Free, ${free} of them run and the rest are paused.`
   const holds = getMaxChecksForTier(recommended)
   const onPlan = holds < sites
     ? `${name} covers ${number(holds)}, the most of any plan.`
@@ -82,14 +100,14 @@ export function recommendForSites(
   return {
     recommended,
     reason: surveyPicked && holds >= sites
-      ? `${survey.reason} ${count} ${onFree}`
-      : `${count} ${onFree} ${onPlan}`,
+      ? `${survey.reason} ${theirSites} ${onFree}`
+      : `${theirSites} ${onFree} ${onPlan}`,
   }
 }
 
 /** When the plan picked on the pricing page is too small: by how much, and which one fits. Else null. */
-export function chosenPlanTooSmall(plan: PlanKey, { added, leftOut }: SiteCount): string | null {
-  const sites = added + leftOut
+export function chosenPlanTooSmall(plan: PlanKey, count: SiteCount): string | null {
+  const sites = totalSites(count)
   const holds = getMaxChecksForTier(plan)
   if (sites <= holds) return null
   const fits = smallestPlanFor(sites)

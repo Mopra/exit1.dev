@@ -169,22 +169,26 @@ export function paidCtaLabel(entry: PlanMatrixEntry, accountEligible: boolean): 
   return offersTrial(entry, accountEligible) ? TRIAL_CTA_LABEL : `Get ${entry.name}`
 }
 
-/** What starting a trial takes. Shown wherever the trial is offered. */
+/** What starting a trial takes. The plan cards say it shorter, see `checkoutNote`. */
 export const TRIAL_TERMS = "Card needed, nothing charged today."
 
 /**
- * Reassurance line rendered under a trial CTA, e.g. "7 days free, then $84 a
- * year." plus the card terms. Returns null when this checkout gives no trial. It
- * names the amount of the first charge, so a yearly plan never reads as monthly.
+ * The line under a checkout button. With a trial it names the amount of the first
+ * charge, so a yearly plan never reads as monthly. Without one the card's price is
+ * charged at once, and only the tax is left to say. Null on Free.
+ *
+ * Keep the trial line this short: PlanCard reserves two lines for it, three in its
+ * narrowest cards, and one more pushes the feature list below Free's.
  */
-export function trialNote(
+export function checkoutNote(
   entry: PlanMatrixEntry,
   period: BillingPeriod,
   accountEligible: boolean,
 ): string | null {
-  if (!offersTrial(entry, accountEligible)) return null
+  if (entry.priceMonthly === 0) return null
+  if (!offersTrial(entry, accountEligible)) return "Tax may be added."
   const firstCharge = period === "annual" ? `$${entry.priceAnnual} a year` : `$${entry.priceMonthly} a month`
-  return `${TRIAL_DAYS} days free, then ${firstCharge}. Tax may be added. ${TRIAL_TERMS}`
+  return `${TRIAL_DAYS} days free, then ${firstCharge} plus any tax. Card needed, $0 today.`
 }
 
 /**

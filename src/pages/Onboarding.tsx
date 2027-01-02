@@ -50,12 +50,12 @@ import {
   PLAN_MATRIX,
   TIER_BUTTON_PRIMARY,
   annualisedPrice,
+  checkoutNote,
   findClerkPlan,
   findPlanEntry,
   offersTrial,
   paidCtaLabel,
   recommendPlan,
-  trialNote,
   TRIAL_DAYS,
   type BillingPeriod,
   type PlanKey,
@@ -72,7 +72,7 @@ import { speedUpSites } from '@/lib/speed-up';
 import { cn } from '@/lib/utils';
 import { safeRedirectPath } from '@/lib/safe-redirect';
 import { billingPlansHref } from '@/lib/billing-links';
-import { chosenPlanTooSmall, NO_SITES, noRoomFor, recommendForSites } from '@/lib/plan-for-sites';
+import { chosenPlanTooSmall, NO_SITES, recommendForSites, stillMissing, type SiteCount } from '@/lib/plan-for-sites';
 import { chosenPlanFromNext } from '@/lib/plan-link';
 import {
   trackBeginCheckout,
@@ -364,8 +364,9 @@ export default function Onboarding() {
   // Read while typing, before React has drawn the last letter.
   const fieldRef = useRef<FieldState>({ value: firstCheckUrl, added: false });
   const [addedSites, setAddedSites] = useState<{ id?: string; url: string; name: string }[]>([]);
-  // Sites a list had no room for.
+  // Sites a list had no room for, and sites that were sent but not added.
   const [noRoom, setNoRoom] = useState<string[]>([]);
+  const [failedSites, setFailedSites] = useState<string[]>([]);
   const [listProgress, setListProgress] = useState(0);
   const [listOutcome, setListOutcome] = useState<
     { added: number; problems: LeftOutRow[]; toFix: string[] } | null
@@ -381,14 +382,19 @@ export default function Onboarding() {
   // reload does not turn 150 sites into none.
   const sitesAdded = sitesBefore.added + listRoom.added;
   const sitesLeftOut = sitesBefore.leftOut + noRoom.length;
+  const sitesFailed = (sitesBefore.failed ?? 0) + failedSites.length;
+  const siteCount = useMemo<SiteCount>(
+    () => ({ added: sitesAdded, leftOut: sitesLeftOut, failed: sitesFailed }),
+    [sitesAdded, sitesLeftOut, sitesFailed],
+  );
   useEffect(() => {
     if (!userId || !restoreSettled || forcePreview) return;
     writeProgress(userId, {
       step,
       answers,
-      ...(sitesAdded + sitesLeftOut > 0 ? { sites: { added: sitesAdded, leftOut: sitesLeftOut } } : {}),
+      ...(siteCount.added + siteCount.leftOut > 0 ? { sites: siteCount } : {}),
     });
-  }, [userId, step, answers, sitesAdded, sitesLeftOut, restoreSettled, forcePreview]);
+  }, [userId, step, answers, siteCount, restoreSettled, forcePreview]);
 
   // Sent, but no answer came back. See settleLostReplies.
   const noAnswerRef = useRef(new Set<string>());
@@ -512,11 +518,12 @@ export default function Onboarding() {
     const failed = results.filter((r) => !r.success);
 
     setAddedSites((before) => [...before, ...added]);
-    setNoRoom((before) => noRoomFor(
-      before,
-      overLimit.map((site) => site.url),
-      [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites, ...added].map((site) => site.url),
-    ));
+    const gotIn = [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites, ...added].map((site) => site.url);
+    const withoutRoom = overLimit.map((site) => site.url);
+    setNoRoom((before) => stillMissing(before, withoutRoom, gotIn));
+    setFailedSites((before) => stillMissing(before, failed.map((r) => r.url), [...gotIn, ...withoutRoom]));
+    // Nothing got in before the reload, so this is that list again.
+    setSitesBefore((before) => (before.added === 0 ? NO_SITES : before));
     setListOutcome({
       added: added.length,
       problems: [
@@ -873,10 +880,10 @@ export default function Onboarding() {
 
   // Which card to badge as recommended, from the survey answers and the sites
   // added on the way here.
-  const siteCount = { added: sitesAdded, leftOut: sitesLeftOut };
   const recommendation = recommendForSites(
     recommendPlan({ useCases: answers.useCases, teamSize: answers.teamSize }),
     siteCount,
+    onReverseTrial,
   );
   const chosenEntry = chosen ? findPlanEntry(chosen.plan) : null;
   const highlightedPlan = chosen?.plan ?? recommendation.recommended;
@@ -1383,8 +1390,8 @@ export default function Onboarding() {
             {chosenEntry && (
               <div className="mb-8 mx-auto max-w-md xl:hidden">
                 {planCta(chosenEntry)}
-                <p className="mt-1.5 text-[11px] leading-tight text-center text-muted-foreground">
-                  {trialNote(chosenEntry, billingPeriod, trialEligible)}
+                <p className="mt-1.5 text-[11px] leading-tight text-center text-balance text-muted-foreground">
+                  {checkoutNote(chosenEntry, billingPeriod, trialEligible)}
                 </p>
               </div>
             )}
@@ -1397,7 +1404,7 @@ export default function Onboarding() {
                   billingPeriod={billingPeriod}
                   highlighted={entry.key === highlightedPlan}
                   highlightLabel={chosen ? 'Your pick' : 'Recommended'}
-                  ctaNote={trialNote(entry, billingPeriod, trialEligible)}
+                  ctaNote={checkoutNote(entry, billingPeriod, trialEligible)}
                   cta={planCta(entry)}
                   footer={entry.key === 'pro' ? <ProTestimonial /> : undefined}
                 />
