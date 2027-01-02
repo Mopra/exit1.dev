@@ -127,8 +127,8 @@ test("texts of the probes, taken from the code that writes them", () => {
     ["other", 0, written(utils, "`Ping failed: ${error.message}`", "spawn ping EAGAIN")],
     ["unexpected_status", 302, written(utils, "`Unexpected status code: ${httpResult.statusCode}`", 302)],
   ];
-  for (const [file, result] of [["functions/src/checks.ts", "checkResult"], ["vps/src/runner.ts", "result"]]) {
-    cases.push(["too_slow", 200, written(file, "`Response time ${" + result + ".responseTime}ms exceeded limit of ${responseTimeLimitMs}ms`", 1900, 1500)]);
+  cases.push(["too_slow", 200, written(utils, "`Response time ${result.responseTime}ms exceeded limit of ${limitMs}ms`", 1900, 1500)]);
+  for (const file of ["functions/src/checks.ts", "vps/src/runner.ts"]) {
     cases.push(["heartbeat", 0, written(file, "`No heartbeat ping received in ${Math.round(elapsed / 1000)}s (expected every ${Math.round(checkFreqMs / 1000)}s)`", 421, 300)]);
   }
   for (const [cause, status, text] of cases) assert.equal(causeOf(text, status), cause, text);
