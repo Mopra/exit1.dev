@@ -9,12 +9,13 @@ import {
   RESEND_FROM,
   DAY3_API_KEY,
   DAY3_FROM,
-  getDay3ApiKey,
 } from "./env";
 import { createClerkClient } from '@clerk/backend';
 import { CONFIG } from "./config";
 import { triggerResendEvent } from "./resend-sync";
-import { deleteContactFromProviders } from "./contact-sync";
+import { formatSignupDate } from "./contact-model";
+import { erasePendingContacts, savePendingErasure } from "./contact-erasure";
+import { collectErasureAddresses } from "./contact-erasure-policy";
 import { requireAdmin } from "./require-admin";
 import { sendFeedbackMail } from "./feedback";
 import {
@@ -29,7 +30,7 @@ import { apiKeyRef, listApiKeysForAccount } from "./api-keys-repo";
 import { emailSettingsRef, getEmailSettings } from "./email-settings-repo";
 import { smsSettingsRef } from "./sms-settings-repo";
 import { checkStatsRef } from "./check-stats-repo";
-import { userRef } from "./users-repo";
+import { getUserById, userRef } from "./users-repo";
 import { reportCacheIds } from "./account-report-cache-ids";
 import { listUserLogRefs } from "./user-logs-repo";
 import { SLA_PERIODS_SUBCOLLECTION, SLA_REPORTS_COLLECTION } from "./sla-types";
@@ -318,48 +319,27 @@ const readResendApiKey = (): string | undefined => {
   catch { return process.env.RESEND_API_KEY?.trim(); }
 };
 
-/** Erase the contact at Resend and Day3, and the old sign-in note keyed by the address. */
-async function eraseContact(uid: string, email: string): Promise<void> {
-  await deleteContactFromProviders({
-    email,
-    resendApiKey: readResendApiKey(),
-    day3ApiKey: getDay3ApiKey(),
-    userId: uid,
-  });
-  const id = email.trim().toLowerCase();
-  if (!id || id.includes("/")) return;
-  await firestore.collection("userMigrations").doc(id).delete().catch((error: unknown) => {
-    logger.error("Could not delete the userMigrations doc of a deleted account", { uid, error });
-  });
+/** Addresses our own documents name as this user's. Read before those documents go. */
+async function listKnownAddresses(uid: string): Promise<unknown[]> {
+  const snaps = await Promise.all(["public_monitor_follows", "paymentFailedEmails"].map((collection) =>
+    firestore.collection(collection).where("userId", "==", uid).get()));
+  return snaps.flatMap((snap) => snap.docs.map((doc) => doc.data().email));
 }
-
-/** More addresses than this are an alert list, not one person. */
-const MAX_LEFTOVER_ADDRESSES = 20;
 
 /**
  * For a user deleted in the Clerk dashboard. Clerk no longer tells us their
- * address, so it is taken from their alert settings before those go. That list
- * can hold other people, so a contact is erased only when Clerk answers that no
- * user has the address. After an in-app deletion the settings are gone already
- * and this does nothing more than deleteAllUserData.
+ * address, so the ones we know are noted before the data goes, and the nightly
+ * job erases the contacts that are theirs (contact-erasure.ts). After an in-app
+ * deletion the note is there already and there is nothing to add.
  */
 export async function deleteDataOfGoneUser(uid: string): Promise<Awaited<ReturnType<typeof deleteAllUserData>>> {
-  const settings = await getEmailSettings(uid);
-  const counts = await deleteAllUserData(uid);
-  const addresses = [...new Set([...(settings?.recipients ?? []), settings?.recipient]
-    .filter((a): a is string => typeof a === "string" && a.includes("@"))
-    .map((a) => a.trim().toLowerCase()))].slice(0, MAX_LEFTOVER_ADDRESSES);
-  if (addresses.length === 0) return counts;
-  try {
-    const client = createClerkClient({ secretKey: CLERK_SECRET_KEY_PROD.value() });
-    for (const email of addresses) {
-      const { data, totalCount } = await client.users.getUserList({ emailAddress: [email], limit: 1 });
-      if (data.length === 0 && totalCount === 0) await eraseContact(uid, email);
-    }
-  } catch (error) {
-    logger.error("The email contact of a deleted account may still be there", { uid, error });
-  }
-  return counts;
+  const [settings, user, known] = await Promise.all([getEmailSettings(uid), getUserById(uid), listKnownAddresses(uid)]);
+  await savePendingErasure(
+    uid,
+    collectErasureAddresses(known, [settings?.recipient, ...(settings?.recipients ?? [])]),
+    formatSignupDate((user?.acquisition as { signedUpAt?: number } | undefined)?.signedUpAt),
+  );
+  return deleteAllUserData(uid);
 }
 
 /**
@@ -411,6 +391,8 @@ export const deleteUserAccount = onCall({
       endBilling: () => endClerkBilling(uid, clerk),
       tellOwner: (endedPlans) => mailAccountDeleted({ uid, email: userEmail, endedPlans, reason }),
       deleteData: async () => {
+        // Before anything goes, so the contact is still found when a later step stops.
+        await savePendingErasure(uid, collectErasureAddresses([userEmail], []), null);
         const deleted = await deleteAllUserData(uid);
         logger.info(`Deleted data for user ${uid}:`, deleted);
         await sendUserDeletedEvent(uid, userEmail);
@@ -421,12 +403,12 @@ export const deleteUserAccount = onCall({
 
     // Erase the contact at both email providers. Runs after the Clerk delete:
     // ending a plan makes clerkWebhook upsert the contact with the new tier, and
-    // it can no longer look up the email once the user is gone. When the login
-    // could not be deleted the person is still a user and can try again.
-    if (userEmail) {
-      await eraseContact(uid, userEmail);
-    } else {
+    // it can no longer look up the email once the user is gone. It asks Clerk
+    // itself whether the login is gone, and the nightly job repeats what failed.
+    if (!userEmail) {
       logger.error("Deleted an account without a known email, its contact may still be there", { uid });
+    } else if (clerkDeleted) {
+      await erasePendingContacts(uid);
     }
 
     return {

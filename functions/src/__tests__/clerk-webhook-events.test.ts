@@ -133,8 +133,14 @@ test("no payer, a payer that is not a user, or an organization: nothing is looke
 // ── user.deleted ────────────────────────────────────────────────────────────
 
 const deleted = { id: USER, object: "user", deleted: true };
+// Both instances have to be asked before somebody counts as gone.
+const withBothKeys = (t: { after(fn: () => void): void }) => {
+  process.env.CLERK_SECRET_KEY_DEV = "sk_test_dev";
+  t.after(() => { process.env.CLERK_SECRET_KEY_DEV = ""; });
+};
 
-test("user.deleted: the data goes once Clerk answers 404, and a second event finds nothing to do", async () => {
+test("user.deleted: the data goes once Clerk answers 404, and a second event finds nothing to do", async (t) => {
+  withBothKeys(t);
   clerk.users = "not_found";
   db.put("checks", "other", { userId: "user_2", disabled: false });
   db.put("emailRateLimits", `${USER}__c1__website_down__1`, { userId: USER });
@@ -149,7 +155,8 @@ test("user.deleted: the data goes once Clerk answers 404, and a second event fin
   assert.deepEqual(db.ids("checks"), ["other"]);
 });
 
-test("user.deleted: nothing goes while Clerk still knows the user, or does not answer", async () => {
+test("user.deleted: nothing goes while Clerk still knows the user, or does not answer", async (t) => {
+  withBothKeys(t);
   assert.equal((await send("user.deleted", deleted)).status, 500);
   clerk.users = "error";
   assert.equal((await send("user.deleted", deleted)).status, 500);
@@ -157,7 +164,8 @@ test("user.deleted: nothing goes while Clerk still knows the user, or does not a
   assert.deepEqual(db.ids("users"), [USER]);
 });
 
-test("user.deleted: a wrong signature or an id that is not a user's does nothing", async () => {
+test("user.deleted: a wrong signature or an id that is not a user's does nothing", async (t) => {
+  withBothKeys(t);
   clerk.users = "not_found";
   const forged = `whsec_${Buffer.from("somebody else's secret here").toString("base64")}`;
   assert.equal((await send("user.deleted", deleted, forged)).status, 401);
@@ -166,7 +174,8 @@ test("user.deleted: a wrong signature or an id that is not a user's does nothing
   assert.equal(enabledChecks(), 99);
 });
 
-test("user.deleted: the number of queries does not grow with the number of monitors", async () => {
+test("user.deleted: the number of queries does not grow with the number of monitors", async (t) => {
+  withBothKeys(t);
   clerk.users = "not_found";
   db.reads.length = 0;
   await send("user.deleted", deleted);

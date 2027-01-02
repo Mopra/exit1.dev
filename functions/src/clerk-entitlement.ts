@@ -78,13 +78,25 @@ function configuredClients(): EntitlementClient[] {
 }
 
 /**
+ * Both instances, or an error. To tell that a user is gone, each of them has to
+ * be asked: with one key missing, a living user of that instance would look deleted.
+ */
+function everyClient(): ReturnType<typeof createClerkClient>[] {
+  const prod = secretValue(CLERK_SECRET_KEY_PROD);
+  const dev = secretValue(CLERK_SECRET_KEY_DEV);
+  if (!prod || !dev) throw new Error(`No ${prod ? "dev" : "production"} Clerk key: cannot tell whether a user is gone`);
+  if (prod === dev) throw new Error("Both Clerk keys are the same: cannot tell whether a user is gone");
+  return [prod, dev].map((secretKey) => createClerkClient({ secretKey }));
+}
+
+/**
  * True only when every instance answered 404. Throws when one did not answer,
  * or not within LOOKUP_DEADLINE_MS for all of them together, so a Clerk outage
  * or a revoked key never reads as "deleted".
  */
 export async function isGoneFromClerk(
   uid: string,
-  clients: Pick<EntitlementClient, "users">[] = configuredClients(),
+  clients: Pick<EntitlementClient, "users">[] = everyClient(),
 ): Promise<boolean> {
   const ask = async (): Promise<boolean> => {
     if (clients.length === 0) throw new Error("No Clerk instance to ask");
@@ -97,6 +109,18 @@ export async function isGoneFromClerk(
       }
     }
     return true;
+  };
+  return withDeadline(ask());
+}
+
+/** True when a user in any instance has this address. Throws when one did not answer. */
+export async function isAddressInClerk(email: string): Promise<boolean> {
+  const ask = async (): Promise<boolean> => {
+    for (const client of everyClient()) {
+      const { data, totalCount } = await client.users.getUserList({ emailAddress: [email], limit: 1 });
+      if (data.length > 0 || totalCount !== 0) return true;
+    }
+    return false;
   };
   return withDeadline(ask());
 }

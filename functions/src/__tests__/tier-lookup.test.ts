@@ -185,8 +185,10 @@ test("on hold: the tier is served as it is, but is no grounds for switching anyt
   assert.deepEqual(await getUserTierDetailed(USER), { tier: "free", failedOpen: false, confirmed: true });
 });
 
-test("asking whether a user is gone has a deadline, and no answer is not 'gone'", async () => {
+test("asking whether a user is gone has a deadline, and no answer is not 'gone'", async (t) => {
   clerk.users = "hangs";
+  process.env.CLERK_SECRET_KEY_DEV = "sk_test_dev";
+  t.after(() => { process.env.CLERK_SECRET_KEY_DEV = ""; });
   // Its own limit: without the deadline the question never ends, and neither would this test.
   const hung = new Promise<string>((resolve) => { setTimeout(() => resolve("still waiting after 2 s"), 2000).unref(); });
   const outcome = await Promise.race([isGoneFromClerk(USER).then((gone) => `answered ${gone}`, (e) => String(e)), hung]);

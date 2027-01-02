@@ -196,21 +196,34 @@ export async function upsertContactProperties(
   }
 }
 
-/**
- * Erase one contact. A contact that does not exist is a success, so it can be
- * repeated. The address is part of the request path, so characters that would
- * change the path are encoded.
- */
+/** The address is part of the request path, so characters that would change the path are encoded. */
+const pathEmail = (address: string): string => address.replace(/[/?#%\\]/g, encodeURIComponent);
+
+const isMissingContact = (message: string | undefined): boolean => /not found|does not exist/i.test(message || "");
+
+/** Query: one contact, null when there is none. `ok: false` means there was no usable answer. */
+export async function getResendContact(
+  apiKey: string,
+  email: string,
+): Promise<{ ok: true; contact: { unsubscribed: boolean; signupDay: string | null } | null } | { ok: false; error: string }> {
+  const address = email.trim();
+  if (!address.includes("@")) return { ok: false, error: "not an email address" };
+  const { data, error } = await new Resend(apiKey).contacts.get({ email: pathEmail(address) });
+  if (error) return isMissingContact(error.message) ? { ok: true, contact: null } : { ok: false, error: error.message };
+  if (!data) return { ok: false, error: "empty answer" };
+  const signupDay = data.properties?.signup_date?.value;
+  return { ok: true, contact: { unsubscribed: data.unsubscribed === true, signupDay: signupDay ? String(signupDay) : null } };
+}
+
+/** Erase one contact. A contact that does not exist is a success, so it can be repeated. */
 export async function deleteResendContact(
   apiKey: string,
   email: string,
 ): Promise<{ success: boolean; error?: string }> {
   const address = email.trim();
   if (!address.includes("@")) return { success: false, error: "not an email address" };
-  const { error } = await new Resend(apiKey).contacts.remove({
-    email: address.replace(/[/?#%\\]/g, encodeURIComponent),
-  });
-  if (!error || /not found|does not exist/i.test(error.message || "")) return { success: true };
+  const { error } = await new Resend(apiKey).contacts.remove({ email: pathEmail(address) });
+  if (!error || isMissingContact(error.message)) return { success: true };
   return { success: false, error: error.message };
 }
 
