@@ -54,7 +54,7 @@ const KEY_PLACEHOLDER = "ek_live_your_key_here";
 // With a URL, Codex saves the server and then starts the browser sign-in itself.
 const CODEX_COMMAND = `codex mcp add exit1 --url ${REMOTE_URL}`;
 
-const INLINE_CODE = "px-1 py-0.5 rounded bg-muted text-xs";
+const INLINE_CODE = "px-1 py-0.5 rounded bg-muted text-xs whitespace-nowrap";
 
 /**
  * The prompt from the marketing hero, minus agent signup. The website's copy

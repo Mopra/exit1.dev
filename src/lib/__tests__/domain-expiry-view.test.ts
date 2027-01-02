@@ -2,7 +2,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { daysLeftLabel, getDomainStatusBadge, getRegistryProblem, isExpiryDateMissing } from "../domain-expiry-view.ts"
+import { daysLeftLabel, expirySortDays, getDomainStatusBadge, getRegistryProblem, isExpiryDateMissing } from "../domain-expiry-view.ts"
 
 const CHECKED = 1_798_000_000_000
 
@@ -52,4 +52,16 @@ test("an end stage at the registry is shown as a problem, whatever the date says
   // A card that is not handed the status list still does not say all is well.
   assert.equal(getDomainStatusBadge("expired", 360).label, "Expired")
   assert.equal(getRegistryProblem(undefined), null)
+})
+
+test("sorting by expiry puts a domain being deleted first and one without a date last", () => {
+  const domains = [
+    { id: "none" },
+    { id: "far", daysUntilExpiry: 200 },
+    { id: "redemption", daysUntilExpiry: 300, registryStatus: ["redemptionPeriod"] },
+    { id: "expired", daysUntilExpiry: -3 },
+    { id: "none2" },
+  ]
+  const order = [...domains].sort((a, b) => expirySortDays(a) - expirySortDays(b)).map((d) => d.id)
+  assert.deepEqual(order, ["redemption", "expired", "far", "none", "none2"])
 })

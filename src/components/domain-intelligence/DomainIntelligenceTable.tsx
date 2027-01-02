@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useMemo, useEffect } from 'react';
 import ChecksTableShell from '../check/ChecksTableShell';
 import { FolderGroupHeaderRow } from '../check/FolderGroupHeaderRow';
-import { getDomainStatusBadge, isExpiryDateMissing, NO_EXPIRY_DATE_TEXT } from '../../lib/domain-expiry-view';
+import { expirySortDays, getDomainStatusBadge, isExpiryDateMissing, NO_EXPIRY_DATE_TEXT } from '../../lib/domain-expiry-view';
 import { formatShortDate, formatRelativeTime } from '../../lib/format-date';
 import {
   MoreVertical,
@@ -260,11 +260,7 @@ const DomainIntelligenceTable: React.FC<DomainIntelligenceTableProps> = ({
     const sorted = [...domains];
     switch (sortBy) {
       case 'expiryDate':
-        return sorted.sort((a, b) => {
-          const aDays = a.daysUntilExpiry ?? Infinity;
-          const bDays = b.daysUntilExpiry ?? Infinity;
-          return aDays - bDays;
-        });
+        return sorted.sort((a, b) => expirySortDays(a) - expirySortDays(b));
       case 'domain':
         return sorted.sort((a, b) => a.domain.localeCompare(b.domain));
       case 'status':

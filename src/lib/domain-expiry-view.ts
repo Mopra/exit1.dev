@@ -42,6 +42,15 @@ export function getRegistryProblem(
   return null;
 }
 
+/**
+ * Days to sort by expiry. A domain the registry is deleting comes first, as its
+ * date can still be far away. A domain without a date comes last.
+ */
+export function expirySortDays(domain: { daysUntilExpiry?: number; registryStatus?: readonly string[] }): number {
+  if (getRegistryProblem(domain.registryStatus)?.variant === 'destructive') return -Number.MAX_SAFE_INTEGER;
+  return domain.daysUntilExpiry ?? Number.MAX_SAFE_INTEGER;
+}
+
 /** "5 days", "less than a day", "Expired". */
 export function daysLeftLabel(days: number): string {
   if (days < 0) return 'Expired';
