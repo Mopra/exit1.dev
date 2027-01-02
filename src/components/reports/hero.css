@@ -1,0 +1,113 @@
+/* The black panel at the top of the Reports page. Glass, labels and lamp come
+   from the panel kit in style.css (.screen, .panel-label, .led). The layout
+   follows the width of the panel, not of the window. Class names avoid
+   "flex", "grid" and "gradient": style.css has global rules for those. */
+
+.rh {
+  container: rh / inline-size;
+  padding: 1.75rem 2rem 2rem;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  /* The plain depth of the page, without the coloured drop of the Checks board. */
+  box-shadow: inset 0 1px 0 oklch(1 0 0 / 0.07), 0 0 0 1px oklch(1 0 0 / 0.08), var(--shadow-lg);
+}
+.rh :is(button, [tabindex]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.rh-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.375rem 2rem; }
+.rh-lamp { display: inline-flex; align-items: center; gap: 0.625rem; }
+.rh-dim { opacity: 0.6; }
+.rh-top .panel-label { overflow-wrap: anywhere; }
+
+.rh-say { margin-top: 2rem; }
+
+/* ── Ribbon: one segment per day ──────────────────────────────────── */
+.rh-ribbon { position: relative; display: flex; gap: 3px; height: 10px; margin-top: 2rem; }
+.rh-ribbon.is-many { gap: 2px; }
+.rh-ribbon.is-open { cursor: pointer; }
+/* Taller than the drawing, so a finger or a mouse can hit it. */
+.rh-ribbon.is-open::before { content: ""; position: absolute; inset: -10px 0; }
+.rh-seg { flex: 1 1 0; border-radius: 1.5px; background: var(--screen-dim); }
+.rh-seg.is-up { background: color-mix(in oklab, var(--success) 72%, var(--screen)); }
+.rh-seg.is-down { background: var(--destructive); }
+.rh-seg.is-maintenance { background: color-mix(in oklab, var(--success) 30%, var(--screen)); }
+/* The day that is not over is filled as far as it has come. */
+.rh-seg.is-today { --tone: var(--screen-dim); background: linear-gradient(90deg, var(--tone) calc(var(--share, 0.5) * 100%), var(--screen-dim) 0); }
+.rh-seg.is-today.is-up { --tone: color-mix(in oklab, var(--success) 72%, var(--screen)); }
+.rh-seg.is-today.is-down { --tone: var(--destructive); }
+.rh-seg.is-today.is-maintenance { --tone: color-mix(in oklab, var(--success) 30%, var(--screen)); }
+.rh-ribbon.is-open:hover .rh-seg { filter: brightness(1.2); }
+.rh .rp-cursor:focus-visible { z-index: 3; outline-color: var(--screen-foreground); outline-offset: 3px; border-radius: 2px; }
+
+/* ── The five numbers, without boxes ──────────────────────────────── */
+.rh-stats { margin-top: 2rem; padding-top: 1.75rem; border-top: 1px solid oklch(1 0 0 / 0.08); }
+.rh .kp { gap: 1.75rem 2rem; }
+.rh .kp-one + .kp-one { padding-left: 0; border-left: 0; }
+.rh .kp dt {
+  font-family: var(--font-panel);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: color-mix(in oklab, var(--screen-foreground) 60%, transparent);
+}
+.rh .kp-value {
+  margin-top: 0.75rem;
+  font-family: var(--font-lcd);
+  font-size: clamp(1.625rem, 2.5cqi, 2.25rem);
+  line-height: 1.05;
+  font-weight: 800;
+  letter-spacing: 0;
+  text-shadow: 0 0 8px color-mix(in oklch, currentColor 45%, transparent);
+}
+.rh .kp-value small {
+  margin-right: 0.25rem;
+  font-family: var(--font-panel);
+  font-size: 11px;
+  line-height: 1.2;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-shadow: none;
+}
+.rh .kp-value span { white-space: normal; }
+.rh .kp-change { margin-top: 0.625rem; }
+.rh .kp-help { margin-top: 0.5rem; max-width: 24em; }
+.rh .kp-note { margin-top: 1.5rem; }
+
+@container rh (max-width: 860px) {
+  .rh .kp { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .rh .kp-one { grid-column: span 2; }
+  .rh .kp-one:nth-child(n + 4) { grid-column: span 3; padding-top: 0; border-top: 0; }
+  .rh .kp-value { font-size: 1.75rem; }
+}
+@container rh (max-width: 560px) {
+  .rh .kp { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem 1rem; }
+  .rh .kp-one:nth-child(n) { grid-column: auto; padding: 0; border: 0; }
+  .rh .kp-one:nth-child(5) { grid-column: 1 / -1; }
+  .rh .kp-value { font-size: 1.5rem; }
+}
+@media (max-width: 640px) {
+  .rh { padding: 1.25rem 1rem 1.5rem; }
+  .rh-say, .rh-ribbon { margin-top: 1.5rem; }
+  .rh-stats { margin-top: 1.5rem; padding-top: 1.5rem; }
+}
+
+/* The ribbon is drawn in time order once, when it is seen (usePlayOnce). */
+@media (prefers-reduced-motion: no-preference) {
+  .rh-sweep[data-play="wait"] .rh-ribbon { clip-path: inset(-6px 100% -6px -6px); }
+  .rh-sweep[data-play="go"] .rh-ribbon { animation: rp-draw 0.7s cubic-bezier(0.3, 0.7, 0.2, 1) backwards; }
+}
+@media (forced-colors: active) {
+  .rh-seg { forced-color-adjust: none; }
+}
+
+/* The sentence, and beside it what is worth knowing. */
+.rh-words { display: grid; align-items: start; gap: 1.75rem 4rem; }
+@container rh (min-width: 62rem) {
+  .rh-words.has-side { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); }
+}
+.rh-stats:empty { display: none; }

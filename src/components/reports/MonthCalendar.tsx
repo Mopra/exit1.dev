@@ -85,7 +85,7 @@ function DateText({ cell, withMonth }: { cell: DayCell; withMonth: boolean }) {
   );
 }
 
-function Streak({ row, period, report }: { row: MonitorRow; period: Period; report: AccountReport }) {
+export function Streak({ row, period, report }: { row: MonitorRow; period: Period; report: AccountReport }) {
   const words = streakWords(row, period, report);
   if (!words) return null;
   return (
@@ -106,7 +106,7 @@ function canShow(startMs: number, row: MonitorRow, report: AccountReport): boole
   return startMs >= report.dataThroughMs - (Math.min(MAX_REPORT_DAYS, report.planDays) - 2) * DAY;
 }
 
-function Facts({ model, row, report, onAction }: { model: ReportModel; row: MonitorRow; report: AccountReport; onAction: (action: ReportAction) => void }) {
+export function Facts({ model, row, report, onAction }: { model: ReportModel; row: MonitorRow; report: AccountReport; onAction: (action: ReportAction) => void }) {
   const { period } = model;
   const { startMs, label, text } = lastOutage(row, period, report);
   const uptime = uptimeText(row);

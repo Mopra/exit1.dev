@@ -5,7 +5,11 @@ import {
   type Frame, type ReplayTimeline, type Segment, type View,
 } from '@/lib/replay-timeline';
 import { formatDate, formatTime, formatTimeNear } from '@/lib/reports/format';
+import { usePlayOnce } from './usePlayOnce';
 import './replay.css';
+
+/** Replays that already played by themselves, or by hand, on this visit of the page. */
+const played = new Set<string>();
 
 const WIDE_TICKS = 8;
 const NARROW_TICKS = 4;
@@ -61,9 +65,32 @@ export function OutageReplay({ timeline, timeZone, label, playKey, note }: Outag
   }, [stop]);
 
   useEffect(() => {
-    if (playKey) play();
+    if (playKey) {
+      played.add(label);
+      play();
+    }
     return stop;
+    // The label names the outage and does not change while it is open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playKey, play, stop]);
+
+  // An open replay plays once by itself when it is scrolled into view. Never with reduced motion.
+  const [screen, seen] = usePlayOnce<HTMLDivElement>();
+  useEffect(() => {
+    if (seen !== 'go' || played.has(label) || document.visibilityState !== 'visible') return;
+    played.add(label);
+    play();
+  }, [seen, label, play]);
+  // A hidden tab ends it where the outage ends, so nothing plays to nobody.
+  useEffect(() => {
+    const end = () => {
+      if (document.visibilityState === 'visible') return;
+      stop();
+      setFrame((now) => (now.done ? now : lastFrame(latest.current)));
+    };
+    document.addEventListener('visibilitychange', end);
+    return () => document.removeEventListener('visibilitychange', end);
+  }, [stop]);
 
   const showStep = (step: number) => {
     stop();
@@ -76,7 +103,7 @@ export function OutageReplay({ timeline, timeZone, label, playKey, note }: Outag
 
   return (
     <div className="ot" role="group" aria-label={label}>
-      <div className="ot-screen">
+      <div ref={screen} className="ot-screen">
         <div className="ot-head">
           <div className={`ot-clock ot-tone-${toneAt(timeline, frame.atMs)}`} aria-hidden="true">
             <span className="ot-digits">{hours}<i />{minutes}</span>

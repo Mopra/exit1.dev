@@ -1,10 +1,8 @@
 import * as React from 'react';
 import { useNavigate } from 'react-router-dom';
 import * as Recharts from 'recharts';
-import { AlertTriangle, ArrowDown, ArrowUp, ChevronRight, Mail } from 'lucide-react';
+import { AlertTriangle, ArrowDown, ArrowUp, ChevronRight, CircleCheck, CircleDashed, CircleX, Mail } from 'lucide-react';
 import {
-  Card,
-  CardContent,
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
@@ -44,13 +42,43 @@ import {
 import { cn } from '@/lib/utils';
 import type { SlaCheckResult, SlaPeriod, SlaReport } from '@/types';
 
-const cardClass = 'bg-card border-0 shadow-lg';
+// The same card as on the Reports page: its radius, padding and type sizes.
+const cardClass = 'rounded-xl bg-card shadow-lg';
+const headPadClass = 'px-4 pt-5 pb-4 sm:px-8 sm:pt-7';
+const titleClass = 'text-xl leading-tight font-semibold tracking-tight';
+const subClass = 'mt-1 text-sm text-pretty text-muted-foreground';
+// First and last cell of a table row line up with the card's padding.
+// The head of a card that can be no more than its head: the folded exclusions, a month with no outages.
+const logHeadClass = 'px-4 py-5 sm:px-8 sm:py-6';
+// One outage: the check, its line from start to end, and how long. Narrow, the line goes under the name.
+const incidentRowClass = 'grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-2 @xl:grid-cols-[minmax(0,1fr)_minmax(0,24rem)_4.5rem]';
+const firstCell = 'pl-4 sm:pl-8';
+const lastCell = 'pr-4 sm:pr-8';
+
+/** Every local day of a 'YYYY-MM' month, as 'YYYY-MM-DD'. */
+function monthDays(period: string): string[] {
+  const [year, month] = period.split('-').map(Number);
+  const count = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return Array.from({ length: count }, (_, i) => `${period}-${String(i + 1).padStart(2, '0')}`);
+}
+
+// The same day colours as the ribbon in the panel on the Reports page.
+const DAY_TONE = {
+  up: 'color-mix(in oklab, var(--success) 72%, var(--screen))',
+  down: 'var(--destructive)',
+  none: 'var(--screen-dim)',
+} as const;
+
+// The plain depth of the page, without the coloured drop of the Checks board.
+const panelShadow = 'inset 0 1px 0 oklch(1 0 0 / 0.07), 0 0 0 1px oklch(1 0 0 / 0.08), var(--shadow-lg)';
 
 /**
- * The top of one month: headline and stats. A client report has no target, so
- * everything about meeting one is left out. The page puts the client note
- * between this and SlaPeriodDetails, so the note stays mounted while the
- * numbers come and go.
+ * The top of one month: one black panel, like the status board on Checks.
+ * A mono line on top, the online percent as the statement with one fact to
+ * its right, a ribbon with one segment per day, and the stats in one row
+ * under a divider. The layout follows the width of the panel, not of the
+ * window, so it also holds beside an open sidebar. A client report has no
+ * target, so everything about meeting one is left out.
  */
 export function SlaPeriodSummary({ report, period }: { report: SlaReport; period: SlaPeriod }) {
   const isClient = reportKind(report) === 'client';
@@ -66,70 +94,155 @@ export function SlaPeriodSummary({ report, period }: { report: SlaReport; period
   const longest = period.checks.reduce((m, c) => Math.max(m, c.longestIncidentMs || 0), 0);
   const budgetLeft = Math.max(0, o.projectedBudgetMs - o.downMs);
 
+  // One segment per day of the month, from the days the chart below already has.
+  const days = React.useMemo(() => {
+    const daily = period.daily ?? [];
+    if (daily.length === 0) return [];
+    const byDay = new Map(daily.map((d) => [d.day, d]));
+    return monthDays(period.period).map((day) => {
+      const d = byDay.get(day);
+      const tone: keyof typeof DAY_TONE = !d ? 'none' : d.downMs > 0 ? 'down' : d.upMs > 0 ? 'up' : 'none';
+      const title = d
+        ? `${formatDayKey(day)}. Down: ${formatSlaDuration(d.downMs)}. Excluded: ${formatSlaDuration(d.excludedMs)}`
+        : formatDayKey(day);
+      return { day, tone, title };
+    });
+  }, [period.daily, period.period]);
+
+  const downtime = <Stat label="Downtime" value={unmeasured ? '-' : formatSlaDuration(o.downMs)} hint="Confirmed outages only" />;
+
   return (
     <div className="space-y-6">
-      {/* Headline */}
-      <Card className={cardClass}>
-        <CardContent className="p-5 sm:p-8">
-          <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
-            <div className="min-w-0 space-y-3">
-              <div className="flex flex-wrap items-center gap-2">
-                {!isClient && <SlaStatusPill status={o.status} />}
-                {o.insufficientData && <InsufficientDataPill />}
-                <span className="text-xs text-muted-foreground">
-                  {open
-                    ? `${periodLabel(period.period)} so far · data through ${formatDateTimeInZone(period.dataThrough, tz)}`
-                    : `${periodLabel(period.period)} · final`}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-                <span
-                  className={cn(
-                    'font-mono text-5xl sm:text-6xl font-semibold tracking-tight tabular-nums',
-                    o.availability === null && 'text-muted-foreground text-4xl sm:text-4xl',
-                    !isClient && o.status === 'breached' && 'text-destructive',
+      <section
+        className="screen @container relative overflow-hidden px-4 pt-5 pb-6 sm:px-8 sm:pt-7 sm:pb-8"
+        style={{ boxShadow: panelShadow }}
+        aria-label="Key numbers"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+          <div className="panel-label flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+            {isClient ? (
+              <i className="led led-on" aria-hidden="true" />
+            ) : (
+              <SlaStatusPill status={o.status} className="font-sans tracking-normal normal-case" />
+            )}
+            {o.insufficientData && <InsufficientDataPill className="font-sans tracking-normal normal-case" />}
+            <span>
+              {open
+                ? `${periodLabel(period.period)} so far · data through ${formatDateTimeInZone(period.dataThrough, tz)}`
+                : `${periodLabel(period.period)} · final`}
+            </span>
+          </div>
+          <div className="panel-label opacity-60">All times in {tz}</div>
+        </div>
+
+        <dl>
+          <div className="mt-8 flex flex-col gap-x-10 gap-y-6 @3xl:flex-row @3xl:items-end @3xl:justify-between">
+            <dd
+              className={cn(
+                'lcd whitespace-normal! text-[40px] tracking-[0.02em] uppercase @2xl:text-[56px] @5xl:text-[72px]',
+                o.availability === null && 'text-[32px] text-muted-foreground @2xl:text-[40px] @5xl:text-[48px]',
+                !isClient && o.status === 'breached' && 'text-destructive',
+              )}
+            >
+              {percent(o.availability)}
+              {isClient && o.availability !== null && ' online'}
+            </dd>
+            {isClient ? (
+              <div className="shrink-0 @3xl:text-right">{downtime}</div>
+            ) : (
+              <div className="w-full shrink-0 space-y-3 @3xl:max-w-sm">
+                <dd className="lcd whitespace-normal! text-[20px] leading-tight! uppercase @2xl:text-[26px]">
+                  target {formatTarget(target)}
+                  {delta !== null && (
+                    <span className={cn('ml-3', delta >= 0 ? 'text-success' : 'text-destructive')}>
+                      {delta >= 0 ? '+' : ''}{delta.toFixed(3)} pts
+                    </span>
                   )}
-                >
-                  {percent(o.availability)}
-                </span>
-                {isClient ? (
-                  o.availability !== null && <span className="text-sm text-muted-foreground">online</span>
-                ) : (
-                  <span className="text-sm text-muted-foreground">
-                    target {formatTarget(target)}
-                    {delta !== null && (
-                      <span className={cn('ml-2 font-mono tabular-nums', delta >= 0 ? 'text-success' : 'text-destructive')}>
-                        {delta >= 0 ? '+' : ''}{delta.toFixed(3)} pts
-                      </span>
-                    )}
-                  </span>
-                )}
-              </div>
-            </div>
-            {!isClient && (
-              <div className="w-full lg:max-w-sm space-y-2">
-                <ErrorBudgetBar used={o.budgetUsed} />
-                <p className="text-xs text-muted-foreground">
-                  {formatSlaDuration(o.downMs)} down of {formatSlaDuration(o.projectedBudgetMs)} allowed
-                  {open ? ' this month (projected)' : ''}.
-                  {open && o.downMs < o.projectedBudgetMs && ` ${formatSlaDuration(budgetLeft)} left.`}
-                </p>
+                </dd>
+                <dd className="space-y-2">
+                  <ErrorBudgetBar used={o.budgetUsed} />
+                  <p className="text-xs text-muted-foreground">
+                    {formatSlaDuration(o.downMs)} down of {formatSlaDuration(o.projectedBudgetMs)} allowed
+                    {open ? ' this month (projected)' : ''}.
+                    {open && o.downMs < o.projectedBudgetMs && ` ${formatSlaDuration(budgetLeft)} left.`}
+                  </p>
+                </dd>
               </div>
             )}
           </div>
-          {period.sentRecord && (
-            <div className="mt-6 flex items-center gap-2 border-t border-border pt-4 text-xs text-muted-foreground">
-              <Mail className="size-3.5 shrink-0" />
-              <span>
-                Emailed {formatDayInZone(period.sentRecord.sentAt, period.sentRecord.timezone)}
-                {period.sentRecord.recipients ? ` to ${period.sentRecord.recipients} ${period.sentRecord.recipients === 1 ? 'recipient' : 'recipients'}` : ''}:
-                {' '}{percent(period.sentRecord.availability)}
-                {period.sentRecord.timezone !== tz ? ` (counted in ${period.sentRecord.timezone})` : ''}
-              </span>
+
+          {days.length > 0 && (
+            <div className="mt-8 flex h-2.5 gap-[3px]" role="img" aria-label="Each day of the month: up, down, or not measured">
+              {days.map((d) => (
+                <span key={d.day} className="flex-1 rounded-[1.5px]" title={d.title} style={{ background: DAY_TONE[d.tone] }} />
+              ))}
             </div>
           )}
-        </CardContent>
-      </Card>
+
+          <div
+            className={cn(
+              'mt-8 grid grid-cols-2 gap-x-8 gap-y-7 border-t border-white/[0.08] pt-7',
+              isClient ? '@2xl:grid-cols-3' : '@2xl:grid-cols-4',
+            )}
+          >
+            {!isClient && <div className="min-w-0">{downtime}</div>}
+            <div className="min-w-0">
+              <Stat
+                label={isClient ? 'Outages' : 'Incidents'}
+                value={unmeasured ? '-' : String(period.incidentsTotal)}
+                hint={period.incidentsTotal > 0 ? `Longest ${formatSlaDuration(longest)}` : unmeasured ? 'No data this month' : 'None this month'}
+              />
+            </div>
+            <div className="min-w-0">
+              {isClient ? (
+                <Stat
+                  label="Average response"
+                  value={formatAvgResponse(period.extras?.avgResponseMs)}
+                  hint={typeof period.extras?.avgResponseMs === 'number' ? 'Across all checks' : 'No data this month'}
+                />
+              ) : (
+                <Stat
+                  label="Error budget"
+                  value={formatSlaDuration(o.projectedBudgetMs)}
+                  hint={o.downMs > o.projectedBudgetMs ? `Over by ${formatSlaDuration(o.downMs - o.projectedBudgetMs)}` : `${formatSlaDuration(budgetLeft)} left`}
+                  tone={o.budgetUsed >= 1 ? 'destructive' : o.budgetUsed >= 0.75 ? 'warning' : undefined}
+                />
+              )}
+            </div>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <div className="min-w-0">
+                  <Stat
+                    label="Coverage"
+                    value={`${Math.floor(o.coverage * 1000) / 10}%`}
+                    hint={`${formatSlaDuration(excludedMs(o))} excluded`}
+                    tone={o.insufficientData ? 'warning' : undefined}
+                  />
+                </div>
+              </TooltipTrigger>
+              <TooltipContent className="text-xs">
+                <div className="space-y-0.5">
+                  <div>Maintenance: {formatSlaDuration(o.maintenanceMs)}</div>
+                  <div>Blocked probes: {formatSlaDuration(o.blockedMs)}{period.countBlockedAsDown ? ' (counted as down)' : ''}</div>
+                  <div>No data: {formatSlaDuration(o.noDataMs)}</div>
+                </div>
+              </TooltipContent>
+            </Tooltip>
+          </div>
+        </dl>
+
+        {period.sentRecord && (
+          <div className="mt-6 flex items-start gap-2 border-t border-white/[0.08] pt-4 text-xs text-muted-foreground">
+            <Mail className="mt-0.5 size-3.5 shrink-0" />
+            <span>
+              Emailed {formatDayInZone(period.sentRecord.sentAt, period.sentRecord.timezone)}
+              {period.sentRecord.recipients ? ` to ${period.sentRecord.recipients} ${period.sentRecord.recipients === 1 ? 'recipient' : 'recipients'}` : ''}:
+              {' '}{percent(period.sentRecord.availability)}
+              {period.sentRecord.timezone !== tz ? ` (counted in ${period.sentRecord.timezone})` : ''}
+            </span>
+          </div>
+        )}
+      </section>
 
       {exhaustedDay && (
         <div className="flex items-start gap-3 rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-sm">
@@ -148,69 +261,29 @@ export function SlaPeriodSummary({ report, period }: { report: SlaReport; period
           </p>
         </div>
       )}
-
-      {/* Stats */}
-      <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
-        <Stat label="Downtime" value={unmeasured ? '-' : formatSlaDuration(o.downMs)} hint="Confirmed outages only" />
-        <Stat
-          label={isClient ? 'Outages' : 'Incidents'}
-          value={unmeasured ? '-' : String(period.incidentsTotal)}
-          hint={period.incidentsTotal > 0 ? `Longest ${formatSlaDuration(longest)}` : unmeasured ? 'No data this month' : 'None this month'}
-        />
-        {isClient ? (
-          <Stat
-            label="Average response"
-            value={formatAvgResponse(period.extras?.avgResponseMs)}
-            hint={typeof period.extras?.avgResponseMs === 'number' ? 'Across all checks' : 'No data this month'}
-          />
-        ) : (
-          <Stat
-            label="Error budget"
-            value={formatSlaDuration(o.projectedBudgetMs)}
-            hint={o.downMs > o.projectedBudgetMs ? `Over by ${formatSlaDuration(o.downMs - o.projectedBudgetMs)}` : `${formatSlaDuration(budgetLeft)} left`}
-            tone={o.budgetUsed >= 1 ? 'destructive' : o.budgetUsed >= 0.75 ? 'warning' : undefined}
-          />
-        )}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <div>
-              <Stat
-                label="Coverage"
-                value={`${Math.floor(o.coverage * 1000) / 10}%`}
-                hint={`${formatSlaDuration(excludedMs(o))} excluded`}
-                tone={o.insufficientData ? 'warning' : undefined}
-              />
-            </div>
-          </TooltipTrigger>
-          <TooltipContent className="text-xs">
-            <div className="space-y-0.5">
-              <div>Maintenance: {formatSlaDuration(o.maintenanceMs)}</div>
-              <div>Blocked probes: {formatSlaDuration(o.blockedMs)}{period.countBlockedAsDown ? ' (counted as down)' : ''}</div>
-              <div>No data: {formatSlaDuration(o.noDataMs)}</div>
-            </div>
-          </TooltipContent>
-        </Tooltip>
-      </div>
     </div>
   );
 }
 
-/** The rest of one month: daily chart, checks, incidents and exclusions. */
-export function SlaPeriodDetails({ report, period, isCurrent }: { report: SlaReport; period: SlaPeriod; isCurrent: boolean }) {
+/** The checks of one month. Beside it, the page puts the client note when there is one. */
+export function SlaChecks({ report, period }: { report: SlaReport; period: SlaPeriod }) {
+  return reportKind(report) === 'client' ? <ClientChecksTable period={period} /> : <ChecksTable period={period} />;
+}
+
+/** Under the checks: incidents and exclusions side by side, and how it is counted. */
+export function SlaPeriodLogs({ report, period }: { report: SlaReport; period: SlaPeriod }) {
   const isClient = reportKind(report) === 'client';
   const names = React.useMemo(() => new Map(period.checks.map((c) => [c.checkId, c.name])), [period.checks]);
+  const hasExclusions = (period.exclusionsTotal ?? period.exclusions.length) > 0;
 
   return (
-    <div className="space-y-6">
-      <DailyChart period={period} isCurrent={isCurrent} />
+    <div className="@container space-y-6">
+      <div className={cn('grid grid-cols-[minmax(0,1fr)] items-start gap-6', hasExclusions && '@5xl:grid-cols-2')}>
+        <IncidentLog period={period} names={names} title={isClient ? 'Outages' : 'Incidents'} />
+        <Exclusions period={period} names={names} />
+      </div>
 
-      {isClient ? <ClientChecksTable period={period} /> : <ChecksTable period={period} />}
-
-      <IncidentLog period={period} names={names} title={isClient ? 'Outages' : 'Incidents'} />
-
-      <Exclusions period={period} names={names} />
-
-      <p className="text-xs text-muted-foreground px-1">
+      <p className="max-w-[70em] text-xs text-pretty text-muted-foreground">
         {isClient ? 'Online percent' : 'Availability'} = up time / (up + down time). Only confirmed outages count as down. Maintenance, blocked probes and
         unmonitored time are excluded{(isClient ? period.countBlockedAsDown : report.countBlockedAsDown) ? ', except blocked probes, which this report counts as down' : ''}.{' '}
         <a href="https://docs.exit1.dev/analytics/sla-reports" target="_blank" rel="noopener noreferrer" className="underline hover:text-foreground">
@@ -221,23 +294,22 @@ export function SlaPeriodDetails({ report, period, isCurrent }: { report: SlaRep
   );
 }
 
+/** One stat on the panel: mono label, dot-matrix number, hint below. */
 function Stat({ label, value, hint, tone }: { label: string; value: string; hint?: string; tone?: 'warning' | 'destructive' }) {
   return (
-    <Card className={cn(cardClass, 'h-full')}>
-      <CardContent className="p-4 sm:p-5 space-y-1">
-        <div className="text-xs text-muted-foreground">{label}</div>
-        <div
-          className={cn(
-            'font-mono text-xl sm:text-2xl font-semibold tabular-nums',
-            tone === 'warning' && 'text-warning',
-            tone === 'destructive' && 'text-destructive',
-          )}
-        >
-          {value}
-        </div>
-        {hint && <div className="text-xs text-muted-foreground truncate">{hint}</div>}
-      </CardContent>
-    </Card>
+    <>
+      <dt className="panel-label opacity-60">{label}</dt>
+      <dd
+        className={cn(
+          'lcd mt-2.5 text-[30px] @2xl:text-[36px]',
+          tone === 'warning' && 'text-warning',
+          tone === 'destructive' && 'text-destructive',
+        )}
+      >
+        {value}
+      </dd>
+      {hint && <dd className="mt-2.5 text-sm text-pretty text-muted-foreground">{hint}</dd>}
+    </>
   );
 }
 
@@ -245,65 +317,78 @@ const chartConfig = {
   downMin: { label: 'Down', color: 'var(--destructive)' },
 } satisfies ChartConfig;
 
-function DailyChart({ period, isCurrent }: { period: SlaPeriod; isCurrent: boolean }) {
-  const data = React.useMemo(
-    () =>
-      (period.daily ?? []).map((d) => ({
-        day: d.day,
-        label: String(Number(d.day.slice(8, 10))),
-        downMin: Math.round((d.downMs / 60000) * 10) / 10,
-        downMs: d.downMs,
-        excludedMs: d.excludedMs,
-        upMs: d.upMs,
-      })),
-    [period.daily],
-  );
+/** Downtime per day, drawn on the page itself with a plain heading. A month with no downtime gets a low chart: the days are still there to hover. */
+export function SlaDailyChart({ period, isCurrent }: { period: SlaPeriod; isCurrent: boolean }) {
+  // The axis runs the whole month, like the ribbon above it. Days still to come are empty and say nothing on hover.
+  const data = React.useMemo(() => {
+    const daily = period.daily ?? [];
+    if (daily.length === 0) return [];
+    const byDay = new Map(daily.map((d) => [d.day, d]));
+    return monthDays(period.period).map((day) => {
+      const d = byDay.get(day);
+      return {
+        day,
+        label: String(Number(day.slice(8, 10))),
+        downMin: d ? Math.round((d.downMs / 60000) * 10) / 10 : 0,
+        downMs: d?.downMs ?? 0,
+        excludedMs: d?.excludedMs ?? 0,
+        upMs: d?.upMs ?? 0,
+        measured: !!d,
+      };
+    });
+  }, [period.daily, period.period]);
   const anyDown = data.some((d) => d.downMs > 0);
 
   return (
-    <Card className={cardClass}>
-      <CardContent className="p-5 sm:p-6 space-y-4">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h3 className="text-sm font-semibold">Downtime per day</h3>
-          <span className="text-xs text-muted-foreground">Confirmed outages, in local days. Hover a day for excluded time.</span>
+    <section className="pt-2">
+      <div className="flex flex-wrap items-start justify-between gap-x-8 gap-y-3">
+        <div>
+          <h3 className={titleClass}>Downtime per day</h3>
+          <p className={subClass}>Confirmed outages, in local days. Hover a day for excluded time.</p>
         </div>
-        {data.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No daily data yet.</p>
-        ) : (
-          <div className="relative">
-            <ChartContainer config={chartConfig} className="aspect-auto h-48 w-full">
-              <Recharts.BarChart data={data} margin={{ left: 0, right: 0, top: 8, bottom: 0 }} barCategoryGap={2}>
-                <Recharts.CartesianGrid vertical={false} strokeDasharray="3 3" strokeOpacity={0.2} />
-                <Recharts.XAxis dataKey="label" tickLine={false} axisLine={false} tick={{ fontSize: 10 }} interval="preserveStartEnd" minTickGap={8} />
-                <Recharts.YAxis tickLine={false} axisLine={false} tick={{ fontSize: 10 }} width={36} tickFormatter={(v: number) => `${v}m`} allowDecimals={false} />
-                <ChartTooltip
-                  cursor={{ fillOpacity: 0.08 }}
-                  content={({ active, payload }) => {
-                    const p = active && payload?.[0]?.payload as (typeof data)[number] | undefined;
-                    if (!p) return null;
-                    return (
-                      <div className="rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-md space-y-0.5">
-                        <div className="font-medium">{formatDayKey(p.day)}</div>
-                        <div>Down: {formatSlaDuration(p.downMs)}</div>
-                        <div className="text-muted-foreground">Excluded: {formatSlaDuration(p.excludedMs)}</div>
-                      </div>
-                    );
-                  }}
-                />
-                <Recharts.Bar dataKey="downMin" fill="var(--color-downMin)" radius={[2, 2, 0, 0]} maxBarSize={28} />
-              </Recharts.BarChart>
-            </ChartContainer>
-            {!anyDown && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                <span className="rounded-full bg-success/10 px-3 py-1 text-xs font-medium text-success">
-                  No downtime {isCurrent ? 'so far this month' : 'this month'}
-                </span>
-              </div>
-            )}
-          </div>
+        {data.length > 0 && !anyDown && (
+          <span className="shrink-0 rounded-full bg-success/10 px-3 py-1 text-xs font-medium text-success">
+            No downtime {isCurrent ? 'so far this month' : 'this month'}
+          </span>
         )}
-      </CardContent>
-    </Card>
+      </div>
+      {data.length === 0 ? (
+        <p className="mt-4 text-sm text-muted-foreground">No daily data yet.</p>
+      ) : (
+        <div className={cn('relative mt-5', anyDown ? 'h-56' : 'h-24')}>
+          <ChartContainer config={chartConfig} className="absolute inset-0 aspect-auto h-full w-full">
+            <Recharts.BarChart data={data} margin={{ left: 0, right: 0, top: 8, bottom: 0 }} barCategoryGap={2}>
+              <Recharts.CartesianGrid vertical={false} strokeDasharray="3 3" strokeOpacity={0.2} />
+              <Recharts.XAxis dataKey="label" tickLine={false} axisLine={false} tick={{ fontSize: 10 }} interval="preserveStartEnd" minTickGap={8} />
+              <Recharts.YAxis
+                tickLine={false}
+                axisLine={false}
+                tick={{ fontSize: 10 }}
+                width={36}
+                tickFormatter={(v: number) => `${v}m`}
+                allowDecimals={false}
+                tickCount={anyDown ? 5 : 3}
+              />
+              <ChartTooltip
+                cursor={{ fillOpacity: 0.08 }}
+                content={({ active, payload }) => {
+                  const p = active && payload?.[0]?.payload as (typeof data)[number] | undefined;
+                  if (!p || !p.measured) return null;
+                  return (
+                    <div className="rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-md space-y-0.5">
+                      <div className="font-medium">{formatDayKey(p.day)}</div>
+                      <div>Down: {formatSlaDuration(p.downMs)}</div>
+                      <div className="text-muted-foreground">Excluded: {formatSlaDuration(p.excludedMs)}</div>
+                    </div>
+                  );
+                }}
+              />
+              <Recharts.Bar dataKey="downMin" fill="var(--color-downMin)" radius={[2, 2, 0, 0]} maxBarSize={28} />
+            </Recharts.BarChart>
+          </ChartContainer>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -353,23 +438,22 @@ function ChecksTable({ period }: { period: SlaPeriod }) {
   );
 
   return (
-    <Card className={cardClass}>
-      <CardContent className="p-0">
-        <div className="px-5 sm:px-6 pt-5 sm:pt-6 pb-3">
-          <h3 className="text-sm font-semibold">Checks</h3>
-          <p className="text-xs text-muted-foreground mt-0.5">Click a check to open it in Reports.</p>
+    <section className={cn(cardClass, 'h-full pb-2 sm:pb-3')}>
+        <div className={headPadClass}>
+          <h3 className={titleClass}>Checks</h3>
+          <p className={subClass}>Click a check to open it in Reports.</p>
         </div>
         <div className="overflow-x-auto">
           <Table>
             <TableHeader>
               <TableRow className="hover:bg-transparent">
-                {head('name', 'Check', 'pl-5 sm:pl-6')}
+                {head('name', 'Check', firstCell)}
                 {head('availability', 'Availability', 'text-right')}
                 {head('downMs', 'Downtime', 'text-right')}
                 {head('incidents', 'Incidents', 'text-right hidden md:table-cell')}
                 {head('longestIncidentMs', 'Longest', 'text-right hidden md:table-cell')}
                 {head('excluded', 'Excluded', 'text-right hidden lg:table-cell')}
-                {head('status', 'Status', 'pl-6 pr-5 sm:pr-6')}
+                {head('status', 'Status', cn('pl-6', lastCell))}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -379,7 +463,7 @@ function ChecksTable({ period }: { period: SlaPeriod }) {
                   className={cn(!c.deleted && 'cursor-pointer')}
                   onClick={() => !c.deleted && navigate(`/reports?check=${encodeURIComponent(c.checkId)}`)}
                 >
-                  <TableCell className="pl-5 sm:pl-6 max-w-[260px]">
+                  <TableCell className={cn(firstCell, 'max-w-[260px]')}>
                     <div className="flex items-center gap-1.5 min-w-0">
                       <span className={cn('truncate font-medium', c.deleted && 'text-muted-foreground')}>{c.name}</span>
                       {!c.deleted && <ChevronRight className="size-3.5 shrink-0 text-muted-foreground/60" />}
@@ -397,7 +481,7 @@ function ChecksTable({ period }: { period: SlaPeriod }) {
                   <TableCell className="text-right font-mono tabular-nums hidden lg:table-cell text-muted-foreground">
                     {formatSlaDuration(excludedMs(c))}
                   </TableCell>
-                  <TableCell className="pl-6 pr-5 sm:pr-6">
+                  <TableCell className={cn('pl-6', lastCell)}>
                     <div className="flex items-center gap-1.5">
                       <SlaStatusPill status={c.status} size="sm" />
                       {c.insufficientData && c.status !== 'no_data' && <InsufficientDataPill />}
@@ -408,8 +492,7 @@ function ChecksTable({ period }: { period: SlaPeriod }) {
             </TableBody>
           </Table>
         </div>
-      </CardContent>
-    </Card>
+    </section>
   );
 }
 
@@ -471,11 +554,10 @@ function ClientChecksTable({ period }: { period: SlaPeriod }) {
   );
 
   return (
-    <Card className={cardClass}>
-      <CardContent className="p-0">
-        <div className="px-5 sm:px-6 pt-5 sm:pt-6 pb-3">
-          <h3 className="text-sm font-semibold">Checks</h3>
-          <p className="text-xs text-muted-foreground mt-0.5">
+    <section className={cn(cardClass, 'h-full pb-2 sm:pb-3')}>
+        <div className={headPadClass}>
+          <h3 className={titleClass}>Checks</h3>
+          <p className={subClass}>
             Click a check to open it in Reports.
             {expiring > 0 && (
               <span className="text-warning">
@@ -488,13 +570,13 @@ function ClientChecksTable({ period }: { period: SlaPeriod }) {
           <Table>
             <TableHeader>
               <TableRow className="hover:bg-transparent">
-                {head('name', 'Check', 'pl-5 sm:pl-6')}
+                {head('name', 'Check', firstCell)}
                 {head('availability', 'Online', 'text-right')}
                 {head('downMs', 'Downtime', 'text-right')}
                 {head('incidents', 'Outages', 'text-right')}
                 {cols.response && head('response', 'Response', 'text-right')}
                 {cols.ssl && head('ssl', 'Certificate expires', 'pl-6')}
-                {cols.domain && head('domain', 'Domain expires', 'pl-6 pr-5 sm:pr-6')}
+                {cols.domain && head('domain', 'Domain expires', cn('pl-6', lastCell))}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -506,7 +588,7 @@ function ClientChecksTable({ period }: { period: SlaPeriod }) {
                     className={cn(!c.deleted && 'cursor-pointer')}
                     onClick={() => !c.deleted && navigate(`/reports?check=${encodeURIComponent(c.checkId)}`)}
                   >
-                    <TableCell className="pl-5 sm:pl-6 max-w-[180px] sm:max-w-[260px]">
+                    <TableCell className={cn(firstCell, 'max-w-[180px] sm:max-w-[260px]')}>
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span className={cn('truncate font-medium', c.deleted && 'text-muted-foreground')}>{c.name}</span>
                         {!c.deleted && <ChevronRight className="size-3.5 shrink-0 text-muted-foreground/60" />}
@@ -520,15 +602,14 @@ function ClientChecksTable({ period }: { period: SlaPeriod }) {
                       <TableCell className="text-right font-mono tabular-nums">{formatAvgResponse(e?.avgResponseMs)}</TableCell>
                     )}
                     {cols.ssl && <ExpiryCell at={e?.sslExpiresAt} refMs={refMs} tz={tz} className="pl-6" />}
-                    {cols.domain && <ExpiryCell at={e?.domainExpiresAt} refMs={refMs} tz={tz} className="pl-6 pr-5 sm:pr-6" />}
+                    {cols.domain && <ExpiryCell at={e?.domainExpiresAt} refMs={refMs} tz={tz} className={cn('pl-6', lastCell)} />}
                   </TableRow>
                 );
               })}
             </TableBody>
           </Table>
         </div>
-      </CardContent>
-    </Card>
+    </section>
   );
 }
 
@@ -550,47 +631,65 @@ function IncidentLog({ period, names, title }: { period: SlaPeriod; names: Map<s
   const rows = React.useMemo(() => [...period.incidents].sort((a, b) => b.startMs - a.startMs), [period.incidents]);
 
   return (
-    <Card className={cardClass}>
-      <CardContent className="p-0">
-        <div className="px-5 sm:px-6 pt-5 sm:pt-6 pb-3">
-          <h3 className="text-sm font-semibold">{title}</h3>
-          <p className="text-xs text-muted-foreground mt-0.5">
-            Confirmed outages, in {tz}. Hover a time for UTC.
-            {period.incidentsTotal > period.incidents.length && ` Showing the ${period.incidents.length} longest of ${period.incidentsTotal}.`}
-          </p>
+    <section className={cn(cardClass, rows.length > 0 && 'pb-2 sm:pb-3')}>
+        {/* With nothing to list, the card is one calm line, as low as the folded exclusions beside it. */}
+        <div className={cn('flex flex-wrap items-center justify-between gap-x-8 gap-y-2', rows.length === 0 ? logHeadClass : headPadClass)}>
+          <div>
+            <h3 className={titleClass}>{title}</h3>
+            <p className={subClass}>
+              Confirmed outages, in {tz}. Hover a time for UTC.
+              {period.incidentsTotal > period.incidents.length && ` Showing the ${period.incidents.length} longest of ${period.incidentsTotal}.`}
+            </p>
+          </div>
+          {rows.length === 0 && <p className="shrink-0 text-sm text-muted-foreground">No confirmed outages.</p>}
         </div>
-        {rows.length === 0 ? (
-          <p className="px-5 sm:px-6 pb-6 text-sm text-muted-foreground">No confirmed outages.</p>
-        ) : (
-          <div className="overflow-x-auto max-h-[480px] overflow-y-auto">
-            <Table>
-              <TableHeader>
-                <TableRow className="hover:bg-transparent">
-                  <TableHead className="pl-5 sm:pl-6">Check</TableHead>
-                  <TableHead>Start</TableHead>
-                  <TableHead>End</TableHead>
-                  <TableHead className="text-right pr-5 sm:pr-6">Duration</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((i) => (
-                  <TableRow key={`${i.checkId}-${i.startMs}`}>
-                    <TableCell className="pl-5 sm:pl-6 max-w-[220px] truncate">{names.get(i.checkId) ?? 'Deleted check'}</TableCell>
-                    <TableCell className="whitespace-nowrap font-mono text-xs tabular-nums" title={formatUtc(i.startMs)}>
-                      {formatDateTimeInZone(i.startMs, tz)}
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap font-mono text-xs tabular-nums" title={i.endMs ? formatUtc(i.endMs) : undefined}>
-                      {i.endMs ? formatDateTimeInZone(i.endMs, tz) : <span className="font-sans font-medium text-destructive">Ongoing</span>}
-                    </TableCell>
-                    <TableCell className="text-right pr-5 sm:pr-6 font-mono tabular-nums">{formatSlaDuration(i.durationMs)}</TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
+        {rows.length > 0 && (
+          <div className="@container max-h-[480px] overflow-y-auto px-4 sm:px-8">
+            <div className={cn(incidentRowClass, 'pb-2 text-sm font-medium')}>
+              <span>Check</span>
+              <span className="hidden @xl:grid @xl:grid-cols-2 @xl:gap-x-3">
+                <span>Start</span>
+                <span>End</span>
+              </span>
+              <span className="text-right">Duration</span>
+            </div>
+            <ul>
+              {rows.map((i) => (
+                <li key={`${i.checkId}-${i.startMs}`} className={cn(incidentRowClass, 'border-t border-border py-3 text-sm')}>
+                  <span className="truncate">{names.get(i.checkId) ?? 'Deleted check'}</span>
+                  {/* The outage as a line: from the moment it went down to the moment it was back. */}
+                  <span className="order-last col-span-2 grid grid-cols-2 gap-x-3 @xl:order-none @xl:col-span-1">
+                    <span className="flex min-w-0 items-center gap-2">
+                      <CircleX className="size-4 shrink-0 text-destructive" aria-hidden="true" />
+                      <span className="min-w-0">
+                        <span className="block text-xs text-muted-foreground @xl:hidden">Start</span>
+                        <span className="block font-mono text-xs tabular-nums" title={formatUtc(i.startMs)}>
+                          {formatDateTimeInZone(i.startMs, tz)}
+                        </span>
+                      </span>
+                      <span className="h-px min-w-3 flex-1 border-t border-dashed border-destructive/60" aria-hidden="true" />
+                    </span>
+                    <span className="flex min-w-0 items-center gap-2">
+                      {i.endMs ? (
+                        <CircleCheck className="size-4 shrink-0 text-success" aria-hidden="true" />
+                      ) : (
+                        <CircleDashed className="size-4 shrink-0 text-destructive" aria-hidden="true" />
+                      )}
+                      <span className="min-w-0">
+                        <span className="block text-xs text-muted-foreground @xl:hidden">End</span>
+                        <span className="block font-mono text-xs tabular-nums" title={i.endMs ? formatUtc(i.endMs) : undefined}>
+                          {i.endMs ? formatDateTimeInZone(i.endMs, tz) : <span className="font-sans font-medium text-destructive">Ongoing</span>}
+                        </span>
+                      </span>
+                    </span>
+                  </span>
+                  <span className="text-right font-mono tabular-nums">{formatSlaDuration(i.durationMs)}</span>
+                </li>
+              ))}
+            </ul>
           </div>
         )}
-      </CardContent>
-    </Card>
+    </section>
   );
 }
 
@@ -602,12 +701,11 @@ function Exclusions({ period, names }: { period: SlaPeriod; names: Map<string, s
 
   return (
     <Collapsible>
-      <Card className={cardClass}>
-        <CardContent className="p-0">
-          <CollapsibleTrigger className="group flex w-full items-center justify-between gap-3 px-5 sm:px-6 py-5 text-left cursor-pointer">
+      <section className={cardClass}>
+          <CollapsibleTrigger className={cn('group flex w-full items-center justify-between gap-3 text-left cursor-pointer', logHeadClass)}>
             <div>
-              <h3 className="text-sm font-semibold">Exclusions</h3>
-              <p className="text-xs text-muted-foreground mt-0.5">
+              <h3 className={titleClass}>Exclusions</h3>
+              <p className={subClass}>
                 {total} {total === 1 ? 'period' : 'periods'} left out of the calculation: maintenance, blocked probes and time with no data.
               </p>
             </div>
@@ -618,17 +716,17 @@ function Exclusions({ period, names }: { period: SlaPeriod; names: Map<string, s
               <Table>
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
-                    <TableHead className="pl-5 sm:pl-6">Check</TableHead>
+                    <TableHead className={firstCell}>Check</TableHead>
                     <TableHead>Reason</TableHead>
                     <TableHead>Start</TableHead>
                     <TableHead>End</TableHead>
-                    <TableHead className="text-right pr-5 sm:pr-6">Duration</TableHead>
+                    <TableHead className={cn('text-right', lastCell)}>Duration</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {rows.map((e) => (
                     <TableRow key={`${e.checkId}-${e.state}-${e.startMs}`}>
-                      <TableCell className="pl-5 sm:pl-6 max-w-[220px] truncate">{names.get(e.checkId) ?? 'Deleted check'}</TableCell>
+                      <TableCell className={cn(firstCell, 'max-w-[220px] truncate')}>{names.get(e.checkId) ?? 'Deleted check'}</TableCell>
                       <TableCell className="whitespace-nowrap text-muted-foreground">{SLA_EXCLUSION_LABEL[e.state] ?? e.state}</TableCell>
                       <TableCell className="whitespace-nowrap font-mono text-xs tabular-nums" title={formatUtc(e.startMs)}>
                         {formatDateTimeInZone(e.startMs, tz)}
@@ -636,18 +734,17 @@ function Exclusions({ period, names }: { period: SlaPeriod; names: Map<string, s
                       <TableCell className="whitespace-nowrap font-mono text-xs tabular-nums" title={formatUtc(e.endMs)}>
                         {formatDateTimeInZone(e.endMs, tz)}
                       </TableCell>
-                      <TableCell className="text-right pr-5 sm:pr-6 font-mono tabular-nums">{formatSlaDuration(e.endMs - e.startMs)}</TableCell>
+                      <TableCell className={cn('text-right font-mono tabular-nums', lastCell)}>{formatSlaDuration(e.endMs - e.startMs)}</TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
               </Table>
               {total > rows.length && (
-                <p className="px-5 sm:px-6 py-3 text-xs text-muted-foreground">Showing the {rows.length} longest of {total}.</p>
+                <p className="px-4 py-3 text-xs text-muted-foreground sm:px-8">Showing the {rows.length} longest of {total}.</p>
               )}
             </div>
           </CollapsibleContent>
-        </CardContent>
-      </Card>
+      </section>
     </Collapsible>
   );
 }

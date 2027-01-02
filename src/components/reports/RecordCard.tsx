@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, Folder } from "lucide-react";
 import type { AccountReport } from "@/api/account-report";
 import type { MonitorRow, ReportAction, ReportModel } from "@/lib/reports/model-types";
@@ -6,6 +6,9 @@ import { formatCount, formatNumber, joinNames } from "@/lib/reports/format";
 import { nameOf } from "@/lib/reports/spans";
 import { splitFolderPath } from "@/lib/folder-utils";
 import { groupByFolder } from "@/lib/reports-ribbon";
+import { chosenUnit, dayViewCells, gridCells, gridStates, hourCells, GRID_UNIT_KEY, type GridUnit } from "@/lib/reports/day-grid";
+import { useLocalStorage } from "@/hooks/useLocalStorage";
+import { DayGrid, UnitSwitch } from "./DayGrid";
 import { Legend } from "./Legend";
 import { MonthCalendar } from "./MonthCalendar";
 import { RibbonAxis, RibbonRow } from "./RibbonRow";
@@ -16,8 +19,12 @@ interface RecordCardProps {
   model: ReportModel;
   report: AccountReport;
   onAction: (action: ReportAction) => void;
+  /** The reader can change the plan. False for a member: the plan is the owner's. */
+  canUpgrade?: boolean;
 }
 
+/** One monitor's days as a grid of small squares. False brings the calendar with numbered days back (MonthCalendar). */
+const DAY_GRID = true;
 const HOW = "Green runs on until something breaks it. Click a day to see what happened.";
 /** Up to this many monitors stand in one list, without folds. */
 const PLAIN_LIST = 8;
@@ -26,7 +33,7 @@ const QUIET_STEP = 60;
 const TICKS = 60;
 
 /** Day by day: one monitor as a calendar, several as ribbons with the worst first. */
-export function RecordCard({ model, report, onAction }: RecordCardProps) {
+export function RecordCard({ model, report, onAction, canUpgrade = false }: RecordCardProps) {
   // The rows are memoised. A page that makes a new callback per render must not redraw them all.
   const latest = useRef(onAction);
   useEffect(() => { latest.current = onAction; });
@@ -38,12 +45,32 @@ export function RecordCard({ model, report, onAction }: RecordCardProps) {
   const [quietShown, setQuietShown] = useState(QUIET_STEP);
 
   const { period, rows, attention, middle, quiet, noun } = model;
+  // One monitor: the grid shows a long span of the loaded history, in the resolution the reader chose last.
+  const [storedUnit, setStoredUnit] = useLocalStorage<GridUnit | null>(GRID_UNIT_KEY, null);
+  const unit = chosenUnit(storedUnit, period.n);
+  const solo = DAY_GRID && model.solo ? rows[0] : undefined;
+  const grid = useMemo(() => {
+    if (!solo) return null;
+    const cells = dayViewCells(report, solo.check, period);
+    if (unit === "day") return { cells, hours: null, states: gridStates(cells, null) };
+    const days = gridCells(report, solo.check, period);
+    const hours = days.map((c) => hourCells(report, solo.check, c.index));
+    return { cells, hours: { cells: days, hours }, states: gridStates(days, hours) };
+  }, [solo, report, period, unit]);
   // None of them existed in these days: the line at the top has said so.
   if (rows.every((r) => r.status === "later")) return null;
   if (model.solo) {
     return (
-      <Card title="Day by day" text={HOW} legend={<Legend rows={rows} partDay={model.partDay} calendar />}>
-        <MonthCalendar model={model} report={report} onAction={act} onOpenDay={openDay} />
+      <Card
+        title="Day by day"
+        text={HOW}
+        legend={grid
+          ? <div className="dg-head"><Legend rows={rows} partDay={model.partDay} squares states={grid.states} /><UnitSwitch unit={unit} onUnit={setStoredUnit} /></div>
+          : <Legend rows={rows} partDay={model.partDay} calendar />}
+      >
+        {grid
+          ? <DayGrid model={model} report={report} cells={grid.cells} hours={grid.hours} canUpgrade={canUpgrade} onAction={act} onOpenDay={openDay} />
+          : <MonthCalendar model={model} report={report} onAction={act} onOpenDay={openDay} />}
       </Card>
     );
   }

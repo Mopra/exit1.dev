@@ -405,13 +405,18 @@ function Reports({ onReload }: { onReload: () => void }) {
             aria-busy={waiting}
             className={cn('space-y-6 transition-opacity motion-reduce:transition-none', waiting && 'pointer-events-none opacity-50')}
           >
-            <VerdictCard model={shown.model} onAction={act} />
-            {/* Today alone has no days until something of it is counted. */}
+            {/* Today alone has no days until something of it is counted. Then the panel has no numbers. */}
+            <VerdictCard
+              model={shown.model}
+              report={shown.loaded.report}
+              dates={periodDates(shown.model, shown.loaded.report, period)}
+              stats={shown.model.period.n > 0 && <KpiRow {...figures} model={shown.model} report={shown.loaded.report} />}
+              onAction={act}
+            />
             {shown.model.period.n > 0 && (
               <>
-                <CardSlot id="kpis"><KpiRow {...figures} model={shown.model} report={shown.loaded.report} /></CardSlot>
                 <CardSlot id="trend"><TrendChart {...figures} model={shown.model} report={shown.loaded.report} /></CardSlot>
-                <CardSlot id="record"><RecordCard model={shown.model} report={shown.loaded.report} onAction={act} /></CardSlot>
+                <CardSlot id="record"><RecordCard model={shown.model} report={shown.loaded.report} onAction={act} canUpgrade={!isMember} /></CardSlot>
                 <CardSlot id="outages">
                   <OutagesCard model={shown.model} report={shown.loaded.report} onAction={act} openEvent={current && openEvent} />
                 </CardSlot>

@@ -1,0 +1,232 @@
+/* "Day by day" of one monitor as a grid of small squares (DayGrid.tsx).
+   Days: a column per week, Monday on top, 26 weeks. Hours: a column per day, midnight on top.
+   The chosen period is at full strength with a bracket under it, the rest is dimmed.
+   Every state keeps a shape of its own, so it reads without colour:
+     no outage    a filled square
+     down         red, brighter is longer
+     maintenance  hatched
+     blocked      a line through the middle
+     no data      a dashed outline
+     not yet      a faint empty square
+   Class names avoid "flex", "grid" and "gradient": style.css has global
+   rules for names with those words in them. */
+
+.dg-solo,
+.dg-legend {
+  --dg-up: var(--rp-clean);
+  --dg-x1: color-mix(in oklab, var(--destructive) 42%, var(--card));
+  --dg-x2: color-mix(in oklab, var(--destructive) 70%, var(--card));
+  --dg-x3: var(--destructive);
+  --dg-empty: color-mix(in oklab, var(--foreground) 5%, transparent);
+  --dg-radius: 3px;
+}
+
+/* The grid, and the summary beside it as one block: the run on top, the facts under it.
+   DayGrid.tsx measures the card and says which of the two layouts it is, and how large a square is. */
+.dg-solo { display: flex; flex-direction: column; gap: 2rem; }
+.dg-solo[data-beside="true"] { display: grid; grid-template-columns: auto minmax(20rem, 1fr); gap: 3rem; align-items: center; }
+.dg-main { min-width: 0; }
+.dg { --gap: 3px; width: max-content; max-width: 100%; }
+.dg-note { margin-bottom: 0.75rem; font-size: 0.75rem; color: var(--muted-foreground); }
+
+/* Beside: centred in what the grid leaves, behind a hairline, so wide cards have no hole. */
+.dg-sum { display: flex; flex-direction: column; gap: 1.5rem; }
+[data-beside="true"] > .dg-sum { align-self: stretch; justify-content: center; padding-left: 3rem; border-left: 1px solid var(--border); }
+[data-beside="true"] > .dg-sum > * { width: 100%; max-width: 24rem; margin-inline: auto; }
+/* Under the grid: the run left, the facts right. */
+[data-beside="false"] > .dg-sum { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 1.5rem 3.5rem; }
+[data-beside="false"] > .dg-sum > .dg-streak { flex: none; }
+[data-beside="false"] > .dg-sum > .dg-facts { flex: 1 1 18rem; max-width: 26rem; }
+.dg-streak:empty { display: none; }
+
+/* In the head of the card: the legend, then what a square stands for. */
+.dg-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0.625rem 1.25rem; }
+.dg-head .rp-legend { padding-top: 0; }
+.dg-switch { display: inline-flex; flex: none; padding: 2px; border: 1px solid var(--border); border-radius: 0.5rem; }
+.dg-switch button {
+  height: 1.625rem;
+  padding: 0 0.75rem;
+  border-radius: 0.3125rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+.dg-switch button:hover { color: var(--foreground); }
+.dg-switch button[aria-pressed="true"] { background: var(--accent); color: var(--foreground); }
+.dg-switch button:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+
+.dg-days {
+  display: grid;
+  grid-template-columns: var(--label) repeat(var(--columns), var(--sq));
+  grid-template-rows: 1.125rem;
+  grid-auto-rows: var(--sq);
+  gap: var(--gap);
+  justify-content: start;
+}
+.dg-top,
+.dg-side {
+  font-family: var(--font-panel);
+  font-size: 10.5px;
+  line-height: 1;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+}
+.dg-top { grid-row: 1; align-self: start; width: 0; }
+.dg-side { grid-column: 1; align-self: center; overflow: hidden; }
+
+.dg-sq { position: relative; }
+
+/* Hours: each day is one column of its own, so a day can be moved and dimmed as one piece. */
+.dg-cols {
+  display: grid;
+  grid-template-columns: var(--label) repeat(var(--columns), var(--sq));
+  grid-template-rows: 1.125rem auto;
+  gap: var(--gap);
+  justify-content: start;
+}
+.dg-col { grid-row: 2; display: grid; grid-template-rows: repeat(var(--rows), var(--sq)); gap: var(--gap); }
+.dg-clock { grid-column: 1; }
+.dg-clock .dg-side { grid-column: 1; align-self: start; overflow: visible; }
+.is-dense { --dg-radius: 2px; }
+
+/* The chosen period: the days around it are dimmed, and a bracket with its length stands under it. */
+:is(.dg-sq, .dg-col).is-out { opacity: 0.68; }
+.dg-mark {
+  position: relative;
+  display: block;
+  height: 5px;
+  margin-top: 3px;
+  border: 1px solid var(--rp-hatch);
+  border-top: 0;
+  border-radius: 0 0 3px 3px;
+  margin-bottom: 1rem;
+}
+.dg-mark span {
+  position: absolute;
+  top: 8px;
+  left: 0;
+  font-family: var(--font-panel);
+  font-size: 10.5px;
+  font-style: normal;
+  line-height: 1;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+}
+.dg-void { border-radius: var(--dg-radius); background: var(--dg-empty); }
+/* A day without data for a reason: not kept on the plan, or from before the monitor. An outline, and no button. */
+.dg-gap { border-radius: var(--dg-radius); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--foreground) 11%, transparent); }
+.dg-why {
+  align-self: start;
+  margin-top: 11px;
+  margin-bottom: 1rem;
+  font-family: var(--font-panel);
+  font-size: 10.5px;
+  line-height: 1;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+}
+.dg-why a { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--rp-hatch); }
+.dg-why a:hover { color: var(--foreground); }
+
+/* ── The squares. A day is a .rp-day button, an hour a .dg-hour ───── */
+.dg-days .rp-day.rp-day[data-day]::before,
+.dg-hour::before,
+.dg-key::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: auto;
+  height: auto;
+  border: 0;
+  border-radius: var(--dg-radius);
+  background: var(--dg-up);
+}
+.dg-hour { position: relative; display: block; width: 100%; height: 100%; }
+.dg-days .rp-day.rp-day.is-x[data-day]::before,
+.dg-hour.is-x::before,
+.dg-key.is-x::before { background: var(--dg-x3); }
+.dg-days .rp-day.rp-day.is-h1[data-day]::before,
+.dg-hour.is-h1::before,
+.dg-key.is-h1::before { background: var(--dg-x1); }
+.dg-days .rp-day.rp-day.is-h2[data-day]::before,
+.dg-hour.is-h2::before,
+.dg-key.is-h2::before { background: var(--dg-x2); }
+.dg-days .rp-day.rp-day.is-m[data-day]::before,
+.dg-hour.is-m::before,
+.dg-key.is-m::before {
+  box-shadow: inset 0 0 0 1.5px var(--dg-up);
+  background: repeating-linear-gradient(135deg, var(--dg-up) 0 2px, transparent 2px 5px);
+}
+.dg-days .rp-day.rp-day.is-b[data-day]::before,
+.dg-hour.is-b::before,
+.dg-key.is-b::before { background: linear-gradient(var(--rp-blocked), var(--rp-blocked)) center / 100% 2px no-repeat var(--muted); }
+.dg-days .rp-day.rp-day.is-o[data-day]::before,
+.dg-hour:is(.is-o, .is-fresh)::before,
+.dg-key.is-o::before { border: 1px dashed var(--rp-hatch); background: none; }
+.dg-hour.is-later::before { background: var(--dg-empty); }
+
+/* The day or hour that is not over: filled as far as it has come, in an open box. */
+.dg-days .rp-day.is-today,
+.dg-hour.is-today,
+.dg-key.is-today { border-radius: var(--dg-radius); box-shadow: inset 0 0 0 1px var(--rp-hatch); }
+.dg-days .rp-day.rp-day.is-today:is(.is-c, .is-m, .is-x)[data-day]::before,
+.dg-hour.is-today:is(.is-c, .is-m, .is-x)::before,
+.dg-key.is-today::before {
+  right: calc((1 - var(--share, 0.5)) * 100%);
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.dg-days .rp-day:hover::before,
+.dg-cols .dg-hour:hover::before { filter: brightness(1.3); }
+.rp-card :is(.dg-days .rp-day, .dg-cols .dg-hour):focus-visible { z-index: 3; outline: 2px solid var(--foreground); outline-offset: 1px; border-radius: var(--dg-radius); }
+
+/* ── Legend ───────────────────────────────────────────────────────── */
+.dg-key { position: relative; display: block; flex: none; width: 12px; height: 12px; }
+.dg-keys { display: inline-flex; gap: 2px; }
+
+/* ── The long run beside it, in the dot-matrix face of the panel ──── */
+.dg-streak .rp-streak b {
+  font-family: var(--font-lcd);
+  font-size: 5rem;
+  line-height: 0.9;
+  font-weight: 800;
+  letter-spacing: 0;
+}
+.dg-streak .rp-streak p { max-width: 18em; }
+
+@container rp-card (max-width: 42rem) {
+  .dg-head { justify-content: flex-start; }
+  .dg-streak .rp-streak b { font-size: 4rem; }
+}
+@media (forced-colors: active) {
+  .dg-days .rp-day::before,
+  .dg-hour::before,
+  .dg-void,
+  .dg-key::before { forced-color-adjust: none; }
+}
+
+/* The grid fills in time order once, when it is seen (usePlayOnce): column by column,
+   a week or a day at a time, never square by square. An outage lands a little harder. */
+@media (prefers-reduced-motion: no-preference) {
+  .dg[data-play="wait"] :is(.dg-sq, .dg-col, .dg-void, .dg-gap, .dg-mark, .dg-why) { opacity: 0; }
+  .dg[data-play="go"] :is(.dg-sq, .dg-col, .dg-gap) { animation: dg-in 0.2s calc(var(--at, 0) * 0.5s) ease-out backwards; }
+  .dg[data-play="go"] :is(.dg-sq:has(.is-x), .dg-hour.is-x) { z-index: 1; animation: dg-land 0.34s calc(var(--at, 0) * 0.5s + 0.08s) ease-out backwards; }
+  .dg[data-play="go"] .dg-void { animation: dg-in 0.2s ease-out backwards; }
+  .dg[data-play="go"] :is(.dg-mark, .dg-why) { animation: dg-in 0.25s 0.6s ease-out backwards; }
+}
+@keyframes dg-in {
+  from { opacity: 0; transform: translateY(3px); }
+}
+@keyframes dg-land {
+  0% { opacity: 0; transform: scale(1.9); }
+  60% { opacity: 1; transform: scale(0.88); }
+  100% { transform: none; }
+}

@@ -71,11 +71,11 @@ export function ClientNoteCard({
   };
 
   return (
-    <Card className="bg-card border-0 shadow-lg">
-      <CardContent className="p-5 sm:p-6 space-y-4">
+    <Card className="flex h-full flex-col rounded-xl bg-card border-0 shadow-lg">
+      <CardContent className="flex flex-1 flex-col gap-4 px-4 pt-5 pb-6 sm:px-8 sm:pt-7 sm:pb-8">
         <div>
-          <h3 id="client-note-title" className="text-sm font-semibold">Note for the client, {periodLabel(period)}</h3>
-          {delivery && <p id="client-note-delivery" className="text-xs text-muted-foreground mt-0.5">{delivery}</p>}
+          <h3 id="client-note-title" className="text-xl leading-tight font-semibold tracking-tight">Note for the client, {periodLabel(period)}</h3>
+          {delivery && <p id="client-note-delivery" className="mt-1 text-sm text-pretty text-muted-foreground">{delivery}</p>}
         </div>
 
         {canEdit ? (
@@ -85,7 +85,7 @@ export function ClientNoteCard({
               onChange={(e) => drafts.setText(period, e.target.value)}
               maxLength={SLA_NOTE_MAX_LENGTH}
               rows={4}
-              className="min-h-28"
+              className="min-h-28 flex-1"
               placeholder="What you did for them this month, in your own words."
               aria-labelledby="client-note-title"
               aria-describedby={delivery ? 'client-note-delivery' : undefined}

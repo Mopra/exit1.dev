@@ -8,6 +8,8 @@ import { formatDayLong } from "@/lib/reports/format";
 import { dayWords, downHeight, flows, nextDay } from "@/lib/reports-ribbon";
 
 const ActiveDay = createContext(-1);
+/** The arrow keys of a calendar turned on its side. */
+const TURNED: Record<string, string> = { ArrowLeft: "ArrowUp", ArrowRight: "ArrowDown", ArrowUp: "ArrowLeft", ArrowDown: "ArrowRight" };
 
 /** Closes the tooltip that is open now. A focused day and a hovered one in another row would otherwise both show theirs. */
 let closeTip: (() => void) | null = null;
@@ -19,6 +21,8 @@ interface DayGroupProps {
   style?: CSSProperties;
   /** 7 in a calendar, where up and down move a week. */
   week?: number;
+  /** The weeks are columns: left and right move a week, up and down a day. */
+  columns?: boolean;
   /** One drawing for all days: the day under the pointer is found by where it is. */
   drawn?: boolean;
   onOpen: (index: number) => void;
@@ -26,7 +30,7 @@ interface DayGroupProps {
 }
 
 /** A row or calendar of days: one tab stop, arrow keys inside, and one tooltip. */
-export function DayGroup({ cells, label, className, style, week = 0, drawn = false, onOpen, children }: DayGroupProps) {
+export function DayGroup({ cells, label, className, style, week = 0, columns = false, drawn = false, onOpen, children }: DayGroupProps) {
   const root = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(cells.length - 1);
   const [tip, setTip] = useState<{ place: number; x: number; top: number; bottom: number } | null>(null);
@@ -60,7 +64,7 @@ export function DayGroup({ cells, label, className, style, week = 0, drawn = fal
 
   const onKeyDown = (e: KeyboardEvent): void => {
     if (e.altKey || e.ctrlKey || e.metaKey) return;
-    const to = nextDay(e.key, active, cells.length, week);
+    const to = nextDay(columns ? TURNED[e.key] ?? e.key : e.key, active, cells.length, week);
     if (to === null) return;
     e.preventDefault();
     flushSync(() => setActive(to));
@@ -93,7 +97,12 @@ export function DayGroup({ cells, label, className, style, week = 0, drawn = fal
   );
 }
 
-function DayTip({ cell, x, top, bottom, onGone }: { cell: DayCell; x: number; top: number; bottom: number; onGone: () => void }) {
+function DayTip({ cell, ...place }: { cell: DayCell; x: number; top: number; bottom: number; onGone: () => void }) {
+  return <Tip title={dayWords(cell)} text={formatDayLong(cell.day)} {...place} />;
+}
+
+/** The small box over a day or an hour. It goes when the page scrolls. */
+export function Tip({ title, text, x, top, bottom, onGone }: { title: string; text: string; x: number; top: number; bottom: number; onGone: () => void }) {
   const box = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const el = box.current!;
@@ -108,7 +117,7 @@ function DayTip({ cell, x, top, bottom, onGone }: { cell: DayCell; x: number; to
   }, [onGone]);
   // The day button already says this to a screen reader.
   return createPortal(
-    <div ref={box} className="rp-tip" aria-hidden="true"><b>{dayWords(cell)}</b>{formatDayLong(cell.day)}</div>,
+    <div ref={box} className="rp-tip" aria-hidden="true"><b>{title}</b>{text}</div>,
     document.body,
   );
 }

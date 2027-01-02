@@ -1,10 +1,12 @@
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { AccountReport } from "@/api/account-report";
-import type { MonitorRow, ReportAction, ReportModel, SheetKey } from "@/lib/reports/model-types";
+import type { DayCell, MonitorRow, ReportAction, ReportModel, SheetKey } from "@/lib/reports/model-types";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { formatCount, formatDay, formatDayLong, formatExact, formatNumber } from "@/lib/reports/format";
-import { nameOf } from "@/lib/reports/spans";
+import { DAY, nameOf } from "@/lib/reports/spans";
+import { dayViewCells } from "@/lib/reports/day-grid";
+import { MAX_REPORT_DAYS } from "@/lib/report-url";
 import { atLeast, good } from "@/lib/reports/words";
 import { daySegments, dayWords, downTimeWords, hourMarks, outageTimes, partOfDay, uptimeText, type DaySegment } from "@/lib/reports-ribbon";
 import { outageCause } from "@/lib/replay-facts";
@@ -94,15 +96,18 @@ const capital = (text: string): string => text[0].toUpperCase() + text.slice(1);
 
 function dayPage(checkId: string, index: number, model: ReportModel, report: AccountReport, act: Act): SheetPage | null {
   const row = model.rows.find((r) => r.check.id === checkId);
-  const cell = row?.cells.find((c) => c.index === index);
+  // One monitor: its grid also shows days around the period, and each of them opens.
+  const around = row && model.solo ? dayViewCells(report, row.check, model.period) : [];
+  const cell = row?.cells.find((c) => c.index === index) ?? around.find((c) => c.index === index);
   if (!row || !cell) return null;
   const words = dayWords(cell);
-  const { from, to } = model.period;
+  const from = Math.min(model.period.from, around[0]?.index ?? model.period.from);
+  const to = Math.max(model.period.to, (around[around.length - 1]?.index ?? -1) + 1);
   const open = (day: number): void => act({ type: "sheet", sheet: { kind: "day", checkId, index: day } });
   return {
     title: formatDayLong(cell.day),
     text: model.solo ? words : `${nameOf(row.check)}: ${words[0].toLowerCase()}${words.slice(1)}`,
-    body: <DayBody row={row} index={index} words={words} model={model} report={report} act={act} />,
+    body: <DayBody row={row} cell={cell} words={words} model={model} report={report} act={act} />,
     // aria-disabled, not disabled: a disabled button would drop the focus at the first and last day.
     foot: (
       <>
@@ -113,14 +118,16 @@ function dayPage(checkId: string, index: number, model: ReportModel, report: Acc
   };
 }
 
-function DayBody({ row, index, words, model, report, act }: { row: MonitorRow; index: number; words: string; model: ReportModel; report: AccountReport; act: Act }) {
+function DayBody({ row, cell, words, model, report, act }: { row: MonitorRow; cell: DayCell; words: string; model: ReportModel; report: AccountReport; act: Act }) {
+  const { index } = cell;
   const start = report.dayStartsMs[index];
   const end = report.dayStartsMs[index + 1];
   const segments = daySegments(report, row.check, index);
   const told = segments.filter((s) => s.state !== "later");
   const held = useMemo(
-    () => heldOnDay(heldIn(report, [row.check], model.period), row.check.id, row.cells[index - model.period.from], report),
-    [report, row, model, index],
+    // A day outside the chosen period: the alarms held back on that day itself.
+    () => heldOnDay(heldIn(report, [row.check], index >= model.period.from && index < model.period.to ? model.period : { fromMs: start, toMs: end }), row.check.id, cell, report),
+    [report, row, model, cell, index, start, end],
   );
   const share = (ms: number): number => ((ms - start) / (end - start)) * 100;
   return (
@@ -158,10 +165,15 @@ function Happened({ segment, row, index, model, report, act }: { segment: DaySeg
   // What we saw when it went down says nothing about the days after.
   const cause = outage && outage.startMs >= report.dayStartsMs[index] ? outageCause(outage) : null;
   const others = event ? event.outages.length + event.hidden - 1 : 0;
+  // A day of the grid from before the chosen period: the page opens the period that holds the outage, as "Last outage" does.
+  const earlier = !event && model.solo && segment.spanStartMs < model.period.fromMs
+    && segment.spanStartMs > report.historyStartMs
+    && segment.spanStartMs >= report.dataThroughMs - (Math.min(MAX_REPORT_DAYS, report.planDays) - 2) * DAY;
   return (
     <div className="rp-item">
       <div>{cause ?? "Down"}<p>{outageTimes(segment, report, index)}{others > 0 && `. ${formatCount(others, "other")} went down with it`}</p></div>
       {event && <button type="button" className="rp-link" onClick={() => act({ type: "event", id: event.id })}>Replay it</button>}
+      {earlier && <button type="button" className="rp-link" onClick={() => act({ type: "event", id: `${row.check.id}:${segment.spanStartMs}` })}>Replay it</button>}
     </div>
   );
 }

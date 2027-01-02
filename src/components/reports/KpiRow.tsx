@@ -21,7 +21,7 @@ export interface NumbersProps {
 
 const LABELS = ["Uptime", "Incidents", "Total downtime", "MTBI", "Avg response"];
 
-/** The five numbers, each with what it means and how it was before. */
+/** The five numbers, each with what it means and how it was before. They stand in the panel at the top (ReportHero). */
 export function KpiRow({ model, report, metrics, metricsState, live }: NumbersProps) {
   const measured = metricsState === "ready" ? metrics?.report ?? null : null;
   const heartbeat = model?.solo === true && model.rows[0]?.check.type === "heartbeat";
@@ -35,7 +35,7 @@ export function KpiRow({ model, report, metrics, metricsState, live }: NumbersPr
   // The same shape before the numbers are there, and without them.
   const kpis = made?.kpis ?? LABELS.map((label) => ({ key: label, label, prefix: "", value: "-", help: waiting ? "" : "We could not load this.", change: null }));
   return (
-    <section className="rp-card" aria-label="Key numbers" aria-busy={waiting}>
+    <div role="group" aria-label="Key numbers" aria-busy={waiting}>
       <dl className="kp">
         {kpis.map(({ key, label, prefix, value, help, change }) => {
           const loads = waiting && (!made || (key === "response" && !heartbeat));
@@ -62,6 +62,6 @@ export function KpiRow({ model, report, metrics, metricsState, live }: NumbersPr
         })}
       </dl>
       {made?.note && <p className="tr-note kp-note">{made.note}</p>}
-    </section>
+    </div>
   );
 }

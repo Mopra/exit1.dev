@@ -1,6 +1,11 @@
 import { Ban, BellOff, ChevronRight, ShieldAlert, ShieldCheck, TrendingUp, TriangleAlert, type LucideIcon } from 'lucide-react';
+import type { ReactNode } from 'react';
+import type { AccountReport } from '@/api/account-report';
+import { formatCount } from '@/lib/reports/format';
 import type { ReportAction, ReportModel, VerdictPart } from '@/lib/reports/model-types';
+import { nameOf } from '@/lib/reports/spans';
 import { cn } from '@/lib/utils';
+import { DayRibbon, ReportHero } from './ReportHero';
 
 const ICONS: Record<string, LucideIcon> = {
   'shield-alert': ShieldAlert,
@@ -18,17 +23,28 @@ const TONES: Record<string, string> = {
 
 interface VerdictCardProps {
   model: ReportModel;
+  report: AccountReport;
+  /** "2 Dec to 31 Dec 2026", of the numbers on screen. */
+  dates: string;
+  /** The five numbers. Not there when nothing of the period is counted yet. */
+  stats?: ReactNode;
   onAction: (action: ReportAction) => void;
 }
 
-/** The answer in words. It sits on the page itself, above the cards. */
-export function VerdictCard({ model, onAction }: VerdictCardProps) {
-  const { headline, sub, worthKnowing } = model;
+/** The answer in words, the days as a ribbon and the five numbers, in one panel at the top. */
+export function VerdictCard({ model, report, dates, stats, onAction }: VerdictCardProps) {
+  const { headline, sub, worthKnowing, rows, solo, noun } = model;
+  const who = solo && rows[0] ? nameOf(rows[0].check) : formatCount(rows.length, noun);
+  const down = rows.some((r) => r.uncounted === 'down' || r.outages.some((o) => o.ongoing));
   return (
-    <section
-      aria-label="Summary"
-      className={cn('grid items-start gap-x-16 gap-y-7 py-3 sm:py-5', worthKnowing.length > 0 && 'lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]')}
+    <ReportHero
+      left={dates || who}
+      right={dates ? who : undefined}
+      down={down}
+      ribbon={<DayRibbon model={model} report={report} onOpenDay={(checkId, index) => onAction({ type: 'sheet', sheet: { kind: 'day', checkId, index } })} />}
+      stats={stats}
     >
+     <div className={cn('rh-words', worthKnowing.length > 0 && 'has-side')}>
       <div className="min-w-0">
         <h2 className="max-w-[25em] text-2xl leading-tight font-semibold tracking-tight text-pretty break-words sm:text-[2rem]">
           <Parts parts={headline} onAction={onAction} className="decoration-2" />
@@ -41,12 +57,12 @@ export function VerdictCard({ model, onAction }: VerdictCardProps) {
       </div>
       {worthKnowing.length > 0 && (
         <div className="min-w-0">
-          <h3 className="pb-2 text-[13px] font-medium text-muted-foreground">Worth knowing</h3>
+          <h3 className="panel-label pb-2.5 opacity-60">Worth knowing</h3>
           <ul>
             {worthKnowing.map(({ icon, tone, text, action }) => {
               const Icon = ICONS[icon] ?? TriangleAlert;
               return (
-                <li key={text} className="border-t">
+                <li key={text} className="border-t border-white/[0.08]">
                   <button
                     type="button"
                     onClick={() => onAction(action)}
@@ -62,7 +78,8 @@ export function VerdictCard({ model, onAction }: VerdictCardProps) {
           </ul>
         </div>
       )}
-    </section>
+     </div>
+    </ReportHero>
   );
 }
 

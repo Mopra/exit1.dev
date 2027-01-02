@@ -6,6 +6,7 @@ import { buildTrend, liveTrend, trendWords, type Trend } from "@/lib/reports/kpi
 import { speedList } from "@/lib/reports/speed";
 import { axisOf, panelOf, placeOf, runsOf, tipOf, valueOf, xOf, type Measure } from "@/lib/trend-chart";
 import type { NumbersProps } from "./KpiRow";
+import { usePlayOnce } from "./usePlayOnce";
 import "./reports.css";
 import "./trend.css";
 
@@ -32,7 +33,7 @@ export function TrendChart({ model, report, metrics, metricsState, live }: Numbe
   const waiting = metricsState === "loading";
   const timeZone = live ? measured?.timeZone : report?.timeZone;
   if (!trend || !timeZone) {
-    return live && waiting ? <div className="rp-card" role="status" aria-label="Loading the chart"><Skeleton className="w-full" style={{ height: 4 * (TITLE + PANEL) + AXIS + 52 }} /></div> : null;
+    return live && waiting ? <div className="rp-card rp-plain" role="status" aria-label="Loading the chart"><Skeleton className="w-full" style={{ height: 4 * (TITLE + PANEL) + AXIS + 52 }} /></div> : null;
   }
   const timed = !(model?.solo && model.rows[0].check.type === "heartbeat");
   return <Chart trend={trend} timeZone={timeZone} of={live || !model || model.solo ? "" : `all ${model.noun}s together`} noun={model?.noun ?? "monitor"} waiting={waiting && !live && timed} />;
@@ -45,13 +46,15 @@ function Chart({ trend: { points, unit, response, dnsLeftOut }, timeZone, of, no
   const [width, setWidth] = useState(0);
   const watch = useRef<ResizeObserver | null>(null);
   const el = useRef<HTMLDivElement | null>(null);
+  const [seen, play] = usePlayOnce<HTMLDivElement>(1400);
   const box = useCallback((node: HTMLDivElement | null) => {
     watch.current?.disconnect();
     el.current = node;
+    seen(node);
     if (!node) return;
     watch.current = new ResizeObserver(() => setWidth(node.clientWidth));
     watch.current.observe(node);
-  }, []);
+  }, [seen]);
   useLayoutEffect(() => { if (el.current) setWidth(el.current.clientWidth); }, []);
 
   const offered = MEASURES.filter((m) => (m.key === "response" && waiting) || points.some((p) => valueOf(p, m.key) !== null));
@@ -63,7 +66,7 @@ function Chart({ trend: { points, unit, response, dnsLeftOut }, timeZone, of, no
   const ready = axis.right > axis.left;
   const panels = ready ? visible.map((m, i) => ({ ...m, ...panelOf(points, m.key, axis, i * (TITLE + PANEL) + TITLE, PANEL) })) : [];
   if (!offered.length) {
-    return <section className="rp-card" aria-labelledby="trend-title"><div className="rp-card-head" style={{ marginBottom: 0 }}><div><h3 id="trend-title">Over time</h3><p>Nothing was measured in this time.</p></div></div></section>;
+    return <section className="rp-card rp-plain" aria-labelledby="trend-title"><div className="rp-card-head" style={{ marginBottom: 0 }}><div><h3 id="trend-title">Over time</h3><p>Nothing was measured in this time.</p></div></div></section>;
   }
 
   const at = place === null ? null : Math.min(place, points.length - 1);
@@ -91,7 +94,7 @@ function Chart({ trend: { points, unit, response, dnsLeftOut }, timeZone, of, no
   });
 
   return (
-    <section className="rp-card" aria-labelledby="trend-title">
+    <section className="rp-card rp-plain" aria-labelledby="trend-title">
       <div className="rp-card-head">
         <div>
           <h3 id="trend-title">Over time</h3>
@@ -114,6 +117,7 @@ function Chart({ trend: { points, unit, response, dnsLeftOut }, timeZone, of, no
       <div
         ref={box}
         className="tr"
+        data-play={play}
         style={{ height }}
         role="slider"
         tabIndex={0}

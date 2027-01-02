@@ -41,6 +41,8 @@ import { cn } from '@/lib/utils';
 import type { SlaPeriod, SlaReport } from '@/types';
 
 const cardClass = 'bg-card border-0 shadow-lg';
+// As many columns as fit: one on a phone, three or four on a wide screen. Cards never stretch to fill a row.
+const gridClass = 'grid gap-4 grid-cols-[repeat(auto-fill,minmax(min(100%,22rem),1fr))]';
 
 export default function Sla() {
   const account = useAccount();
@@ -82,39 +84,37 @@ export default function Sla() {
         actions={newButton}
       />
 
-      <div className="flex-1 w-full">
-        <div className="w-full mx-auto max-w-7xl px-2 sm:px-6 lg:px-8 py-4 sm:py-6 lg:py-8 space-y-6">
-          {!slaReporting && !account.isMember && <UpgradeCard hasReports={reports.length > 0} />}
+      <div className="w-full space-y-6 px-4 pb-10 sm:px-6 lg:px-8">
+        {!slaReporting && !account.isMember && <UpgradeCard hasReports={reports.length > 0} />}
 
-          {error && (
-            <Card className={cardClass}>
-              <CardContent className="p-4 sm:p-6 text-sm text-destructive">{error}</CardContent>
-            </Card>
-          )}
+        {error && (
+          <Card className={cardClass}>
+            <CardContent className="p-4 sm:p-6 text-sm text-destructive">{error}</CardContent>
+          </Card>
+        )}
 
-          {loading ? (
-            <div className="grid gap-4 lg:grid-cols-2">
-              {[0, 1].map((i) => (
-                <Skeleton key={i} className="h-56 rounded-xl" />
-              ))}
-            </div>
-          ) : reports.length === 0 ? (
-            slaReporting && !error ? (
-              <EmptyState
-                icon={Gauge}
-                title="No client reports yet"
-                description="Pick a client's checks and add your logo. Switch on the monthly email to send the report on the 1st of every month."
-                action={canCreate ? { label: 'New report', onClick: () => setSheetOpen(true), icon: Plus } : undefined}
-              />
-            ) : null
-          ) : (
-            <div className="grid gap-4 lg:grid-cols-2">
-              {reports.map((r) => (
-                <ReportCard key={r.id} report={r} readOnly={!slaReporting} />
-              ))}
-            </div>
-          )}
-        </div>
+        {loading ? (
+          <div className={gridClass}>
+            {[0, 1, 2].map((i) => (
+              <Skeleton key={i} className="h-56 rounded-xl" />
+            ))}
+          </div>
+        ) : reports.length === 0 ? (
+          slaReporting && !error ? (
+            <EmptyState
+              icon={Gauge}
+              title="No client reports yet"
+              description="Pick a client's checks and add your logo. Switch on the monthly email to send the report on the 1st of every month."
+              action={canCreate ? { label: 'New report', onClick: () => setSheetOpen(true), icon: Plus } : undefined}
+            />
+          ) : null
+        ) : (
+          <div className={gridClass}>
+            {reports.map((r) => (
+              <ReportCard key={r.id} report={r} readOnly={!slaReporting} />
+            ))}
+          </div>
+        )}
       </div>
 
       {canCreate && (
@@ -145,8 +145,8 @@ function UpgradeCard({ hasReports }: { hasReports: boolean }) {
   };
 
   return (
-    <Card className={cardClass}>
-      <CardHeader className="p-4 sm:p-6 lg:p-8">
+    <Card className={cn(cardClass, 'lg:flex lg:items-center lg:justify-between lg:gap-8')}>
+      <CardHeader className="p-4 sm:p-6 lg:flex-1 lg:p-8">
         <CardTitle className="text-xl">
           {hasReports ? 'Your reports are read-only' : 'Show clients what they pay you for'}
         </CardTitle>
@@ -156,7 +156,7 @@ function UpgradeCard({ hasReports }: { hasReports: boolean }) {
             : 'On Pro, each client gets a monthly email with your logo and your note, sent on the 1st. It shows how much of the month their website was online, the outages, the response time, and when the certificate and domain expire. Did you promise a target, like 99.9%? Make it an SLA report instead.'}
         </CardDescription>
       </CardHeader>
-      <CardContent className="flex flex-wrap items-center gap-2 pt-0 pb-4 sm:pb-6 lg:pb-8 px-4 sm:px-6 lg:px-8">
+      <CardContent className="flex flex-wrap items-center gap-2 px-4 pt-0 pb-4 sm:px-6 sm:pb-6 lg:shrink-0 lg:p-8">
         <Button asChild size="sm" className="cursor-pointer">
           <Link to={billingPlansHref('pro')}>Upgrade to Pro</Link>
         </Button>

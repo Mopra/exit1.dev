@@ -20,6 +20,7 @@ import {
   StatusBadge,
 } from '@/components/ui';
 import ConfirmationModal from '@/components/ui/ConfirmationModal';
+import EmptyState from '@/components/ui/EmptyState';
 import { functions } from '@/firebase';
 import { useSharedChecks, type SharedAccount, type SharedCheck } from '@/hooks/useSharedChecks';
 import { httpsCallable } from '@/lib/callable';
@@ -28,6 +29,8 @@ import { cn } from '@/lib/utils';
 const CARD = 'bg-card border-0 shadow-lg';
 const CARD_HEADER = 'p-4 sm:p-6 lg:p-8';
 const CARD_CONTENT = 'pt-0 pb-4 sm:pb-6 lg:pb-8 px-4 sm:px-6 lg:px-8';
+// As many columns as fit: one on a phone, three or four on a wide screen.
+const GRID = 'grid gap-2 grid-cols-[repeat(auto-fill,minmax(min(100%,24rem),1fr))]';
 
 const ownerLabel = (account: SharedAccount) => account.ownerName || 'Someone';
 
@@ -51,7 +54,7 @@ function CheckRow({ check }: { check: SharedCheck }) {
   ].filter(Boolean).join(' · ');
 
   return (
-    <li className="rounded-lg border">
+    <li className={cn('rounded-lg border', open && 'col-span-full')}>
       <button
         type="button"
         aria-expanded={open}
@@ -72,7 +75,10 @@ function CheckRow({ check }: { check: SharedCheck }) {
       </button>
       {open && (
         <div id={panelId} className="border-t p-4">
-          <SharedCheckHistory checkId={check.id} />
+          {/* An open check takes the whole row. The hour boxes stay near square. */}
+          <div className="max-w-3xl">
+            <SharedCheckHistory checkId={check.id} />
+          </div>
         </div>
       )}
     </li>
@@ -111,7 +117,7 @@ function AccountCard({ account, busy, onLeave }: { account: SharedAccount; busy:
               <Folder className="h-4 w-4 shrink-0" />
               <span className="truncate">{folder}</span>
             </h3>
-            <ul className="space-y-2">
+            <ul className={GRID}>
               {checks.map((check) => <CheckRow key={check.id} check={check} />)}
             </ul>
           </section>
@@ -168,10 +174,12 @@ export default function SharedWithMe() {
   return (
     <>
       <PageContainer>
-        <PageHeader title="Shared with me" description="Checks other people let you look at" icon={FolderSymlink} />
-        <div className="w-full mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-4 sm:py-6 lg:py-8 space-y-6">
-          {(error || (accounts && accounts.length > 0)) && (
-            <div className="flex flex-wrap items-center justify-end gap-3">
+        <PageHeader
+          title="Shared with me"
+          description="Checks other people let you look at"
+          icon={FolderSymlink}
+          actions={(error || (accounts && accounts.length > 0)) && (
+            <>
               {updatedAt && (
                 <span className="text-sm text-muted-foreground">
                   Updated at {new Date(updatedAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}
@@ -181,18 +189,19 @@ export default function SharedWithMe() {
                 <RefreshCw className={cn('mr-2 h-4 w-4', refreshing && 'animate-spin')} />
                 Refresh
               </Button>
-            </div>
+            </>
           )}
-
+        />
+        <div className="w-full space-y-6 px-4 pb-10 sm:px-6 lg:px-8">
           {invites.length > 0 && (
             <Card className={CARD}>
               <CardHeader className={CARD_HEADER}>
                 <CardTitle className="text-xl">Invitations</CardTitle>
                 <CardDescription>Accept to see these checks here. Your own account stays as it is.</CardDescription>
               </CardHeader>
-              <CardContent className={cn(CARD_CONTENT, 'space-y-3')}>
+              <CardContent className={cn(CARD_CONTENT, GRID, 'gap-3')}>
                 {invites.map((invite) => (
-                  <div key={invite.id} className="flex flex-col gap-3 rounded-lg border p-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div key={invite.id} className="flex flex-col gap-3 rounded-lg border p-4">
                     <div className="min-w-0">
                       <div className="truncate font-medium">
                         {invite.folders ? teamAccountLabel({ ownerName: invite.ownerName ?? null, ownerEmail: invite.ownerEmail ?? null }) : 'Invite'}
@@ -228,20 +237,18 @@ export default function SharedWithMe() {
 
           {!accounts && !error && (
             <Card className={CARD}>
-              <CardContent className="space-y-3 p-4 sm:p-6 lg:p-8">
-                <Skeleton className="h-16 w-full" />
-                <Skeleton className="h-16 w-full" />
+              <CardContent className={cn(GRID, 'p-4 sm:p-6 lg:p-8')}>
+                {[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-16 w-full" />)}
               </CardContent>
             </Card>
           )}
 
           {accounts?.length === 0 && invites.length === 0 && (
-            <Card className={CARD}>
-              <CardHeader className={CARD_HEADER}>
-                <CardTitle className="text-xl">Nothing is shared with you</CardTitle>
-                <CardDescription>When someone shares a folder of checks with you, it shows up here.</CardDescription>
-              </CardHeader>
-            </Card>
+            <EmptyState
+              icon={FolderSymlink}
+              title="Nothing is shared with you"
+              description="When someone shares a folder of checks with you, it shows up here."
+            />
           )}
 
           {accounts?.map((shared) => (

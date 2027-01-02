@@ -69,3 +69,27 @@
   .tr path, .tr circle, .tr-key { forced-color-adjust: none; }
 }
 .kp-note { margin-top: 1.25rem; }
+
+/* The chart stands on the page itself, under a plain heading. */
+.rp-card.rp-plain { padding: 0.75rem 0 0.5rem; border-radius: 0; background: none; box-shadow: none; }
+.rp-plain .tr-dot.is-read { stroke: var(--background); }
+.tr text { font-family: var(--font-panel); font-size: 11px; }
+.tr .tr-name { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; }
+
+/* Lines are drawn from left to right and bars grow once, when the chart is seen (usePlayOnce). */
+@media (prefers-reduced-motion: no-preference) {
+  .tr[data-play="wait"] :is(.tr-line, .tr-bar, .tr-dot) { opacity: 0; }
+  .tr[data-play="go"] .tr-line { animation: tr-draw 0.9s cubic-bezier(0.3, 0.7, 0.2, 1) backwards; }
+  .tr[data-play="go"] .tr-bar { transform-box: fill-box; transform-origin: 50% 100%; animation: tr-grow 0.5s ease-out backwards; }
+  .tr[data-play="go"] .tr-dot { animation: tr-show 0.3s 0.6s backwards; }
+}
+@keyframes tr-draw {
+  from { clip-path: inset(-6px 100% -6px -6px); }
+  to { clip-path: inset(-6px -6px -6px -6px); }
+}
+@keyframes tr-grow {
+  from { transform: scaleY(0); }
+}
+@keyframes tr-show {
+  from { opacity: 0; }
+}

@@ -1,25 +1,30 @@
 import { Skeleton } from '@/components/ui/skeleton';
 import './reports.css';
 import './trend.css';
+import './hero.css';
 
 /** The page before its numbers, in the shape they will have. */
 export function ReportSkeleton({ solo, rows }: { solo: boolean; rows: number }) {
   return (
     <div role="status" aria-label="Loading your report" className="space-y-6">
-      <div className="space-y-3 py-3 sm:py-5">
-        <Skeleton className="h-8 w-full max-w-2xl sm:h-9" />
-        {!solo && <Skeleton className="h-8 w-2/3 max-w-md sm:h-9" />}
-        <Skeleton className="h-5 w-4/5 max-w-lg" />
-      </div>
-      <div className="rp-card">
-        <div className="kp">
-          {Array.from({ length: 5 }, (_, i) => (
-            <div key={i} className="kp-one space-y-2">
-              <Skeleton className="h-4 w-20" />
-              <Skeleton className="h-7 w-24" />
-              <Skeleton className="h-8 w-full" />
-            </div>
-          ))}
+      <div className="screen rh">
+        <Skeleton className="h-3.5 w-48" />
+        <div className="rh-say space-y-3">
+          <Skeleton className="h-8 w-full max-w-2xl sm:h-9" />
+          {!solo && <Skeleton className="h-8 w-2/3 max-w-md sm:h-9" />}
+          <Skeleton className="h-5 w-4/5 max-w-lg" />
+        </div>
+        <Skeleton className="mt-8 h-2.5 w-full" />
+        <div className="rh-stats">
+          <div className="kp">
+            {Array.from({ length: 5 }, (_, i) => (
+              <div key={i} className="kp-one space-y-3">
+                <Skeleton className="h-3.5 w-20" />
+                <Skeleton className="h-8 w-24" />
+                <Skeleton className="h-8 w-full" />
+              </div>
+            ))}
+          </div>
         </div>
       </div>
       <div className="rp-card">
