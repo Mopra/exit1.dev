@@ -3,7 +3,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { recommendPlan, type PlanRecommendation } from "../../components/billing/plan-matrix-data.ts"
-import { chosenPlanTooSmall, recommendForSites, stillMissing, type SiteCount } from "../plan-for-sites.ts"
+import { addMissing, chosenPlanTooSmall, NONE_MISSING, recommendForSites, stillMissing, type SiteCount } from "../plan-for-sites.ts"
 
 const skipped = recommendPlan({ useCases: [], teamSize: null })
 const soloClients = recommendPlan({ useCases: ["client_sites"], teamSize: "solo" })
@@ -141,4 +141,15 @@ test("an address that is not in counts once, and not at all when it got in", () 
   assert.equal(stillMissing(first, ["https://B.com/", "https://c.com"], ["https://a.com/"]).length, 2)
   // The same list again: the ones already added are not missing.
   assert.deepEqual(stillMissing([], ["https://a.com"], ["https://a.com"]), [])
+})
+
+test("a site without room that fails later is counted once", () => {
+  const first = addMissing(NONE_MISSING, { noRoom: ["https://a.com", "https://b.com"], failed: ["https://c.com"] }, [])
+  const second = addMissing(first, { noRoom: [], failed: ["https://A.com/"] }, [])
+  assert.deepEqual([second.noRoom.length, second.failed.length], [2, 1])
+  // The other way round: one that failed has no room now.
+  const third = addMissing(second, { noRoom: ["https://c.com"], failed: [] }, [])
+  assert.deepEqual([third.noRoom.length, third.failed.length], [3, 0])
+  // And none is missing once it got in.
+  assert.deepEqual(addMissing(third, NONE_MISSING, ["https://a.com", "https://b.com", "https://c.com"]), NONE_MISSING)
 })

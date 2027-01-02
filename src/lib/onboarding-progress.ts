@@ -41,6 +41,8 @@ export type StoredProgress = {
   answers: Answers;
   /** The sites added so far, for the plan step. Left out while there are none. */
   sites?: SiteCount;
+  /** The ids of the checks onboarding added, so a new plan can speed them up. Left out while there are none. */
+  addedIds?: string[];
 };
 
 const isCount = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0;
@@ -60,6 +62,9 @@ export function readProgress(userId: string | null | undefined): StoredProgress 
     const a = parsed.answers;
     if (!a || !Array.isArray(a.sources) || !Array.isArray(a.useCases)) return null;
     const sites = readSites(parsed.sites);
+    const addedIds = Array.isArray(parsed.addedIds)
+      ? parsed.addedIds.filter((id): id is string => typeof id === 'string' && id !== '')
+      : [];
     return {
       step: typeof parsed.step === 'number' && ALL_STEPS.includes(parsed.step as 1) ? parsed.step : 1,
       answers: {
@@ -68,6 +73,7 @@ export function readProgress(userId: string | null | undefined): StoredProgress 
         teamSize: typeof a.teamSize === 'string' ? a.teamSize : null,
       },
       ...(sites.added + sites.leftOut > 0 ? { sites } : {}),
+      ...(addedIds.length > 0 ? { addedIds } : {}),
     };
   } catch {
     return null;

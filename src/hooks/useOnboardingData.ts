@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { collection, doc, getDoc, getDocs, limit, query, where } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, getDocsFromServer, limit, query, where } from 'firebase/firestore';
 import { db } from '@/firebase';
 import { coversNewChecks, type GateSettings } from '@/lib/notification-shared';
+import type { CheckSpeed } from '@/lib/speed-up';
 
 const CHECKS = 'checks';
 const EMAIL_SETTINGS = 'emailSettings';
@@ -10,6 +11,16 @@ const EMAIL_SETTINGS = 'emailSettings';
 export async function hasAnyCheck(userId: string): Promise<boolean> {
   const snap = await getDocs(query(collection(db, CHECKS), where('userId', '==', userId), limit(1)));
   return !snap.empty;
+}
+
+/**
+ * Query: the user's checks with their speed. One read per check they have. From the
+ * server only: without a connection `getDocs` answers from the cache, which looks
+ * like a user with no checks.
+ */
+export async function getCheckSpeeds(userId: string): Promise<CheckSpeed[]> {
+  const snap = await getDocsFromServer(query(collection(db, CHECKS), where('userId', '==', userId)));
+  return snap.docs.map((d) => ({ ...(d.data() as Omit<CheckSpeed, 'id'>), id: d.id }));
 }
 
 /** Query: the user's email settings as the alert gate sees them. `null` when there is no document. */

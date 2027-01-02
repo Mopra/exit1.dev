@@ -51,6 +51,23 @@ export function stillMissing(before: string[], now: string[], added: string[]): 
   return [...new Set([...before, ...now].map(addressKey))].filter((key) => !gotIn.has(key))
 }
 
+/** The addresses of the lists so far that are not in, by what stopped them. */
+export interface MissingSites {
+  noRoom: string[]
+  failed: string[]
+}
+
+export const NONE_MISSING: MissingSites = { noRoom: [], failed: [] }
+
+/**
+ * Adds the outcome of one more list. An address is in one of the two at most, or
+ * the plan step counts it twice: one without room that fails later stays there.
+ */
+export function addMissing(before: MissingSites, now: MissingSites, gotIn: string[]): MissingSites {
+  const noRoom = stillMissing(before.noRoom, now.noRoom, gotIn)
+  return { noRoom, failed: stillMissing(before.failed, now.failed, [...gotIn, ...noRoom]) }
+}
+
 /**
  * The plan step for someone who just added a list. The survey picks the plan, and
  * then its own reason stays. The count is the reason when it moved the plan up, or

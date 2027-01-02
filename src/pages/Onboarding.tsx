@@ -41,7 +41,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { SiteListAdded, SiteListPreview } from '@/components/onboarding/SiteList';
 import { useAuth, useUser } from '@clerk/clerk-react';
 import { CheckoutButton, usePaymentAttempts, usePlans } from '@clerk/clerk-react/experimental';
-import { useOnboardingProbes } from '@/hooks/useOnboardingData';
+import { getCheckSpeeds, useOnboardingProbes } from '@/hooks/useOnboardingData';
 import { apiClient } from '@/api/client';
 import { generateFriendlyName } from '@/lib/check-utils';
 import { getDefaultExpectedStatusCodes } from '@/lib/check-defaults';
@@ -68,11 +68,11 @@ import { nameFromUrl, readAddress, type LeftOutRow } from '@/lib/bulk-import';
 import { MAX_IMPORT_PER_DAY } from '@/lib/uptimerobot-import';
 import { addingLine, countSites, fieldValue, isList, limitNotes, listSummary, readSiteList, retryLine, roomFor, type FieldState } from '@/lib/site-list';
 import { warnBeforeLeaving } from '@/lib/leave-warning';
-import { speedUpSites } from '@/lib/speed-up';
+import { readInTime, sitesToSpeedUp, speedUpSites } from '@/lib/speed-up';
 import { cn } from '@/lib/utils';
 import { safeRedirectPath } from '@/lib/safe-redirect';
 import { billingPlansHref } from '@/lib/billing-links';
-import { chosenPlanTooSmall, NO_SITES, recommendForSites, stillMissing, type SiteCount } from '@/lib/plan-for-sites';
+import { addMissing, chosenPlanTooSmall, NO_SITES, NONE_MISSING, recommendForSites, type SiteCount } from '@/lib/plan-for-sites';
 import { chosenPlanFromNext } from '@/lib/plan-link';
 import {
   trackBeginCheckout,
@@ -313,6 +313,7 @@ export default function Onboarding() {
 
   // The sites added before a reload. This visit's own are counted below.
   const [sitesBefore, setSitesBefore] = useState(NO_SITES);
+  const [idsBefore, setIdsBefore] = useState<string[]>([]);
 
   // Resume where they left off. Runs once per user id: `userId` is null on the
   // first render while Clerk resolves, so this cannot go in the initialiser.
@@ -328,6 +329,7 @@ export default function Onboarding() {
     setAnswers(stored.answers);
     setStep(stored.step);
     setSitesBefore(stored.sites ?? NO_SITES);
+    setIdsBefore(stored.addedIds ?? []);
   }, [userId, forcePreview]);
 
   // Persist on every change. Cheap, and the alternative is losing the answers on a
@@ -365,8 +367,7 @@ export default function Onboarding() {
   const fieldRef = useRef<FieldState>({ value: firstCheckUrl, added: false });
   const [addedSites, setAddedSites] = useState<{ id?: string; url: string; name: string }[]>([]);
   // Sites a list had no room for, and sites that were sent but not added.
-  const [noRoom, setNoRoom] = useState<string[]>([]);
-  const [failedSites, setFailedSites] = useState<string[]>([]);
+  const [missing, setMissing] = useState(NONE_MISSING);
   const [listProgress, setListProgress] = useState(0);
   const [listOutcome, setListOutcome] = useState<
     { added: number; problems: LeftOutRow[]; toFix: string[] } | null
@@ -381,20 +382,29 @@ export default function Onboarding() {
   // Every site they brought, for the plan step. Saved with the progress, so a
   // reload does not turn 150 sites into none.
   const sitesAdded = sitesBefore.added + listRoom.added;
-  const sitesLeftOut = sitesBefore.leftOut + noRoom.length;
-  const sitesFailed = (sitesBefore.failed ?? 0) + failedSites.length;
+  const sitesLeftOut = sitesBefore.leftOut + missing.noRoom.length;
+  const sitesFailed = (sitesBefore.failed ?? 0) + missing.failed.length;
   const siteCount = useMemo<SiteCount>(
     () => ({ added: sitesAdded, leftOut: sitesLeftOut, failed: sitesFailed }),
     [sitesAdded, sitesLeftOut, sitesFailed],
   );
+  // The checks themselves, for the speed-up after checkout. A site whose reply got
+  // lost has no id here, and keeps the interval it has.
+  const addedNow = useMemo(
+    () => [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites]
+      .flatMap(({ id, url, name }) => (id ? [{ id, url, name }] : [])),
+    [firstCheckResult, addedSites],
+  );
+  const addedIds = useMemo(() => [...idsBefore, ...addedNow.map((site) => site.id)], [idsBefore, addedNow]);
   useEffect(() => {
     if (!userId || !restoreSettled || forcePreview) return;
     writeProgress(userId, {
       step,
       answers,
       ...(siteCount.added + siteCount.leftOut > 0 ? { sites: siteCount } : {}),
+      ...(addedIds.length > 0 ? { addedIds } : {}),
     });
-  }, [userId, step, answers, siteCount, restoreSettled, forcePreview]);
+  }, [userId, step, answers, siteCount, addedIds, restoreSettled, forcePreview]);
 
   // Sent, but no answer came back. See settleLostReplies.
   const noAnswerRef = useRef(new Set<string>());
@@ -519,9 +529,11 @@ export default function Onboarding() {
 
     setAddedSites((before) => [...before, ...added]);
     const gotIn = [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites, ...added].map((site) => site.url);
-    const withoutRoom = overLimit.map((site) => site.url);
-    setNoRoom((before) => stillMissing(before, withoutRoom, gotIn));
-    setFailedSites((before) => stillMissing(before, failed.map((r) => r.url), [...gotIn, ...withoutRoom]));
+    setMissing((before) => addMissing(
+      before,
+      { noRoom: overLimit.map((site) => site.url), failed: failed.map((r) => r.url) },
+      gotIn,
+    ));
     // Nothing got in before the reload, so this is that list again.
     setSitesBefore((before) => (before.added === 0 ? NO_SITES : before));
     setListOutcome({
@@ -684,23 +696,28 @@ export default function Onboarding() {
    * checks otherwise walks away with a single monitor still polling every five
    * minutes and nothing telling them to change it. Best-effort, and deliberately
    * not blocking: a failure here must never strand a user who has just paid.
+   *
+   * The checks are read first, because they can be days old: onboarding survives a
+   * reload, and somebody may have set an interval on the Checks page in between.
    */
   const upgradeFirstCheckInterval = useCallback(
     async (choice: Exclude<PlanKey, 'free'>) => {
-      // A site whose reply got lost has no id here, and keeps the interval it has.
-      const sites = [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites]
-        .flatMap(({ id, url, name }) => (id ? [{ id, url, name }] : []));
       const minSeconds = getMinCheckIntervalSecondsForTier(choice);
       // No improvement over what step 4 created at the free floor.
-      if (minSeconds >= FREE_FLOOR_SECONDS) return;
+      if (!userId || addedIds.length === 0 || minSeconds >= FREE_FLOOR_SECONDS) return;
+      // Without an answer only this visit's sites are known well enough.
+      const sites = await readInTime(
+        async () => sitesToSpeedUp(addedIds, await getCheckSpeeds(userId), FREE_FLOOR_MINUTES),
+        addedNow,
+      );
       // `updateCheck` re-validates and rewrites url and name, so both have to be
-      // sent, as they were when the check was made. It re-reads the tier from Clerk
-      // and clamps to that tier's floor, and Clerk can briefly still report the old
+      // sent, as they are on the check. It re-reads the tier from Clerk and refuses a
+      // speed that plan does not allow, and Clerk can briefly still report the old
       // plan, hence the second try each site gets. Only the first is waited for.
       await speedUpSites(sites, async (site) =>
         (await apiClient.updateWebsite({ ...site, checkFrequency: minSeconds / 60 })).success);
     },
-    [firstCheckResult, addedSites],
+    [userId, addedIds, addedNow],
   );
 
   const runSubmitAndFinish = useCallback(
