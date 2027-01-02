@@ -256,7 +256,10 @@ button.ot-lane[aria-pressed="true"]::after {
 .ot-mark-label {
   position: absolute;
   top: -1px;
-  padding-left: 12px;
+  /* Beside the mark, and over the line of its lane. */
+  margin-left: 9px;
+  padding: 0 6px 0 3px;
+  background: var(--screen);
   font-size: 12px;
   white-space: nowrap;
 }
@@ -416,23 +419,21 @@ button.ot-lane[aria-pressed="true"]::after {
     gap: 2px 12px;
     padding: 14px 0;
   }
+  /* Date, length and chevron share a line. The title gets the full width, so an address stays whole. */
   .ev-when {
-    grid-column: 1 / -1;
+    grid-area: 1 / 1;
     font-size: 13px;
   }
-  /* Title, length and chevron share a line, the rest gets the full width. */
   .ev-what {
     display: contents;
   }
-  .ev-title {
-    grid-area: 2 / 1;
-  }
   .ev-length {
-    grid-area: 2 / 2;
+    grid-area: 1 / 2;
   }
   .ev-chevron {
-    grid-area: 2 / 3;
+    grid-area: 1 / 3;
   }
+  .ev-title,
   .ev-detail {
     grid-column: 1 / -1;
   }

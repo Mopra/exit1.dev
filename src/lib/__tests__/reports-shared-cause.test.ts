@@ -4,7 +4,7 @@ import type { OutageFacts } from "../../api/account-report";
 import type { Website } from "../../types";
 import type { OutageEvent } from "../reports/model-types";
 import { reportFixtures } from "../reports/__fixtures__/reports.ts";
-import { sameSightSentence, sharedSentence } from "../reports/shared-cause.ts";
+import { sameSightSentence, sharedSentence, togetherSentence } from "../reports/shared-cause.ts";
 import { makeCheck } from "./reports-kit.ts";
 
 type Member = Partial<OutageFacts> | null;
@@ -52,9 +52,9 @@ test("one host", () => {
   assert.equal(say([null, null], [url("https://a.example"), url("https://a.example/2")]), null, "no R2 data, so the text of R1");
 });
 
-test("chance is only named when everything is known and nothing is shared", () => {
-  const chance = "We see no server address or provider they share, so it may be chance.";
-  assert.equal(say([at("1.1.1.1", "A"), at("2.2.2.2", "B")]), chance);
+test("that they share nothing is only said when everything is known and nothing is shared", () => {
+  const nothing = "We see no server address or provider they share.";
+  assert.equal(say([at("1.1.1.1", "A"), at("2.2.2.2", "B")]), nothing);
   assert.equal(say([at("1.1.1.1", "A"), at("2.2.2.2", null)]), null);
   assert.equal(say([at("1.1.1.1", "A"), { org: "B" }]), null);
   assert.equal(say([at("1.1.1.1", "A"), null]), null);
@@ -81,4 +81,28 @@ test("the joint outages of the fixtures", () => {
     "Both are at Sample Cloud, on different addresses.",
     "Both use the same server address, 203.0.113.61 at Example Hosting. Look there first.",
   ]);
+});
+
+test("at the same moment, seen from one place, without an answer: it may have been on our side", () => {
+  const seen = (more: Partial<OutageFacts> = {}): Member => ({ region: "vps-eu-1", ...more });
+  const ours = "failed at the same moment and we saw it from one place only, Frankfurt, so it may have been on our side.";
+  assert.equal(say([seen(), seen(), seen()]), `All three ${ours}`);
+  assert.equal(say([seen({ ips: ["1.1.1.1"], org: "A" }), seen({ ips: ["2.2.2.2"], org: "B" })]), `We see no server address or provider they share. Both ${ours}`);
+  assert.equal(say([seen(), seen({ region: "vps-us-1" })]), null, "seen from two places");
+  assert.equal(say([seen(), seen({ region: null })]), null);
+  assert.equal(say([seen(), seen({ peer: { region: "vps-us-1", agreed: true, at: null } })]), null, "the second region saw one of them too");
+  assert.equal(say([seen(), seen({ cause: "server_error", statusCode: 500 })]), null, "a site that answered with an error was reached");
+  const [event, checks] = joint([seen(), seen()]);
+  event.outages[1].startMs += 11_000;
+  assert.equal(sharedSentence(event, checks), null, "not the same moment");
+});
+
+test("failures on our side are not blamed on what the monitors share", () => {
+  const ours = { ...at("1.1.1.1"), cause: "our_error" as const };
+  assert.equal(say([ours, at("1.1.1.1")]), null);
+  const [event] = joint([ours, ours]);
+  assert.equal(togetherSentence(event), "Our checks of these failed within 5 minutes of each other.");
+  assert.equal(sameSightSentence(event), "Something failed inside our monitoring. It does not tell if they were up.");
+  assert.match(sameSightSentence(joint([{ cause: "target_not_allowed" }, { cause: "target_not_allowed" }])[0])!, /^We do not check these addresses\./);
+  assert.equal(togetherSentence(joint([ours, {}])[0]), "These went down within 5 minutes of each other.");
 });

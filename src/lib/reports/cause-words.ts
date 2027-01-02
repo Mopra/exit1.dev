@@ -38,6 +38,8 @@ const WORDS: Record<Exclude<CauseCode, "other">, Words> = {
   unexpected_status: { title: "Unexpected answer", saw: (who, title) => `${who ?? "We"} got an answer this monitor does not accept${title.match(/ \(\d+\)$/)?.[0] ?? ""}.` },
   ping: { title: "No reply to ping", saw: got("got no reply to a ping") },
   heartbeat: { title: "No signal received", saw: () => "No signal came in on time." },
+  target_not_allowed: { title: "We do not check this address", saw: () => "We do not check this address. It is not on the public internet, or it is one of our own servers." },
+  our_error: { title: "Error in our monitoring", saw: () => "Something failed inside our monitoring. It does not tell if the monitor was up." },
 };
 
 /** Better names for a code that covers several. */
@@ -51,6 +53,36 @@ export const lowerFirst = (s: string): string => s.charAt(0).toLowerCase() + s.s
 export const cityOf = (region: string | null | undefined): string | null => MOVABLE_REGIONS.find((r) => r.value === region)?.city ?? null;
 
 const wordsOf = (code: CauseCode): Words | null => (code === "other" ? null : (WORDS as Partial<Record<CauseCode, Words>>)[code] ?? null);
+
+export type OurCause = Extract<CauseCode, "target_not_allowed" | "our_error">;
+
+/** The failure was on our side, so it does not say that the monitor was down. Null for any other cause. */
+export function ourCause(facts: OutageFacts | undefined): OurCause | null {
+  return facts?.cause === "target_not_allowed" || facts?.cause === "our_error" ? facts.cause : null;
+}
+
+/** Every one of them failed on our side. */
+export const allOurs = (outages: readonly Outage[]): boolean => outages.length > 0 && outages.every((o) => ourCause(o.facts));
+
+export interface OurShare { cause: OurCause; all: boolean }
+
+/** The cause on our side that made up all of the down time, or more than half of it. `msOf`: what an outage adds. */
+export function ourShare(outages: readonly Outage[], msOf: (outage: Outage) => number): OurShare | null {
+  const total = outages.reduce((sum, o) => sum + msOf(o), 0);
+  for (const cause of ["target_not_allowed", "our_error"] as const) {
+    const own = outages.filter((o) => ourCause(o.facts) === cause);
+    if (own.reduce((sum, o) => sum + msOf(o), 0) * 2 > total) return { cause, all: own.length === outages.length };
+  }
+  return null;
+}
+
+/**
+ * What the second region said, when that can be told. Both regions run the same
+ * code, so "it failed there too" proves nothing when the failure was ours, or
+ * when we do not know what it was.
+ */
+export const peerOf = (facts: OutageFacts): OutageFacts["peer"] =>
+  facts.peer?.agreed && (ourCause(facts) || !wordsOf(facts.cause)) ? null : facts.peer;
 
 /** "Bad gateway (502)", or "Gateway error" without a status. */
 export function causeTitle(code: CauseCode, status: number | null): string | null {
@@ -66,11 +98,12 @@ export function sawSentence(facts: OutageFacts): string | null {
   return title && wordsOf(facts.cause)!.saw(cityOf(facts.region), title);
 }
 
-/** What the second region said. Null when it was not asked. */
+/** What the second region said. Null when it was not asked, or when its answer proves nothing. */
 export function peerSentence(facts: OutageFacts): string | null {
-  if (!facts.peer) return null;
-  const who = cityOf(facts.peer.region) ?? "Our second region";
-  return facts.peer.agreed ? `${who} tried too and saw it down.` : `${who} got a good answer when we asked.`;
+  const peer = peerOf(facts);
+  if (!peer) return null;
+  const who = cityOf(peer.region) ?? "Our second region";
+  return peer.agreed ? `${who} tried too and saw it down.` : `${who} got a good answer when we asked.`;
 }
 
 /** Null when we do not know. A retry can have delivered it later, so "no" is only about that moment. */
@@ -79,7 +112,7 @@ export function alertSentence(facts: OutageFacts): string | null {
   return facts.alertSent ? "An alert was sent." : "No alert was delivered when it was confirmed.";
 }
 
-interface Common { title: string; all: boolean }
+interface Common { code: CauseCode; title: string; all: boolean }
 
 /** What all of these outages had in common, or more than half. An outage we know nothing about counts against it. */
 function commonOf(outages: readonly Outage[]): Common | null {
@@ -90,12 +123,13 @@ function commonOf(outages: readonly Outage[]): Common | null {
   const most = [...byCode.values()].find((list) => list.length * 2 > outages.length);
   if (!most) return null;
   const oneStatus = most.every((f) => f.statusCode === most[0].statusCode);
-  return { title: causeTitle(most[0].cause, oneStatus ? most[0].statusCode : null)!, all: most.length === outages.length };
+  return { code: most[0].cause, title: causeTitle(most[0].cause, oneStatus ? most[0].statusCode : null)!, all: most.length === outages.length };
 }
 
 /** "Server error (500)", or "Mostly server error (500)". Undefined when nothing stands out. */
 export function commonCause(outages: readonly Outage[]): string | undefined {
   const common = commonOf(outages);
+  if (common?.code === "target_not_allowed" && !common.all) return "Mostly an address we do not check";
   return common ? (common.all ? common.title : `Mostly ${lowerFirst(common.title)}`) : undefined;
 }
 

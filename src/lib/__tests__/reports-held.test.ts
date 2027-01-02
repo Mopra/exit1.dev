@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { hardToReach, heldIn, heldItem, heldLine, heldOf, heldOnDay, type HeldAlarm } from "../reports/held.ts";
+import { whoHadMany, heldIn, heldItem, heldLine, heldOf, heldOnDay, type HeldAlarm } from "../reports/held.ts";
 import { reportFixtures } from "../reports/__fixtures__/reports.ts";
 import { DAY, HOUR, makeCheck, makeReport, model, utc } from "./reports-kit.ts";
 
@@ -33,15 +33,14 @@ test("no data is not the same as none: no text at all", () => {
 
 const list = (n: number, id = "a"): HeldAlarm[] => Array.from({ length: n }, (_, i) => ({ checkId: id, name: id.toUpperCase(), atMs: i }));
 
-test("many on one monitor is a pattern", () => {
-  const hard = "It may be hard to reach from one region.";
-  assert.equal(hardToReach(list(9), 30, false), null);
-  assert.equal(hardToReach(list(10), 30, true), hard);
-  assert.equal(hardToReach(list(29), 90, true), null, "one every third day at least");
-  assert.equal(hardToReach([...list(200), ...list(5, "b")], 30, false), `A had 200 of them. ${hard}`);
-  assert.equal(hardToReach([...list(12), ...list(10, "b")], 30, false), "2 monitors had 10 or more each. They may be hard to reach from one region.");
+test("who had many, without a reason we do not have", () => {
+  assert.equal(whoHadMany(list(9), 30, false), null);
+  assert.equal(whoHadMany(list(10), 30, true), null, "the count is beside it already");
+  assert.equal(whoHadMany(list(29), 90, true), null, "one every third day at least");
+  assert.equal(whoHadMany([...list(200), ...list(5, "b")], 30, false), "A had 200 of them.");
+  assert.equal(whoHadMany([...list(12), ...list(10, "b")], 30, false), "2 monitors had 10 or more each.");
   const line = heldLine(list(214), 30)!;
-  assert.equal(line.link + line.rest, `214 alarms held back. Each time one region saw a failure and the second got a good answer, so no alert was sent. A had all of them. ${hard}`);
+  assert.equal(line.link + line.rest, `214 alarms held back. Each time one region saw a failure and the second got a good answer, so no alert was sent. A had all of them.`);
 });
 
 test("the texts, for one and for more", () => {

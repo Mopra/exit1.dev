@@ -6,7 +6,7 @@ import { sixMonitors } from "../reports/__fixtures__/reports.ts";
 import { changeRows, factsNote, heldHead, slowerHead } from "../report-facts.ts";
 import { speedOf } from "../reports/speed.ts";
 import { outageCause, withFacts } from "../replay-facts.ts";
-import { lastFrame, replayTimeline, type ReplayTimeline } from "../replay-timeline.ts";
+import { lastFrame, outageUntil, replayTimeline, type ReplayTimeline } from "../replay-timeline.ts";
 import { type AbsoluteSpan, HOUR, makeCheck, makeReport, MIN, utc } from "./reports-kit.ts";
 
 const START = utc("2026-12-17 14:02");
@@ -156,4 +156,26 @@ test("facts that stopped are said to have stopped", () => {
   assert.equal(note("2026-12-19 00:00"), "Speed and causes are counted up to 18 Dec.");
   assert.equal(factsNote(model, sixMonitors().report), null, "no facts at all is the page without them");
   assert.equal(factsNote({ period: { ...model.period, toMs: utc("2026-12-10") } }, { ...report, factsThroughMs: utc("2026-12-19") }), null, "all of a past period is counted");
+});
+
+test("a failure on our side: what it was, no second region, and it only counts as down", () => {
+  const { t, outage } = play({ cause: "target_not_allowed", leadMs: MIN });
+  assertWhole(t);
+  assert.deepEqual(titles(t), ["We do not check this address", "Back up"]);
+  assert.equal(t.steps[0].text, "We do not check this address. It is not on the public internet, or it is one of our own servers. An alert was sent.");
+  assert.equal(t.lanes.length, 1);
+  assert.match(outageUntil(outage, makeReport({ through: THROUGH, spans: { a: [["d", START, START + 42 * MIN]] } })), /^Counted as down until /);
+  const open = play({ cause: "our_error" }, [], THROUGH);
+  assert.deepEqual(titles(open.t), ["Error in our monitoring", "Still counted as down"]);
+  const early = play({ cause: "our_error" }, [["n", START - 5 * HOUR, START]]).t;
+  assert.ok(early.steps[0].text.includes("It began before our data does."));
+});
+
+test("a cause we cannot read never shows a second region that failed too", () => {
+  for (const cause of ["other", "from_the_future"] as OutageFacts["cause"][]) {
+    const { t } = play({ cause });
+    assertWhole(t);
+    assert.equal(t.lanes.length, 1);
+    assert.equal(t.steps[0].text, "Our checks found it down. An alert was sent.");
+  }
 });

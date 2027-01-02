@@ -1,9 +1,9 @@
 // R2: what monitors that went down together have in common. It points to where
 // to look, and never says that this is the cause.
 
-import type { OutageFacts } from "../../api/account-report";
+import type { CauseCode, OutageFacts } from "../../api/account-report";
 import type { Website } from "../../types";
-import { lowerFirst, sameCause } from "./cause-words.ts";
+import { allOurs, cityOf, lowerFirst, ourCause, sameCause } from "./cause-words.ts";
 import { formatNumber } from "./format.ts";
 import type { OutageEvent } from "./model-types";
 
@@ -48,13 +48,33 @@ function allApart(lists: readonly (readonly string[])[]): boolean {
   return new Set(sets).size === sets.length;
 }
 
+/** Checks are spread out in time, so real outages seldom begin this close together. */
+const SAME_MOMENT_MS = 10_000;
+/** No answer at all. That can also be our own network. */
+const UNANSWERED: ReadonlySet<CauseCode> = new Set<CauseCode>(["timeout", "refused", "reset", "dns", "ping", "unreachable", "other"]);
+
+/** All failed at once without an answer, and only one of our regions saw it. */
+function oneSidedSentence({ outages }: OutageEvent, every: string): string | null {
+  const starts = outages.map((o) => o.startMs);
+  if (Math.max(...starts) - Math.min(...starts) > SAME_MOMENT_MS) return null;
+  const city = same(outages.map((o) => cityOf(o.facts?.region)));
+  const unconfirmed = outages.every(({ facts: f }) => f && !f.peer && f.statusCode === null && UNANSWERED.has(f.cause));
+  return city && unconfirmed ? `${every} failed at the same moment and we saw it from one place only, ${city}, so it may have been on our side.` : null;
+}
+
+/** How close together they went down. */
+export const togetherSentence = ({ outages }: OutageEvent): string =>
+  allOurs(outages) ? "Our checks of these failed within 5 minutes of each other." : "These went down within 5 minutes of each other.";
+
 /**
- * One sentence about what the shown monitors share, or null when we do not know
- * enough. Members outside the filter are left out, so it speaks only of those shown.
+ * What the shown monitors share, or null when we do not know
+ * enough. Nothing when one failed on our side: the rest would be blamed for it.
+ * Members outside the filter are left out, so it speaks only of those shown.
  */
 export function sharedSentence(event: OutageEvent, checks: ReadonlyMap<string, Website>): string | null {
   const { outages } = event;
   if (outages.length < 2) return null;
+  if (outages.some((o) => ourCause(o.facts))) return null;
   const every = everyOne(outages.length);
   const host = same(outages.map((o) => hostOf(checks.get(o.checkId))));
   const known = outages.flatMap((o) => (o.facts ? [o.facts] : []));
@@ -77,12 +97,18 @@ export function sharedSentence(event: OutageEvent, checks: ReadonlyMap<string, W
 
   const orgsKnown = known.every((f) => f.org?.trim());
   const nothing = addressesKnown && orgsKnown && allApart(ips) && allApart(known.map((f) => [f.org!.trim()])) && allApart(cdns.map((c) => (c ? [c] : [])));
-  return nothing ? "We see no server address or provider they share, so it may be chance." : null;
+  return [nothing && "We see no server address or provider they share.", oneSidedSentence(event, every)].filter(Boolean).join(" ") || null;
 }
 
 /** "We saw the same on all three: no answer in time." Null when they differ or one is unknown. */
 export function sameSightSentence(event: OutageEvent): string | null {
   if (event.outages.length < 2) return null;
+  const ours = ourCause(event.outages[0].facts);
+  if (ours && event.outages.every((o) => ourCause(o.facts) === ours)) {
+    return ours === "our_error"
+      ? "Something failed inside our monitoring. It does not tell if they were up."
+      : "We do not check these addresses. They are not on the public internet, or they are our own servers.";
+  }
   const title = sameCause(event.outages);
   return title && `We saw the same on ${everyOne(event.outages.length).toLowerCase()}: ${lowerFirst(title)}.`;
 }

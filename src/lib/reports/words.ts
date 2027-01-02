@@ -16,8 +16,8 @@ export const good = (n: number): string =>
 /** The same for a count of none, where "had no outage" would turn into its opposite. */
 export const goodAfterNone = (n: number): string => (n === 1 || n === 7 || n === 30 ? good(n) : `had ${n} clean days`);
 
-/** "in these 30 days" */
-export const inThese = (n: number): string => (n === 1 ? "on this day" : `in these ${n} days`);
+/** "in these 30 days". One day can be what is left of a longer range, so it is not called a day. */
+export const inThese = (n: number): string => (n === 1 ? "in this period" : `in these ${n} days`);
 
 /** "the 30 days before" */
 export const daysBefore = (n: number): string => (n === 1 ? "the day before" : `the ${n} days before`);

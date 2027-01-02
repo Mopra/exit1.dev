@@ -1,5 +1,6 @@
 // The sentence at the top of the page, and the line under it. The first case that fits wins.
 
+import { allOurs, type OurCause, type OurShare } from "./cause-words.ts";
 import { formatAbout, formatCount, formatDate, formatDuration, formatNumber, joinNames } from "./format.ts";
 import type { MonitorRow, OutageEvent, Period, VerdictPart } from "./model-types";
 import { DAY, nameOf } from "./spans.ts";
@@ -26,6 +27,8 @@ export interface VerdictRow {
   wholePeriod: boolean;
   /** Down at the last moment of the period. */
   onAtEnd: boolean;
+  /** Most of its down time was a failure on our side. It counts, but it does not say that it was down. */
+  ours?: OurShare | null;
 }
 
 export interface VerdictInput {
@@ -55,6 +58,8 @@ const nothingMeasured = (r: VerdictRow): boolean => r.row.status !== "down" && r
 /** Some of it is missing, more than a check or two. */
 const notAll = (r: VerdictRow): boolean => r.row.measuredDays < r.row.cells.length || (r.blockedMs + r.noDataMs) * 100 > r.livedMs;
 const plain = (text: string): Sentence => [{ text }];
+/** "was down", or "counts as down" when the failure was on our side. */
+const wasDown = (r: VerdictRow): string => (r.ours ? "counts as down" : "was down");
 interface Lines { headline: Sentence[]; sub: Sentence[] }
 
 export function buildVerdict(i: VerdictInput): Verdict {
@@ -92,6 +97,20 @@ const laterNote = ({ addedLater = 0, noun }: VerdictInput): Sentence =>
 function emptyText(domainOnly: number): string {
   if (!domainOnly) return "There are no monitors here.";
   return `We only watch when ${domainOnly === 1 ? "this domain expires" : "these domains expire"}, so there is no down time to report.`;
+}
+
+/** What the down time of these is worth when it came from us. One line per kind, for every monitor it is true for. */
+function oursNotes(rows: readonly VerdictRow[]): Sentence[] {
+  return (["target_not_allowed", "our_error"] as const).flatMap((cause) => [true, false].flatMap((all) => {
+    const names = rows.filter((r) => r.ours?.cause === cause && r.ours.all === all).map((r) => nameOf(r.row.check));
+    return names.length ? [plain(oursNote(cause, all, names))] : [];
+  }));
+}
+
+function oursNote(cause: OurCause, all: boolean, names: readonly string[]): string {
+  const who = joinNames(names, MAX_NAMES);
+  if (cause === "our_error") return `${all ? "All" : "Most"} down time of ${who} came from an error in our monitoring.`;
+  return `We do not check ${who}${all ? "" : `, for most of ${names.length === 1 ? "its" : "their"} down time`}. Such an address is not on the public internet, or it is one of our own servers.`;
 }
 
 // ---------------------------------------------------------------- no measured day
@@ -133,7 +152,8 @@ const earlyNote = ({ carried, outages }: MonitorRow, { period: { n }, timeZone }
 /** How the last outage ended, when that leaves something open. */
 function endNote(i: VerdictInput, r: VerdictRow): Sentence {
   const { row } = r;
-  if (r.onAtEnd) return plain(i.live ? `It was still down at ${i.countedTo}, when we last counted.` : `It was still down when ${i.period.n === 1 ? "this day" : "these days"} ended.`);
+  const still = r.ours ? "still counted as down" : "was still down";
+  if (r.onAtEnd) return plain(i.live ? `It ${still} at ${i.countedTo}, when we last counted.` : `It ${still} when ${i.period.n === 1 ? "this day" : "these days"} ended.`);
   if (row.downAtLeast) return plain("We did not see all of it, so it may have been longer.");
   return row.carried?.untilMs && row.outages.length === 1 ? plain(`It ended on ${formatDate(row.carried.untilMs, i.timeZone)}.`) : [];
 }
@@ -151,25 +171,26 @@ function one(i: VerdictInput, r: VerdictRow): Lines {
     return [[{ text: "That is " }, ...compared(row.downMs, before, n, row.downAtLeast || row.previousAtLeast), { text: "." }]];
   };
   const gaps = barelyMeasured(r) ? plain("We could not measure it all the time.") : [];
+  const ours = oursNotes([r]);
   const again = failedNote(i);
   const until = upToCount([r], i.countedTo);
 
   if (r.downNow) {
-    const headline = [plain(`${name} is down right now.`)];
-    if (r.wholePeriod) return { headline, sub: [plain(`It was down for all of ${n === 1 ? "this day" : `these ${n} days`}.`)] };
+    const headline = [plain(`${name} ${r.ours ? "counts as down" : "is down"} right now.`)];
+    if (r.wholePeriod) return { headline, sub: [...ours, plain(`It ${wasDown(r)} for all of ${n === 1 ? "this day" : `these ${n} days`}.`)] };
     if (row.downMs) {
       const counted: Sentence = [{ text: `Down time counted so far ${inThese(n)} is ` }, total, { text: row.carried || row.outages.length > 1 ? inOutages(row, timeZone) : "." }];
-      return { headline, sub: [counted, earlyNote(row, i), ...comparison(), gaps] };
+      return { headline, sub: [...ours, counted, earlyNote(row, i), ...comparison(), gaps] };
     }
     return { headline, sub: [plain(`We saw no other outage ${inThese(n)}.`), gaps] };
   }
 
   if (r.wholePeriod) {
     const since = row.carried ? `, in an outage that ${began(row.carried.sinceMs, timeZone)}` : "";
-    return { headline: [plain(`${name} was down for all of ${n === 1 ? "this day" : `these ${n} days`}${since}.`)], sub: [endNote(i, r), again] };
+    return { headline: [plain(`${name} ${wasDown(r)} for all of ${n === 1 ? "this day" : `these ${n} days`}${since}.`)], sub: [...ours, endNote(i, r), again] };
   }
   if (row.downMs) {
-    return { headline: [[{ text: `${name} was down for ` }, total, { text: inOutages(row, timeZone) }]], sub: [earlyNote(row, i), endNote(i, r), again, ...comparison(), gaps] };
+    return { headline: [[{ text: `${name} ${wasDown(r)} for ` }, total, { text: inOutages(row, timeZone) }]], sub: [...ours, earlyNote(row, i), endNote(i, r), again, ...comparison(), gaps] };
   }
 
   if (row.status === "unmeasured") {
@@ -218,14 +239,14 @@ function many(i: VerdictInput): Lines {
   const headline: Sentence[] = [];
   if (downNow.length) {
     headline.push(downNow.length === 1
-      ? [{ text: nameOf(downNow[0].row.check), action: { type: "scope", scope: { kind: "check", id: downNow[0].row.check.id } } }, { text: " is down right now." }]
-      : [{ text: someOf(downNow.length, rows.length, noun), action: { type: "goto", card: "record" } }, { text: " are down right now." }]);
+      ? [{ text: nameOf(downNow[0].row.check), action: { type: "scope", scope: { kind: "check", id: downNow[0].row.check.id } } }, { text: ` ${downNow[0].ours ? "counts as" : "is"} down right now.` }]
+      : [{ text: someOf(downNow.length, rows.length, noun), action: { type: "goto", card: "record" } }, { text: ` ${downNow.some((r) => r.ours) ? "count as" : "are"} down right now.` }]);
     sub.push(cleanLine(i));
   } else {
     headline.push(cleanLine(i));
     if (down.length) headline.push(jointLine(i, down[0]) ?? worstLine(i, down));
   }
-  sub.push(...totals(i, down, downNow.length > 0), ...footnotes(i));
+  sub.push(...oursNotes(down), ...totals(i, down, downNow.length > 0), ...footnotes(i));
   return { headline, sub };
 }
 
@@ -255,8 +276,9 @@ function jointLine(i: VerdictInput, worst: VerdictRow): Sentence | null {
   const nameById = new Map(i.rows.map((r) => [r.row.check.id, nameOf(r.row.check)]));
   const cut = event.outages.some((o) => o.endMs > toMs || i.isLowerLimit(o));
   const names = event.outages.map((o) => nameById.get(o.checkId) ?? "");
+  const ours = allOurs(event.outages);
   return [
-    { text: `${joinNames(names, MAX_NAMES)} went down together on ${formatDate(event.startMs, i.timeZone)}, ${early ? `before ${i.period.n === 1 ? "this day" : "these days"}, and were down ${i.period.n === 1 ? "on it" : "in them"} ` : ""}for ` },
+    { text: `${joinNames(names, MAX_NAMES)} ${ours ? "count as" : "went"} down together on ${formatDate(event.startMs, i.timeZone)}, ${early ? `before ${i.period.n === 1 ? "this day" : "these days"}, and ${ours ? "count as" : "were"} down ${i.period.n === 1 ? "on it" : "in them"} ` : ""}for ` },
     { text: cut ? atLeast(longestMs) : upTo(longestMs), action: { type: "event", id: event.id } }, { text: "." },
   ];
 }
@@ -271,15 +293,16 @@ function worstLine({ noun, rows }: VerdictInput, down: readonly VerdictRow[]): S
   const longest = down.length > 1 && !rows.some((r) => r !== down[0] && (r.row.downAtLeast || r.row.uncounted === "down"));
   if (tied.length === 1) {
     return [
-      { text: `${nameOf(worst.check)} was down ${longest ? "longest, " : "for "}` },
+      { text: `${nameOf(worst.check)} ${wasDown(tied[0])} ${longest ? "longest, " : "for "}` },
       { text: roughly(worst.downMs, worst.downAtLeast), action: { type: "scope", scope: { kind: "check", id: worst.check.id } } }, { text: "." },
     ];
   }
+  const were = tied.some((r) => r.ours) ? "count as" : "were";
   const names = joinNames(tied.map((r) => nameOf(r.row.check)), MAX_NAMES);
   const about: VerdictPart = { text: formatAbout(worst.downMs), action: { type: "goto", card: "outages" } };
-  if (tied.length < down.length) return [{ text: `${names} were down longest, ` }, about, { text: " each." }];
+  if (tied.length < down.length) return [{ text: `${names} ${were} down longest, ` }, about, { text: " each." }];
   const who = tied.length > MAX_NAMES ? `${formatNumber(tied.length)} ${noun}s` : names;
-  return [{ text: `${who} were each down for ` }, about, { text: "." }];
+  return [{ text: were === "were" ? `${who} were each down for ` : `${who} each count as down for ` }, about, { text: "." }];
 }
 
 function totals({ rows, period: { n }, previous, countedTo }: VerdictInput, down: readonly VerdictRow[], downNow: boolean): Sentence[] {
@@ -310,7 +333,7 @@ function footnotes(i: VerdictInput): Sentence[] {
   const ranIn = rows.filter((r) => r.row.carried && !r.downNow);
   if (ranIn.length) {
     const { sinceMs } = ranIn[0].row.carried!;
-    const when = `already down when ${period.n === 1 ? "this day" : `these ${period.n} days`} began`;
+    const when = `already ${ranIn.some((r) => r.ours) ? "counted as " : ""}down when ${period.n === 1 ? "this day" : `these ${period.n} days`} began`;
     out.push(plain(ranIn.length === 1
       ? `${nameOf(ranIn[0].row.check)} was ${when}${sinceMs === null ? "" : `, since ${formatDate(sinceMs, timeZone)}`}.`
       : `${formatCount(ranIn.length, noun)} were ${when}.`));

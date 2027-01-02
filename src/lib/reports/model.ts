@@ -6,7 +6,7 @@ import type { Website } from "../../types";
 import { folderHasPrefix } from "../folder-utils.ts";
 import { SLA_EXCLUDED_CHECK_TYPES } from "../sla.ts";
 import { attentionReasons, foldShared, isDownNow, isFirewallError, sortRows, splitRows, type BlockedSpan, type RowExtras } from "./attention.ts";
-import { commonCause } from "./cause-words.ts";
+import { commonCause, ourShare } from "./cause-words.ts";
 import { expiringOf, mergeShared, unknownExpiries, type Expiring } from "./coming-up.ts";
 import { dayCells, isMeasured } from "./days.ts";
 import { groupOutages, isCalm, toEvents } from "./events.ts";
@@ -46,7 +46,7 @@ function inScope(check: Website, scope: Scope): boolean {
 function extrasOf(report: AccountReport, checkId: string, period: Period, own: readonly Outage[]): RowExtras {
   if (report.factsThroughMs === undefined) return {};
   const change = speedOf(report, checkId, period)?.change;
-  return { cause: commonCause(own), ...(change?.kind === "slower" ? { slower: change } : {}) };
+  return { cause: commonCause(own), ours: !!ourShare(own, (o) => insideOf(report, o, period).ms), ...(change?.kind === "slower" ? { slower: change } : {}) };
 }
 
 /** The blocked span that holds the end of the period. */
@@ -127,6 +127,7 @@ function buildRow({ check, bornMs: born, outages: loaded }: Loaded, c: RowContex
   };
   return {
     row, extras, bornMs: born, downNow, paused: !!check.disabled, blocksNow: !!blocked?.still, livedMs, blockedMs, noDataMs,
+    ours: ourShare(outages, (o) => insideOf(report, o, period).ms),
     wholePeriod: livedMs > 0 && down.ms >= livedMs, onAtEnd,
   };
 }

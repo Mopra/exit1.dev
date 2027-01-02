@@ -8,6 +8,7 @@
 import type { AccountReport } from "../api/account-report";
 import type { Website } from "../types";
 import type { Outage, OutageEvent, Period } from "./reports/model-types";
+import { ourCause } from "./reports/cause-words.ts";
 import { formatIntervalLabel } from "./check-intervals.ts";
 import { dayKeyAt, formatDate, formatDuration, formatTime, formatTimeNear } from "./reports/format.ts";
 import { edgesOf as endsOf, insideOf, isLowerLimit, lengthOf, MINUTE, nameOf, type OutageEnd, type OutageStart } from "./reports/spans.ts";
@@ -181,8 +182,13 @@ export function partNote(event: OutageEvent, report: AccountReport, period: Peri
   return `This shows the whole ${event.outages.length === 1 ? "outage" : "of each outage"}. Only the time in ${theseDays(period.n)} counts here: ${eventLength(event, report, period)}.`;
 }
 
-/** "Down until 06:55", for the line under an outage's name. */
+/** "Down until 06:55", for the line under an outage's name. "Counted as down until 06:55" when the failure was on our side. */
 export function outageUntil(outage: Outage, report: AccountReport): string {
+  const text = untilText(outage, report);
+  return ourCause(outage.facts) ? text.replace(/^Still down/, "Still counted as down").replace(/^Down/, "Counted as down") : text;
+}
+
+function untilText(outage: Outage, report: AccountReport): string {
   const tz = report.timeZone;
   const at = timeBeside(outage.endMs, outage.startMs, tz);
   switch (edgesOf(outage, undefined, report).end) {
@@ -296,7 +302,7 @@ export function jointTimeline(event: OutageEvent, checks: ReadonlyMap<string, We
     return {
       outage,
       name: nameIn(checks, outage),
-      when: `${formatTimeNear(outage.startMs, tz, length)}${LANE_END[edges.end]?.(at) ?? ` to ${at}`}`,
+      when: `${formatTimeNear(outage.startMs, tz, length)}${LANE_END[edges.end]?.(at).replace("still down", ourCause(outage.facts) ? "still counted as down" : "still down") ?? ` to ${at}`}`,
       length: isLowerLimit(report, outage) ? atLeast(length) : formatDuration(length),
       segments: segmentsOf(outage, edges, view, report),
       solid: { fromMs: outage.startMs, toMs: outage.endMs - edges.endGapMs },

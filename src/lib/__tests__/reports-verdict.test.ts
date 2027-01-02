@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import type { CauseCode } from "../../api/account-report";
 import type { Website } from "../../types";
+import { buildReportModel } from "../reports/model.ts";
 import { atLeast, compared } from "../reports/words.ts";
-import { type AbsoluteSpan, DAY, HOUR, MIN, model, text, utc } from "./reports-kit.ts";
+import { type AbsoluteSpan, DAY, HOUR, makeCheck, makeReport, MIN, model, text, utc } from "./reports-kit.ts";
 
 const THROUGH = utc("2026-12-31 14:10");
 const START = utc("2026-12-02");
@@ -227,7 +229,7 @@ test("chosen dates in the past", () => {
   assert.equal(past({}, []), "Acme had a clean day.");
   assert.equal(past({ createdAt: utc("2026-12-20") }, null), "We were not watching Acme yet at that time.");
   assert.equal(past({}, [["b", utc("2026-12-09"), utc("2026-12-12")]]), "Acme blocked our checks, so we cannot say if it was up.");
-  assert.equal(past({}, [["n", utc("2026-12-09"), utc("2026-12-12")]]), "We have no data for Acme on this day.");
+  assert.equal(past({}, [["n", utc("2026-12-09"), utc("2026-12-12")]]), "We have no data for Acme in this period.");
   assert.equal(past({ createdAt: utc("2026-12-10 12:00") }, [["n", 0, utc("2026-12-10 12:00")]]), "Acme had no outage after we started watching it on 10 Dec.");
   assert.equal(past({ status: "offline" }, [], "2026-12-14", "2026-12-01"), "Acme had no outage in 14 days.");
 });
@@ -284,4 +286,42 @@ test("a difference under 2 minutes is no difference", () => {
 test("links never swallow a space", () => {
   const { m } = verdict(50, true, (i) => (i < 3 ? { spans: [down(START + i * HOUR, 6 + i)] } : i === 4 ? { spans: null } : null));
   for (const p of [...m.headline, ...m.sub]) if (p.action) assert.equal(p.text, p.text.trim());
+});
+
+test("down time that came from our side counts, and is not called an outage of the monitor", () => {
+  const from = utc("2026-12-05");
+  const to = utc("2026-12-07");
+  const late = utc("2026-12-20");
+  const build = (causes: Record<string, CauseCode[]>) => {
+    const spans = Object.fromEntries(Object.entries(causes).map(([id, list]) => [id, list.map((_, i): AbsoluteSpan => (i ? ["d", late, late + 10 * MIN] : ["d", from, to]))]));
+    const through = utc("2026-12-31 14:10");
+    const report = { ...makeReport({ through, spans }), factsThroughMs: through };
+    for (const [id, list] of Object.entries(causes)) {
+      report.checks[id].outages = list.map((cause, i) => ({
+        start: report.checks[id].spans[i][1], firstFailure: null, cause, statusCode: null, region: "vps-eu-1", peer: null, alertSent: null, ips: [], org: null, cdn: null,
+      }));
+    }
+    const m = buildReportModel({ report, checks: Object.keys(causes).map((id) => makeCheck(id, { name: id })), period: { days: 30 }, scope: { kind: "all" }, nowMs: through + 15 * MIN });
+    return { m, line: `${text(m.headline)} ${text(m.sub)}` };
+  };
+  const why = "Such an address is not on the public internet, or it is one of our own servers.";
+  const ping = build({ Ping: ["target_not_allowed"] });
+  assert.match(ping.line, /^Ping counts as down for about (2 days|48 h) /);
+  assert.ok(ping.line.includes(`We do not check Ping. ${why}`), ping.line);
+  assert.equal(ping.m.rows[0].downMs, 2 * DAY, "the number stays");
+  assert.match(ping.m.rows[0].attention[0].text, /^Counts as down .*: we do not check this address$/);
+  assert.ok(build({ Ping: ["our_error"] }).line.includes("All down time of Ping came from an error in our monitoring."));
+  assert.ok(build({ Ping: ["our_error", "timeout"] }).line.includes("Most down time of Ping came from an error in our monitoring."));
+  assert.ok(build({ Ping: ["target_not_allowed", "timeout"] }).line.includes(`We do not check Ping, for most of its down time. ${why}`));
+  for (const cause of ["timeout", "other", "from_the_future"] as CauseCode[]) {
+    const { line } = build({ Ping: [cause] });
+    assert.match(line, /^Ping was down for /);
+    assert.doesNotMatch(line, /our monitoring|We do not check/);
+  }
+  const two = build({ Ping: ["target_not_allowed", "target_not_allowed"], Shop: ["timeout"] });
+  assert.doesNotMatch(two.line, /Ping was down|Ping and Shop were/);
+  assert.ok(two.line.includes(`We do not check Ping. ${why}`));
+  const both = build({ Ping: ["our_error"], Shop: ["our_error"] });
+  assert.match(both.line, /Ping and Shop count as down together on 5 Dec/);
+  assert.ok(both.line.includes("All down time of Ping and Shop came from an error in our monitoring."));
 });

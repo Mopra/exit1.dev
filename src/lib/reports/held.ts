@@ -36,15 +36,18 @@ export const heldTitle = (count: number): string => `${formatCount(count, "alarm
 /** From here on it is a pattern, not bad luck: 10 on one monitor, and one every third day. */
 const manyIn = (days: number): number => Math.max(10, Math.ceil(days / 3));
 
-/** What many on one monitor can mean. Null when no monitor has that many. */
-export function hardToReach(held: readonly HeldAlarm[], days: number, solo: boolean): string | null {
+/**
+ * Who had many of them. Null when no monitor has that many. It does not say what
+ * that means: the report holds no reason for a held alarm, so it can be a region
+ * that did not get through or a site that now and then answers with an error.
+ */
+export function whoHadMany(held: readonly HeldAlarm[], days: number, solo: boolean): string | null {
   const counts = new Map<string, { name: string; count: number }>();
   for (const { checkId, name } of held) counts.set(checkId, { name, count: (counts.get(checkId)?.count ?? 0) + 1 });
   const many = [...counts.values()].filter((c) => c.count >= manyIn(days));
-  if (!many.length) return null;
-  if (solo) return "It may be hard to reach from one region.";
-  if (many.length === 1) return `${many[0].name} had ${many[0].count === held.length ? "all" : formatNumber(many[0].count)} of them. It may be hard to reach from one region.`;
-  return `${formatNumber(many.length)} monitors had ${formatNumber(manyIn(days))} or more each. They may be hard to reach from one region.`;
+  if (!many.length || solo) return null;
+  if (many.length === 1) return `${many[0].name} had ${many[0].count === held.length ? "all" : formatNumber(many[0].count)} of them.`;
+  return `${formatNumber(many.length)} monitors had ${formatNumber(manyIn(days))} or more each.`;
 }
 
 /** The line beside the verdict. */
@@ -60,6 +63,6 @@ export function heldItem(count: number): ReportModel["worthKnowing"][number] | u
 export function heldLine(held: readonly HeldAlarm[], days: number): { link: string; rest: string } | null {
   if (!held.length) return null;
   const each = held.length === 1 ? "One" : "Each time one";
-  const hard = hardToReach(held, days, false);
-  return { link: formatCount(held.length, "alarm"), rest: ` held back. ${each} region saw a failure and the second got a good answer, so no alert was sent.${hard ? ` ${hard}` : ""}` };
+  const many = whoHadMany(held, days, false);
+  return { link: formatCount(held.length, "alarm"), rest: ` held back. ${each} region saw a failure and the second got a good answer, so no alert was sent.${many ? ` ${many}` : ""}` };
 }

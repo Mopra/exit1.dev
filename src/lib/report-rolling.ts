@@ -35,8 +35,8 @@ export interface RollingWords {
   sub: string;
 }
 
-/** The answer for the last hour or 24 hours. Time we could not measure is always said. */
-export function rollingWords(name: string, hours: 1 | 24, report: CheckReport, nowMs: number): RollingWords {
+/** The answer for the last hour or 24 hours. Time we could not measure is always said. `switchedOff`: it is off now. */
+export function rollingWords(name: string, hours: 1 | 24, report: CheckReport, nowMs: number, switchedOff = false): RollingWords {
   const { totals, outages, startMs, endMs, dataStartMs, timeZone } = report;
   const last = hours === 1 ? "the last hour" : "the last 24 hours";
   // Added within these hours. What came before that is not missing, it never was.
@@ -45,10 +45,16 @@ export function rollingWords(name: string, hours: 1 | 24, report: CheckReport, n
   const measured = totals.upMs + totals.downMs;
   const away = totals.noDataMs + totals.blockedMs - (addedMs === null ? 0 : addedMs - startMs);
   if (measured <= 0) {
+    if (switchedOff && totals.noDataMs >= Math.max(totals.blockedMs, totals.maintenanceMs)) {
+      return { headline: `${name} is switched off, so we did not check it in ${last}.`, sub: "" };
+    }
     const why = totals.maintenanceMs > away ? "It was in maintenance." : totals.blockedMs > totals.noDataMs ? "Our checks were blocked." : "No checks came in.";
     return { headline: `We cannot say if ${name} was up in ${last}.`, sub: why };
   }
-  const partly = away >= MINUTE ? `We could measure ${formatDuration(measured)} of ${addedMs === null ? last : "that time"}.` : "";
+  const partly = [
+    away >= MINUTE && `We could measure ${formatDuration(measured)} of ${addedMs === null ? last : "that time"}.`,
+    switchedOff && "It is switched off now.",
+  ].filter(Boolean).join(" ");
   if (!outages.length) {
     const whole = away < MINUTE && totals.maintenanceMs < MINUTE;
     const up = !whole ? `was up whenever we measured it ${during}` : addedMs === null ? `was up for all of ${last}` : `has been up ${during}`;
@@ -60,7 +66,7 @@ export function rollingWords(name: string, hours: 1 | 24, report: CheckReport, n
     : `in ${formatCount(outages.length, "outage")}${earlier ? ", the first of which began earlier" : ""}`;
   const down = `down for about ${formatDuration(totals.downMs)} ${during}, ${count}`;
   if (!outages[outages.length - 1].ongoing) return { headline: `${name} was ${down}.`, sub: partly };
-  const state = nowMs - endMs > NOW_MS ? `was down ${atMoment(endMs, nowMs, timeZone)}` : "is down right now";
+  const state = switchedOff || nowMs - endMs > NOW_MS ? `was down ${atMoment(endMs, nowMs, timeZone)}` : "is down right now";
   return { headline: `${name} ${state}.`, sub: [`It was ${down}.`, partly].filter(Boolean).join(" ") };
 }
 

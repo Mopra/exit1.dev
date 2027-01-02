@@ -13,6 +13,8 @@ export const MAX_ATTENTION = 5;
 export interface RowExtras {
   /** The cause most of the monitor's own outages had, in words: "Bad gateway (502)". */
   cause?: string;
+  /** Most of that down time was a failure on our side, so it only counts as down. */
+  ours?: boolean;
   slower?: { sinceMs: number; nowMs: number; wasMs: number };
 }
 
@@ -33,10 +35,11 @@ export const isFirewallError = (error: string | null | undefined): boolean => /^
 export const isDownNow = (check: Website): boolean =>
   check.status === "offline" && !check.disabled && !check.maintenanceMode && !isFirewallError(check.lastError);
 
-function downNowText(sinceMs: number | undefined, nowMs: number, timeZone: string): string {
-  if (!sinceMs) return "Down now";
+function downNowText(sinceMs: number | undefined, nowMs: number, timeZone: string, ours: boolean): string {
+  const now = ours ? "Counts as down now" : "Down now";
+  if (!sinceMs) return now;
   const today = dayKeyAt(sinceMs, timeZone) === dayKeyAt(nowMs, timeZone);
-  return `Down now, since ${today ? formatTime(sinceMs, timeZone) : formatDateTime(sinceMs, timeZone)}`;
+  return `${now}, since ${today ? formatTime(sinceMs, timeZone) : formatDateTime(sinceMs, timeZone)}`;
 }
 
 function blockedText(b: BlockedSpan, timeZone: string): string {
@@ -50,11 +53,11 @@ function blockedText(b: BlockedSpan, timeZone: string): string {
 }
 
 /** Many outages, or much down time, for the length of the period. */
-function outageText(own: readonly Outage[], down: DownTime, n: number, cause: string | undefined, timeZone: string): string | null {
+function outageText(own: readonly Outage[], down: DownTime, n: number, { cause, ours }: RowExtras, timeZone: string): string | null {
   const tail = cause ? `: ${cause.charAt(0).toLowerCase()}${cause.slice(1)}` : "";
-  if (own.length >= Math.max(3, Math.ceil(n / 15))) return `${down.carried ? "Was" : "Went"} down ${own.length} times${tail}`;
+  if (own.length >= Math.max(3, Math.ceil(n / 15))) return `${ours ? "Counts as" : down.carried ? "Was" : "Went"} down ${own.length} times${tail}`;
   if (!down.ms || down.ms < Math.max(60, 2 * n) * MINUTE) return null;
-  const time = `Down ${roughly(down.ms, down.atLeast)}`;
+  const time = `${ours ? "Counts as down" : "Down"} ${roughly(down.ms, down.atLeast)}`;
   if (own.length > 1) return `${time} in ${formatCount(own.length, "outage")}${tail}`;
   if (down.carried) return `${time}, in an outage that ${began(down.carried.sinceMs, timeZone)}${tail}`;
   return `${time} ${down.ms > DAY ? "from" : "on"} ${formatDate(own[0].startMs, timeZone)}${tail}`;
@@ -79,13 +82,13 @@ export interface AttentionInput {
 
 export function attentionReasons(i: AttentionInput): AttentionReason[] {
   const out: AttentionReason[] = [];
-  if (i.downNow) out.push({ rank: 0, tone: "red", text: downNowText(i.downNow.sinceMs, i.nowMs, i.timeZone) });
+  if (i.downNow) out.push({ rank: 0, tone: "red", text: downNowText(i.downNow.sinceMs, i.nowMs, i.timeZone, !!i.extras.ours) });
   for (const item of i.expiring) {
     if (item.urgent) out.push({ rank: 1, tone: "amber", text: `${item.kind === "certificate" ? "Certificate" : "Domain"} ${expiryText(item, i.nowMs, i.timeZone, true)}` });
   }
   if (i.blocked) out.push({ rank: 2, tone: "muted", text: blockedText(i.blocked, i.timeZone) });
   if (i.failedAfter) out.push({ rank: 3, tone: "amber", text: `Our checks failed after ${i.failedAfter}, not counted yet` });
-  const outages = outageText(i.own, i.ownDown, i.n, i.extras.cause, i.timeZone);
+  const outages = outageText(i.own, i.ownDown, i.n, i.extras, i.timeZone);
   if (outages) out.push({ rank: 3, tone: "red", text: outages });
   if (i.extras.slower) out.push({ rank: 4, tone: "muted", text: `Slower since about ${formatDate(i.extras.slower.sinceMs, i.timeZone)}` });
   return out;

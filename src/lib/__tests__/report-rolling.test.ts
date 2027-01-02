@@ -83,3 +83,14 @@ test("down right now is only said of a fresh answer", () => {
   assert.equal(head(6 * MIN), "Acme was down at 14:10.");
   assert.equal(head(10 * HOUR), "Acme was down on 2 Jan at 14:10.");
 });
+
+test("switched off is said when that is why nothing was measured", () => {
+  const off = (more: Partial<ReportTotals>, outages: CheckReport["outages"] = []) => {
+    const { headline, sub } = rollingWords("Acme", 24, report({ totals: totals(more), outages }), END, true);
+    return [headline, sub].filter(Boolean).join(" ");
+  };
+  assert.equal(off({ upMs: 0, noDataMs: 24 * HOUR }), "Acme is switched off, so we did not check it in the last 24 hours.");
+  assert.match(off({ upMs: 0, blockedMs: 24 * HOUR }), /Our checks were blocked\.$/);
+  assert.equal(off({ upMs: 20 * HOUR, noDataMs: 4 * HOUR }), "Acme was up whenever we measured it in the last 24 hours. We could measure 20 h of the last 24 hours. It is switched off now.");
+  assert.match(off({ upMs: 23 * HOUR, downMs: HOUR }, [{ startMs: END - HOUR, endMs: END, ongoing: true }]), /^Acme was down at 14:10\./, "never down right now");
+});

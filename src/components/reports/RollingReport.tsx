@@ -9,10 +9,12 @@ interface RollingReportProps {
   name: string;
   hours: 1 | 24;
   metrics: ReportMetrics;
+  /** The monitor is switched off now. */
+  switchedOff?: boolean;
 }
 
 /** The last hour or 24 hours of one monitor, up to this moment. Days and comparisons do not fit in it. */
-export function RollingReport({ name, hours, metrics }: RollingReportProps) {
+export function RollingReport({ name, hours, metrics, switchedOff = false }: RollingReportProps) {
   const { report } = metrics;
   // "Down right now" is only said of a fresh answer.
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -20,7 +22,7 @@ export function RollingReport({ name, hours, metrics }: RollingReportProps) {
     const timer = setInterval(() => setNowMs(Date.now()), 60_000);
     return () => clearInterval(timer);
   }, []);
-  const { headline, sub } = rollingWords(name, hours, report, nowMs);
+  const { headline, sub } = rollingWords(name, hours, report, nowMs, switchedOff);
   const figures = { model: null, report: null, metrics, metricsState: 'ready', live: true } as const;
   return (
     <div className="space-y-6">

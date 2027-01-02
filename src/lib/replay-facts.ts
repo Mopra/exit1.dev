@@ -6,7 +6,7 @@ import type { AccountReport, OutageFacts } from "../api/account-report";
 import type { Website } from "../types";
 import type { Outage } from "./reports/model-types";
 import type { ReplayLane, ReplayStep, ReplayTimeline, Segment } from "./replay-timeline.ts";
-import { alertSentence, causeTitle, cityOf, peerSentence, sawSentence } from "./reports/cause-words.ts";
+import { alertSentence, causeTitle, cityOf, ourCause, peerOf, peerSentence, sawSentence } from "./reports/cause-words.ts";
 import { MINUTE } from "./reports/spans.ts";
 
 /** "Bad gateway (502)". Null when we do not know, and the page then says what it says without facts. */
@@ -15,13 +15,24 @@ export const outageCause = ({ facts }: Pick<Outage, "facts">): string | null => 
 const join = (...parts: (string | null | false)[]): string => parts.filter(Boolean).join(" ");
 
 export function withFacts(timeline: ReplayTimeline, outage: Outage, report: AccountReport, check: Website | undefined): ReplayTimeline {
-  const { facts } = outage;
-  if (!facts) return timeline;
+  if (!outage.facts) return timeline;
+  const facts = { ...outage.facts, peer: peerOf(outage.facts) };
+  if (ourCause(facts)) return { ...timeline, steps: ourSteps(timeline, facts), lanes: [...timeline.lanes, ...peerLane(timeline, facts, outage, report)] };
   const heartbeat = facts.cause === "heartbeat";
   const lead = timeline.before ? firstFailureMs(facts, outage, report, check) : null;
   const wider = lead === null ? timeline : widen(timeline, lead, outage, report);
   const lanes = wider.lanes.map((lane, i) => (i === 0 && !heartbeat ? { ...lane, label: cityOf(facts.region) ?? lane.label } : lane));
   return { ...wider, steps: stepsOf(wider, facts, outage, lead, report), lanes: [...lanes, ...peerLane(wider, facts, outage, report)] };
+}
+
+/** The failure was on our side. So nothing here says that the monitor went down, only that it counts. */
+function ourSteps(timeline: ReplayTimeline, facts: OutageFacts): ReplayStep[] {
+  const [start, ...rest] = timeline.steps;
+  const text = join(sawSentence(facts), start.title === "Already down" && "It began before our data does.", peerSentence(facts), alertSentence(facts));
+  return [
+    { ...start, title: causeTitle(facts.cause, null)!, text, tone: "none" },
+    ...rest.map((step) => (step.title === "Still down" ? { ...step, title: "Still counted as down", text: "This is as far as the count goes here.", tone: "none" as const } : step)),
+  ];
 }
 
 const MIN_LEAD_MS = 5 * MINUTE;

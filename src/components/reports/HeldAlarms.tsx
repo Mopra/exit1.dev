@@ -3,7 +3,7 @@ import { BellOff } from "lucide-react";
 import type { AccountReport } from "@/api/account-report";
 import type { ReportAction, ReportModel } from "@/lib/reports/model-types";
 import { formatDateTime, formatNumber, formatTime } from "@/lib/reports/format";
-import { hardToReach, heldLine, heldOf, heldTitle, type HeldAlarm } from "@/lib/reports/held";
+import { heldLine, heldOf, heldTitle, whoHadMany, type HeldAlarm } from "@/lib/reports/held";
 import { useSteps } from "./useSteps";
 import "./speed.css";
 
@@ -67,10 +67,10 @@ export function HeldOnDay({ held, timeZone }: { held: readonly HeldAlarm[]; time
 export function HeldBody({ model, report }: Omit<HeldProps, "onAction">) {
   const held = useMemo(() => heldOf(model, report), [model, report]);
   const { shown, more } = useSteps(held);
-  const hard = hardToReach(held, model.period.n, model.solo);
+  const many = whoHadMany(held, model.period.n, model.solo);
   return (
     <>
-      {hard && <p className="rp-rest">{hard}</p>}
+      {many && <p className="rp-rest">{many}</p>}
       {shown.map((h) => {
         const when = formatDateTime(h.atMs, report.timeZone);
         return (

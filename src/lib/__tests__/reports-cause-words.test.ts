@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { CauseCode, OutageFacts } from "../../api/account-report";
 import type { Outage } from "../reports/model-types";
-import { alertSentence, causeTitle, commonCause, peerSentence, sameCause, sawSentence } from "../reports/cause-words.ts";
+import { alertSentence, allOurs, causeTitle, commonCause, ourCause, ourShare, peerOf, peerSentence, sameCause, sawSentence } from "../reports/cause-words.ts";
 
 const facts = (more: Partial<OutageFacts> = {}): OutageFacts => ({
   start: 1, firstFailure: null, cause: "timeout", statusCode: null, region: "vps-eu-1", peer: null, alertSent: null, ips: [], org: null, cdn: null, ...more,
@@ -83,4 +83,33 @@ test("a cause for several outages needs more than half of all, also those we kno
   assert.equal(commonCause([outage({ cause: "other" }), outage({ cause: "other" })]), undefined);
   assert.equal(sameCause([outage(ERROR), outage(ERROR), outage()]), null);
   assert.equal(sameCause([outage(ERROR), outage(ERROR)]), "Server error (500)");
+});
+
+test("a failure on our side is never confirmed by our second region", () => {
+  const peer = { region: "vps-us-1", agreed: true, at: null };
+  for (const cause of ["target_not_allowed", "our_error", "other", "from_the_future"] as CauseCode[]) {
+    assert.equal(peerOf(facts({ cause, peer })), null, cause);
+    assert.equal(peerSentence(facts({ cause, peer })), null, cause);
+    assert.equal(peerSentence(facts({ cause, peer: { ...peer, agreed: false } })), "Boston got a good answer when we asked.", "that one proves something");
+  }
+  assert.equal(peerOf(facts({ peer })), peer);
+  assert.equal(sawSentence(facts({ cause: "target_not_allowed" })), "We do not check this address. It is not on the public internet, or it is one of our own servers.");
+  assert.equal(sawSentence(facts({ cause: "our_error" })), "Something failed inside our monitoring. It does not tell if the monitor was up.");
+  assert.equal(causeTitle("target_not_allowed", 500), "We do not check this address");
+  assert.equal(causeTitle("our_error", null), "Error in our monitoring");
+});
+
+test("how much of the down time was ours", () => {
+  const ours = { cause: "our_error" } as const;
+  assert.equal(ourCause(facts()), null);
+  assert.equal(ourCause(undefined), null);
+  assert.equal(allOurs([]), false);
+  assert.equal(allOurs([outage(ours), outage({ cause: "target_not_allowed" })]), true);
+  assert.equal(allOurs([outage(ours), outage()]), false);
+  const one = (): number => 1;
+  assert.equal(ourShare([], one), null);
+  assert.deepEqual(ourShare([outage(ours)], one), { cause: "our_error", all: true });
+  assert.equal(ourShare([outage(ours), outage({})], one), null, "half is not most");
+  assert.deepEqual(ourShare([outage(ours), outage(ours), outage({})], one), { cause: "our_error", all: false });
+  assert.equal(commonCause([outage({ cause: "target_not_allowed" }), outage({ cause: "target_not_allowed" }), outage()]), "Mostly an address we do not check");
 });

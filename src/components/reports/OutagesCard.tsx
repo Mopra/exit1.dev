@@ -3,6 +3,7 @@ import { ChevronDown } from 'lucide-react';
 import type { AccountReport } from '@/api/account-report';
 import { beganBefore, byLength, countWord, eventLength, nameIn, outageUntil, partNote, replayTimeline } from '@/lib/replay-timeline';
 import { outageCause, withFacts } from '@/lib/replay-facts';
+import { allOurs } from '@/lib/reports/cause-words';
 import { factsNote } from '@/lib/report-facts';
 import { formatCount, formatDate, formatDateTime, formatTime, joinNames } from '@/lib/reports/format';
 import { heldOf } from '@/lib/reports/held';
@@ -148,8 +149,10 @@ function EventRow({ event, checks, report, period, solo, noun, open, outageId, p
   const ongoing = event.outages.filter((o) => o.ongoing).length;
   const until = outageUntil(first, report);
   const cause = joint ? null : outageCause(first);
-  const title = joint ? `${countWord(event.outages.length)} went down together` : solo ? cause ?? until : names[0];
+  const ours = allOurs(event.outages);
+  const title = joint ? `${countWord(event.outages.length)} ${ours ? 'counted as down' : 'went down'} together` : solo ? cause ?? until : names[0];
   const end = joint || title === until ? null : until;
+  const still = ours ? 'Still counted as down' : 'Still down';
   const early = beganBefore(event, report, period);
   const part = partNote(event, report, period);
 
@@ -162,7 +165,7 @@ function EventRow({ event, checks, report, period, solo, noun, open, outageId, p
           {joint && <span className="ev-detail">{joinNames(names, 3)}</span>}
           {early && <span className="ev-detail">{early}</span>}
           {end && <span className="ev-detail">{cause && !solo && `${cause}. `}<span className={ongoing ? 'ev-ongoing' : undefined}>{end}</span></span>}
-          {joint && ongoing > 0 && <span className="ev-detail ev-ongoing">{ongoing === event.outages.length ? 'Still down' : `${ongoing} still down`}</span>}
+          {joint && ongoing > 0 && <span className="ev-detail ev-ongoing">{ongoing === event.outages.length ? still : `${ongoing} ${still.toLowerCase()}`}</span>}
         </span>
         <span className="ev-length">{eventLength(event, report, period)}</span>
         <ChevronDown className="ev-chevron size-4" aria-hidden="true" />
