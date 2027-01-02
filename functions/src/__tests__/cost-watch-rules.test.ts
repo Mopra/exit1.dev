@@ -49,6 +49,33 @@ test("free tier: warns once, on the day the projection crosses", () => {
   assert.equal(findFreeTierRisks([{ ...base, used: 500, usedDayBefore: 300, daysElapsed: 15 }]).length, 1);
 });
 
+test("free tier: a forecast over on day 1 waits, then warns once on day 2", () => {
+  const base = { name: "x", unit: "GB", limit: 1100, daysInMonth: 31 };
+  const day1 = findFreeTierRisks([{ ...base, used: 60, usedDayBefore: 0, daysElapsed: 1 }]);
+  const day2 = findFreeTierRisks([{ ...base, used: 120, usedDayBefore: 60, daysElapsed: 2 }]);
+  const day3 = findFreeTierRisks([{ ...base, used: 180, usedDayBefore: 120, daysElapsed: 3 }]);
+  assert.deepEqual([day1.length, day2.length, day3.length], [0, 1, 0]);
+});
+
+test("free tier: one busy first day followed by a normal one never warns", () => {
+  const base = { name: "x", unit: "GB", limit: 1100, daysInMonth: 31 };
+  assert.deepEqual(findFreeTierRisks([{ ...base, used: 40, usedDayBefore: 0, daysElapsed: 1 }]), []);
+  assert.deepEqual(findFreeTierRisks([{ ...base, used: 50, usedDayBefore: 40, daysElapsed: 2 }]), []);
+});
+
+test("free tier: a forecast that first crosses on day 3 warns on day 3", () => {
+  const f = findFreeTierRisks([{ name: "x", unit: "GB", limit: 1100, daysInMonth: 31, used: 150, usedDayBefore: 40, daysElapsed: 3 }]);
+  assert.equal(f.length, 1);
+});
+
+test("free tier: used up on day 1 warns at once, and not again on day 2", () => {
+  const base = { name: "x", unit: "GB", limit: 1100, daysInMonth: 31 };
+  const day1 = findFreeTierRisks([{ ...base, used: 1100, usedDayBefore: 0, daysElapsed: 1 }]);
+  assert.equal(day1.length, 1);
+  assert.match(day1[0].message, /already used up/);
+  assert.deepEqual(findFreeTierRisks([{ ...base, used: 1200, usedDayBefore: 1100, daysElapsed: 2 }]), []);
+});
+
 test("free tier: quiet with headroom", () => {
   assert.deepEqual(findFreeTierRisks([{ name: "x", unit: "GB", used: 300, limit: 1100, daysElapsed: 15, daysInMonth: 30 }]), []);
 });

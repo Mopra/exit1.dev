@@ -45,6 +45,8 @@ export const SPIKE_RATIO = 2;
 export const MIN_DAILY_DELTA: Record<CostUnit, number> = { DKK: 0.5, GB: 5 };
 /** Warn once the month is projected to use this share of a free tier. */
 export const FREE_TIER_WARN_SHARE = 0.9;
+/** One day says too little about a whole month, so a forecast needs this many complete days. */
+export const FREE_TIER_MIN_FORECAST_DAYS = 2;
 
 const fmt = (n: number, unit: string) =>
   `${n >= 100 ? Math.round(n).toLocaleString("en-US") : n.toFixed(n >= 10 ? 1 : 2)} ${unit}`;
@@ -76,16 +78,21 @@ export function findSpikes(series: CostSeries[]): CostFinding[] {
   return out;
 }
 
+/** Does this usage call for a warning? Used up is a fact and counts from day 1, a forecast does not. */
+function isFreeTierAtRisk(used: number, daysElapsed: number, t: FreeTierUsage): boolean {
+  if (used >= t.limit) return true;
+  if (daysElapsed < FREE_TIER_MIN_FORECAST_DAYS) return false;
+  return (used / daysElapsed) * t.daysInMonth >= FREE_TIER_WARN_SHARE * t.limit;
+}
+
 export function findFreeTierRisks(tiers: FreeTierUsage[]): CostFinding[] {
   const out: CostFinding[] = [];
   for (const t of tiers) {
     if (t.daysElapsed <= 0 || t.used <= 0) continue;
+    if (!isFreeTierAtRisk(t.used, t.daysElapsed, t)) continue;
+    // Already warned: the same rule, applied to the day before, fired then.
+    if (t.usedDayBefore !== undefined && t.daysElapsed > 1 && isFreeTierAtRisk(t.usedDayBefore, t.daysElapsed - 1, t)) continue;
     const projected = (t.used / t.daysElapsed) * t.daysInMonth;
-    if (projected < FREE_TIER_WARN_SHARE * t.limit) continue;
-    if (t.usedDayBefore !== undefined && t.daysElapsed > 1) {
-      const projectedBefore = (t.usedDayBefore / (t.daysElapsed - 1)) * t.daysInMonth;
-      if (projectedBefore >= FREE_TIER_WARN_SHARE * t.limit) continue;
-    }
     const runsOutDay = Math.ceil((t.limit / t.used) * t.daysElapsed);
     const when = t.used >= t.limit
       ? "already used up"
