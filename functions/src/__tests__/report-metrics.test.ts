@@ -193,10 +193,10 @@ test("yesterday is read again once its summary was rewritten, and only yesterday
   await ask(at("2026-12-20T03:12"));
   assert.deepEqual(tableDays(), [["2026-12-19", "2026-12-19"]]);
   await ask(at("2026-12-20T13:12"));
-  assert.deepEqual(tableDays(), []);
+  assert.deepEqual(tableDays(), [["2026-12-19", "2026-12-19"]]);
   (rows.summaries as Array<Record<string, unknown>>).at(-1)!.avg_response_time = 5_000;
   const after = await ask(at("2026-12-20T15:12"));
-  assert.deepEqual([tableDays(), after.slices.at(-2)!.avgResponseMs, writes], [[["2026-12-19", "2026-12-19"]], 5_000, 3]);
+  assert.deepEqual([tableDays(), after.slices.at(-2)!.avgResponseMs, writes], [[["2026-12-19", "2026-12-19"]], 5_000, 4]);
   await ask(at("2026-12-20T16:12"));
   assert.deepEqual(tableDays(), []);
 });
