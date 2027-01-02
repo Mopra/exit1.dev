@@ -20,6 +20,7 @@ export const DEFAULT_HISTORY_LOOKBACK_MS = shared.DEFAULT_HISTORY_LOOKBACK_MS;
 export const resolveHistoryStart = shared.resolveHistoryStart;
 export type { BigQueryCheckHistoryRow, BigQueryLatestStatusRow, DailySummary, BatchDailySummary } from './bigquery-history';
 export const getCheckHistory = history.getCheckHistory;
+export const getCheckHistoryTablePage = history.getCheckHistoryTablePage;
 export const getUserCheckHistoryForExport = history.getUserCheckHistoryForExport;
 export const getCheckHistoryDailySummary = history.getCheckHistoryDailySummary;
 export const getCheckHistoryCount = history.getCheckHistoryCount;

@@ -10,7 +10,7 @@ import { PageHeader, PageContainer } from '../components/layout';
 import SlideOut from '../components/ui/slide-out';
 import { Database } from 'lucide-react';
 import { formatResponseTime } from '../utils/formatters.tsx';
-import type { CheckHistory, ManualLogEntry } from '../api/types';
+import type { ManualLogEntry } from '../api/types';
 import type { LogEntry } from '../types/log-entry';
 import { apiClient } from '../api/client';
 import { useChecks } from '../hooks/useChecks';
@@ -32,6 +32,8 @@ import { toast } from 'sonner';
 import { csvRow } from '../lib/csv';
 import { LOG_EXPORT_HEADERS, LOG_EXPORT_WIDTHS, MAX_EXPORT_ROWS, logExportRow } from '../lib/logs-export';
 import { calendarDayKey } from '../lib/date-range-pick';
+import { formatSiteTime, toLogEntry } from '../lib/logs-entry';
+import { cacheLogPage, emptyListCoversLastDay, getCachedLogPage, shareRequest } from '../lib/logs-cache';
 
 // Mutable copy for prop passing (avoids creating a new array every render)
 
@@ -74,10 +76,7 @@ const LogAuditChips: React.FC<{ item: LogEntry }> = ({ item }) => {
             <TooltipTrigger asChild>
               <span
                 className={`inline-flex items-center justify-center rounded border px-1 py-0.5 ${
-                  // peer_reachable / peer_status are not in MINIMAL_HISTORY_COLUMNS,
-                  // so on the list view they're typically undefined. Fall back
-                  // to a neutral "peer consulted" color and let the detail
-                  // sheet render the real peer outcome.
+                  // Older rows can lack the peer's answer: those get a neutral color.
                   item.peerStatus === 'online'
                     ? 'border-primary/30 bg-primary/10 text-primary'
                     : item.peerReachable === false
@@ -456,6 +455,9 @@ const LogsBigQuery: React.FC = () => {
     ].join('|');
   }, [websiteFilter, statusFilter, debouncedSearchTerm, dateRange, customStartDate, customEndDate]);
   const lastFiltersKeyRef = React.useRef<string>('');
+  /** The filters and page on screen, and those the rows in logEntries were read for. */
+  const viewKey = `${filtersKey}|${currentPage}`;
+  const [loadedViewKey, setLoadedViewKey] = useState<string | null>(null);
   
   // Date range for calendar
   const [calendarDateRange, setCalendarDateRange] = useState<DateRange | undefined>(undefined);
@@ -483,10 +485,6 @@ const LogsBigQuery: React.FC = () => {
   const [totalPages, setTotalPages] = useState<number>(0);
   const [totalLogs, setTotalLogs] = useState<number>(0);
   
-  // Cache for paginated data (only cache current page)
-  const [pageCache, setPageCache] = useState<Map<string, { data: LogEntry[], timestamp: number, page: number, totalPages: number, totalLogs: number }>>(new Map());
-  const pageCacheRef = React.useRef(pageCache);
-  React.useEffect(() => { pageCacheRef.current = pageCache; }, [pageCache]);
   /** Counts the fetches, so only the newest one may fill the page. */
   const latestFetchRef = React.useRef(0);
 
@@ -659,23 +657,12 @@ const LogsBigQuery: React.FC = () => {
     try {
       const now = Date.now();
       const dateRangeObj = getDateRange();
-      const cacheKey = `${websiteFilter}-${currentPage}-${statusFilter}-${debouncedSearchTerm}-${dateRange}-${customStartDate}-${customEndDate}`;
+      const cacheKey = `${websiteFilter}-${currentPage}-${statusFilter}-${debouncedSearchTerm.trim()}-${dateRange}-${customStartDate}-${customEndDate}`;
 
-      // Opportunistic cache cleanup — only rebuild if any entry expired
-      let activeCache = pageCacheRef.current;
-      let hasStale = false;
-      for (const [, entry] of activeCache.entries()) {
-        if (now - entry.timestamp >= getCacheDuration(entry.page)) { hasStale = true; break; }
-      }
-      if (hasStale) {
-        activeCache = new Map([...activeCache.entries()].filter(([, e]) => now - e.timestamp < getCacheDuration(e.page)));
-        setPageCache(activeCache);
-      }
-
-      const cached = activeCache.get(cacheKey);
-      const cacheDuration = getCacheDuration(currentPage);
-      if (!forceRefresh && cached && (now - cached.timestamp) < cacheDuration) {
-        setLogEntries(cached.data);
+      const cached = forceRefresh ? undefined : getCachedLogPage(cacheKey, now);
+      if (cached) {
+        setLogEntries(cached.rows.map((entry) => toLogEntry(entry, website)));
+        setLoadedViewKey(viewKey);
         setLastDataUpdate(cached.timestamp);
         setTotalPages(cached.totalPages);
         setTotalLogs(cached.totalLogs);
@@ -683,81 +670,20 @@ const LogsBigQuery: React.FC = () => {
         return;
       }
       
-      // Fetch paginated data from BigQuery with filters
-      // includeFullDetails=true to get GEO, DNS/TLS timing, and edge metadata
-      const response = await apiClient.getCheckHistoryBigQuery(
-        websiteFilter, 
-        currentPage, 
-        itemsPerPage, 
-        debouncedSearchTerm, 
+      // Only the columns the table shows. Opening a row reads the rest (useLogDetails).
+      const response = await shareRequest(`page|${cacheKey}`, () => apiClient.getCheckHistoryTablePage(
+        websiteFilter,
+        currentPage,
+        itemsPerPage,
+        debouncedSearchTerm,
         statusFilter,
         dateRangeObj.start,
         dateRangeObj.end,
-        true // includeFullDetails - fetch all columns for log detail views
-      );
+      ));
       // The reader has moved on: a late answer must not replace what they chose since.
       if (fetchId !== latestFetchRef.current) return;
       
       if (response.success && response.data) {
-        const websiteLogs = response.data.data.map((entry: CheckHistory) => ({
-          id: entry.id,
-          websiteId: website.id,
-          websiteName: website.name,
-          websiteUrl: website.url,
-          time: formatLogTime(entry.timestamp),
-          date: formatLogDate(entry.timestamp),
-          timezone: website.timezone || undefined,
-          localTime: website.timezone ? (() => {
-            try {
-              return new Date(entry.timestamp).toLocaleTimeString('en-US', {
-                timeZone: website.timezone!,
-                hour: '2-digit',
-                minute: '2-digit',
-                second: '2-digit',
-                hour12: true,
-                timeZoneName: 'short',
-              });
-            } catch { return undefined; }
-          })() : undefined,
-          status: entry.status as LogEntry['status'],
-          statusCode: entry.statusCode,
-          responseTime: entry.responseTime,
-          dnsMs: entry.dnsMs,
-          connectMs: entry.connectMs,
-          tlsMs: entry.tlsMs,
-          ttfbMs: entry.ttfbMs,
-          error: entry.error,
-          timestamp: entry.timestamp,
-          targetHostname: entry.targetHostname,
-          targetIp: entry.targetIp,
-          targetIpsJson: entry.targetIpsJson,
-          targetIpFamily: entry.targetIpFamily,
-          targetCountry: entry.targetCountry,
-          targetRegion: entry.targetRegion,
-          targetCity: entry.targetCity,
-          targetLatitude: entry.targetLatitude,
-          targetLongitude: entry.targetLongitude,
-          targetAsn: entry.targetAsn,
-          targetOrg: entry.targetOrg,
-          targetIsp: entry.targetIsp,
-          pingTtl: entry.pingTtl,
-          cdnProvider: entry.cdnProvider,
-          edgePop: entry.edgePop,
-          edgeRayId: entry.edgeRayId,
-          edgeHeadersJson: entry.edgeHeadersJson,
-          redirectLocation: entry.redirectLocation,
-          responseBodySample: entry.responseBodySample,
-          region: entry.region,
-          peerRegion: entry.peerRegion,
-          peerStatus: entry.peerStatus,
-          peerResponseTime: entry.peerResponseTime,
-          peerStatusCode: entry.peerStatusCode,
-          peerCheckedAt: entry.peerCheckedAt,
-          peerReachable: entry.peerReachable,
-          confirmed: entry.confirmed,
-          alertSent: entry.alertSent,
-        }));
-        
         // Update pagination state - handle cost-optimized response (no total count)
         // If total is -1, we don't have a count (cost optimization) - estimate from hasNext
         const { hasNext, total } = response.data.pagination;
@@ -768,15 +694,16 @@ const LogsBigQuery: React.FC = () => {
         setTotalLogs(total);
 
         // Update cache for this page with filters
-        setPageCache(prev => new Map(prev).set(cacheKey, {
-          data: websiteLogs,
+        cacheLogPage(cacheKey, {
+          rows: response.data.data,
           timestamp: now,
           page: currentPage,
           totalPages: pages,
           totalLogs: total
-        }));
+        });
         
-        setLogEntries(websiteLogs);
+        setLogEntries(response.data.data.map((entry) => toLogEntry(entry, website)));
+        setLoadedViewKey(viewKey);
         setLastDataUpdate(now);
         setIsDataReady(true);
       } else {
@@ -852,9 +779,13 @@ const LogsBigQuery: React.FC = () => {
     }
   }, [checksLoading, websiteFilter, currentPage, statusFilter, debouncedSearchTerm, dateRange, customStartDate, customEndDate]);
 
+  // A link to another check is about to replace the remembered one: do not read that one first.
+  const linkedCheckId = searchParams.get('check');
+  const waitsForLinkedCheck = !!linkedCheckId && linkedCheckId !== websiteFilter && !!checks?.some(c => c.id === linkedCheckId);
+
   // Initial data fetch when website is selected or filters change
   useEffect(() => {
-    if (!websiteFilter || checksLoading) return;
+    if (!websiteFilter || checksLoading || waitsForLinkedCheck) return;
 
     const filtersChanged = lastFiltersKeyRef.current !== '' && lastFiltersKeyRef.current !== filtersKey;
     if (filtersChanged && currentPage !== 1) {
@@ -865,7 +796,7 @@ const LogsBigQuery: React.FC = () => {
 
     lastFiltersKeyRef.current = filtersKey;
     fetchLogsStable();
-  }, [websiteFilter, checksLoading, currentPage, filtersKey, fetchLogsStable]);
+  }, [websiteFilter, checksLoading, waitsForLinkedCheck, currentPage, filtersKey, fetchLogsStable]);
 
   useEffect(() => {
     if (!websiteFilter || checksLoading) {
@@ -908,12 +839,23 @@ const LogsBigQuery: React.FC = () => {
   }, [checks]);
 
   useEffect(() => {
-    if (!isDataReady) return;
+    // Rows of the view before this one say nothing about this one.
+    if (!isDataReady || loadedViewKey !== viewKey) return;
     if (logEntries.length > 0) return;
     if (!websiteFilter || websiteFilter === 'all') return;
     if (checksLoading) return;
+    if (emptyListCoversLastDay({
+      dateRange,
+      customRange: !!(customStartDate && customEndDate),
+      statusFilter,
+      searchTerm: debouncedSearchTerm,
+      page: currentPage,
+    })) {
+      setLastEventByWebsite(prev => new Map(prev).set(websiteFilter, { timestamp: null, fetchedAt: Date.now(), status: 'ok' }));
+      return;
+    }
     void fetchLastEventTimestamp(websiteFilter);
-  }, [isDataReady, logEntries.length, websiteFilter, checksLoading, fetchLastEventTimestamp]);
+  }, [isDataReady, loadedViewKey, viewKey, logEntries.length, websiteFilter, checksLoading, dateRange, customStartDate, customEndDate, statusFilter, debouncedSearchTerm, currentPage, fetchLastEventTimestamp]);
 
   const manualLogEntries = React.useMemo<LogEntry[]>(() => {
     if (!selectedCheck) return [];
@@ -925,18 +867,7 @@ const LogsBigQuery: React.FC = () => {
       time: formatLogTime(entry.timestamp),
       date: formatLogDate(entry.timestamp),
       timezone: selectedCheck.timezone || undefined,
-      localTime: selectedCheck.timezone ? (() => {
-        try {
-          return new Date(entry.timestamp).toLocaleTimeString('en-US', {
-            timeZone: selectedCheck.timezone!,
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hour12: true,
-            timeZoneName: 'short',
-          });
-        } catch { return undefined; }
-      })() : undefined,
+      localTime: formatSiteTime(entry.timestamp, selectedCheck.timezone),
       status: entry.status as LogEntry['status'],
       timestamp: entry.timestamp,
       isManual: true,

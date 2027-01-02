@@ -10,6 +10,7 @@ import {
   MAX_BATCH_WEBSITES,
   truncateWebsiteIds,
 } from './bigquery-shared';
+import { readsPageInTwoQueries } from './history-page-policy';
 
 export interface BigQueryCheckHistoryRow {
   id: string;
@@ -156,6 +157,39 @@ const EXPORT_HISTORY_COLUMNS = `
   peer_reachable
 `;
 
+// What the table on the Logs page shows, searches and filters on. Opening a row
+// reads the full columns for that one row. Keep in step with LogRow in
+// src/pages/LogsBigQuery.tsx.
+const TABLE_HISTORY_COLUMNS = `
+  id,
+  website_id,
+  user_id,
+  timestamp,
+  status,
+  response_time,
+  status_code,
+  error,
+  dns_ms,
+  connect_ms,
+  tls_ms,
+  ttfb_ms,
+  target_hostname,
+  target_ip,
+  target_country,
+  target_region,
+  target_city,
+  target_asn,
+  target_org,
+  cdn_provider,
+  edge_pop,
+  edge_ray_id,
+  peer_status,
+  peer_checked_at,
+  peer_reachable,
+  confirmed,
+  alert_sent
+`;
+
 export const getCheckHistory = async (
   websiteId: string,
   userId: string,
@@ -227,6 +261,88 @@ export const getCheckHistory = async (
     return rows;
   } catch (error) {
     logger.error('Error querying check history from BigQuery:', error);
+    throw error;
+  }
+};
+
+/**
+ * One page for the table on the Logs page: same rows and order as
+ * `getCheckHistory`, with TABLE_HISTORY_COLUMNS. A longer period takes two
+ * queries, because that bills far less (see readsPageInTwoQueries).
+ * Two rows with the same timestamp are both returned, so the answer can hold
+ * more than `limit` rows; `hasNext` is the truth about a next page.
+ */
+export const getCheckHistoryTablePage = async (
+  websiteId: string,
+  userId: string,
+  limit: number,
+  offset: number,
+  startDate?: number,
+  endDate?: number,
+  statusFilter?: string,
+  searchTerm?: string
+): Promise<{ rows: BigQueryCheckHistoryRow[]; hasNext: boolean }> => {
+  try {
+    const start = resolveHistoryStart(startDate, endDate);
+    const hasEnd = typeof endDate === 'number' && endDate > 0;
+    const params: Record<string, unknown> = { websiteId, userId, startDate: new Date(start) };
+    let where = `
+      WHERE website_id = @websiteId
+        AND user_id = @userId
+        AND timestamp >= @startDate`;
+    if (hasEnd) {
+      where += ` AND timestamp <= @endDate`;
+      params.endDate = new Date(endDate);
+    }
+    if (statusFilter && statusFilter !== 'all') {
+      where += ` AND status = @statusFilter`;
+      params.statusFilter = statusFilter;
+    }
+    if (searchTerm && searchTerm.trim()) {
+      where += ` AND (error LIKE @searchTerm OR status LIKE @searchTerm)`;
+      params.searchTerm = `%${searchTerm.trim()}%`;
+    }
+
+    // One row more than the page tells whether there is a next page.
+    const pageOf = async (columns: string) => {
+      const [rows] = await bigquery.query({
+        query: `
+          SELECT ${columns}
+          FROM \`exit1-dev.checks.${TABLE_ID}\`
+          ${where}
+          ORDER BY timestamp DESC
+          LIMIT @limit
+          OFFSET @offset
+        `,
+        params: { ...params, limit: limit + 1, offset },
+      });
+      return { rows: rows.slice(0, limit), hasNext: rows.length > limit };
+    };
+
+    if (!readsPageInTwoQueries(start, hasEnd ? endDate : Date.now(), limit + 1)) {
+      return await pageOf(TABLE_HISTORY_COLUMNS);
+    }
+
+    const found = await pageOf('timestamp');
+    if (found.rows.length === 0) return { rows: [], hasNext: false };
+
+    // The values go back exactly as BigQuery gave them, so none is rounded.
+    const timestamps = found.rows.map((row: { timestamp: unknown }) => row.timestamp);
+    const [rows] = await bigquery.query({
+      query: `
+        SELECT ${TABLE_HISTORY_COLUMNS}
+        FROM \`exit1-dev.checks.${TABLE_ID}\`
+        ${where}
+          AND timestamp >= @oldest
+          AND timestamp <= @newest
+          AND timestamp IN UNNEST(@timestamps)
+        ORDER BY timestamp DESC
+      `,
+      params: { ...params, timestamps, newest: timestamps[0], oldest: timestamps[timestamps.length - 1] },
+    });
+    return { rows, hasNext: found.hasNext };
+  } catch (error) {
+    logger.error('Error querying the Logs table from BigQuery:', error);
     throw error;
   }
 };

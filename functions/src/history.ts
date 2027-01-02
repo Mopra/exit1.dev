@@ -252,6 +252,9 @@ export const getCheckHistoryBigQuery = onCall({
     endDate,
     includeFullDetails = false, // New param: request full column set for detail views
     forExport = false, // The export on the Logs page: up to 10,000 rows with region columns
+    // 'table': only what the Logs table shows. The page also sends includeFullDetails,
+    // so a backend without this parameter answers with full rows.
+    columns,
   } = request.data;
   if (!websiteId) {
     throw new HttpsError("invalid-argument", "Website ID is required");
@@ -273,7 +276,7 @@ export const getCheckHistoryBigQuery = onCall({
     logger.debug(`Website ownership verified for ${websiteId}`);
 
     // Import BigQuery function
-    const { getCheckHistory } = await import('./bigquery.js');
+    const { getCheckHistory, getCheckHistoryTablePage } = await import('./bigquery.js');
 
     // Calculate offset for pagination
     const offset = (page - 1) * cappedLimit;
@@ -287,7 +290,19 @@ export const getCheckHistoryBigQuery = onCall({
 
     // COST OPTIMIZATION: Fetch limit + 1 to determine hasNext without a separate COUNT query
     // This eliminates one BigQuery query per page load
-    const history = await getCheckHistory(
+    const tablePage = columns === 'table' && forExport !== true
+      ? await getCheckHistoryTablePage(
+        websiteId,
+        uid,
+        cappedLimit,
+        offset,
+        startDate,
+        endDate,
+        statusFilter === 'all' ? undefined : statusFilter,
+        searchTerm
+      )
+      : null;
+    const history = tablePage ? tablePage.rows : await getCheckHistory(
       websiteId,
       uid,
       cappedLimit + 1, // Fetch one extra to detect if there's a next page
@@ -306,11 +321,11 @@ export const getCheckHistoryBigQuery = onCall({
     }
 
     // Determine pagination based on results
-    const hasNext = historyArray.length > cappedLimit;
+    const hasNext = tablePage ? tablePage.hasNext : historyArray.length > cappedLimit;
     const hasPrev = page > 1;
     
     // Trim to requested limit (remove the extra row used for hasNext detection)
-    const trimmedHistory = hasNext ? historyArray.slice(0, cappedLimit) : historyArray;
+    const trimmedHistory = hasNext && !tablePage ? historyArray.slice(0, cappedLimit) : historyArray;
 
     // Safely map history entries with defensive timestamp parsing
     const mappedHistory = trimmedHistory.map((entry: BigQueryCheckHistoryRow) => {

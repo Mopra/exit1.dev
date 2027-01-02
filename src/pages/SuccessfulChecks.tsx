@@ -12,6 +12,7 @@ import { apiClient } from '../api/client';
 import { useChecks } from '../hooks/useChecks';
 import { useHorizontalScroll } from '../hooks/useHorizontalScroll';
 import { useStableCallback } from '../hooks/useStableCallback';
+import { hourIsSettled } from '../lib/logs-cache';
 
 interface SuccessfulCheckData {
   id: string;
@@ -40,6 +41,8 @@ const SuccessfulChecks: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastDataUpdate, setLastDataUpdate] = useState<number>(0);
+  /** When the hour on screen was last read. 0 before the first answer for it. */
+  const lastReadRef = React.useRef(0);
   const [isUpdating, setIsUpdating] = useState<boolean>(false);
   const [currentTime, setCurrentTime] = useState<number>(Date.now());
   const { handleMouseDown: handleHorizontalScroll } = useHorizontalScroll();
@@ -71,19 +74,23 @@ const SuccessfulChecks: React.FC = () => {
   // Background data fetching - doesn't show loading state
   const fetchDataInBackground = React.useCallback(async () => {
     if (!website) return;
+
+    // Calculate the hour start and end timestamps
+    const hourStart = new Date(timestampNumber);
+    hourStart.setMinutes(0, 0, 0);
+    const hourEnd = new Date(hourStart);
+    hourEnd.setHours(hourStart.getHours() + 1);
+
+    const startTime = hourStart.getTime();
+    const endTime = hourEnd.getTime();
+
+    // An hour that is over gets no new results, so reading it again is wasted.
+    if (hourIsSettled(endTime, lastReadRef.current)) return;
     
     setIsUpdating(true);
     const fetchStartTime = Date.now();
     
     try {
-      // Calculate the hour start and end timestamps
-      const hourStart = new Date(timestampNumber);
-      hourStart.setMinutes(0, 0, 0);
-      const hourEnd = new Date(hourStart);
-      hourEnd.setHours(hourStart.getHours() + 1);
-      
-      const startTime = hourStart.getTime();
-      const endTime = hourEnd.getTime();
       
       // Fetch check history for the specific hour using BigQuery
       const response = await apiClient.getCheckHistoryBigQuery(
@@ -122,6 +129,7 @@ const SuccessfulChecks: React.FC = () => {
         
         setSuccessfulChecks(hourSuccessfulChecks);
         setLastDataUpdate(fetchStartTime);
+        lastReadRef.current = fetchStartTime;
       }
     } catch (error) {
       console.error('Error fetching data in background:', error);
@@ -135,6 +143,8 @@ const SuccessfulChecks: React.FC = () => {
   const fetchSuccessfulChecks = async () => {
     if (!website) return;
     
+    const readAt = Date.now();
+    lastReadRef.current = 0;
     setLoading(true);
     setError(null);
     
@@ -185,6 +195,7 @@ const SuccessfulChecks: React.FC = () => {
         
         setSuccessfulChecks(hourSuccessfulChecks);
         setLastDataUpdate(Date.now());
+        lastReadRef.current = readAt;
       } else {
         setError(response.error || 'Failed to fetch successful checks');
       }

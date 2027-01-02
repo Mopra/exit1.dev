@@ -11,6 +11,7 @@ import { CopyGlyph, useCopiedKey } from '../ui/CopyGlyph';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../ui/Tooltip";
 import { formatLogDateTime } from '../../lib/logs-view';
 import { apiClient } from '../../api/client';
+import { useLogDetails } from '../../hooks/useLogDetails';
 import type { LogNote } from '../../api/types';
 import type { LogEntry } from '../../types/log-entry';
 import { toast } from 'sonner';
@@ -28,11 +29,16 @@ interface LogDetailsSheetProps {
 export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
   isOpen,
   onClose,
-  logEntry,
+  logEntry: row,
   defaultTab = 'details',
   autoFocusTextarea = false
 }) => {
   const { tier, pro: canComment } = usePlan();
+  const { entry: logEntry, loading: detailsLoading, error: detailsError, retry: retryDetails } = useLogDetails(row, isOpen);
+  // Copying waits for every column, so a copy is never half a record.
+  const isPartial = detailsLoading || !!detailsError;
+  const websiteId = logEntry?.websiteId;
+  const logId = logEntry?.id;
   const [noteText, setNoteText] = React.useState('');
   const [notes, setNotes] = React.useState<LogNote[]>([]);
   const [notesLoading, setNotesLoading] = React.useState(false);
@@ -81,7 +87,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
   React.useEffect(() => {
     let isActive = true;
     const loadNotes = async () => {
-      if (!isOpen || !logEntry) {
+      if (!isOpen || !websiteId || !logId) {
         setNotes([]);
         setNotesLoading(false);
         setNotesError(null);
@@ -90,7 +96,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
 
       setNotesLoading(true);
       setNotesError(null);
-      const response = await apiClient.getLogNotes(logEntry.websiteId, logEntry.id);
+      const response = await apiClient.getLogNotes(websiteId, logId);
       if (!isActive) return;
 
       if (response.success && response.data) {
@@ -113,7 +119,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
     return () => {
       isActive = false;
     };
-  }, [isOpen, logEntry]);
+  }, [isOpen, websiteId, logId]);
 
   const [copiedKey, markCopied] = useCopiedKey();
   const handleCopy = async (key: string, text: string) => {
@@ -315,6 +321,18 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
     }
   };
 
+  const detailsNotice = detailsError ? (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3">
+      <span className="text-sm text-destructive">The full details did not load. {detailsError}</span>
+      <Button variant="outline" size="sm" onClick={retryDetails} className="h-8 cursor-pointer">Try again</Button>
+    </div>
+  ) : detailsLoading ? (
+    <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+      <Spinner size="sm" className="text-muted-foreground" />
+      Loading full details...
+    </div>
+  ) : null;
+
   return (
     <Sheet open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
       <SheetContent side="right" className="w-full max-w-full sm:max-w-lg md:max-w-xl p-0">
@@ -353,6 +371,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
                           variant="outline"
                           size="sm"
                           aria-label="Copy all details"
+                          disabled={isPartial}
                           onClick={() => handleCopy('c1', copyRowData(logEntry))}
                           className="h-8 px-2 cursor-pointer"
                         >
@@ -528,6 +547,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
                 </TabsContent>
 
                 <TabsContent value="details" className="mt-4 space-y-4">
+                  {detailsNotice}
                   {logEntry ? (
                     <div className="space-y-4">
                       {logEntry.isManual && (
@@ -672,7 +692,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
                         <div className="rounded-lg p-3 sm:p-4 bg-neutral-900/30 border border-neutral-800/50 space-y-3">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <h3 className="text-sm font-medium text-foreground">Target</h3>
-                            {(logEntry.targetIp || logEntry.edgeHeadersJson) && (
+                            {!isPartial && (logEntry.targetIp || logEntry.edgeHeadersJson) && (
                               <Button
                                 variant="ghost"
                                 size="sm"
@@ -859,7 +879,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
                       )}
 
                       {/* Phase 2 multi-region: Region + peer-confirmation drilldown */}
-                      {(logEntry.region || logEntry.peerCheckedAt != null) && (
+                      {!isPartial && (logEntry.region || logEntry.peerCheckedAt != null) && (
                         <div className="rounded-lg p-3 sm:p-4 bg-neutral-900/30 border border-neutral-800/50 space-y-3">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <h3 className="text-sm font-medium text-foreground">Region & peer confirmation</h3>
@@ -921,7 +941,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
                 </TabsContent>
 
                 <TabsContent value="raw" className="mt-4 space-y-4">
-                  {logEntry ? (
+                  {detailsNotice ?? (logEntry ? (
                     <div className="rounded-lg p-3 sm:p-4 bg-neutral-900/30 border border-neutral-800/50 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <h3 className="text-sm font-medium text-foreground">Raw Data</h3>
@@ -943,7 +963,7 @@ export const LogDetailsSheet: React.FC<LogDetailsSheetProps> = ({
                     </div>
                   ) : (
                     <div className="text-sm text-muted-foreground">No details</div>
-                  )}
+                  ))}
                 </TabsContent>
               </Tabs>
             </div>

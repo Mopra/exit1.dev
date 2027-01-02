@@ -288,6 +288,37 @@ export class Exit1ApiClient {
     );
   }
 
+  /**
+   * One page for the Logs table: only the columns it shows. A backend that does
+   * not know `columns` yet reads includeFullDetails and answers with full rows.
+   */
+  getCheckHistoryTablePage(
+    websiteId: string,
+    page: number,
+    limit: number,
+    searchTerm: string,
+    statusFilter: string,
+    startDate: number,
+    endDate: number,
+  ) {
+    return this.callUnwrap<PaginatedResponse<CheckHistory>>(
+      "getCheckHistoryBigQuery",
+      { websiteId, page, limit, searchTerm, statusFilter, startDate, endDate, includeFullDetails: true, columns: 'table' },
+      'Failed to get BigQuery check history',
+      Exit1ApiClient.BQ_ERRORS,
+    );
+  }
+
+  /** One check result with every column. Reads only the day it was recorded on. */
+  async getCheckHistoryEntry(websiteId: string, id: string, timestamp: number): Promise<ApiResponse<CheckHistory>> {
+    const response = await this.getCheckHistoryBigQuery(websiteId, 1, 25, '', 'all', timestamp, timestamp + 1, true);
+    if (!response.success || !response.data) {
+      return { success: false, error: response.error || 'Failed to load the details' };
+    }
+    const entry = response.data.data.find((item) => item.id === id);
+    return entry ? { success: true, data: entry } : { success: false, error: 'This result could not be found' };
+  }
+
   getCheckHistoryDailySummary(websiteId: string, startDate: number, endDate: number) {
     return this.callUnwrap<PaginatedResponse<CheckHistory>>(
       "getCheckHistoryDailySummary",

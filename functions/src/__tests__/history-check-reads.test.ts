@@ -112,7 +112,7 @@ Object.assign(firestore, {
 const bigQueryCalls: Array<{ name: string; args: unknown[] }> = [];
 const answers = new Map<string, unknown>();
 for (const name of [
-  "getCheckHistory", "getUptimeFromDailySummaries", "getPreAggregatedDailySummary",
+  "getCheckHistory", "getCheckHistoryTablePage", "getUptimeFromDailySummaries", "getPreAggregatedDailySummary",
   "getCheckHistoryForStats", "listAccountsWithOldHistory", "listAccountsWithOldSummaries", "purgeOldCheckHistory",
   "purgeOldDailySummaries", "listAccountsWithOldReports", "purgeOldReports",
 ]) {
@@ -407,6 +407,33 @@ test("getCheckHistoryBigQuery: a page view passes its arguments on as before", a
   // A caller cannot reach the export columns without the export's limits.
   await call(history.getCheckHistoryBigQuery, "owner-page", { websiteId: "c1", ...RANGE, includeFullDetails: "export" });
   assert.equal(bigQueryCalls[1].args[8], true);
+});
+
+test("getCheckHistoryBigQuery: the Logs table asks for its own columns, after the same ownership check", async () => {
+  put("checks", "c1", { userId: "owner-table" });
+  const row = (id: string) => ({
+    id, website_id: "c1", user_id: "owner-table", timestamp: { value: new Date(RANGE.endDate).toISOString() },
+    status: "online", target_ip: "192.0.2.1", confirmed: true,
+  });
+  // Three rows for a page of two: two of them share a timestamp, and both must be shown.
+  stubBigQuery("getCheckHistoryTablePage", { rows: [row("a"), row("b"), row("c")], hasNext: true });
+  const ask = { websiteId: "c1", ...RANGE, limit: 2, page: 3, statusFilter: "online", searchTerm: "x", includeFullDetails: true, columns: "table" };
+  const reply = await call(history.getCheckHistoryBigQuery, "owner-table", ask) as HistoryReply;
+  assert.deepEqual(bigQueryCalls.map(({ name }) => name), ["getCheckHistoryTablePage"]);
+  assert.deepEqual(bigQueryCalls[0].args, ["c1", "owner-table", 2, 4, RANGE.startDate, RANGE.endDate, "online", "x"]);
+  assert.deepEqual(reply.data.data.map((entry) => entry.id), ["a", "b", "c"]);
+  assert.equal(reply.data.data[0].targetIp, "192.0.2.1");
+  assert.equal(reply.data.pagination.hasNext, true);
+  await assert.rejects(call(history.getCheckHistoryBigQuery, "stranger", ask), { code: "permission-denied" });
+  assert.equal(bigQueryCalls.length, 1);
+});
+
+test("getCheckHistoryBigQuery: an export never gets the table's short rows", async () => {
+  put("checks", "c1", { userId: "owner-both" });
+  put("users", "owner-both", { tier: "free", subscribedPlanKey: "free_user", tierSource: "clerk", tierUpdatedAt: Date.now() });
+  stubBigQuery("getCheckHistory", []);
+  await call(history.getCheckHistoryBigQuery, "owner-both", { websiteId: "c1", ...RANGE, forExport: true, columns: "table" });
+  assert.deepEqual(bigQueryCalls.map(({ name, args }) => [name, args[8]]), [["getCheckHistory", "export"]]);
 });
 
 test("getCheckHistoryBigQuery: exports have their own limit of 5 a minute per check", async () => {
