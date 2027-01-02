@@ -3,7 +3,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { registerHooks } from "node:module"
 
-import { addingLine, isList, limitNotes, listSummary, readSiteList, roomFor } from "../site-list.ts"
+import { addingLine, importLimitNotes, isList, limitNotes, listSummary, readSiteList, roomFor } from "../site-list.ts"
 
 // The server's own rules, not a copy. functions/src writes its imports without
 // an extension, which plain node needs.
@@ -128,6 +128,20 @@ test("the limit is told in numbers, and only when it matters", () => {
     "You can add 500 sites a day. There is room for the first 500, so 200 are left out.",
   ])
   assert.equal(roomFor(room(50, 60)), 0)
+})
+
+test("an import in the free week tells what is paused after it, counting the checks that are there", () => {
+  const week = (existing: number) => ({ maxChecks: 250, existing, inFreeWeek: true })
+  const paused = "When your free week ends, the Free plan keeps 50 sites running and pauses the rest."
+  assert.deepEqual(importLimitNotes(100, week(0)), [paused])
+  assert.deepEqual(importLimitNotes(10, week(45)), [paused])
+  assert.deepEqual(importLimitNotes(10, week(40)), [])
+  assert.deepEqual(importLimitNotes(100, week(200)), [
+    "Your free week holds 250 sites. There is room for the first 50, so 50 are left out.",
+    paused,
+  ])
+  assert.deepEqual(importLimitNotes(0, week(60)), [])
+  assert.deepEqual(importLimitNotes(600, { maxChecks: 1000, existing: 300, inFreeWeek: false }), [])
 })
 
 test("a screen reader hears the start and each quarter, not every batch", () => {

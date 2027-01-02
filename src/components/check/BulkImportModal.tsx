@@ -26,7 +26,8 @@ import type { AddWebsiteRequest } from '../../api/types';
 import { trackEvent } from '../../lib/analytics';
 import { addInBatches, type BulkAddResult } from '../../lib/bulk-add';
 import { importSpeedLine, slowedLine, withDefaultInterval, withSlowerTry } from '../../lib/default-interval';
-import { ImportedAlerts, type ImportAlerts } from './ImportedAlerts';
+import { importLimitNotes } from '../../lib/site-list';
+import { ImportedAlerts,type ImportAlerts } from './ImportedAlerts';
 import { UptimeRobotImport, type ImportPlan } from './UptimeRobotImport';
 import {
   contentLooksLikeCSV,
@@ -218,6 +219,11 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
 
   const { checks: parsedItems, leftOut } = content ? parseContent() : { checks: [], leftOut: [] };
   const speed = importSpeedLine(parsedItems, plan.tier, plan.inFreeWeek);
+  const limits = importLimitNotes(parsedItems.length, {
+    maxChecks: plan.maxChecks,
+    existing: plan.existingUrls.length,
+    inFreeWeek,
+  });
   const importedIds = results.flatMap(r => (r.success && r.id ? [r.id] : []));
   const successCount = results.filter(r => r.success).length;
   const failureCount = results.filter(r => !r.success).length;
@@ -397,7 +403,9 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
                     </li>
                   )}
                 </ul>
-                {speed && <p className="mt-2 text-xs text-muted-foreground">{speed}</p>}
+                {[...(speed ? [speed] : []), ...limits].map((line) => (
+                  <p key={line} className="mt-2 text-xs text-muted-foreground">{line}</p>
+                ))}
               </div>
             )}
             {leftOut.length > 0 && (

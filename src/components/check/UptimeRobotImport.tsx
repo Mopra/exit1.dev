@@ -16,6 +16,7 @@ import {
   type ImportRow,
 } from '../../lib/uptimerobot-import';
 import { importSpeedLine } from '../../lib/default-interval';
+import { importLimitNotes } from '../../lib/site-list';
 import { nextTierWithMore, TIER_DISPLAY_NAME, type TierKey } from '../../lib/subscription';
 
 export interface ImportPlan {
@@ -152,6 +153,7 @@ function Preview({ monitors, plan, onImport, onCancel }: UptimeRobotImportProps 
   const blocked = rows.filter((r) => !r.request);
   const chosen = selectedRequests(rows, selected);
   const speed = importSpeedLine(chosen, tier, inFreeWeek);
+  const limits = importLimitNotes(chosen.length, { maxChecks, existing: existingUrls.length, inFreeWeek });
   const full = chosen.length >= room;
   const next = nextTierWithMore(tier, 'maxChecks', maxChecks);
   const planIsTheLimit = maxChecks - existingUrls.length <= MAX_IMPORT_PER_DAY;
@@ -225,7 +227,9 @@ function Preview({ monitors, plan, onImport, onCancel }: UptimeRobotImportProps 
         ))}
       </ul>
 
-      {speed && <p className="text-xs text-muted-foreground">{speed}</p>}
+      {[...(speed ? [speed] : []), ...limits].map((line) => (
+        <p key={line} className="text-xs text-muted-foreground">{line}</p>
+      ))}
       <p className="text-xs text-muted-foreground">
         Not brought over: history, alert contacts, tags, groups, status pages and maintenance windows.
         We judge the first answer from an address and do not follow redirects. A certificate that is not valid

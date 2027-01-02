@@ -1,5 +1,5 @@
 import type { AddWebsiteRequest } from "../api/types.ts"
-import type { SendBatch } from "./bulk-add.ts"
+import { sendRows, type SendBatch } from "./bulk-add.ts"
 import { getMinCheckIntervalSecondsForTier, type TierKey } from "./subscription.ts"
 
 /**
@@ -49,7 +49,8 @@ export function withDefaultInterval<T extends AddWebsiteRequest>(rows: T[], tier
  */
 export function slowerAfterRefusal(error: string | undefined, minutes: number): number | null {
   // validateCheckFrequencyForTier in functions/src/config.ts words it this way.
-  const tooShort = /check interval too short/i.test(error ?? "")
+  // DNS checks have a refusal of their own, which Free's speed does not solve.
+  const tooShort = /(?<!DNS )check interval too short/i.test(error ?? "")
   return tooShort && minutes < FREE_SECONDS / 60 ? FREE_SECONDS / 60 : null
 }
 
@@ -69,11 +70,11 @@ export function withSlowerTry(send: SendBatch, fastestSeconds: number, onSlowed:
       return slower === null ? [] : [{ i, row: { ...batch[i], checkFrequency: slower } }]
     })
     if (again.length === 0) return answer
-    const second = await send(again.map(({ row }) => row))
+    // A lost reply is told as one: the sites may be there, so "too short" would be wrong.
+    const second = await sendRows(again.map(({ row }) => row), send)
     const merged = [...results]
     again.forEach(({ i }, n) => {
-      const result = second.success ? second.data?.results?.[n] : undefined
-      if (result) merged[i] = result
+      if (second[n]) merged[i] = second[n]
     })
     if (again.some(({ i }) => merged[i].success)) onSlowed()
     return { ...answer, data: { results: merged } }

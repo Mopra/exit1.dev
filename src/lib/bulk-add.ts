@@ -30,7 +30,22 @@ export type SendBatch = (batch: AddWebsiteRequest[]) => Promise<{
   code?: string;
 }>;
 
-/** One result per item, in order. Never throws: a failed call becomes failed rows. */
+/** One call, one result per row. Never throws: a failed call becomes failed rows. */
+export async function sendRows(batch: AddWebsiteRequest[], send: SendBatch): Promise<BulkAddResult[]> {
+  const allFailed = (error: string, noAnswer: boolean) =>
+    batch.map(({ url, name }): BulkAddResult => ({ url, name, success: false, error, ...(noAnswer ? { noAnswer } : {}) }));
+  try {
+    const answer = await send(batch);
+    return answer.success && answer.data?.results
+      ? answer.data.results.map(({ id, url, name, success, error, noAnswer }) =>
+        ({ id, url, name, success, error, ...(noAnswer ? { noAnswer } : {}) }))
+      : allFailed(answer.error || 'Bulk import failed', NO_ANSWER_CODES.has(answer.code?.replace('functions/', '') ?? ''));
+  } catch (error) {
+    return allFailed(error instanceof Error ? error.message : 'Unknown error', true);
+  }
+}
+
+/** One result per item, in order. */
 export async function addInBatches(
   items: AddWebsiteRequest[],
   send: SendBatch,
@@ -39,16 +54,7 @@ export async function addInBatches(
   const results: BulkAddResult[] = [];
   for (let start = 0; start < items.length; start += BULK_ADD_BATCH_SIZE) {
     const batch = items.slice(start, start + BULK_ADD_BATCH_SIZE);
-    const allFailed = (error: string, noAnswer: boolean) =>
-      batch.map(({ url, name }): BulkAddResult => ({ url, name, success: false, error, ...(noAnswer ? { noAnswer } : {}) }));
-    try {
-      const answer = await send(batch);
-      results.push(...(answer.success && answer.data?.results
-        ? answer.data.results.map(({ id, url, name, success, error }) => ({ id, url, name, success, error }))
-        : allFailed(answer.error || 'Bulk import failed', NO_ANSWER_CODES.has(answer.code?.replace('functions/', '') ?? ''))));
-    } catch (error) {
-      results.push(...allFailed(error instanceof Error ? error.message : 'Unknown error', true));
-    }
+    results.push(...await sendRows(batch, send));
     onProgress?.([...results], Math.min(start + batch.length, items.length));
   }
   return results;

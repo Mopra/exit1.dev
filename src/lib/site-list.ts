@@ -2,7 +2,8 @@ import { nameFromUrl, parseCSVLine, readAddress, type ParsedCheck } from './bulk
 import { hostOf } from './monitor-host.ts';
 import { MONITOR_ADDRESS_TITLES, NOT_CERTAIN, hasOtherPort, markedRow, oneHost, readMonitorRow, sheetTypes, type HeldRow, type MonitorRow } from './site-list-types.ts';
 import { cleanAddress, hasScheme, isOneAddress, mentionsAddress, quotedAddress, readCells, type Cell } from './site-list-rows.ts';
-import { addressKey } from './uptimerobot-import.ts';
+import { getTierLimits } from './subscription.ts';
+import { addressKey, MAX_IMPORT_PER_DAY } from './uptimerobot-import.ts';
 import { CHECK_NAME_MAX_LENGTH } from '../../functions/src/check-name.ts';
 
 /**
@@ -273,4 +274,17 @@ export function limitNotes(
     notes.push(`When your free week ends, the Free plan keeps ${freeWeek.keeps} sites running and pauses the rest.`);
   }
   return notes;
+}
+
+/** The same for an import on the Checks page. Only the free week has something to tell there. */
+export function importLimitNotes(
+  found: number,
+  { maxChecks, existing, inFreeWeek }: { maxChecks: number; existing: number; inFreeWeek: boolean },
+): string[] {
+  if (!inFreeWeek || found === 0) return [];
+  return limitNotes(
+    found,
+    { maxChecks, maxPerDay: MAX_IMPORT_PER_DAY, added: existing },
+    { keeps: getTierLimits('free').maxChecks },
+  );
 }

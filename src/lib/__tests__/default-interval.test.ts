@@ -3,6 +3,7 @@ import { registerHooks } from "node:module"
 import test from "node:test"
 import assert from "node:assert/strict"
 
+import { addInBatches } from "../bulk-add.ts"
 import type { TierKey } from "../subscription.ts"
 import {
   DEFAULT_MINUTES,
@@ -76,6 +77,25 @@ test("the server's own refusal leads to Free's speed, and nothing else does", ()
   assert.equal(slowerAfterRefusal(refusal, 5), null)
   assert.equal(slowerAfterRefusal("URL validation failed", 1), null)
   assert.equal(slowerAfterRefusal(undefined, 1), null)
+  // checkIntervalError in functions/src/check-limits-policy.ts.
+  assert.equal(slowerAfterRefusal("DNS check interval too short. Minimum for your plan: 5 minutes.", 1), null)
+})
+
+test("a second try without an answer is told as that, not as a refused speed", async () => {
+  const refused = CONFIG.validateCheckFrequencyForTier(1, "free").reason
+  const rows = [{ url: "a", name: "a", checkFrequency: 1 }, { url: "b", name: "b", checkFrequency: 10 }]
+  const first = { success: true, data: { results: [{ url: "a", success: false, error: refused }, { url: "b", success: true }] } }
+  const lost = async () => { throw new Error("network") }
+  const noReply = async () => ({ success: false, error: "internal", code: "functions/internal" })
+  const limited = async () => ({ success: false, error: "Too many requests", code: "functions/resource-exhausted" })
+  for (const [second, error, noAnswer] of [
+    [lost, "network", true], [noReply, "internal", true], [limited, "Too many requests", undefined],
+  ] as const) {
+    let calls = 0
+    const send = withSlowerTry(async () => (calls++ === 0 ? first : second()), 30, () => assert.fail("nothing was slowed"))
+    const results = await addInBatches(rows, send)
+    assert.deepEqual(results.map((r) => [r.success, r.error, r.noAnswer]), [[false, error, noAnswer], [true, undefined, undefined]])
+  }
 })
 
 test("a list sent just after the free week is added at Free's speed, in the same order", async () => {
