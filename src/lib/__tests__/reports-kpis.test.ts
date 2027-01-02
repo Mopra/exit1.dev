@@ -225,13 +225,13 @@ test("an average below 1 ms is never 0 ms, and no answers is no number", () => {
 });
 
 test("the tooltip stands beside its point and inside the chart", () => {
-  for (const width of [300, 1150]) for (const count of [7, 30, 90]) {
+  for (const width of [300, 308, 700, 1150]) for (const count of [1, 2, 7, 24, 30, 90]) {
     const a = axisOf(count, width, 56, 8);
     for (let i = 0; i < count; i++) {
       const tip = tipOf(a, i, width);
-      assert.ok(tip.maxWidth >= 110, `${width} ${count} ${i}: ${tip.maxWidth}`);
-      if (tip.left !== undefined) assert.ok(tip.left > xOf(a, i) && Math.abs(tip.left + tip.maxWidth - width) < 1e-6);
-      else assert.ok(width - tip.right! < xOf(a, i) && Math.abs(width - tip.right! - tip.maxWidth) < 1e-6);
+      assert.ok(tip.maxWidth >= 140 && tip.maxWidth <= width, `${width} ${count} ${i}: ${tip.maxWidth}`);
+      if (tip.left !== undefined) assert.ok(tip.left >= xOf(a, i) && Math.abs(tip.left + tip.maxWidth - width) < 1e-6);
+      else assert.ok(width - tip.right! <= xOf(a, i) && Math.abs(width - tip.right! - tip.maxWidth) < 1e-6);
     }
   }
 });
