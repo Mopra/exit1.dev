@@ -40,11 +40,12 @@ export interface KeptDays extends UptimeSpan {
 
 /**
  * check_daily_summaries gets a day again after it ended: the jobs of 02:00 and
- * 14:00 UTC (runDailySummaryAggregation), with half an hour to finish. A last day
+ * 14:00 UTC (runDailySummaryAggregation), with half an hour to finish. A 02:00 run
+ * that dies is picked up again when its lease ends at 02:30, hence 03:30. A last day
  * read before one of these moments is read again after it. check_sla_daily and
  * check_report_daily do not change a day after `completeThrough`.
  */
-const SUMMARY_REWRITES_MS = [2.5 * HOUR_MS, 14.5 * HOUR_MS];
+const SUMMARY_REWRITES_MS = [2.5 * HOUR_MS, 3.5 * HOUR_MS, 14.5 * HOUR_MS];
 
 /** Up to where the kept days still say what the tables say. */
 export function trustedEndMs(kept: KeptDays, nowMs: number): number {

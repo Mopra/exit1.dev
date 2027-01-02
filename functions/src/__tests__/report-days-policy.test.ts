@@ -32,7 +32,9 @@ test("the last day is trusted until its summary is written again", () => {
   const last = (readAt: string, now: string) => key(trustedEndMs(kept(readAt), at(now)) - 1);
   assert.equal(last("2026-12-20T02:12", "2026-12-20T02:29"), "2026-12-19");
   assert.equal(last("2026-12-20T02:12", "2026-12-20T02:30"), "2026-12-18");
-  assert.equal(last("2026-12-20T02:31", "2026-12-20T14:29"), "2026-12-19");
+  assert.equal(last("2026-12-20T02:31", "2026-12-20T03:29"), "2026-12-19");
+  assert.equal(last("2026-12-20T03:30", "2026-12-20T14:29"), "2026-12-19");
+  assert.equal(last("2026-12-20T02:31", "2026-12-20T03:30"), "2026-12-18");
   assert.equal(last("2026-12-20T02:31", "2026-12-20T14:30"), "2026-12-18");
   assert.equal(last("2026-12-20T14:30", "2026-12-21T02:00"), "2026-12-19");
 });
