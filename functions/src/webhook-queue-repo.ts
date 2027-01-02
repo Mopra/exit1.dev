@@ -98,7 +98,7 @@ export function claimAlert(doc: QueuedWebhookAlert, until: number): Promise<bool
   return wonRace(doc.ref.update({ nextAttemptAt: Timestamp.fromMillis(until) }, { lastUpdateTime: doc.updateTime }));
 }
 
-/** Let an alert wait behind the head. Does nothing when the document has changed since it was read. One write. */
+/** Move the next try of an alert. Does nothing when the document has changed since it was read. One write. */
 export function parkAlert(doc: QueuedWebhookAlert, until: number): Promise<boolean> {
   return wonRace(doc.ref.update({ nextAttemptAt: Timestamp.fromMillis(until) }, { lastUpdateTime: doc.updateTime }));
 }
@@ -119,11 +119,11 @@ export function rescheduleAlert(
  * Remove alerts that are done and wake the next one in the same commit, so a
  * restart in between cannot leave it parked. One write each.
  */
-export async function removeAlerts(done: string[], next?: QueuedWebhookAlert): Promise<void> {
+export async function removeAlerts(done: string[], next?: QueuedWebhookAlert, wakeAt = Date.now()): Promise<void> {
   const remove = (wake: boolean) => {
     const batch = getFirestore().batch();
     for (const id of done) batch.delete(queue().doc(id));
-    if (wake && next) batch.update(next.ref, { nextAttemptAt: Timestamp.now() });
+    if (wake && next) batch.update(next.ref, { nextAttemptAt: Timestamp.fromMillis(wakeAt) });
     return batch.commit();
   };
   // `next` may have been replaced by a newer alert since it was read.

@@ -25,7 +25,7 @@ import {
   WEBHOOK_BATCH_DELAY_MS,
   PER_URL_SEND_DELAY_MS,
   WEBHOOK_RETRY_BATCH_SIZE,
-  WEBHOOK_RETRY_MAX_ATTEMPTS,
+  WEBHOOK_RETRY_FOR_MS,
   WEBHOOK_CIRCUIT_BREAKER_THRESHOLD,
   WEBHOOK_RETRY_TTL_MS,
   WEBHOOK_RETRY_DRAIN_INTERVAL_MS,
@@ -35,7 +35,6 @@ import {
   emitAlertMetric,
   escapeHtml,
   maskEmail,
-  calculateDeliveryBackoff,
   webhookBackoffRemaining,
   markDeliverySuccess,
   recordDeliveryFailure,
@@ -50,7 +49,6 @@ import {
   createWebhookDeliveryId,
 } from './alert-helpers';
 import { sendTransactionalEmail } from './email-send';
-import { OWED_UP_MAX_AGE_MS } from './alert-retry-flags';
 import {
   PAGERDUTY_EVENTS_URL,
   buildPagerDutyEnvelope,
@@ -87,9 +85,13 @@ import {
 } from './webhook-queue-repo';
 import {
   countGivenUpAlert,
-  finishedOutageTooOld,
+  isFreshAlert,
+  KNOCK_AGAIN_MS,
+  lateBy,
+  mayBeTheMessage,
   planQueueEntry,
   webhookOrderKey,
+  webhookRetryDelay,
   type WaitingAlert,
 } from './webhook-queue-policy';
 
@@ -415,7 +417,7 @@ const createWebhookRetryRecord = (
     isRateLimited: rateLimited,
     createdAt: Timestamp.fromMillis(occurredAt),
     updatedAt: Timestamp.fromMillis(now),
-    nextAttemptAt: Timestamp.fromMillis(timing?.notBefore ?? now + calculateDeliveryBackoff(1, rateLimited)),
+    nextAttemptAt: Timestamp.fromMillis(timing?.notBefore ?? now + webhookRetryDelay(0, WEBHOOK_RETRY_FOR_MS)),
     expireAt: Timestamp.fromMillis(occurredAt + WEBHOOK_RETRY_TTL_MS),
   };
 };
@@ -530,7 +532,7 @@ const recordGivenUpAlert = async (webhook: WebhookSettings, error: unknown): Pro
     await ref.update({ exhaustedRetryCount: count, exhaustedCountedAt: countedAt });
     if (!switchOff) return false;
     emitAlertMetric('webhook_circuit_breaker_tripped', { webhookId: webhook.id, exhaustedRetryCount: count });
-    logger.error(`Circuit breaker tripped for webhook ${webhook.id}: no delivery for over a day`);
+    logger.error(`Circuit breaker tripped for webhook ${webhook.id}: no delivery for two days or more`);
     await stopWebhook(webhook, error, 'circuit_breaker');
     return true;
   } catch (cbError) {
@@ -539,12 +541,19 @@ const recordGivenUpAlert = async (webhook: WebhookSettings, error: unknown): Pro
   }
 };
 
+/** One line for an alert that arrives long after it happened, null for one that is on time. */
+export const lateNote = (occurredAt: number, timezone?: string | null): string | null => {
+  const late = lateBy(occurredAt, Date.now());
+  return late && `Sent late: this happened ${late} ago, at ${formatDateForCheck(new Date(occurredAt), timezone)}. Your webhook did not answer then.`;
+};
+
 /**
  * sent, refused: done with, go on with the next one.
  * failed: the receiver is down, leave the rest waiting.
+ * suspect: it failed, but that may be about this one alert (see mayBeTheMessage).
  * stopped: the webhook takes nothing more. lost: the other runner has this one.
  */
-type QueuedSendOutcome = 'sent' | 'refused' | 'failed' | 'stopped' | 'lost';
+type QueuedSendOutcome = 'sent' | 'refused' | 'failed' | 'suspect' | 'stopped' | 'lost';
 
 /** Claim one waiting alert, send it and store what came of it. */
 const sendClaimedAlert = async (
@@ -589,21 +598,22 @@ const sendClaimedAlert = async (
 
   recordDeliveryFailure(webhookFailureTracker, trackerKey, error);
   const attempt = (data.attempt ?? 1) + 1;
-  if (attempt >= WEBHOOK_RETRY_MAX_ATTEMPTS) {
-    await removeAlerts([doc.id], next);
+  const now = Date.now();
+  const age = now - data.createdAt.toMillis();
+  if (age >= WEBHOOK_RETRY_FOR_MS) {
+    await removeAlerts([doc.id], next, now + KNOCK_AGAIN_MS);
     emitAlertMetric('webhook_retry_dropped', metric);
     logger.error(`Dropping webhook retry ${data.deliveryId} after ${attempt} attempts: ${getRetryErrorMessage(error)}`);
     return (await recordGivenUpAlert(webhook, error)) ? 'stopped' : 'failed';
   }
 
-  const rateLimited = isRateLimitError(error) || data.isRateLimited === true;
   await rescheduleAlert(doc, {
     attempt,
     lastError: getRetryErrorMessage(error),
-    isRateLimited: rateLimited,
-    nextAttemptAt: Date.now() + calculateDeliveryBackoff(attempt, rateLimited),
+    isRateLimited: isRateLimitError(error),
+    nextAttemptAt: now + webhookRetryDelay(age, WEBHOOK_RETRY_FOR_MS),
   });
-  return 'failed';
+  return mayBeTheMessage(attempt, extractHttpStatus(error)) ? 'suspect' : 'failed';
 };
 
 /** The webhook as it is now, null when it takes no alerts any more. On trouble: as it was when the alert was queued. */
@@ -619,20 +629,63 @@ const currentWebhook = async (queued: WebhookSettings): Promise<WebhookSettings 
   }
 };
 
+/** Another runner has it, or its own retry is a moment away. */
+const isTakenOrSoon = (doc: QueuedWebhookAlert, now: number): boolean => {
+  const wait = doc.data().nextAttemptAt.toMillis() - now;
+  return wait > 0 && wait <= CLAIM_MS;
+};
+
+/**
+ * The receiver refuses the head but may take the others, so they get their try
+ * while the head keeps its own schedule. Ends at the first one that fails.
+ */
+const sendPastHead = async (webhookKey: string, head: QueuedWebhookAlert, webhook: WebhookSettings): Promise<'stopped' | 'done'> => {
+  const others = (await listWaitingForWebhook(webhookKey, MAX_QUEUED_SENDS_PER_RUN + 1))
+    .filter((doc) => doc.id !== head.id && doc.data().orderKey !== head.data().orderKey);
+  let sent = 0;
+  for (const doc of others) {
+    if (isTakenOrSoon(doc, Date.now())) break;
+    const outcome = await sendClaimedAlert(doc, webhook);
+    if (outcome === 'stopped') return 'stopped';
+    if (outcome !== 'sent' && outcome !== 'refused') break;
+    if (outcome === 'sent' && sent++ === 0) await updateWebhookHealthSuccess(webhook);
+  }
+  return 'done';
+};
+
+/** A live alert got through, so what still waits need not wait for its next turn. One read, at most one write. */
+const wakeWaitingAlerts = async (webhookKey: string): Promise<void> => {
+  try {
+    const [head] = await listWaitingForWebhook(webhookKey, 1);
+    const now = Date.now();
+    if (head && head.data().nextAttemptAt.toMillis() > now && !isTakenOrSoon(head, now)) await parkAlert(head, now);
+  } catch (error) {
+    logger.warn(`Could not wake the waiting alerts of ${webhookKey}`, error);
+  }
+};
+
 /**
  * Send what waits for one webhook, oldest first, until something fails or this
  * run's share is used. Returns the alert at the head when the rest has to wait
- * for it, and null when nothing has to.
+ * for it, and null when nothing has to. `knock`: a new alert came in, which is
+ * reason to try before the head's own time.
  */
-const drainWebhook = async (webhookKey: string): Promise<{ waitFor: string } | null> => {
+const drainWebhook = async (webhookKey: string, knock: boolean): Promise<{ waitFor: string } | null> => {
   let webhook: WebhookSettings | null | undefined;
   for (let sent = 0; sent < MAX_QUEUED_SENDS_PER_RUN;) {
     const [head, second] = await listWaitingForWebhook(webhookKey, 2);
     if (!head) return null;
     const data = head.data();
     const now = Date.now();
-    // In its own backoff, or being sent by the other runner right now.
-    if (data.nextAttemptAt.toMillis() > now) return { waitFor: head.id };
+    const nextAttemptAt = data.nextAttemptAt.toMillis();
+    if (nextAttemptAt > now) {
+      if (!knock || isTakenOrSoon(head, now)) return { waitFor: head.id };
+      const knockAt = data.updatedAt.toMillis() + KNOCK_AGAIN_MS;
+      if (knockAt > now) {
+        if (knockAt < nextAttemptAt) await parkAlert(head, knockAt);
+        return { waitFor: head.id };
+      }
+    }
 
     if (webhook === undefined) webhook = await currentWebhook(data.webhook);
     if (!webhook) {
@@ -644,16 +697,6 @@ const drainWebhook = async (webhookKey: string): Promise<{ waitFor: string } | n
       await removeAlerts([head.id], second);
       continue;
     }
-    if (data.channel === 'status' && data.orderKey && now - data.createdAt.toMillis() > OWED_UP_MAX_AGE_MS) {
-      const waiting = (await listWaitingForCheck(data.orderKey)).map(toWaitingAlert);
-      const upId = finishedOutageTooOld(toWaitingAlert(head), waiting, now);
-      if (upId) {
-        const rest = (await listWaitingForWebhook(webhookKey, 3)).filter((doc) => doc.id !== head.id && doc.id !== upId);
-        await removeAlerts([head.id, upId], rest[0]);
-        emitAlertMetric('webhook_finished_outage_dropped', { deliveryId: data.deliveryId });
-        continue;
-      }
-    }
 
     const outcome = await sendClaimedAlert(head, webhook, second);
     if (outcome === 'lost') return { waitFor: head.id };
@@ -662,10 +705,11 @@ const drainWebhook = async (webhookKey: string): Promise<{ waitFor: string } | n
       const [waitFor] = await listWaitingForWebhook(webhookKey, 1);
       return waitFor ? { waitFor: waitFor.id } : null;
     }
-    if (outcome === 'stopped') {
+    if (outcome === 'stopped' || (outcome === 'suspect' && (await sendPastHead(webhookKey, head, webhook)) === 'stopped')) {
       await clearWaitingForWebhook(webhookKey);
       return null;
     }
+    if (outcome === 'suspect') return { waitFor: head.id };
     // One write per run, not per alert.
     if (outcome === 'sent' && sent === 0) await updateWebhookHealthSuccess(webhook);
     sent += 1;
@@ -706,7 +750,9 @@ const drainWebhookRetryQueue = async (): Promise<void> => {
       const results = await Promise.allSettled([
         ...keys.map(async (key) => {
           drained.set(key, null);
-          drained.set(key, await drainWebhook(key));
+          const now = Date.now();
+          const knock = due.some((doc) => keyOf(doc) === key && isFreshAlert(doc.data().attempt, doc.data().createdAt.toMillis(), now));
+          drained.set(key, await drainWebhook(key, knock));
         }),
         ...legacy.map(sendLegacyAlert),
       ]);
@@ -808,6 +854,7 @@ const sendWebhookWithGuards = async (
   const backoff = webhookBackoffRemaining(webhookFailureTracker, trackerKey);
   if (backoff > 0) return waitInLine(backoff);
 
+  const wasDown = webhookFailureTracker.has(trackerKey) || webhook.lastDeliveryStatus === 'failed';
   // Serialize sends to the same URL to avoid rate limiting (e.g. Discord 429s)
   const result = await withUrlLock(webhook.url, async (): Promise<{ backoff: number } | { error?: unknown }> => {
     // The send before this one may have failed while this one stood in line.
@@ -831,6 +878,7 @@ const sendWebhookWithGuards = async (
   if (result.error === undefined) {
     emitAlertMetric('webhook_sent', { key: trackerKey, eventType: context.eventType });
     await updateWebhookHealthSuccess(webhook);
+    if (wasDown) await wakeWaitingAlerts(trackerKey);
     return 'sent';
   }
 
@@ -857,7 +905,7 @@ const sendWebhookWithGuards = async (
     return 'skipped';
   }
 
-  const notBefore = Date.now() + calculateDeliveryBackoff(1, isRateLimitError(error));
+  const notBefore = Date.now() + webhookRetryDelay(0, WEBHOOK_RETRY_FOR_MS);
   return (await queueWebhookAlert(webhook, context, waiting, { occurredAt, notBefore }, error)) ? 'queued' : 'skipped';
 };
 
@@ -1017,6 +1065,7 @@ export async function sendWebhook(
   // Error reason and target IP — especially useful for ping check diagnostics
   const errorMessage = (website.lastError && eventType === 'website_down') ? website.lastError : '';
   const targetIpMessage = website.targetIp ? `Target IP: ${website.targetIp}` : '';
+  const late = lateNote(occurredAt, website.timezone);
 
   // Pushover uses a form-encoded body to a fixed endpoint, and Telegram goes
   // through our bot, so both short-circuit the JSON.stringify pipeline below.
@@ -1043,6 +1092,7 @@ export async function sendWebhook(
     if (statusCodeMessage) lines.push(`Status Code: ${statusCodeMessage}`);
     if (errorMessage) lines.push(`Error: ${errorMessage}`);
     if (targetIpMessage) lines.push(targetIpMessage);
+    if (late) lines.push(late);
     // Previous state, matching the email body. Normalize to the same UP/DOWN
     // vocabulary as the title so "online"/"offline" don't read inconsistently.
     const prevStatus = formatPreviousStatusLabel(previousStatus);
@@ -1087,6 +1137,7 @@ export async function sendWebhook(
     if (statusCodeMessage) details.status_code = statusCodeMessage;
     if (errorMessage) details.error = errorMessage;
     if (website.targetIp) details.target_ip = website.targetIp;
+    if (late) details.note = late;
 
     payload = buildPagerDutyEnvelope({
       routingKey,
@@ -1111,6 +1162,7 @@ export async function sendWebhook(
     if (statusCodeMessage) descriptionLines.push(`Status Code: ${statusCodeMessage}`);
     if (errorMessage) descriptionLines.push(`Error: ${errorMessage}`);
     if (targetIpMessage) descriptionLines.push(targetIpMessage);
+    if (late) descriptionLines.push(late);
 
     const details: Record<string, string> = { url: website.url, previous_status: previousStatus };
     if (website.responseTime !== undefined) details.response_time_ms = String(website.responseTime);
@@ -1156,6 +1208,7 @@ export async function sendWebhook(
     if (targetIpMessage) {
       message += `\n${escapeSlack(targetIpMessage)}`;
     }
+    if (late) message += `\n${late}`;
 
     payload = { text: message };
   } else if (isDiscord) {
@@ -1183,6 +1236,7 @@ export async function sendWebhook(
     if (targetIpMessage) {
       message += `\n${targetIpMessage}`;
     }
+    if (late) message += `\n${late}`;
 
     payload = { content: message, allowed_mentions: DISCORD_NO_MENTIONS };
   } else if (isTeams) {
@@ -1223,6 +1277,7 @@ export async function sendWebhook(
           ...(statusCodeMessage ? [{ title: "Status Code", value: statusCodeMessage }] : []),
           ...(errorMessage ? [{ title: "Error", value: errorMessage }] : []),
           ...(targetIpMessage ? [{ title: "Target IP", value: website.targetIp! }] : []),
+          ...(late ? [{ title: "Note", value: late }] : []),
         ],
       },
     ];
@@ -1297,6 +1352,8 @@ export async function sendSSLWebhook(
   const isPushover = webhook.webhookType === 'pushover';
   const isTelegram = webhook.webhookType === 'telegram';
 
+  const late = lateNote(occurredAt, website.timezone);
+
   // Pushover (form-encoded, fixed endpoint) and Telegram (our bot) short-circuit.
   if (isPushover || isTelegram) {
     const credentials = isPushover ? extractPushoverCredentials(webhook.url) : null;
@@ -1310,6 +1367,7 @@ export async function sendSSLWebhook(
     if (sslCertificate.error) lines.push(`Error: ${sslCertificate.error}`);
     if (sslCertificate.daysUntilExpiry !== undefined) lines.push(`Expires in: ${sslCertificate.daysUntilExpiry} days`);
     if (sslCertificate.issuer) lines.push(`Issuer: ${sslCertificate.issuer}`);
+    if (late) lines.push(late);
     const baseUrl = process.env.FRONTEND_URL || 'https://app.exit1.dev';
     const incidentUrl = `${baseUrl}/logs?check=${encodeURIComponent(website.id)}`;
     if (!credentials) {
@@ -1346,6 +1404,7 @@ export async function sendSSLWebhook(
     if (sslCertificate.issuer) details.issuer = sslCertificate.issuer;
     if (sslCertificate.subject) details.subject = sslCertificate.subject;
     if (sslCertificate.validTo) details.valid_to = new Date(sslCertificate.validTo).toISOString();
+    if (late) details.note = late;
 
     payload = buildPagerDutyEnvelope({
       routingKey,
@@ -1366,6 +1425,7 @@ export async function sendSSLWebhook(
     if (sslCertificate.error) descriptionLines.push(`Error: ${sslCertificate.error}`);
     if (sslCertificate.daysUntilExpiry !== undefined) descriptionLines.push(`Expires in: ${sslCertificate.daysUntilExpiry} days`);
     if (sslCertificate.issuer) descriptionLines.push(`Issuer: ${sslCertificate.issuer}`);
+    if (late) descriptionLines.push(late);
 
     const details: Record<string, string> = { url: website.url };
     if (sslCertificate.error) details.error = sslCertificate.error;
@@ -1392,7 +1452,7 @@ export async function sendSSLWebhook(
     const expiryMsg = sslCertificate.daysUntilExpiry !== undefined ? `\nExpires in: ${sslCertificate.daysUntilExpiry} days` : '';
 
     payload = {
-      text: `${emoji} *${escapeSlack(website.name)}* - ${statusText}\nURL: ${escapeSlack(website.url)}\nTime: ${formatDateForCheck(new Date(occurredAt), website.timezone)}${errorMsg}${expiryMsg}`
+      text: `${emoji} *${escapeSlack(website.name)}* - ${statusText}\nURL: ${escapeSlack(website.url)}\nTime: ${formatDateForCheck(new Date(occurredAt), website.timezone)}${errorMsg}${expiryMsg}${late ? `\n${late}` : ''}`
     };
   } else if (isDiscord) {
     const emoji = eventType === 'ssl_error' ? '🔒' : '⚠️';
@@ -1401,7 +1461,7 @@ export async function sendSSLWebhook(
     const expiryMsg = sslCertificate.daysUntilExpiry !== undefined ? `\nExpires in: ${sslCertificate.daysUntilExpiry} days` : '';
 
     payload = {
-      content: `${emoji} **${website.name}** - ${statusText}\nURL: ${website.url}\nTime: ${formatDateForCheck(new Date(occurredAt), website.timezone)}${errorMsg}${expiryMsg}`,
+      content: `${emoji} **${website.name}** - ${statusText}\nURL: ${website.url}\nTime: ${formatDateForCheck(new Date(occurredAt), website.timezone)}${errorMsg}${expiryMsg}${late ? `\n${late}` : ''}`,
       allowed_mentions: DISCORD_NO_MENTIONS,
     };
   } else if (isTeams) {
@@ -1420,6 +1480,7 @@ export async function sendSSLWebhook(
     if (sslCertificate.daysUntilExpiry !== undefined) {
       facts.push({ title: "Expires in", value: `${sslCertificate.daysUntilExpiry} days` });
     }
+    if (late) facts.push({ title: "Note", value: late });
 
     payload = {
       type: "message",

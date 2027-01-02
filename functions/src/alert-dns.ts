@@ -9,6 +9,7 @@ import {
   dispatchPayloadWebhooks,
   escapeSlack,
   isTelegramChatLinked,
+  lateNote,
   postWebhook,
   registerPayloadWebhookSender,
   TELEGRAM_UNLINKED_ERROR,
@@ -144,7 +145,7 @@ async function sendDnsWebhook(webhook: WebhookSettings, payload: DnsAlertPayload
   if (webhook.webhookType === 'telegram') {
     // Send-time backstop: our bot only messages a chat this account linked.
     if (!(await isTelegramChatLinked(webhook.userId, webhook.url))) throw new Error(TELEGRAM_UNLINKED_ERROR);
-    await sendTelegramAlert(webhook.url, dnsTitle(payload), payload.changes.map(changeLine));
+    await sendTelegramAlert(webhook.url, dnsTitle(payload), messageLines(payload));
     return;
   }
   if (webhook.webhookType === 'pushover') {
@@ -163,13 +164,19 @@ const dnsTitle = (payload: DnsAlertPayload): string =>
 const changeLine = (c: DnsChange): string =>
   `${c.recordType} (${c.changeType}): ${c.previousValues.join(', ') || '(none)'} → ${c.newValues.join(', ') || '(none)'}`;
 
+/** The changes as plain lines, and when they were seen if this goes out late. */
+const messageLines = (payload: DnsAlertPayload): string[] => {
+  const late = lateNote(payload.timestamp);
+  return [...payload.changes.map(changeLine), ...(late ? [late] : [])];
+};
+
 async function sendDnsPushover(webhook: WebhookSettings, payload: DnsAlertPayload): Promise<void> {
   const credentials = extractPushoverCredentials(webhook.url);
   if (!credentials) throw new Error('Pushover webhook URL is missing token or user key');
   const form = buildPushoverFormBody({
     credentials,
     title: dnsTitle(payload),
-    message: payload.changes.map(changeLine).join('\n'),
+    message: messageLines(payload).join('\n'),
     priority: mapEventToPushoverPriority(payload.event, credentials.priority ?? 0, payload.checkSeverity),
     timestampSec: Math.floor(payload.timestamp / 1000),
   });
@@ -191,6 +198,7 @@ function formatDnsWebhookPayload(webhook: WebhookSettings, payload: DnsAlertPayl
     const routingKey = extractPagerDutyRoutingKey(webhookUrl);
     if (!routingKey) throw new Error('PagerDuty webhook URL is missing the routing_key query parameter');
     const { action, severity } = mapEventToPagerDuty(payload.event);
+    const late = lateNote(payload.timestamp);
     return {
       url: PAGERDUTY_EVENTS_URL,
       body: buildPagerDutyEnvelope({
@@ -204,6 +212,7 @@ function formatDnsWebhookPayload(webhook: WebhookSettings, payload: DnsAlertPayl
         customDetails: {
           domain: payload.domain,
           check: payload.checkName,
+          ...(late ? { note: late } : {}),
           changes: payload.changes.map(c => ({
             record_type: c.recordType,
             change_type: c.changeType,
@@ -220,7 +229,7 @@ function formatDnsWebhookPayload(webhook: WebhookSettings, payload: DnsAlertPayl
       baseUrl: webhookUrl,
       message: dnsTitle(payload),
       alias: getIncidentDedupKey(payload.checkId, payload.event),
-      description: payload.changes.map(changeLine).join('\n'),
+      description: messageLines(payload).join('\n'),
       priority,
       source: 'exit1.dev',
       tags: ['exit1', 'dns'],
@@ -240,7 +249,7 @@ function formatDnsWebhookPayload(webhook: WebhookSettings, payload: DnsAlertPayl
 }
 
 function formatPumble(payload: DnsAlertPayload): unknown {
-  return { text: `⚠️ ${escapeSlack(dnsTitle(payload))}\n${payload.changes.map((c) => escapeSlack(changeLine(c))).join('\n')}` };
+  return { text: `⚠️ ${escapeSlack(dnsTitle(payload))}\n${messageLines(payload).map(escapeSlack).join('\n')}` };
 }
 
 function formatSlack(payload: DnsAlertPayload): unknown {
@@ -249,7 +258,7 @@ function formatSlack(payload: DnsAlertPayload): unknown {
   const title = escapeSlack(dnsTitle(payload));
   const body = payload.changes.map(c =>
     `*${escapeSlack(c.recordType)}* (${escapeSlack(c.changeType)}): \`${escapeSlack(c.previousValues.join(', ')) || '(none)'}\` → \`${escapeSlack(c.newValues.join(', ')) || '(none)'}\``
-  ).join('\n');
+  ).concat(lateNote(payload.timestamp) ?? []).join('\n');
   return {
     text: `:warning: ${title}`,
     blocks: [
@@ -265,7 +274,7 @@ function formatDiscord(payload: DnsAlertPayload): unknown {
       title: dnsTitle(payload),
       description: payload.changes.map(c =>
         `**${c.recordType}** (${c.changeType}): \`${c.previousValues.join(', ') || '(none)'}\` → \`${c.newValues.join(', ') || '(none)'}\``
-      ).join('\n'),
+      ).concat(lateNote(payload.timestamp) ?? []).join('\n'),
       color: 0xffa500,
       timestamp: new Date(payload.timestamp).toISOString(),
     }],
@@ -274,6 +283,7 @@ function formatDiscord(payload: DnsAlertPayload): unknown {
 
 function formatTeams(payload: DnsAlertPayload): unknown {
   const title = `⚠️ ${dnsTitle(payload)}`;
+  const late = lateNote(payload.timestamp);
   return {
     type: 'message',
     summary: title,
@@ -299,6 +309,7 @@ function formatTeams(payload: DnsAlertPayload): unknown {
                 title: `${c.recordType} (${c.changeType})`,
                 value: `${c.previousValues.join(', ') || '(none)'} → ${c.newValues.join(', ') || '(none)'}`,
               })),
+              ...(late ? [{ title: 'Note', value: late }] : []),
             ],
           },
         ],

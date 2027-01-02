@@ -98,8 +98,9 @@ interface Hit { url: string; status: number; body: Doc & { event?: string; websi
 let hits: Hit[] = [];
 let answer: (url: string) => number | Promise<number> = () => 200;
 let answerBody = "";
+let guardedStatus: ((body: Hit["body"]) => number) | null = null;
 guarded.guardedFetch = async (url: string, init: { body: string }) => {
-  const status = await answer(url);
+  const status = guardedStatus ? guardedStatus(JSON.parse(init.body)) : await answer(url);
   hits.push({ url, status, body: JSON.parse(init.body) });
   return { ok: status < 300, status, statusText: "x", text: async () => answerBody };
 };
@@ -146,6 +147,7 @@ beforeEach(() => {
   hits = [];
   answer = () => 200;
   answerBody = "";
+  guardedStatus = null;
   ops.reads = ops.writes = 0;
   forward(60 * MIN);
 });
@@ -215,7 +217,7 @@ test("three alerts in one 15 minute outage of the receiver do not switch the web
   assert.equal(arrived().at(-1), "UP a");
 });
 
-test("a receiver that is dead for days is switched off, and not before a full day", async () => {
+test("a receiver that is dead for days is switched off after two days, and not before", async () => {
   const id = hook("w");
   answer = () => 503;
   const start = Date.now();
@@ -225,7 +227,7 @@ test("a receiver that is dead for days is switched off, and not before a full da
     await run(60);
     if (stored(id).lastDeliveryStatus === "permanent_failure") hoursToStop = (Date.now() - start) / (60 * MIN);
   }
-  assert.ok(hoursToStop >= 24 && hoursToStop < 40, `stopped after ${hoursToStop} hours`);
+  assert.ok(hoursToStop >= 48 && hoursToStop < 52, `stopped after ${hoursToStop} hours`);
   assert.equal(waiting(), 0);
 });
 
@@ -281,9 +283,96 @@ test("a long outage of the receiver ends without a storm", async () => {
   assert.equal(new Set(got).size, got.length, "nothing twice");
   for (let i = 0; i < CHECKS; i++) {
     const mine = got.filter((line) => line.endsWith(` c${i}`));
-    assert.ok(["DOWN,UP", "UP"].includes(mine.map((line) => line.split(" ")[0]).join()), `c${i}: ${mine}`);
+    assert.equal(mine.map((line) => line.split(" ")[0]).join(), "DOWN,UP", `c${i}`);
   }
   assert.equal(waiting(), 0);
+});
+
+/** Last thing each alert said, as the customer reads it in Slack. */
+const slack = () => hook("w", { webhookType: "slack" });
+const texts = () => hits.filter((h) => h.status < 300).map((h) => String(h.body.text));
+
+test("a 2 hour outage of the receiver: nothing is lost, pairs stay together and say when it happened", async () => {
+  slack();
+  answer = () => 503;
+  const at = new Date(Date.now()).toLocaleString("en-US", { timeZone: "UTC", hour: "2-digit", minute: "2-digit", hour12: false });
+  await down("a");
+  await run(10);
+  await up("a"); // a 10 minute outage, over long before the receiver is back
+  await down("b"); // still down
+  await run(110);
+  const tries = hits.length;
+  assert.ok(tries <= 40, `${tries} requests in 2 hours`);
+  answer = () => 200;
+  await run(35);
+  const got = texts();
+  assert.deepEqual(got.map((t) => t.split("\n")[0].replace(/^\S+ /, "")), ["*a* is DOWN", "*a* is UP", "*b* is DOWN"]);
+  for (const text of got) assert.match(text, /Sent late: this happened 2 hours ago, at /);
+  assert.ok(got[0].includes(at), `${at} in ${got[0]}`);
+  assert.equal(waiting(), 0);
+});
+
+test("after a 2 hour outage a new alert gets through and brings the waiting ones with it", async () => {
+  hook("w");
+  answer = () => 503;
+  await down("a");
+  await run(120);
+  answer = () => 200;
+  await down("b");
+  await run(7);
+  assert.deepEqual(arrived().sort(), ["DOWN a", "DOWN b"]);
+});
+
+test("the UP of a check whose DOWN still waits makes us try again within 5 minutes", async () => {
+  hook("w");
+  answer = () => 503;
+  await down("a");
+  await run(180);
+  answer = () => 200;
+  await up("a");
+  await run(6);
+  assert.deepEqual(arrived(), ["DOWN a", "UP a"]);
+});
+
+test("an alert is tried for a day, then given up", async () => {
+  hook("w");
+  answer = () => 503;
+  await down("a");
+  await run(23 * 60);
+  assert.equal(waiting(), 1);
+  const tries = hits.length;
+  const { reads, writes } = ops;
+  await run(70);
+  assert.equal(waiting(), 0);
+  assert.ok(hits.length > tries && hits.length < 55, `${hits.length} tries`);
+  // The day costs about this much per webhook (most drains find nothing: one read each, as before).
+  assert.ok(reads - 23 * 60 < 300 && writes < 120, `${reads - 23 * 60} reads, ${writes} writes`);
+});
+
+test("worst case: a receiver that is dead all day while alerts keep coming", async () => {
+  hook("w");
+  answer = () => 503;
+  for (let i = 0; i < 24 * 6; i++) {
+    await (i % 2 ? up : down)(`c${Math.floor(i / 2) % 5}`);
+    await run(10);
+  }
+  assert.ok(waiting() <= 10, `${waiting()} waiting`);
+  assert.ok(hits.length < 450, `${hits.length} requests`);
+  assert.ok(ops.reads - 1440 < 5_000 && ops.writes < 2_000, `${ops.reads - 1440} reads, ${ops.writes} writes`);
+});
+
+test("one alert the receiver chokes on does not hold up the others", async () => {
+  hook("w");
+  let all = true;
+  guardedStatus = (body) => (all || String(body.website?.id).startsWith("bad") ? 500 : 200);
+  await down("bad");
+  await down("a");
+  await down("b");
+  await run(30);
+  all = false;
+  await run(30);
+  assert.deepEqual(arrived(), ["DOWN a", "DOWN b"]);
+  assert.equal(waiting(), 1, "and it keeps its own tries");
 });
 
 test("one dead receiver does not hold up the alerts of another", async () => {

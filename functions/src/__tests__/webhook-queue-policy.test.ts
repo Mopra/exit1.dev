@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  countGivenUpAlert, finishedOutageTooOld, GIVE_UP_EPISODE_MS, planQueueEntry, webhookOrderKey, type WaitingAlert,
+  countGivenUpAlert, GIVE_UP_EPISODE_MS, isFreshAlert, lateBy, mayBeTheMessage, planQueueEntry, webhookOrderKey,
+  webhookRetryDelay, type WaitingAlert,
 } from "../webhook-queue-policy";
 import { addsDnsEvents, isTeamsUrl, normalizeEventList } from "../webhook-events";
 
@@ -31,13 +32,33 @@ test("dns keeps every change up to five, domain keeps the newest notice of a kin
     planQueueEntry([at("e", "domain_expiring"), at("x", "domain_expired")], "domain", "domain_expiring").replaces, ["e"]);
 });
 
-test("a finished outage is dropped once its UP is over 70 minutes old, a DOWN alone never", () => {
-  const down = at("d", "website_down", 0);
-  const up = at("u", "website_up", 10 * MIN);
-  assert.equal(finishedOutageTooOld(down, [down, up], 79 * MIN), null);
-  assert.equal(finishedOutageTooOld(down, [down, up], 81 * MIN), "u");
-  assert.equal(finishedOutageTooOld(down, [down], 40 * HOUR), null);
-  assert.equal(finishedOutageTooOld(up, [up], 40 * HOUR), null);
+test("retries: close together at first, never over an hour apart, the last one after exactly a day", () => {
+  assert.equal(webhookRetryDelay(0, DAY), 5_000);
+  assert.equal(webhookRetryDelay(HOUR, DAY), 15 * MIN);
+  assert.equal(webhookRetryDelay(5 * HOUR, DAY), HOUR);
+  let age = 0;
+  let tries = 1;
+  while (age < DAY) { age += webhookRetryDelay(age, DAY); tries++; }
+  assert.equal(age, DAY);
+  assert.ok(tries > 35 && tries < 60, `${tries} tries`);
+});
+
+test("a late alert says how late, one on time says nothing", () => {
+  assert.equal(lateBy(0, 9 * MIN), null);
+  assert.equal(lateBy(0, 25 * MIN), "25 minutes");
+  assert.equal(lateBy(0, 2 * HOUR), "2 hours");
+});
+
+test("only an error that is not an outage, many times over, points at the message", () => {
+  assert.equal(mayBeTheMessage(8, 500), true);
+  assert.equal(mayBeTheMessage(7, 500), false);
+  for (const status of [429, 502, 503, 504, undefined]) assert.equal(mayBeTheMessage(20, status), false);
+});
+
+test("an alert is fresh for its first hour, until it has had a retry", () => {
+  assert.equal(isFreshAlert(0, 0, 59 * MIN), true);
+  assert.equal(isFreshAlert(2, 0, MIN), false);
+  assert.equal(isFreshAlert(0, 0, HOUR), false);
 });
 
 test("many alerts given up in one outage are one episode, three episodes switch off", () => {

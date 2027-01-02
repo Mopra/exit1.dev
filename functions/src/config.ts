@@ -417,9 +417,9 @@ export const CONFIG = {
   SMS_USER_MONTHLY_BUDGET_MAX_PER_WINDOW: 20, // fallback when tier is unknown
   SMS_USER_MONTHLY_BUDGET_TTL_BUFFER_MS: 10 * 60 * 1000,
   WEBHOOK_RETRY_COLLECTION: 'webhookRetryQueue',
-  WEBHOOK_RETRY_MAX_ATTEMPTS: 8,
+  WEBHOOK_RETRY_FOR_MS: 24 * 60 * 60 * 1000, // How long a webhook alert is tried before it is given up
   WEBHOOK_RETRY_BATCH_SIZE: 25,
-  WEBHOOK_RETRY_TTL_MS: 48 * 60 * 60 * 1000,
+  WEBHOOK_RETRY_TTL_MS: 25 * 60 * 60 * 1000, // Gone from the queue by then. Longer than WEBHOOK_RETRY_FOR_MS, for the last try
   WEBHOOK_RETRY_DRAIN_INTERVAL_MS: 30 * 1000,
   WEBHOOK_CIRCUIT_BREAKER_THRESHOLD: 3, // Mark webhook as permanent_failure after this many deliveries exhaust all retries
   

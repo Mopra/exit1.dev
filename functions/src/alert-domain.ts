@@ -23,6 +23,7 @@ import {
   dispatchPayloadWebhooks,
   escapeSlack,
   isTelegramChatLinked,
+  lateNote,
   registerPayloadWebhookSender,
   TELEGRAM_UNLINKED_ERROR,
 } from './alert-webhook';
@@ -251,6 +252,7 @@ async function sendDomainWebhook(
     : null;
   // What to do about it. The plain warning and the renewal speak for themselves.
   const advice = 'notice' in payload && payload.notice !== 'expiring' ? payload.message : null;
+  const late = lateNote(payload.timestamp);
 
   const isSlack = webhook.webhookType === 'slack' || webhook.webhookType === 'pumble' || webhook.url.includes('hooks.slack.com') || webhook.url.includes('api.pumble.com') || webhook.url.includes('hooks.pumble.com');
   const isDiscord = webhook.webhookType === 'discord' || webhook.url.includes('discord.com') || webhook.url.includes('discordapp.com');
@@ -279,6 +281,7 @@ async function sendDomainWebhook(
     if ('registrar' in payload && payload.registrar) lines.push(`Registrar: ${payload.registrar}`);
     lines.push(`Check: ${payload.checkName}`);
     if (advice) lines.push(advice);
+    if (late) lines.push(late);
     if (!credentials) {
       // Send-time backstop: our bot only messages a chat this account linked.
       if (!(await isTelegramChatLinked(webhook.userId, webhook.url))) {
@@ -314,6 +317,7 @@ async function sendDomainWebhook(
     if ('newExpiryDate' in payload) details.new_expiry_date = new Date(payload.newExpiryDate).toISOString();
     if ('registrar' in payload && payload.registrar) details.registrar = payload.registrar;
     if (advice) details.message = advice;
+    if (late) details.note = late;
 
     body = JSON.stringify(buildPagerDutyEnvelope({
       routingKey,
@@ -333,6 +337,7 @@ async function sendDomainWebhook(
     if ('newExpiryDate' in payload) descriptionLines.push(`New expiry: ${new Date(payload.newExpiryDate).toLocaleDateString()}`);
     if ('registrar' in payload && payload.registrar) descriptionLines.push(`Registrar: ${payload.registrar}`);
     if (advice) descriptionLines.push(advice);
+    if (late) descriptionLines.push(late);
 
     const details: Record<string, string> = { domain: payload.domain, check: payload.checkName };
     if ('daysUntilExpiry' in payload) details.days_until_expiry = String(payload.daysUntilExpiry);
@@ -360,6 +365,7 @@ async function sendDomainWebhook(
     }
     message += `\nCheck: ${escapeSlack(payload.checkName)}`;
     if (advice) message += `\n${advice}`;
+    if (late) message += `\n${late}`;
 
     body = JSON.stringify({ text: message });
   } else if (isDiscord) {
@@ -371,6 +377,7 @@ async function sendDomainWebhook(
     }
     message += `\nCheck: ${payload.checkName}`;
     if (advice) message += `\n${advice}`;
+    if (late) message += `\n${late}`;
 
     body = JSON.stringify({ content: message, allowed_mentions: DISCORD_NO_MENTIONS });
   } else if (isTeams) {
@@ -387,6 +394,7 @@ async function sendDomainWebhook(
     }
     facts.push({ title: "Check", value: payload.checkName });
     if (advice) facts.push({ title: "What to do", value: advice });
+    if (late) facts.push({ title: "Note", value: late });
 
     body = JSON.stringify({
       type: "message",
