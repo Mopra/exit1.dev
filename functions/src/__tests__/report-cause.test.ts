@@ -137,12 +137,20 @@ test("texts of the probes, taken from the code that writes them", () => {
 test("a target we refuse to check, in the words of the guard itself", () => {
   const refused = [
     new BlockedAddressError("203.0.113.9", "203.0.113.9", "monitoring server"),
-    new BlockedAddressError("example.com", "10.0.0.1", "private"),
+    new BlockedAddressError("example.com", "203.0.113.9", "monitoring server"),
     new BlockedAddressError("2001:db8::1", "2001:db8::1", "documentation"),
-    new BlockedAddressError(`${"a".repeat(150)}.example.com`, "10.0.0.1", "private"),
   ];
   // The table keeps the first 200 characters.
   for (const { message } of refused) assert.equal(causeOf(message.slice(0, 200), 0), "target_not_allowed", message);
+});
+
+test("a name that points to an address that is not public is an outage of the target", () => {
+  for (const error of [
+    new BlockedAddressError("example.com", "10.0.0.1", "private"),
+    new BlockedAddressError("example.com", "::1", "loopback"),
+    // The reason is cut off here.
+    new BlockedAddressError(`${"a".repeat(150)}.example.com`, "10.0.0.1", "private"),
+  ]) assert.equal(causeOf(error.message.slice(0, 200), 0), "target_resolves_private", error.message);
 });
 
 test("our own reads that timed out, by the labels the runner gives them", () => {

@@ -39,8 +39,12 @@ const ANSWERED: Array<[RegExp, CauseCode]> = [
 
 /** Without an HTTP answer. The first match wins. */
 const UNANSWERED: Array<[RegExp, CauseCode]> = [
-  // We refused to check it: BlockedAddressError in ssrf-guard.ts. A long host name can push the end out of the stored text.
-  [/^Blocked target: \S+(, which is not a public address \(| resolves to )/, "target_not_allowed"],
+  // We refused to check it: BlockedAddressError in ssrf-guard.ts. A literal address, or a name that points to one of our own servers.
+  [/^Blocked target: \S+( resolves to \S+)?, which is not a public address \(monitoring server\)/, "target_not_allowed"],
+  [/^Blocked target: \S+, which is not a public address \(/, "target_not_allowed"],
+  // A name that points to a private address is down for visitors too. A long name can push the reason out of
+  // the stored text. Then it is called this as well: a name that points to us is rare.
+  [/^Blocked target: \S+ resolves to /, "target_resolves_private"],
   // Our own reads, by their labels in vps/src/runner.ts. Until 2026-12-10 they were stored as the target's failure.
   [/^(alertSettings|getUserTier)\([^()\s]+\) timed out after \d+ms$/, "our_error"],
   // Our ping program did not start.

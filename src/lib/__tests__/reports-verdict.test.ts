@@ -310,9 +310,9 @@ test("down time that came from our side counts, and is not called an outage of t
   assert.ok(ping.line.includes(`We do not check Ping. ${why}`), ping.line);
   assert.equal(ping.m.rows[0].downMs, 2 * DAY, "the number stays");
   assert.match(ping.m.rows[0].attention[0].text, /^Counts as down .*: we do not check this address$/);
-  assert.ok(build({ Ping: ["our_error"] }).line.includes("All down time of Ping came from an error in our monitoring."));
-  assert.ok(build({ Ping: ["our_error", "timeout"] }).line.includes("Most down time of Ping came from an error in our monitoring."));
-  assert.ok(build({ Ping: ["target_not_allowed", "timeout"] }).line.includes(`We do not check Ping, for most of its down time. ${why}`));
+  assert.ok(build({ Ping: ["our_error"] }).line.includes("The outage of Ping began with an error in our monitoring."));
+  assert.ok(build({ Ping: ["our_error", "timeout"] }).line.includes("Most of the down time of Ping is from outages that began with an error in our monitoring."));
+  assert.ok(build({ Ping: ["target_not_allowed", "timeout"] }).line.includes(`Most of the down time of Ping is from outages that began at an address we do not check. ${why}`));
   for (const cause of ["timeout", "other", "from_the_future"] as CauseCode[]) {
     const { line } = build({ Ping: [cause] });
     assert.match(line, /^Ping was down for /);
@@ -321,7 +321,54 @@ test("down time that came from our side counts, and is not called an outage of t
   const two = build({ Ping: ["target_not_allowed", "target_not_allowed"], Shop: ["timeout"] });
   assert.doesNotMatch(two.line, /Ping was down|Ping and Shop were/);
   assert.ok(two.line.includes(`We do not check Ping. ${why}`));
+  assert.ok(build({ Ping: ["our_error", "our_error"] }).line.includes("All outages of Ping began with an error in our monitoring."));
+  assert.match(build({ Ping: ["target_resolves_private"] }).line, /^Ping was down for /);
   const both = build({ Ping: ["our_error"], Shop: ["our_error"] });
   assert.match(both.line, /Ping and Shop count as down together on 5 Dec/);
-  assert.ok(both.line.includes("All down time of Ping and Shop came from an error in our monitoring."));
+  assert.ok(both.line.includes("The outages of Ping and Shop began with an error in our monitoring."));
+});
+
+test("right now and still look only at the outage that is running", () => {
+  const through = utc("2026-12-31 14:10");
+  const early: AbsoluteSpan = ["d", utc("2026-12-10"), utc("2026-12-10 05:00")];
+  const running: AbsoluteSpan = ["d", through - HOUR, through];
+  interface Monitor { causes: CauseCode[]; spans?: AbsoluteSpan[]; changed?: number; status?: "online" }
+  const build = (all: Record<string, Monitor>) => {
+    const report = { ...makeReport({ through, spans: Object.fromEntries(Object.entries(all).map(([id, m]) => [id, m.spans ?? [early, running]])) }), factsThroughMs: through };
+    for (const [id, { causes }] of Object.entries(all)) {
+      report.checks[id].outages = causes.map((cause, i) => ({
+        start: report.checks[id].spans[i][1], firstFailure: null, cause, statusCode: null, region: null, peer: null, alertSent: null, ips: [], org: null, cdn: null,
+      }));
+    }
+    const checks = Object.entries(all).map(([id, m]) => makeCheck(id, { name: id, status: m.status ?? "offline", lastStatusChange: m.changed ?? through - HOUR }));
+    const built = buildReportModel({ report, checks, period: { days: 30 }, scope: { kind: "all" }, nowMs: through + 15 * MIN });
+    return { head: text(built.headline), sub: text(built.sub), look: built.rows[0].attention.map((a) => a.text) };
+  };
+  const real = build({ A: { causes: ["our_error", "timeout"] } });
+  assert.equal(real.head, "A is down right now.");
+  assert.match(real.look[0], /^Down now, since /);
+  const ours = build({ A: { causes: ["timeout", "our_error"] } });
+  assert.equal(ours.head, "A counts as down right now.");
+  assert.match(ours.look[0], /^Counts as down now, since /);
+  assert.equal(build({ A: { causes: ["our_error"], spans: [early], changed: through + MIN } }).head, "A is down right now.", "not counted yet");
+  assert.equal(build({ A: { causes: ["our_error", "our_error"], changed: through + MIN } }).head, "A is down right now.", "a new one since the last count");
+  assert.match(build({ A: { causes: ["our_error", "timeout"], status: "online" } }).sub, /It was still down at /);
+  assert.match(build({ A: { causes: ["timeout", "our_error"], status: "online" } }).sub, /It still counted as down at /);
+
+  const pair = (a: CauseCode, b: CauseCode): string => build({ A: { causes: ["timeout", a] }, B: { causes: ["timeout", b] } }).head;
+  assert.equal(pair("our_error", "our_error"), "Both sites count as down right now.");
+  assert.equal(pair("our_error", "timeout"), "Both sites are down right now.", "one of them is really down");
+});
+
+test("monitors that were down equally long only count as down when all of them are ours", () => {
+  const say = (a: CauseCode, b: CauseCode): string => {
+    const through = utc("2026-12-31 14:10");
+    const report = { ...makeReport({ through, spans: { A: [["d", utc("2026-12-05"), utc("2026-12-05 02:00")]], B: [["d", utc("2026-12-09"), utc("2026-12-09 02:00")]] } }), factsThroughMs: through };
+    for (const [id, cause] of [["A", a], ["B", b]] as const) {
+      report.checks[id].outages = [{ start: report.checks[id].spans[0][1], firstFailure: null, cause, statusCode: null, region: null, peer: null, alertSent: null, ips: [], org: null, cdn: null }];
+    }
+    return text(buildReportModel({ report, checks: [makeCheck("A"), makeCheck("B")], period: { days: 30 }, scope: { kind: "all" }, nowMs: through }).headline);
+  };
+  assert.match(say("our_error", "our_error"), /A and B each count as down for about 2 h\.$/);
+  assert.match(say("our_error", "timeout"), /A and B were each down for about 2 h\.$/);
 });

@@ -38,6 +38,7 @@ const WORDS: Record<Exclude<CauseCode, "other">, Words> = {
   unexpected_status: { title: "Unexpected answer", saw: (who, title) => `${who ?? "We"} got an answer this monitor does not accept${title.match(/ \(\d+\)$/)?.[0] ?? ""}.` },
   ping: { title: "No reply to ping", saw: got("got no reply to a ping") },
   heartbeat: { title: "No signal received", saw: () => "No signal came in on time." },
+  target_resolves_private: { title: "Name pointed to a private address", saw: () => "The name pointed to an address that is not on the public internet." },
   target_not_allowed: { title: "We do not check this address", saw: () => "We do not check this address. It is not on the public internet, or it is one of our own servers." },
   our_error: { title: "Error in our monitoring", saw: () => "Something failed inside our monitoring. It does not tell if the monitor was up." },
 };
@@ -78,11 +79,11 @@ export function ourShare(outages: readonly Outage[], msOf: (outage: Outage) => n
 
 /**
  * What the second region said, when that can be told. Both regions run the same
- * code, so "it failed there too" proves nothing when the failure was ours, or
- * when we do not know what it was.
+ * code, so "it failed there too" proves nothing when the failure was ours. A
+ * code this tab does not know could be one of those.
  */
 export const peerOf = (facts: OutageFacts): OutageFacts["peer"] =>
-  facts.peer?.agreed && (ourCause(facts) || !wordsOf(facts.cause)) ? null : facts.peer;
+  facts.peer?.agreed && (ourCause(facts) || (facts.cause !== "other" && !wordsOf(facts.cause))) ? null : facts.peer;
 
 /** "Bad gateway (502)", or "Gateway error" without a status. */
 export function causeTitle(code: CauseCode, status: number | null): string | null {
@@ -103,6 +104,8 @@ export function peerSentence(facts: OutageFacts): string | null {
   const peer = peerOf(facts);
   if (!peer) return null;
   const who = cityOf(peer.region) ?? "Our second region";
+  // We do not know what went wrong, so not that it was down.
+  if (peer.agreed && facts.cause === "other") return `${who}'s check failed too.`;
   return peer.agreed ? `${who} tried too and saw it down.` : `${who} got a good answer when we asked.`;
 }
 

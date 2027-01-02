@@ -6,7 +6,7 @@ import type { Website } from "../../types";
 import { folderHasPrefix } from "../folder-utils.ts";
 import { SLA_EXCLUDED_CHECK_TYPES } from "../sla.ts";
 import { attentionReasons, foldShared, isDownNow, isFirewallError, sortRows, splitRows, type BlockedSpan, type RowExtras } from "./attention.ts";
-import { commonCause, ourShare } from "./cause-words.ts";
+import { commonCause, ourCause, ourShare } from "./cause-words.ts";
 import { expiringOf, mergeShared, unknownExpiries, type Expiring } from "./coming-up.ts";
 import { dayCells, isMeasured } from "./days.ts";
 import { groupOutages, isCalm, toEvents } from "./events.ts";
@@ -101,6 +101,9 @@ function buildRow({ check, bornMs: born, outages: loaded }: Loaded, c: RowContex
   const betweenMs = previous ? timeIn(report, check.id, ["d"], previous.toMs, period.fromMs) : 0;
   const downNow = live && isDownNow(check);
   const onAtEnd = endsDown(report, check.id, period.toMs);
+  // The outage that runs at the end of the period. One that began after the last count is not in the report, so its cause is unknown.
+  const endOurs = onAtEnd && !!ourCause(outages.find((o) => o.startMs < period.toMs && o.endMs >= period.toMs)?.facts);
+  const nowOurs = downNow && endOurs && (check.lastStatusChange ?? 0) <= report.dataThroughMs;
   const uncounted = downNow ? (onAtEnd ? null : "down") : live && failedSince(report, check) ? "failed" : null;
   const isDown = downNow || down.ms > 0;
   const blocked = blockedAtEnd(report, check, period.toMs);
@@ -120,14 +123,14 @@ function buildRow({ check, bornMs: born, outages: loaded }: Loaded, c: RowContex
     current: currentStreak(loadedCells, older, !live || downNow || uncounted !== null || !!check.disabled || notMeasuredToday(report, loadedCells)),
     attention: attentionReasons({
       n: period.n, timeZone: report.timeZone, nowMs: c.nowMs, blocked, extras,
-      downNow: downNow ? { sinceMs: check.lastStatusChange ?? outages.find((o) => o.ongoing)?.startMs } : null,
+      downNow: downNow ? { sinceMs: check.lastStatusChange ?? outages.find((o) => o.ongoing)?.startMs, ours: nowOurs } : null,
       expiring: (c.expiring.get(check.id) ?? []).map((e) => e.item),
       own, ownDown, failedAfter: uncounted === "failed" ? c.countedTo : null,
     }),
   };
   return {
     row, extras, bornMs: born, downNow, paused: !!check.disabled, blocksNow: !!blocked?.still, livedMs, blockedMs, noDataMs,
-    ours: ourShare(outages, (o) => insideOf(report, o, period).ms),
+    nowOurs, endOurs, ours: ourShare(outages, (o) => insideOf(report, o, period).ms),
     wholePeriod: livedMs > 0 && down.ms >= livedMs, onAtEnd,
   };
 }

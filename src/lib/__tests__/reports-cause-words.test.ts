@@ -87,12 +87,15 @@ test("a cause for several outages needs more than half of all, also those we kno
 
 test("a failure on our side is never confirmed by our second region", () => {
   const peer = { region: "vps-us-1", agreed: true, at: null };
-  for (const cause of ["target_not_allowed", "our_error", "other", "from_the_future"] as CauseCode[]) {
+  for (const cause of ["target_not_allowed", "our_error", "from_the_future"] as CauseCode[]) {
     assert.equal(peerOf(facts({ cause, peer })), null, cause);
     assert.equal(peerSentence(facts({ cause, peer })), null, cause);
     assert.equal(peerSentence(facts({ cause, peer: { ...peer, agreed: false } })), "Boston got a good answer when we asked.", "that one proves something");
   }
   assert.equal(peerOf(facts({ peer })), peer);
+  assert.equal(peerOf(facts({ cause: "other", peer })), peer);
+  assert.equal(peerSentence(facts({ cause: "other", peer })), "Boston's check failed too.", "true whatever the reason was");
+  assert.equal(peerSentence(facts({ cause: "other", peer: { ...peer, region: "mars" } })), "Our second region's check failed too.");
   assert.equal(sawSentence(facts({ cause: "target_not_allowed" })), "We do not check this address. It is not on the public internet, or it is one of our own servers.");
   assert.equal(sawSentence(facts({ cause: "our_error" })), "Something failed inside our monitoring. It does not tell if the monitor was up.");
   assert.equal(causeTitle("target_not_allowed", 500), "We do not check this address");
@@ -112,4 +115,12 @@ test("how much of the down time was ours", () => {
   assert.equal(ourShare([outage(ours), outage({})], one), null, "half is not most");
   assert.deepEqual(ourShare([outage(ours), outage(ours), outage({})], one), { cause: "our_error", all: false });
   assert.equal(commonCause([outage({ cause: "target_not_allowed" }), outage({ cause: "target_not_allowed" }), outage()]), "Mostly an address we do not check");
+});
+
+test("a name that points to a private address is an outage like any other", () => {
+  const f = facts({ cause: "target_resolves_private", peer: { region: "vps-us-1", agreed: true, at: null } });
+  assert.equal(ourCause(f), null);
+  assert.equal(causeTitle(f.cause, null), "Name pointed to a private address");
+  assert.equal(sawSentence(f), "The name pointed to an address that is not on the public internet.");
+  assert.equal(peerSentence(f), "Boston tried too and saw it down.");
 });

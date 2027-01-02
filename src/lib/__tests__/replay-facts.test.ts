@@ -171,11 +171,16 @@ test("a failure on our side: what it was, no second region, and it only counts a
   assert.ok(early.steps[0].text.includes("It began before our data does."));
 });
 
-test("a cause we cannot read never shows a second region that failed too", () => {
-  for (const cause of ["other", "from_the_future"] as OutageFacts["cause"][]) {
-    const { t } = play({ cause });
-    assertWhole(t);
-    assert.equal(t.lanes.length, 1);
-    assert.equal(t.steps[0].text, "Our checks found it down. An alert was sent.");
-  }
+test("a code this tab does not know never shows a second region that failed too", () => {
+  const { t } = play({ cause: "from_the_future" as OutageFacts["cause"] });
+  assertWhole(t);
+  assert.equal(t.lanes.length, 1);
+  assert.equal(t.steps[0].text, "Our checks found it down. An alert was sent.");
+});
+
+test("an unclear cause shows that the second check failed too", () => {
+  const { t } = play({ cause: "other" });
+  assertWhole(t);
+  assert.deepEqual(t.steps.map((s) => s.text).slice(0, 2), ["Our checks found it down.", "Boston's check failed too."]);
+  assert.equal(t.lanes[1].mark!.label, "Failed too");
 });

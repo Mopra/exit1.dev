@@ -68,7 +68,7 @@ export interface AttentionInput {
   timeZone: string;
   nowMs: number;
   /** Null when the monitor is not down now. */
-  downNow: { sinceMs: number | undefined } | null;
+  downNow: { sinceMs: number | undefined; ours: boolean } | null;
   expiring: readonly ComingUpItem[];
   blocked: BlockedSpan | null;
   /** Outages that are no part of a joint event. */
@@ -82,7 +82,7 @@ export interface AttentionInput {
 
 export function attentionReasons(i: AttentionInput): AttentionReason[] {
   const out: AttentionReason[] = [];
-  if (i.downNow) out.push({ rank: 0, tone: "red", text: downNowText(i.downNow.sinceMs, i.nowMs, i.timeZone, !!i.extras.ours) });
+  if (i.downNow) out.push({ rank: 0, tone: "red", text: downNowText(i.downNow.sinceMs, i.nowMs, i.timeZone, i.downNow.ours) });
   for (const item of i.expiring) {
     if (item.urgent) out.push({ rank: 1, tone: "amber", text: `${item.kind === "certificate" ? "Certificate" : "Domain"} ${expiryText(item, i.nowMs, i.timeZone, true)}` });
   }

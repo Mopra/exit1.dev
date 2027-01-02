@@ -51,6 +51,7 @@ export interface OutageFacts {
 export type CauseCode = "timeout" | "server_error" | "gateway" | "origin_unreachable" | "refused"
   | "reset" | "dns" | "cert_expired" | "cert_invalid" | "not_found" | "denied" | "rate_limited"
   | "content" | "unexpected_status" | "ping" | "heartbeat" | "unreachable" | "too_slow"
+  | "target_resolves_private" // the name pointed to an address that is not public: an outage like any other
   | "target_not_allowed" | "our_error" // on our side, so they say nothing about the monitor
   | "other";
 
