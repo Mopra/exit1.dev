@@ -35,6 +35,9 @@ const SUMMARY_TABLE = `\`exit1-dev.${DATASET_ID}.${DAILY_SUMMARY_TABLE_ID}\``;
 /** As in getCheckStats. */
 const MAX_STATS_LOOKBACK_MS = 90 * ONE_DAY_MS;
 
+/** The facts only save bytes, so a slow lookup is not waited for. It takes about a second. */
+export const FACTS_TIMEOUT_MS = 3000;
+
 export type OfflineHistoryRow = Pick<
   BigQueryCheckHistoryRow,
   'id' | 'website_id' | 'timestamp' | 'status' | 'response_time' | 'status_code' | 'error' | 'redirect_location' | 'confirmed'
@@ -61,13 +64,27 @@ export function buildClosedDaysSql(withSamples: boolean): string {
     ) r ON r.day = d.day`;
 }
 
-/** Empty when the lookup fails: every day is then scanned, as before. */
+/** Rejects when the promise takes longer. The work itself is not stopped. */
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`No answer within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Empty when the lookup fails or is slow: every day is then scanned, as before. */
 async function readClosedDays(websiteId: string, userId: string, startMs: number, endMs: number, withSamples: boolean): Promise<ClosedDay[]> {
   try {
-    const [rows] = await bigquery.query({
+    const lookup = bigquery.query({
       query: buildClosedDaysSql(withSamples),
       params: { websiteId, userId, startDate: new Date(startMs), endDate: new Date(endMs), closedAfterMs: QUIET_DAY_CLOSED_AFTER_MS },
     });
+    const [rows] = await withTimeout(lookup, FACTS_TIMEOUT_MS);
     return (rows as Row[]).map((row) => ({
       day: String((row.day as { value?: string })?.value ?? row.day),
       total: Number(row.total_checks),
@@ -191,7 +208,8 @@ async function runPlannedStats(websiteId: string, userId: string, startMs: numbe
       scanStart: new Date(plan.ranges[0].startMs),
       startDate: new Date(startMs),
       endDate: new Date(endMs),
-      onlineAt: plan.onlineAtMs.map((ms) => new Date(ms)),
+      // In a typed array the client sends a plain Date or an ISO string as NULL.
+      onlineAt: plan.onlineAtMs.map((ms) => bigquery.timestamp(new Date(ms))),
     },
     types: { onlineAt: ['TIMESTAMP'] },
     maximumBytesBilled: STATS_MAX_BYTES_BILLED,
