@@ -38,7 +38,7 @@ import { TrendChart } from './TrendChart';
 import { VerdictCard } from './VerdictCard';
 import './reports.css';
 
-const LATE_MS = 12 * 60 * 60 * 1000;
+const LATE_MS = 3 * 60 * 60 * 1000;
 /** How often a visible tab looks at the clock. Only an answer over half an hour old makes a call. */
 const CLOCK_MS = 60 * 1000;
 const noLog = () => {};
