@@ -484,9 +484,11 @@ const LogsBigQuery: React.FC = () => {
   const [totalLogs, setTotalLogs] = useState<number>(0);
   
   // Cache for paginated data (only cache current page)
-  const [pageCache, setPageCache] = useState<Map<string, { data: LogEntry[], timestamp: number, page: number }>>(new Map());
+  const [pageCache, setPageCache] = useState<Map<string, { data: LogEntry[], timestamp: number, page: number, totalPages: number, totalLogs: number }>>(new Map());
   const pageCacheRef = React.useRef(pageCache);
   React.useEffect(() => { pageCacheRef.current = pageCache; }, [pageCache]);
+  /** Counts the fetches, so only the newest one may fill the page. */
+  const latestFetchRef = React.useRef(0);
 
   const [lastEventByWebsite, setLastEventByWebsite] = useState<Map<string, { timestamp: number | null; fetchedAt: number; status: 'ok' | 'error' }>>(new Map());
   const lastEventByWebsiteRef = React.useRef(lastEventByWebsite);
@@ -629,6 +631,7 @@ const LogsBigQuery: React.FC = () => {
   const fetchLogs = async (forceRefresh = false) => {
     if (!websiteFilter || websiteFilter === 'all') return;
     
+    const fetchId = ++latestFetchRef.current;
     setError(null);
 
     // Wait for websites ("checks") to be loaded before validating websiteFilter.
@@ -674,6 +677,8 @@ const LogsBigQuery: React.FC = () => {
       if (!forceRefresh && cached && (now - cached.timestamp) < cacheDuration) {
         setLogEntries(cached.data);
         setLastDataUpdate(cached.timestamp);
+        setTotalPages(cached.totalPages);
+        setTotalLogs(cached.totalLogs);
         setIsDataReady(true);
         return;
       }
@@ -690,6 +695,8 @@ const LogsBigQuery: React.FC = () => {
         dateRangeObj.end,
         true // includeFullDetails - fetch all columns for log detail views
       );
+      // The reader has moved on: a late answer must not replace what they chose since.
+      if (fetchId !== latestFetchRef.current) return;
       
       if (response.success && response.data) {
         const websiteLogs = response.data.data.map((entry: CheckHistory) => ({
@@ -753,23 +760,20 @@ const LogsBigQuery: React.FC = () => {
         
         // Update pagination state - handle cost-optimized response (no total count)
         // If total is -1, we don't have a count (cost optimization) - estimate from hasNext
-        const hasNextPage = response.data.pagination.hasNext;
-        const actualTotal = response.data.pagination.total;
-        if (actualTotal === -1) {
-          // No total count - use cursor-based pagination
-          // Estimate totalPages based on current page + hasNext
-          setTotalPages(hasNextPage ? currentPage + 1 : currentPage);
-          setTotalLogs(-1); // -1 indicates unknown
-        } else {
-          setTotalPages(response.data.pagination.totalPages);
-          setTotalLogs(actualTotal);
-        }
-        
+        const { hasNext, total } = response.data.pagination;
+        const pages = total === -1
+          ? (hasNext ? currentPage + 1 : currentPage)
+          : response.data.pagination.totalPages;
+        setTotalPages(pages);
+        setTotalLogs(total);
+
         // Update cache for this page with filters
         setPageCache(prev => new Map(prev).set(cacheKey, {
           data: websiteLogs,
           timestamp: now,
-          page: currentPage
+          page: currentPage,
+          totalPages: pages,
+          totalLogs: total
         }));
         
         setLogEntries(websiteLogs);
@@ -792,6 +796,7 @@ const LogsBigQuery: React.FC = () => {
         setIsDataReady(true);
       }
     } catch (err) {
+      if (fetchId !== latestFetchRef.current) return;
       console.error('Error fetching BigQuery logs:', err);
       setError('Failed to fetch logs from BigQuery');
       setIsDataReady(true);
@@ -839,6 +844,14 @@ const LogsBigQuery: React.FC = () => {
   const fetchLogsStable = useStableCallback(fetchLogs);
   const fetchManualLogsStable = useStableCallback(fetchManualLogs);
 
+  // Prevent brief empty-state flash: set loading immediately on filter changes.
+  // Must stay above the fetch effect: a cached page is ready at once, and a reset after it never ends.
+  useEffect(() => {
+    if (!checksLoading && websiteFilter && websiteFilter !== 'all') {
+      setIsDataReady(false);
+    }
+  }, [checksLoading, websiteFilter, currentPage, statusFilter, debouncedSearchTerm, dateRange, customStartDate, customEndDate]);
+
   // Initial data fetch when website is selected or filters change
   useEffect(() => {
     if (!websiteFilter || checksLoading) return;
@@ -863,13 +876,6 @@ const LogsBigQuery: React.FC = () => {
     }
     fetchManualLogsStable();
   }, [websiteFilter, checksLoading, dateRange, customStartDate, customEndDate, fetchManualLogsStable]);
-
-  // Prevent brief empty-state flash: set loading immediately on filter changes
-  useEffect(() => {
-    if (!checksLoading && websiteFilter && websiteFilter !== 'all') {
-      setIsDataReady(false);
-    }
-  }, [checksLoading, websiteFilter, currentPage, statusFilter, debouncedSearchTerm, dateRange, customStartDate, customEndDate]);
 
   // Ensure checks are loaded before attempting to fetch and auto-select a website if none selected
   useEffect(() => {
