@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import type { CauseCode } from "../account-report-types";
 import { causeOf, httpStatus } from "../report-cause";
+import { BlockedAddressError } from "../ssrf-guard";
 import { evaluateResponseValidation, type ResponseValidation } from "../response-validation";
 
 const SHAPES: Array<[CauseCode, number | null, string | null]> = [
@@ -64,9 +65,8 @@ const SHAPES: Array<[CauseCode, number | null, string | null]> = [
   // Unclear, so we say nothing.
   ["other", 0, ""],
   ["other", null, null],
-  ["other", 0, "Blocked target: host.example, which is not a public address."],
   // Our own failure, not the customer's.
-  ["other", 0, "alertSettings(user_x) timed out after 15000ms"],
+  ["our_error", 0, "alertSettings(user_x) timed out after 15000ms"],
 ];
 
 test("every known error shape gives its code", () => {
@@ -124,7 +124,7 @@ test("texts of the probes, taken from the code that writes them", () => {
     ["dns", 0, written("functions/src/dns-cache.ts", "`DNS resolution failed for ${hostname}`", "example.com")],
     ["ping", 0, written(utils, "`Ping failed: ${error.message}`", "Command failed: ping -c 3 -W 10 example.com")],
     // Our own failure: the program did not start.
-    ["other", 0, written(utils, "`Ping failed: ${error.message}`", "spawn ping EAGAIN")],
+    ["our_error", 0, written(utils, "`Ping failed: ${error.message}`", "spawn ping EAGAIN")],
     ["unexpected_status", 302, written(utils, "`Unexpected status code: ${httpResult.statusCode}`", 302)],
   ];
   cases.push(["too_slow", 200, written(utils, "`Response time ${result.responseTime}ms exceeded limit of ${limitMs}ms`", 1900, 1500)]);
@@ -132,6 +132,38 @@ test("texts of the probes, taken from the code that writes them", () => {
     cases.push(["heartbeat", 0, written(file, "`No heartbeat ping received in ${Math.round(elapsed / 1000)}s (expected every ${Math.round(checkFreqMs / 1000)}s)`", 421, 300)]);
   }
   for (const [cause, status, text] of cases) assert.equal(causeOf(text, status), cause, text);
+});
+
+test("a target we refuse to check, in the words of the guard itself", () => {
+  const refused = [
+    new BlockedAddressError("203.0.113.9", "203.0.113.9", "monitoring server"),
+    new BlockedAddressError("example.com", "10.0.0.1", "private"),
+    new BlockedAddressError("2001:db8::1", "2001:db8::1", "documentation"),
+    new BlockedAddressError(`${"a".repeat(150)}.example.com`, "10.0.0.1", "private"),
+  ];
+  // The table keeps the first 200 characters.
+  for (const { message } of refused) assert.equal(causeOf(message.slice(0, 200), 0), "target_not_allowed", message);
+});
+
+test("our own reads that timed out, by the labels the runner gives them", () => {
+  const runner = "vps/src/runner.ts";
+  for (const label of ["`alertSettings(${uid})`", "`getUserTier(${uid})`"]) {
+    const text = written(runner, "`${label} timed out after ${ms}ms`", written(runner, label, "user_2abC"), 15000);
+    assert.equal(causeOf(text, 0), "our_error", text);
+  }
+});
+
+test("a text that only looks like one of ours is not ours", () => {
+  for (const text of [
+    "Blocked target", "Blocked target: by policy", "blocked target: 10.0.0.1, which is not a public address (private)",
+    "upstream said: Blocked target: 10.0.0.1, which is not a public address (private)",
+    "loadSettings(user_x) timed out after 15000ms", "alertSettings() timed out after 15000ms",
+    "alertSettings(user_x) timed out after 15000ms at /app/index.js", "Error: getUserTier(user_x) timed out after 15000ms",
+  ]) assert.equal(causeOf(text, 0), "other", text);
+  // With an HTTP answer the text came from the customer's server.
+  assert.equal(causeOf("HTTP 500: alertSettings(user_x) timed out after 15000ms", 500), "server_error");
+  assert.equal(causeOf("Blocked target: 10.0.0.1, which is not a public address (private)", 403), "denied");
+  assert.equal(causeOf("Ping failed: Command failed: ping -c 3 spawn.example.com", 0), "ping");
 });
 
 test("anchored and case sensitive: the same words elsewhere decide nothing", () => {

@@ -39,14 +39,17 @@ const ANSWERED: Array<[RegExp, CauseCode]> = [
 
 /** Without an HTTP answer. The first match wins. */
 const UNANSWERED: Array<[RegExp, CauseCode]> = [
-  [/^No heartbeat /, "heartbeat"],
+  // We refused to check it: BlockedAddressError in ssrf-guard.ts. A long host name can push the end out of the stored text.
+  [/^Blocked target: \S+(, which is not a public address \(| resolves to )/, "target_not_allowed"],
+  // Our own reads, by their labels in vps/src/runner.ts. Until 2026-12-10 they were stored as the target's failure.
+  [/^(alertSettings|getUserTier)\([^()\s]+\) timed out after \d+ms$/, "our_error"],
   // Our ping program did not start.
-  [/^Ping failed: spawn /, "other"],
+  [/^Ping failed: spawn /, "our_error"],
+  [/^No heartbeat /, "heartbeat"],
   [/^Ping failed/, "ping"],
   // "queryA ECONNREFUSED" is a name server that refused, so lookups go before the network codes.
   [/^DNS (timeout|resolve timeout|resolution failed|query failed)|^Domain not found/, "dns"],
   [/^(query[A-Z]\w* |getaddrinfo )|\bE(NOTFOUND|NODATA|SERVFAIL|AI_AGAIN)\b/, "dns"],
-  // Anchored: "alertSettings(...) timed out after" was our own failure.
   [/^(\w+ timeout|TCP connect timed out|WebSocket handshake timed out|Request timed out) after |\bETIMEDOUT\b/, "timeout"],
   [/certificate has expired|^Certificate expired|CERT_HAS_EXPIRED/, "cert_expired"],
   [/self[- ]signed certificate|unable to (verify the first|get (local )?issuer) certificate|does not match certificate's altnames|certificate is not yet valid/, "cert_invalid"],
