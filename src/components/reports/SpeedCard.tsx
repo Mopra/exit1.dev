@@ -70,6 +70,7 @@ export function SpeedCard({ model, report, onAction, pick = null }: SpeedCardPro
             <p className="sp-note">Typical: half of the answers were faster. Slow: about 1 in 10 took longer than this. {SPEED_NOTE}</p>
           </div>
         )}
+        {model.solo && <p className="sp-note">A typical answer is the middle one: half were faster. An average also counts the few slow answers, so it is often higher.</p>}
         {late && <p className="sp-note">{late}</p>}
         {firstByte && (
           <div className="sp-first">

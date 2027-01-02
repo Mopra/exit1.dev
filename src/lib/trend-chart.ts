@@ -51,6 +51,13 @@ export const axisOf = (count: number, width: number, left: number, right: number
 export const xOf = (a: Axis, place: number): number => a.left + (place + 0.5) * a.band;
 export const placeOf = (a: Axis, x: number): number => Math.max(0, Math.min(a.count - 1, Math.floor((x - a.left) / a.band)));
 
+/** The tooltip stands beside its point, on the side with more room, so it covers neither the point nor the switches above. */
+export function tipOf(a: Axis, place: number, width: number): { left?: number; right?: number; maxWidth: number } {
+  const before = xOf(a, place) - a.band / 2 - 8;
+  const after = width - xOf(a, place) - a.band / 2 - 8;
+  return after >= before ? { left: width - after, maxWidth: after } : { right: width - before, maxWidth: before };
+}
+
 /** Places next to each other for which `has` is true: [first, last]. */
 export function runsOf(points: readonly TrendPoint[], has: (p: TrendPoint) => boolean): [number, number][] {
   const runs: [number, number][] = [];

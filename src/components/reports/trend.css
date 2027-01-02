@@ -62,7 +62,7 @@
 .tr-line { fill: none; stroke: var(--tr); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .tr-dot { fill: var(--tr); }
 .tr-dot.is-read { stroke: var(--card); stroke-width: 2; }
-.tr .tr-tip { bottom: calc(100% - 12px); }
+.tr .tr-tip { top: 0; bottom: auto; }
 .tr-tip span { display: block; font-variant-numeric: tabular-nums; }
 .tr-note { margin-top: 0.75rem; max-width: 62em; font-size: 0.78rem; color: var(--muted-foreground); text-wrap: pretty; }
 @media (forced-colors: active) {

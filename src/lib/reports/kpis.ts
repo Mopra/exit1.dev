@@ -141,12 +141,15 @@ function changed(now: number, before: number, say: (value: number) => string, n:
   return { text: `from ${was}`, spoken: `${way} from ${was} ${inDaysBefore(n)}`, way, tone: (way === "up") === (higher === "good") ? "good" : "bad" };
 }
 
+/** A ping answers in less than 1 ms at times. "0 ms" would read as no answer. */
+const averageText = (ms: number): string => (ms < 1 ? "under 1 ms" : formatResponseTime(ms));
+
 const AVERAGE = "Average of the successful checks";
 function averageResponse({ response: { avgMs, skippedDays } }: CheckReport, heartbeat: boolean): Kpi {
   const base = { key: "response", label: "Avg response" } as const;
   const without = skippedDays ? `, without ${formatCount(skippedDays, "day")} that had failures` : "";
-  if (avgMs === null) return { ...base, ...none(heartbeat ? "A heartbeat has no response time." : `No response times${without}.`) };
-  return { ...base, prefix: "", value: formatResponseTime(avgMs), help: `${AVERAGE}${without}.`, change: null };
+  if (avgMs === null || avgMs <= 0) return { ...base, ...none(heartbeat ? "A heartbeat has no response time." : `No response times${without}.`) };
+  return { ...base, prefix: "", value: averageText(avgMs), help: `${AVERAGE}${without}.`, change: null };
 }
 
 /** One monitor over the last hour or day, from the older answer alone. */
@@ -374,6 +377,6 @@ export function trendWords(p: TrendPoint, response: Trend["response"] = "typical
     out.push(carried ? "no new incident, still down from before" : `${formatCount(p.incidents, "incident")}${p.when === "now" ? " so far" : ""}`, p.downMs ? `down ${formatDuration(p.downMs)}` : "no down time");
     if (p.uptime !== null) out.push(`${formatClientPercent(p.uptime)} up${p.dnsDown ? " without DNS checks" : ""}`);
   }
-  if (p.responseMs !== null) out.push(`${response === "average" ? "average answer" : "typical answer"} ${formatResponseTime(p.responseMs)}${p.slowMs === null ? "" : `, slow ${formatResponseTime(p.slowMs)}`}`);
+  if (p.responseMs !== null) out.push(`${response === "average" ? `average answer ${averageText(p.responseMs)}` : `typical answer ${formatResponseTime(p.responseMs)}`}${p.slowMs === null ? "" : `, slow ${formatResponseTime(p.slowMs)}`}`);
   return out;
 }

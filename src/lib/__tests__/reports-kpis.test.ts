@@ -9,7 +9,7 @@ import { buildReportModel } from "../reports/model.ts";
 import { bornMs } from "../reports/spans.ts";
 import { roughly } from "../reports/words.ts";
 import { uptimeText } from "../reports-ribbon.ts";
-import { axisOf, panelOf, placeOf, scaleOf, xOf } from "../trend-chart.ts";
+import { axisOf, panelOf, placeOf, scaleOf, tipOf, xOf } from "../trend-chart.ts";
 import { type AbsoluteSpan, DAY, HOUR, makeCheck, makeReport, MIN, randomAccount, text, utc, ZONES, type ModelOptions } from "./reports-kit.ts";
 
 // The real code behind the old page, not a copy. Node needs the endings that functions/src leaves out.
@@ -215,6 +215,25 @@ test("one monitor over days: the average and its line from the older answer, the
   assert.deepEqual(trend.points.filter((p) => p.responseMs !== null).map((p) => [p.title, p.responseMs]), [["Saturday 12 December", 310]]);
   assert.equal(of(buildKpis(m, report), "uptime").value, "100%");
   assert.equal(kpiNote(m, report), "Not counted in uptime: 1 h maintenance.");
+});
+
+test("an average below 1 ms is never 0 ms, and no answers is no number", () => {
+  const avg = (avgMs: number | null) => of(liveKpis(answer({ response: { ...answer().response, avgMs } })), "response").value;
+  assert.deepEqual([0.3, 0.99, 1, 1.4, 0, null].map(avg), ["under 1 ms", "under 1 ms", "1 ms", "1 ms", "-", "-"]);
+  const point = liveTrend(answer({ slices: [slice(THROUGH - HOUR, { avgResponseMs: 0.3 })] })).points[0];
+  assert.equal(trendWords(point, "average").at(-1), "average answer under 1 ms");
+});
+
+test("the tooltip stands beside its point and inside the chart", () => {
+  for (const width of [300, 1150]) for (const count of [7, 30, 90]) {
+    const a = axisOf(count, width, 56, 8);
+    for (let i = 0; i < count; i++) {
+      const tip = tipOf(a, i, width);
+      assert.ok(tip.maxWidth >= 110, `${width} ${count} ${i}: ${tip.maxWidth}`);
+      if (tip.left !== undefined) assert.ok(tip.left > xOf(a, i) && Math.abs(tip.left + tip.maxWidth - width) < 1e-6);
+      else assert.ok(width - tip.right! < xOf(a, i) && Math.abs(width - tip.right! - tip.maxWidth) < 1e-6);
+    }
+  }
 });
 
 test("the drawing: scales, gaps and the pointer", () => {

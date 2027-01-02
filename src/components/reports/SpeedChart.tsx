@@ -68,7 +68,7 @@ export function SpeedChart({ view, report, name }: { view: SpeedView; report: Ac
             </g>
           ))}
           {axisTicks(days.length, Math.max(1, Math.min(7, Math.floor((shape.right - shape.left) / 62)))).map((i) => (
-            <text key={i} x={shape.xOf(i)} y={HEIGHT - 6} textAnchor={i ? "middle" : "start"}>{formatDay(days[i].day)}</text>
+            <text key={i} x={shape.xOf(i)} y={HEIGHT - 6} textAnchor="middle">{formatDay(days[i].day)}</text>
           ))}
           <path className="sp-area" d={shape.area} />
           <path className="sp-slow" d={shape.slow} />

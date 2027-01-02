@@ -4,7 +4,7 @@ import { axisTicks, nextDay } from "@/lib/reports-ribbon";
 import { formatCount, formatDate, formatTime } from "@/lib/reports/format";
 import { buildTrend, liveTrend, trendWords, type Trend } from "@/lib/reports/kpis";
 import { speedList } from "@/lib/reports/speed";
-import { axisOf, panelOf, placeOf, runsOf, valueOf, xOf, type Measure } from "@/lib/trend-chart";
+import { axisOf, panelOf, placeOf, runsOf, tipOf, valueOf, xOf, type Measure } from "@/lib/trend-chart";
 import type { NumbersProps } from "./KpiRow";
 import "./reports.css";
 import "./trend.css";
@@ -154,11 +154,11 @@ function Chart({ trend: { points, unit, response, dnsLeftOut }, timeZone, of, no
                 )}
               </g>
             ))}
-            {ticks.map((i) => <text key={i} x={xOf(axis, i)} y={height - 6} textAnchor={i ? "middle" : "start"} dx={i ? 0 : -axis.band / 2}>{label(points[i].startMs)}</text>)}
+            {ticks.map((i) => <text key={i} x={xOf(axis, i)} y={height - 6} textAnchor="middle">{label(points[i].startMs)}</text>)}
           </svg>
         )}
         {ready && at !== null && point && (
-          <div className="sp-tip tr-tip" aria-hidden="true" style={{ left: xOf(axis, at), translate: `${-(xOf(axis, at) / width) * 100}% 0` }}>
+          <div className="sp-tip tr-tip" aria-hidden="true" style={tipOf(axis, at, width)}>
             <b>{point.title}</b>
             {trendWords(point, response).map((words) => <span key={words}>{words[0].toUpperCase() + words.slice(1)}</span>)}
           </div>
