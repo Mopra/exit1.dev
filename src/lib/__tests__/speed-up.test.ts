@@ -2,7 +2,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { speedUpSites } from "../speed-up.ts"
+import { readInTime, sitesToSpeedUp, speedUpSites } from "../speed-up.ts"
 
 const sites = Array.from({ length: 12 }, (_, i) => `site${i}`)
 const noWait = async () => {}
@@ -38,4 +38,55 @@ test("at most five at a time", async () => {
   await rest
   assert.equal(most, 5)
   await (await speedUpSites([], async () => { throw new Error("called") }, noWait)).rest
+})
+
+test("only checks onboarding added, still at our interval, get the plan's speed", () => {
+  const check = (id: string, checkFrequency?: number) =>
+    ({ id, url: `https://${id}.com`, name: id, checkFrequency })
+  const checks = [
+    check("before-reload", 5),
+    check("this-visit", 5),
+    check("set-to-1", 1),
+    check("set-to-60", 60),
+    check("no-interval"),
+    check("added-elsewhere", 5),
+    // Was at 1 minute, and the end of the free week put it at 5. The server puts it back.
+    { ...check("cut", 5), planCut: { speed: { from: 1, to: 5 } } },
+    // Paused by the same cut, at our interval all along.
+    { ...check("paused", 5), planCut: { pausedAt: 1 } },
+  ]
+  const ours = checks.map((c) => c.id).filter((id) => id !== "added-elsewhere")
+  assert.deepEqual(sitesToSpeedUp([...ours, "deleted"], checks, 5), [
+    { id: "before-reload", url: "https://before-reload.com", name: "before-reload" },
+    { id: "this-visit", url: "https://this-visit.com", name: "this-visit" },
+    { id: "paused", url: "https://paused.com", name: "paused" },
+  ])
+  assert.deepEqual(sitesToSpeedUp([], checks, 5), [])
+})
+
+test("a read that fails gives the fallback, and one that answers does not", async () => {
+  assert.deepEqual(await readInTime(async () => { throw new Error("unavailable") }, ["this visit"]), ["this visit"])
+  assert.deepEqual(await readInTime(async () => ["all"], ["this visit"]), ["all"])
+  // No checks left is an answer too.
+  assert.deepEqual(await readInTime(async () => [], ["this visit"]), [])
+})
+
+test("a read that never answers gives the fallback after five seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  let result: string[] | undefined
+  const waiting = readInTime(() => new Promise<string[]>(() => {}), ["this visit"]).then((r) => { result = r })
+  t.mock.timers.tick(4999)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(result, undefined)
+  t.mock.timers.tick(1)
+  await waiting
+  assert.deepEqual(result, ["this visit"])
+})
+
+test("a read that fails after the time is up does no harm", async () => {
+  let fail = (_: Error) => {}
+  const late = new Promise<string[]>((_, reject) => { fail = reject })
+  assert.deepEqual(await readInTime(() => late, ["this visit"], 1), ["this visit"])
+  fail(new Error("too late"))
+  await new Promise((resolve) => setImmediate(resolve))
 })

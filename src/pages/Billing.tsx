@@ -57,10 +57,10 @@ import {
   TIER_BUTTON_PRIMARY,
   TIER_RANK,
   annualisedPrice,
+  checkoutNote,
   findClerkPlan,
   offersTrial,
   paidCtaLabel,
-  trialNote,
   TRIAL_DAYS,
   type BillingPeriod,
   type ClerkPlan,
@@ -1167,6 +1167,8 @@ function PlanMatrix({
     // cadence the toggle is showing: it is still their plan. Whether the CTA
     // is inert is a separate question, answered in PlanCTA.
     const isCurrent = !isFounders && realTier === entry.tier
+    // Nothing to buy on the plan they have, so no line about its checkout.
+    const nothingToBuy = isCurrent && (!subscribedPeriod || subscribedPeriod === billingPeriod)
     const clerkPlan = findClerkPlan(clerkPlans, entry.clerkSlugs)
     // The plan the user came here to buy takes the badge from "Most popular".
     const isSelected = selectedPlanKey === entry.key && !isCurrent
@@ -1179,7 +1181,7 @@ function PlanMatrix({
         highlighted={selectedPlanKey && !isCurrent ? isSelected : highlighted}
         highlightLabel={isSelected ? "Your pick" : undefined}
         isCurrent={isCurrent}
-        ctaNote={trialNote(entry, billingPeriod, trialEligible)}
+        ctaNote={nothingToBuy ? null : checkoutNote(entry, billingPeriod, trialEligible)}
         cta={
           <PlanCTA
             entry={entry}

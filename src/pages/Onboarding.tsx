@@ -41,7 +41,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { SiteListAdded, SiteListPreview } from '@/components/onboarding/SiteList';
 import { useAuth, useUser } from '@clerk/clerk-react';
 import { CheckoutButton, usePaymentAttempts, usePlans } from '@clerk/clerk-react/experimental';
-import { useOnboardingProbes } from '@/hooks/useOnboardingData';
+import { getCheckSpeeds, useOnboardingProbes } from '@/hooks/useOnboardingData';
 import { apiClient } from '@/api/client';
 import { generateFriendlyName } from '@/lib/check-utils';
 import { getDefaultExpectedStatusCodes } from '@/lib/check-defaults';
@@ -50,12 +50,12 @@ import {
   PLAN_MATRIX,
   TIER_BUTTON_PRIMARY,
   annualisedPrice,
+  checkoutNote,
   findClerkPlan,
   findPlanEntry,
   offersTrial,
   paidCtaLabel,
   recommendPlan,
-  trialNote,
   TRIAL_DAYS,
   type BillingPeriod,
   type PlanKey,
@@ -68,9 +68,11 @@ import { nameFromUrl, readAddress, type LeftOutRow } from '@/lib/bulk-import';
 import { MAX_IMPORT_PER_DAY } from '@/lib/uptimerobot-import';
 import { addingLine, countSites, fieldValue, isList, limitNotes, listSummary, readSiteList, retryLine, roomFor, type FieldState } from '@/lib/site-list';
 import { warnBeforeLeaving } from '@/lib/leave-warning';
-import { speedUpSites } from '@/lib/speed-up';
+import { readInTime, sitesToSpeedUp, speedUpSites } from '@/lib/speed-up';
 import { cn } from '@/lib/utils';
 import { safeRedirectPath } from '@/lib/safe-redirect';
+import { billingPlansHref } from '@/lib/billing-links';
+import { addMissing, chosenPlanTooSmall, NO_SITES, NONE_MISSING, recommendForSites, type SiteCount } from '@/lib/plan-for-sites';
 import { chosenPlanFromNext } from '@/lib/plan-link';
 import {
   trackBeginCheckout,
@@ -309,6 +311,10 @@ export default function Onboarding() {
     teamSize: null,
   });
 
+  // The sites added before a reload. This visit's own are counted below.
+  const [sitesBefore, setSitesBefore] = useState(NO_SITES);
+  const [idsBefore, setIdsBefore] = useState<string[]>([]);
+
   // Resume where they left off. Runs once per user id: `userId` is null on the
   // first render while Clerk resolves, so this cannot go in the initialiser.
   const progressRestoredRef = useRef<string | null>(null);
@@ -322,6 +328,8 @@ export default function Onboarding() {
     if (!stored) return;
     setAnswers(stored.answers);
     setStep(stored.step);
+    setSitesBefore(stored.sites ?? NO_SITES);
+    setIdsBefore(stored.addedIds ?? []);
   }, [userId, forcePreview]);
 
   // Persist on every change. Cheap, and the alternative is losing the answers on a
@@ -335,10 +343,6 @@ export default function Onboarding() {
   useEffect(() => {
     if (progressRestoredRef.current === userId && userId) setRestoreSettled(true);
   }, [userId, step, answers]);
-  useEffect(() => {
-    if (!userId || !restoreSettled || forcePreview) return;
-    writeProgress(userId, { step, answers });
-  }, [userId, step, answers, restoreSettled, forcePreview]);
 
   // First-check step state. Seed the input with the prefilled URL right away so
   // it's already showing the moment the step renders: no empty-then-fill flash.
@@ -362,6 +366,8 @@ export default function Onboarding() {
   // Read while typing, before React has drawn the last letter.
   const fieldRef = useRef<FieldState>({ value: firstCheckUrl, added: false });
   const [addedSites, setAddedSites] = useState<{ id?: string; url: string; name: string }[]>([]);
+  // Sites a list had no room for, and sites that were sent but not added.
+  const [missing, setMissing] = useState(NONE_MISSING);
   const [listProgress, setListProgress] = useState(0);
   const [listOutcome, setListOutcome] = useState<
     { added: number; problems: LeftOutRow[]; toFix: string[] } | null
@@ -372,6 +378,34 @@ export default function Onboarding() {
     added: addedSites.length + (firstCheckResult ? 1 : 0),
   };
   const sitesThatFit = roomFor(listRoom);
+
+  // Every site they brought, for the plan step. Saved with the progress, so a
+  // reload does not turn 150 sites into none.
+  const sitesAdded = sitesBefore.added + listRoom.added;
+  const sitesLeftOut = sitesBefore.leftOut + missing.noRoom.length;
+  const sitesFailed = (sitesBefore.failed ?? 0) + missing.failed.length;
+  const siteCount = useMemo<SiteCount>(
+    () => ({ added: sitesAdded, leftOut: sitesLeftOut, failed: sitesFailed }),
+    [sitesAdded, sitesLeftOut, sitesFailed],
+  );
+  // The checks themselves, for the speed-up after checkout. A site whose reply got
+  // lost has no id here, and keeps the interval it has.
+  const addedNow = useMemo(
+    () => [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites]
+      .flatMap(({ id, url, name }) => (id ? [{ id, url, name }] : [])),
+    [firstCheckResult, addedSites],
+  );
+  const addedIds = useMemo(() => [...idsBefore, ...addedNow.map((site) => site.id)], [idsBefore, addedNow]);
+  useEffect(() => {
+    if (!userId || !restoreSettled || forcePreview) return;
+    writeProgress(userId, {
+      step,
+      answers,
+      ...(siteCount.added + siteCount.leftOut > 0 ? { sites: siteCount } : {}),
+      ...(addedIds.length > 0 ? { addedIds } : {}),
+    });
+  }, [userId, step, answers, siteCount, addedIds, restoreSettled, forcePreview]);
+
   // Sent, but no answer came back. See settleLostReplies.
   const noAnswerRef = useRef(new Set<string>());
 
@@ -494,6 +528,14 @@ export default function Onboarding() {
     const failed = results.filter((r) => !r.success);
 
     setAddedSites((before) => [...before, ...added]);
+    const gotIn = [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites, ...added].map((site) => site.url);
+    setMissing((before) => addMissing(
+      before,
+      { noRoom: overLimit.map((site) => site.url), failed: failed.map((r) => r.url) },
+      gotIn,
+    ));
+    // Nothing got in before the reload, so this is that list again.
+    setSitesBefore((before) => (before.added === 0 ? NO_SITES : before));
     setListOutcome({
       added: added.length,
       problems: [
@@ -654,23 +696,28 @@ export default function Onboarding() {
    * checks otherwise walks away with a single monitor still polling every five
    * minutes and nothing telling them to change it. Best-effort, and deliberately
    * not blocking: a failure here must never strand a user who has just paid.
+   *
+   * The checks are read first, because they can be days old: onboarding survives a
+   * reload, and somebody may have set an interval on the Checks page in between.
    */
   const upgradeFirstCheckInterval = useCallback(
     async (choice: Exclude<PlanKey, 'free'>) => {
-      // A site whose reply got lost has no id here, and keeps the interval it has.
-      const sites = [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites]
-        .flatMap(({ id, url, name }) => (id ? [{ id, url, name }] : []));
       const minSeconds = getMinCheckIntervalSecondsForTier(choice);
       // No improvement over what step 4 created at the free floor.
-      if (minSeconds >= FREE_FLOOR_SECONDS) return;
+      if (!userId || addedIds.length === 0 || minSeconds >= FREE_FLOOR_SECONDS) return;
+      // Without an answer only this visit's sites are known well enough.
+      const sites = await readInTime(
+        async () => sitesToSpeedUp(addedIds, await getCheckSpeeds(userId), FREE_FLOOR_MINUTES),
+        addedNow,
+      );
       // `updateCheck` re-validates and rewrites url and name, so both have to be
-      // sent, as they were when the check was made. It re-reads the tier from Clerk
-      // and clamps to that tier's floor, and Clerk can briefly still report the old
+      // sent, as they are on the check. It re-reads the tier from Clerk and refuses a
+      // speed that plan does not allow, and Clerk can briefly still report the old
       // plan, hence the second try each site gets. Only the first is waited for.
       await speedUpSites(sites, async (site) =>
         (await apiClient.updateWebsite({ ...site, checkFrequency: minSeconds / 60 })).success);
     },
-    [firstCheckResult, addedSites],
+    [userId, addedIds, addedNow],
   );
 
   const runSubmitAndFinish = useCallback(
@@ -731,7 +778,8 @@ export default function Onboarding() {
   };
 
   const handlePaidFallback = (choice: Exclude<PlanKey, 'free'>) => {
-    void runSubmitAndFinish(choice, '/billing');
+    // Billing opens on the card and the period that were clicked here.
+    void runSubmitAndFinish(choice, `${billingPlansHref(choice)}&period=${billingPeriod}`);
   };
 
   const handleBeginCheckout = (choice: Exclude<PlanKey, 'free'>) => {
@@ -847,11 +895,13 @@ export default function Onboarding() {
     ? 'max-w-2xl'
     : 'max-w-7xl';
 
-  // Which card to badge as recommended, from the answers given two screens earlier.
-  const recommendation = recommendPlan({
-    useCases: answers.useCases,
-    teamSize: answers.teamSize,
-  });
+  // Which card to badge as recommended, from the survey answers and the sites
+  // added on the way here.
+  const recommendation = recommendForSites(
+    recommendPlan({ useCases: answers.useCases, teamSize: answers.teamSize }),
+    siteCount,
+    onReverseTrial,
+  );
   const chosenEntry = chosen ? findPlanEntry(chosen.plan) : null;
   const highlightedPlan = chosen?.plan ?? recommendation.recommended;
 
@@ -1327,7 +1377,7 @@ export default function Onboarding() {
                     : 'Pick a plan to keep it.'}
                 </p>
               )}
-              <p className="text-muted-foreground text-base">
+              <p className="mx-auto max-w-2xl text-muted-foreground text-base">
                 {chosenEntry
                   ? `You chose ${chosenEntry.name}, billed at ${
                       billingPeriod === 'annual'
@@ -1335,6 +1385,7 @@ export default function Onboarding() {
                         : `$${chosenEntry.priceMonthly}/month`
                     }.`
                   : recommendation.reason}{' '}
+                {chosenEntry && chosenPlanTooSmall(chosenEntry.key, siteCount)}{' '}
                 You can change this anytime.
               </p>
             </div>
@@ -1356,8 +1407,8 @@ export default function Onboarding() {
             {chosenEntry && (
               <div className="mb-8 mx-auto max-w-md xl:hidden">
                 {planCta(chosenEntry)}
-                <p className="mt-1.5 text-[11px] leading-tight text-center text-muted-foreground">
-                  {trialNote(chosenEntry, billingPeriod, trialEligible)}
+                <p className="mt-1.5 text-[11px] leading-tight text-center text-balance text-muted-foreground">
+                  {checkoutNote(chosenEntry, billingPeriod, trialEligible)}
                 </p>
               </div>
             )}
@@ -1370,7 +1421,7 @@ export default function Onboarding() {
                   billingPeriod={billingPeriod}
                   highlighted={entry.key === highlightedPlan}
                   highlightLabel={chosen ? 'Your pick' : 'Recommended'}
-                  ctaNote={trialNote(entry, billingPeriod, trialEligible)}
+                  ctaNote={checkoutNote(entry, billingPeriod, trialEligible)}
                   cta={planCta(entry)}
                   footer={entry.key === 'pro' ? <ProTestimonial /> : undefined}
                 />

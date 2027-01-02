@@ -169,21 +169,26 @@ export function paidCtaLabel(entry: PlanMatrixEntry, accountEligible: boolean): 
   return offersTrial(entry, accountEligible) ? TRIAL_CTA_LABEL : `Get ${entry.name}`
 }
 
-/** What starting a trial takes. Shown wherever the trial is offered. */
+/** What starting a trial takes. The plan cards say it shorter, see `checkoutNote`. */
 export const TRIAL_TERMS = "Card needed, nothing charged today."
 
 /**
- * Reassurance line rendered under a trial CTA, e.g. "7 days free, then $20/mo."
- * plus the card terms. Returns null when this checkout gives no trial. The price
- * quoted matches what `PlanPrice` shows for the same period.
+ * The line under a checkout button. With a trial it names the amount of the first
+ * charge, so a yearly plan never reads as monthly. Without one the card's price is
+ * charged at once, and only the tax is left to say. Null on Free.
+ *
+ * Keep the trial line this short: PlanCard reserves two lines for it, three in its
+ * narrowest cards, and one more pushes the feature list below Free's.
  */
-export function trialNote(
+export function checkoutNote(
   entry: PlanMatrixEntry,
   period: BillingPeriod,
   accountEligible: boolean,
 ): string | null {
-  if (!offersTrial(entry, accountEligible)) return null
-  return `${TRIAL_DAYS} days free, then $${effectiveMonthlyPrice(entry, period)}/mo. ${TRIAL_TERMS}`
+  if (entry.priceMonthly === 0) return null
+  if (!offersTrial(entry, accountEligible)) return "Tax may be added."
+  const firstCharge = period === "annual" ? `$${entry.priceAnnual} a year` : `$${entry.priceMonthly} a month`
+  return `${TRIAL_DAYS} days free, then ${firstCharge} plus any tax. Card needed, $0 today.`
 }
 
 /**
@@ -198,14 +203,6 @@ export function trialPrompt(
   const entry = findPlanEntry(target)
   if (!offersTrial(entry, accountEligible)) return null
   return { label: `Try ${entry.name} free for ${TRIAL_DAYS} days`, terms: TRIAL_TERMS }
-}
-
-/** Monthly-equivalent price for a period, matching what `PlanPrice` renders. */
-export function effectiveMonthlyPrice(
-  entry: PlanMatrixEntry,
-  period: BillingPeriod,
-): number {
-  return period === "annual" ? Math.round(entry.priceAnnual / 12) : entry.priceMonthly
 }
 
 /** What a purchase is worth over twelve months. Used as the GA4 `value`. */

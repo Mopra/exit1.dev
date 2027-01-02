@@ -4,10 +4,10 @@ import assert from "node:assert/strict"
 
 import { accountGetsTrial } from "../trial-eligibility.ts"
 import {
+  checkoutNote,
   findPlanEntry,
   offersTrial,
   paidCtaLabel,
-  trialNote,
   trialPrompt,
 } from "../../components/billing/plan-matrix-data.ts"
 
@@ -44,11 +44,18 @@ test("cards: trial wording only for an eligible account, and it names the card",
   assert.equal(paidCtaLabel(nano, true), "Start 7-day trial")
   assert.equal(paidCtaLabel(nano, false), "Get Nano")
   assert.equal(
-    trialNote(nano, "month", true),
-    "7 days free, then $9/mo. Card needed, nothing charged today.",
+    checkoutNote(nano, "month", true),
+    "7 days free, then $9 a month plus any tax. Card needed, $0 today.",
   )
-  assert.equal(trialNote(nano, "month", false), null)
-  assert.equal(trialNote(findPlanEntry("free"), "month", true), null)
+  // Yearly names the whole first charge, not the price divided by twelve.
+  assert.equal(
+    checkoutNote(nano, "annual", true),
+    "7 days free, then $84 a year plus any tax. Card needed, $0 today.",
+  )
+  // Paying at once: no trial words, and the tax is still mentioned.
+  assert.equal(checkoutNote(nano, "month", false), "Tax may be added.")
+  assert.equal(checkoutNote(nano, "annual", false), "Tax may be added.")
+  assert.equal(checkoutNote(findPlanEntry("free"), "month", true), null)
 })
 
 test("prompts: an eligible account is offered the trial on the plan the prompt names", () => {

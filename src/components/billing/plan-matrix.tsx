@@ -196,11 +196,13 @@ export function PlanCard({
 
       <PlanPrice entry={entry} period={billingPeriod} />
 
-      <div className="mt-4 mb-4">
+      {/* Room for two lines, and for three in the narrow cards Billing gets with
+          the sidebar open. */}
+      <div className="@container mt-4 mb-4">
         {cta}
-        <div className="min-h-[1.75rem] mt-1.5">
+        <div className="min-h-[1.75rem] @max-[11.5rem]:min-h-[2.625rem] mt-1.5">
           {ctaNote && (
-            <p className="text-[11px] leading-tight text-center text-muted-foreground">
+            <p className="text-[11px] leading-tight text-center text-balance text-muted-foreground">
               {ctaNote}
             </p>
           )}

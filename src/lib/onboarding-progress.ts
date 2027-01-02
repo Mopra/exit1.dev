@@ -1,3 +1,5 @@
+import { NO_SITES, type SiteCount } from './plan-for-sites.ts';
+
 // Onboarding progress (src/pages/Onboarding.tsx): the step ids and the answers
 // and current step kept in localStorage per user. No React in here.
 
@@ -34,7 +36,22 @@ export const ALL_STEPS = [
 // again with no way past them.
 export const PROGRESS_KEY_PREFIX = 'exit1_onboarding_progress:';
 
-export type StoredProgress = { step: number; answers: Answers };
+export type StoredProgress = {
+  step: number;
+  answers: Answers;
+  /** The sites added so far, for the plan step. Left out while there are none. */
+  sites?: SiteCount;
+  /** The ids of the checks onboarding added, so a new plan can speed them up. Left out while there are none. */
+  addedIds?: string[];
+};
+
+const isCount = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0;
+
+function readSites(raw: unknown): SiteCount {
+  const { added, leftOut, failed } = (raw ?? {}) as Partial<SiteCount>;
+  if (!isCount(added) || !isCount(leftOut)) return NO_SITES;
+  return { added, leftOut, ...(isCount(failed) && failed > 0 ? { failed } : {}) };
+}
 
 export function readProgress(userId: string | null | undefined): StoredProgress | null {
   if (!userId) return null;
@@ -44,6 +61,10 @@ export function readProgress(userId: string | null | undefined): StoredProgress 
     const parsed = JSON.parse(raw) as Partial<StoredProgress>;
     const a = parsed.answers;
     if (!a || !Array.isArray(a.sources) || !Array.isArray(a.useCases)) return null;
+    const sites = readSites(parsed.sites);
+    const addedIds = Array.isArray(parsed.addedIds)
+      ? parsed.addedIds.filter((id): id is string => typeof id === 'string' && id !== '')
+      : [];
     return {
       step: typeof parsed.step === 'number' && ALL_STEPS.includes(parsed.step as 1) ? parsed.step : 1,
       answers: {
@@ -51,6 +72,8 @@ export function readProgress(userId: string | null | undefined): StoredProgress 
         useCases: a.useCases.filter((s): s is string => typeof s === 'string'),
         teamSize: typeof a.teamSize === 'string' ? a.teamSize : null,
       },
+      ...(sites.added + sites.leftOut > 0 ? { sites } : {}),
+      ...(addedIds.length > 0 ? { addedIds } : {}),
     };
   } catch {
     return null;
