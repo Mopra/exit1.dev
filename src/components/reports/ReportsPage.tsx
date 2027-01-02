@@ -367,7 +367,7 @@ function Reports({ onReload }: { onReload: () => void }) {
           <Panel>No monitors in this folder.</Panel>
         ) : hours ? (
           exact.answer && hourly
-            ? <RollingReport name={nameOf(hourly)} hours={hours} metrics={exact.answer.metrics} />
+            ? <RollingReport name={nameOf(hourly)} hours={hours} metrics={exact.answer.metrics} switchedOff={!!hourly.disabled} />
             : <ReportSkeleton solo rows={1} />
         ) : shown ? (
           <div
