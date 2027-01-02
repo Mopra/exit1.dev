@@ -340,7 +340,7 @@ function Reports({ onReload }: { onReload: () => void }) {
   return (
     <PageContainer>
       {header}
-      <div ref={top} tabIndex={-1} className="mx-auto w-full max-w-7xl scroll-mt-4 space-y-6 px-4 pb-10 outline-none sm:px-6 lg:px-8">
+      <div ref={top} tabIndex={-1} className="w-full scroll-mt-4 space-y-6 px-4 pb-10 outline-none sm:px-6 lg:px-8">
         {!checksError && (
           <ReportFilters
             checks={checks}
