@@ -12,11 +12,11 @@ import { getUserTierDetailed } from "./init";
 import { CLERK_SECRET_KEY_DEV, CLERK_SECRET_KEY_PROD } from "./env";
 import { planHistoryFloorMs } from "./history-retention";
 import { FixedWindowRateLimiter } from "./rate-limit";
-import { readReportRollupSettings } from "./report-rollup";
+import { readReportRollupSettings, type ReportRollupSettings } from "./report-rollup";
 import { readRollupSettings } from "./sla-snapshot";
 import { isValidTimeZone } from "./sla-time";
 import { resolveAccountId } from "./team-access";
-import { HISTORY_DAYS, buildAccountReport, isPastOrCurrentDay, readRange, type ReportScope } from "./account-report-policy";
+import { HISTORY_DAYS, buildAccountReport, closedEnd, isPastOrCurrentDay, readRange, type ReportScope } from "./account-report-policy";
 import { readReportHistory } from "./account-report-repo";
 import type { AccountReport, AccountReportRequest, AccountReportResponse } from "./account-report-types";
 
@@ -88,9 +88,9 @@ function parseInput(data: unknown, nowMs: number): ReportInput {
 }
 
 /** Null when the job behind the facts has not run, or its state cannot be read: the report then goes without. */
-async function readFactsThrough(): Promise<number | null> {
+async function readFactsState(): Promise<ReportRollupSettings | null> {
   try {
-    return (await readReportRollupSettings())?.factsThrough ?? null;
+    return await readReportRollupSettings();
   } catch (error) {
     logger.warn("[account-report] no facts, their state cannot be read", { error: error instanceof Error ? error.message : String(error) });
     return null;
@@ -99,7 +99,7 @@ async function readFactsThrough(): Promise<number | null> {
 
 /** Throws when the rollup state or the history cannot be read: never partial numbers. */
 async function loadReport(accountId: string, input: ReportInput, nowMs: number): Promise<AccountReport> {
-  const [rollup, plan, factsThroughMs] = await Promise.all([readRollupSettings(), getUserTierDetailed(accountId), readFactsThrough()]);
+  const [rollup, plan, facts] = await Promise.all([readRollupSettings(), getUserTierDetailed(accountId), readFactsState()]);
   if (!rollup) throw new Error("The rollup has no state");
   // The hourly run is ahead of the big one in most hours, and absent before its first run.
   const dataThroughMs = Math.max(rollup.dataThrough, rollup.countedThrough ?? 0);
@@ -113,7 +113,8 @@ async function loadReport(accountId: string, input: ReportInput, nowMs: number):
     history: input.history,
     memoryOnly: input.endDay !== null || plan.failedOpen,
     dataThroughMs,
-    factsThroughMs,
+    factsThroughMs: facts?.factsThrough ?? null,
+    closedEndMs: closedEnd([rollup, ...(facts ? [facts] : [])]),
     beforeQuery: () => enforceQueryLimit(accountId),
   });
   return buildAccountReport(history, scope, input.timeZone);

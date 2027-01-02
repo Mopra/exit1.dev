@@ -125,7 +125,7 @@ const A = "user_a";
 const B = "user_b";
 const ADMIN = "user_admin";
 const SINGLES = ["emailSettings", "smsSettings", "user_check_stats", "users", "userPreferences", "exportRateLimits"].map((c) => `${c}/user_a`);
-const REPORT_CACHE = ["stats_cache/user_a_report_short", "stats_cache/user_a_report_long"];
+const REPORT_CACHE = ["stats_cache/user_a_report_short", "stats_cache/user_a_report_long", "stats_cache/user_a_report_metrics"];
 
 beforeEach(() => {
   store = new Map();
@@ -228,7 +228,7 @@ test("deleteAllUserData reads the same queries and deletes the same references, 
     // After everything else, the user doc included.
     ...REPORT_CACHE,
   ]);
-  assert.deepEqual(commits, [62, 2]);
+  assert.deepEqual(commits, [62, 3]);
   // Everything that was not A's is still there, and nothing else is.
   assert.equal(store.size, all - 62);
   assert.deepEqual([...store.keys()], others);
@@ -241,7 +241,7 @@ test("an account with nothing still gets its six single documents deleted", asyn
   const counts = await users.deleteAllUserData(A);
   assert.deepEqual(counts, { checks: 0, webhooks: 0, apiKeys: 0, statusPages: 0, notifications: 0 });
   assert.deepEqual(deleted, [...SINGLES, ...REPORT_CACHE]);
-  assert.deepEqual(commits, [6, 2]);
+  assert.deepEqual(commits, [6, 3]);
   assert.deepEqual([...store.keys()], before);
 });
 
@@ -254,10 +254,10 @@ test("the delete batches stay at 500", async () => {
     put("checks/b0", { userId: B });
     const counts = await users.deleteAllUserData(A);
     assert.equal(counts.checks, refs - 6);
-    assert.deepEqual(commits, [...expected, 2]);
+    assert.deepEqual(commits, [...expected, 3]);
     assert.equal(deleted[0], "checks/c0");
     assert.equal(deleted[refs - 7], `checks/c${refs - 7}`);
-    assert.deepEqual(deleted.slice(-8), [...SINGLES, ...REPORT_CACHE]);
+    assert.deepEqual(deleted.slice(-9), [...SINGLES, ...REPORT_CACHE]);
     assert.deepEqual([...store.keys()], ["checks/b0"]);
   }
 });

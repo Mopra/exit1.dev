@@ -13,17 +13,23 @@
 //   short (62 days)   51 MB, or 23 MB without the facts
 //   long (181 days)   98 MB, or 49 MB without, growing to about 150 MB as the
 //                     older days, which have fewer checks, leave the range
-// Answers are kept until a rollup moves its table. The hourly run moves both at
-// once, 20 times a day; the 4 big runs move them 15 minutes apart. So an account
-// that is looked at all day causes at most 56 queries (2 ranges, 28 moves), plus
+//   the open days     2 MB, billed as 20 MB (10 MB per table is the least)
+//
+// Each check gives up to two rows: its closed days, which no rollup writes again,
+// and its open ones. The closed rows are kept for the day, so when a rollup moves
+// its table only the open days are read. The hourly run moves both tables at once,
+// 20 times a day; the 4 big runs move them 15 minutes apart. So an account that is
+// looked at all day causes per range 1 full query and at most 27 small ones, plus
 // its custom ranges.
 // ============================================================================
 
 import { BigQuery } from "@google-cloud/bigquery";
 import type { ReportRange, ReportRow, StoredOutage } from "./account-report-policy";
+import { causeOf } from "./report-cause";
 import { REPORT_TABLE } from "./report-rollup-sql";
 import { utcDaysForWindow, type SlaSegmentState } from "./sla-math";
 import { SLA_TABLE } from "./sla-rollup-sql";
+import { utcDay } from "./sla-time";
 
 /**
  * One row per check as well. The speed of a day is a short text, "day,typical,
@@ -32,24 +38,24 @@ import { SLA_TABLE } from "./sla-rollup-sql";
  */
 const FACTS_SQL = `,
 facts AS (
-  SELECT website_id,
+  SELECT website_id, day >= @openDay AS is_open,
     ARRAY_CONCAT_AGG(outages) AS outages,
     ARRAY_CONCAT_AGG(ARRAY(SELECT at_ms FROM UNNEST(held))) AS held,
     STRING_AGG(CONCAT(
       CAST(UNIX_DATE(day) AS STRING), ',', CAST(typical_ms AS STRING), ',',
       IFNULL(CAST(slow_ms AS STRING), ''), ',', IFNULL(CAST(CAST(ROUND(100 * first_byte_share) AS INT64) AS STRING), '')
-    ), ';') AS speed
+    ), ';' ORDER BY day) AS speed
   FROM ${REPORT_TABLE}
   WHERE user_id = @userId
     AND day >= @firstDay
     AND day <= @lastDay
-  GROUP BY website_id
+  GROUP BY website_id, is_open
 )`;
 
 export function buildAccountReportSql(opts: { facts: boolean }): string {
   return `
 WITH uptime AS (
-  SELECT website_id,
+  SELECT website_id, day >= @openDay AS is_open,
     UNIX_DATE(MIN(day)) AS first_day,
     UNIX_DATE(MAX(day)) AS last_day,
     # DISTINCT: a day stored twice must not hide a day that is missing.
@@ -63,17 +69,17 @@ WITH uptime AS (
   WHERE user_id = @userId
     AND day >= @firstDay
     AND day <= @lastDay
-  GROUP BY website_id
+  GROUP BY website_id, is_open
 )${opts.facts ? FACTS_SQL : ""}
-SELECT * FROM uptime${opts.facts ? " LEFT JOIN facts USING (website_id)" : ""}`;
+SELECT * FROM uptime${opts.facts ? " FULL JOIN facts USING (website_id, is_open)" : ""}`;
 }
 
-/** The days must be BigQuery.date() values: see reportRowsParams in sla-rollup-sql.ts. */
-export function accountReportParams(userId: string, range: ReportRange) {
+/** The rows from `openFromMs` on, a UTC midnight, come apart. The days must be BigQuery.date() values: see reportRowsParams in sla-rollup-sql.ts. */
+export function accountReportParams(userId: string, range: ReportRange, openFromMs: number) {
   const { first, last } = utcDaysForWindow(range.startMs, range.endMs);
   return {
-    params: { userId, firstDay: BigQuery.date(first), lastDay: BigQuery.date(last) },
-    types: { userId: "STRING", firstDay: "DATE", lastDay: "DATE" },
+    params: { userId, firstDay: BigQuery.date(first), lastDay: BigQuery.date(last), openDay: BigQuery.date(utcDay(openFromMs)) },
+    types: { userId: "STRING", firstDay: "DATE", lastDay: "DATE", openDay: "DATE" },
   };
 }
 
@@ -86,7 +92,8 @@ const text = (value: unknown): string | null => (typeof value === "string" && va
 const toStoredOutage = (o: Row): StoredOutage => ({
   startMs: Number(o.start_ms),
   firstFailureMs: num(o.first_failure_ms),
-  error: text(o.error),
+  // Only a code goes on from here: the text would end up in the cache.
+  cause: causeOf(text(o.error), num(o.status_code)),
   statusCode: num(o.status_code),
   region: text(o.region),
   peerRegion: text(o.peer_region),
@@ -106,8 +113,8 @@ const toSpeedDays = (value: unknown): ReportRow["speedDays"] =>
 
 export const toReportRow = (row: Row): ReportRow => ({
   checkId: String(row.website_id),
-  firstDay: Number(row.first_day),
-  lastDay: Number(row.last_day),
+  firstDay: num(row.first_day),
+  lastDay: num(row.last_day),
   daysWithRows: list(row.days_with_rows).map(Number),
   partialDays: list(row.partial_days).map((p) => ({ day: Number(p.day), coveredToMs: Number(p.covered_to_ms) })),
   segments: list(row.segments).map((s) => ({
@@ -119,3 +126,5 @@ export const toReportRow = (row: Row): ReportRow => ({
   held: list(row.held).map(Number),
   speedDays: toSpeedDays(row.speed),
 });
+
+export const isOpenRow = (row: Row): boolean => row.is_open === true;

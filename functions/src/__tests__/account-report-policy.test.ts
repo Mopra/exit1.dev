@@ -11,6 +11,8 @@ import {
   keepNewest,
   readRange,
   spanLimit,
+  closedEnd,
+  joinReportRows,
   toReportHistory,
   type ReportRow,
   type ReportScope,
@@ -18,6 +20,7 @@ import {
 import { buildAccountReportSql } from "../account-report-sql";
 import { aggregateCheck, type SlaDailyRow, type SlaSegmentState } from "../sla-math";
 import { utcDay, utcDayStart } from "../sla-time";
+import { packRow, unpackRow, type PackedRow } from "../account-report-pack";
 
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
@@ -55,6 +58,63 @@ const daysOf = (scope: ReportScope, timeZone: string) => {
   const r = buildAccountReport(null, scope, timeZone);
   return { ...r, hours: (day: string) => (r.dayStartsMs[r.days.indexOf(day) + 1] - r.dayStartsMs[r.days.indexOf(day)]) / HOUR };
 };
+
+// ── Joining closed and open days ────────────────────────────────────────────
+
+test("closed and open rows joined give what one query gives, wherever they meet and in every zone", () => {
+  const scope = scopeAt(at("2026-12-30T14:10"));
+  const range = readRange(scope)!;
+  const rows: SlaDailyRow[] = [];
+  for (let d = range.startMs - 2 * DAY; d < scope.dataThroughMs; d += DAY) {
+    const day = utcDay(d);
+    if (day === "2026-12-10" || day === "2026-12-27") continue;
+    const next = utcDay(d + DAY);
+    rows.push(daily(day, day >= "2026-12-25" && day <= "2026-12-28"
+      ? [["down", `${day}T00:00`, `${day}T01:00`], ["down", `${day}T22:00`, `${next}T00:00`]]
+      : [], day === "2026-12-30" ? scope.dataThroughMs : day === "2026-12-15" ? at("2026-12-15T12:00") : undefined));
+  }
+  const inRange = rows.filter((r) => utcDayStart(r.day) >= range.startMs);
+  const extra = (r: ReportRow): ReportRow => ({
+    ...r,
+    held: [r.firstDay! * DAY + HOUR],
+    speedDays: Array.from({ length: r.lastDay! - r.firstDay! + 1 }, (_, i) => ({ day: r.firstDay! + i, typicalMs: i, slowMs: null, firstBytePercent: 50 })),
+  });
+  for (const seam of ["2026-12-11", "2026-12-25", "2026-12-26", "2026-12-28", "2026-12-30"]) {
+    // The kept rows begin two days before the range.
+    const closed = group(rows.filter((r) => r.day < seam));
+    const open = extra(group(rows.filter((r) => r.day >= seam)));
+    const full = { ...group(inRange), held: open.held, speedDays: open.speedDays };
+    const joined = joinReportRows([closed].map((r) => unpackRow(JSON.parse(JSON.stringify(packRow(r))) as PackedRow)), [open], range);
+    assert.deepEqual(toReportHistory(joined, range, 1), toReportHistory([full], range, 1), seam);
+  }
+});
+
+test("a check whose days all lie before the range, or that only has facts, is no part of it", () => {
+  const range = readRange(scopeAt(at("2026-12-30T14:10")))!;
+  const old = group([daily(utcDay(range.startMs - DAY))]);
+  const factsOnly: ReportRow = { ...old, checkId: "c2", firstDay: null, lastDay: null, daysWithRows: [], held: [range.startMs + HOUR] };
+  assert.deepEqual(toReportHistory(joinReportRows([old], [factsOnly], range), range, 1).checks, {});
+  // With days in the other half the facts count.
+  const both = toReportHistory(joinReportRows([{ ...factsOnly, checkId: "c1" }], [group([daily("2026-12-30")])], range), range, 1);
+  assert.deepEqual(both.checks.c1.held, [HOUR]);
+});
+
+test("the closed days end where the slower of the two rollups got", () => {
+  assert.equal(closedEnd([{ completeThrough: "2026-12-29" }, { completeThrough: "2026-12-28" }]), at("2026-12-29T00:00"));
+  assert.equal(closedEnd([{ completeThrough: "2026-12-29" }]), at("2026-12-30T00:00"));
+  assert.equal(closedEnd([{ completeThrough: "2026-12-29" }, { completeThrough: null }]), null);
+});
+
+test("packing keeps every field", () => {
+  const row: ReportRow = {
+    checkId: "c1", firstDay: 20000, lastDay: 20003, daysWithRows: [20000, 20003], partialDays: [{ day: 20003, coveredToMs: 5 }],
+    segments: [{ state: "blocked", startMs: 7, endMs: 19 }],
+    outages: [{ startMs: 1, firstFailureMs: null, cause: "dns", statusCode: 0, region: null, peerRegion: null, peerStatus: null, peerCheckedMs: null, alertSent: null, ips: ["203.0.113.7"], org: null, cdn: null }],
+    held: [3],
+    speedDays: [{ day: 20000, typicalMs: 10, slowMs: 20, firstBytePercent: null }, { day: 20003, typicalMs: 0, slowMs: null, firstBytePercent: 50 }],
+  };
+  assert.deepEqual(unpackRow(JSON.parse(JSON.stringify(packRow(row))) as PackedRow), row);
+});
 
 // ── Local days ──────────────────────────────────────────────────────────────
 

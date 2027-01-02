@@ -20,8 +20,8 @@
 // is "we do not know", never "there were none".
 // ============================================================================
 
-import type { AccountReport, AccountReportRequest, OutageFacts, ReportCheckData, ReportSpan, SpanState } from "./account-report-types";
-import { causeOf, httpStatus } from "./report-cause";
+import type { AccountReport, AccountReportRequest, CauseCode, OutageFacts, ReportCheckData, ReportSpan, SpanState } from "./account-report-types";
+import { httpStatus } from "./report-cause";
 import { sliceBounds, type SliceBounds } from "./report-policy";
 import { stitchSegments, type SlaSegment, type SlaSegmentState } from "./sla-math";
 import { localMsOf, utcDay, utcDayStart } from "./sla-time";
@@ -94,13 +94,24 @@ export function readRange(scope: ReportScope): ReportRange | null {
   return startMs < endMs ? { startMs, endMs } : null;
 }
 
+/**
+ * End of the days that none of the rollups writes again, a UTC midnight. Each run
+ * rewrites every day after its own completeThrough. Null while one has none.
+ */
+export function closedEnd(rollups: Array<{ completeThrough?: string | null }>): number | null {
+  const ends = rollups.map(({ completeThrough }) => (completeThrough ? utcDayStart(completeThrough) + DAY_MS : NaN));
+  const end = Math.min(...ends);
+  return Number.isFinite(end) ? end : null;
+}
+
 // ── Rows to spans ───────────────────────────────────────────────────────────
 
 /** One check's rows of check_sla_daily. Days count from 1970-01-01. */
 export interface ReportRow {
   checkId: string;
-  firstDay: number;
-  lastDay: number;
+  /** Null when only check_report_daily has rows: such a check is no part of the report. */
+  firstDay: number | null;
+  lastDay: number | null;
   /** Empty when no day between the first and the last is missing. */
   daysWithRows: number[];
   /** Days covered only up to a moment before midnight. */
@@ -117,7 +128,7 @@ export interface ReportRow {
 export interface StoredOutage {
   startMs: number;
   firstFailureMs: number | null;
-  error: string | null;
+  cause: CauseCode;
   statusCode: number | null;
   region: string | null;
   peerRegion: string | null;
@@ -149,12 +160,42 @@ export interface ReportHistory extends ReportRange {
 
 const STATE_CODES: Record<SlaSegmentState, SpanState> = { down: "d", maintenance: "m", blocked: "b", no_data: "n" };
 
+/** The days that have a row, in order. */
+function daysOf({ firstDay, lastDay, daysWithRows }: ReportRow): number[] {
+  if (firstDay === null || lastDay === null) return [];
+  if (daysWithRows.length > 0) return [...daysWithRows].sort((a, b) => a - b);
+  return Array.from({ length: lastDay - firstDay + 1 }, (_, i) => firstDay + i);
+}
+
+/**
+ * The closed and the open days of each check as one row, as if one query had read
+ * the whole range. Closed rows can begin before the range, from when the day before
+ * was the first: those days are left out.
+ */
+export function joinReportRows(closed: ReportRow[], open: ReportRow[], range: ReportRange): ReportRow[] {
+  const firstDay = range.startMs / DAY_MS;
+  const parts = new Map<string, ReportRow[]>();
+  for (const row of [...closed, ...open]) parts.set(row.checkId, [...(parts.get(row.checkId) ?? []), row]);
+  return [...parts].map(([checkId, rows]): ReportRow => {
+    const days = [...new Set(rows.flatMap(daysOf))].filter((day) => day >= firstDay).sort((a, b) => a - b);
+    return {
+      checkId,
+      firstDay: days[0] ?? null,
+      lastDay: days.at(-1) ?? null,
+      daysWithRows: days,
+      partialDays: rows.flatMap((r) => r.partialDays),
+      segments: rows.flatMap((r) => r.segments),
+      outages: rows.flatMap((r) => r.outages),
+      held: rows.flatMap((r) => r.held).filter((ms) => ms >= range.startMs),
+      speedDays: rows.flatMap((r) => r.speedDays).filter((s) => s.day >= firstDay),
+    };
+  });
+}
+
 /** The time in the range that no row covers. */
 function uncovered(row: ReportRow, range: ReportRange): SlaSegment[] {
   const coveredTo = new Map(row.partialDays.map((p) => [p.day, p.coveredToMs]));
-  const days = row.daysWithRows.length > 0
-    ? [...row.daysWithRows].sort((a, b) => a - b)
-    : Array.from({ length: row.lastDay - row.firstDay + 1 }, (_, i) => row.firstDay + i);
+  const days = daysOf(row);
   const out: SlaSegment[] = [];
   let from = range.startMs;
   for (const day of days) {
@@ -208,13 +249,12 @@ export function keepNewest(spans: ReportSpan[], limit: number, lengthMs: number)
   return { spans: [["n", 0, cut], ...kept], truncatedBefore: cut };
 }
 
-/** Without the error text: only a code leaves the server, or enters the cache. */
 function toFacts(o: StoredOutage, startMs: number): OutageFacts {
   const asked = o.peerRegion !== null && (o.peerStatus === "online" || o.peerStatus === "offline");
   return {
     start: o.startMs - startMs,
     firstFailure: o.firstFailureMs === null ? null : o.firstFailureMs - startMs,
-    cause: causeOf(o.error, o.statusCode),
+    cause: o.cause,
     statusCode: httpStatus(o.statusCode),
     region: o.region,
     peer: asked
@@ -252,7 +292,8 @@ function speedOf(row: ReportRow, range: ReportRange): SpeedHistory | undefined {
   };
 }
 
-export function toReportHistory(rows: ReportRow[], range: ReportRange, factsThroughMs: number | null): ReportHistory {
+export function toReportHistory(all: ReportRow[], range: ReportRange, factsThroughMs: number | null): ReportHistory {
+  const rows = all.filter((row) => row.firstDay !== null);
   const allSpans = rows.map((row) => toSpans(row, range));
   const limit = spanLimit(allSpans.map((s) => s.length));
   const toCheck = (row: ReportRow, i: number): CheckHistory => {

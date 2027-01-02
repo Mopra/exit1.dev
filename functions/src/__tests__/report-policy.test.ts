@@ -8,7 +8,6 @@ import {
   buildReport,
   legacyReportFields,
   MAX_REREAD_DAYS,
-  planResponseRead,
   rawResponsePoint,
   reportUnit,
   resolveReportWindow,
@@ -268,16 +267,6 @@ test("a UTC day that mostly lies outside the range is left out, unless the check
   const created = report({ ...range, limitedBy: "created" }, [], points, "Europe/Copenhagen");
   assert.deepEqual(created.slices.map((s) => s.responseSamples), [47, 24]);
   assert.equal(created.response.samples, 71);
-});
-
-test("summaries cover the closed days and raw history the open ones, without overlap", () => {
-  const span = (s: { startMs: number; endMs: number } | null) => s && [iso(s.startMs), iso(s.endMs)];
-  const open = planResponseRead({ startMs: NOW - 7 * DAY, endMs: NOW, limitedBy: null }, { startMs: at("2026-12-20T00:00"), endMs: NOW });
-  assert.deepEqual(span(open.summaries), ["2026-12-13T00:00", "2026-12-20T00:00"]);
-  assert.deepEqual(open.openDays, ["2026-12-20"]);
-  const past = planResponseRead(win("2026-10-01T22:00", "2026-10-11T22:00"), null);
-  assert.deepEqual(span(past.summaries), ["2026-10-01T00:00", "2026-10-11T22:00"]);
-  assert.deepEqual(past.openDays, []);
 });
 
 // ── Older tabs ──────────────────────────────────────────────────────────────

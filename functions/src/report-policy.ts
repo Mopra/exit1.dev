@@ -12,7 +12,7 @@
 
 import { aggregateCheck, type SlaDailyRow, type SlaSegment, type SlaTotals } from "./sla-math";
 import { localMsOf, utcDay, utcDayStart, zonedMidnightToUtc, zoneOffsetMs } from "./sla-time";
-import { uptimePercentage, type UptimeSpan } from "./time-weighted-uptime-sql";
+import { uptimePercentage } from "./time-weighted-uptime-sql";
 import type { RawResponseRead } from "./report-sql";
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -171,22 +171,6 @@ export function splitSummaryDays(rows: Array<Record<string, unknown>>): { points
     if (unread) mixed.push(day);
   }
   return { points, reread: mixed.sort().slice(-MAX_REREAD_DAYS) };
-}
-
-/**
- * Where the response times of a daily report come from: the summaries for the
- * days the rollup has closed, raw history for the open ones after them.
- */
-export function planResponseRead(
-  window: ReportWindow,
-  rawUptime: UptimeSpan | null,
-): { summaries: UptimeSpan | null; openDays: string[] } {
-  const firstDayMs = utcDayStart(utcDay(window.startMs));
-  const closedEndMs = Math.min(rawUptime?.startMs ?? Infinity, window.endMs);
-  return {
-    summaries: firstDayMs < closedEndMs ? { startMs: firstDayMs, endMs: closedEndMs } : null,
-    openDays: rawUptime ? utcDaysIn(rawUptime.startMs, window.endMs) : [],
-  };
 }
 
 /** UTC days that [startMs, endMs) touches. */

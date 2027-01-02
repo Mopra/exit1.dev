@@ -340,7 +340,7 @@ test("a failed write and an unreadable document only cost a query", async () => 
   assert.equal(queries.length, 2);
 
   const path = `stats_cache/${owner}_report_short`;
-  for (const damage of [{ checksGz: Buffer.from("not gzip") }, { version: 0 }]) {
+  for (const damage of [{ openGz: Buffer.from("not gzip") }, { version: 0 }]) {
     put(path, { ...store.get(path)!, ...damage });
     resetReportMemoryForTests();
     await call(owner);
@@ -369,15 +369,17 @@ test("an answer over 900 KB is not written, and still served from memory", async
   assert.deepEqual([writes, queries.length], [[], 1]);
 });
 
+const storedRows = (packed: unknown) => JSON.parse(gunzipSync(packed as Buffer).toString()) as Doc[];
+
 test("the stored document holds ids and spans, no names", async () => {
   const through = Date.now() - 2 * HOUR;
   rows = [row("c1", 70, [through - 2 * HOUR, through - HOUR])];
   await call(owner);
   const doc = store.get(`stats_cache/${owner}_report_short`)!;
-  assert.deepEqual(Object.keys(doc).sort(), ["checksGz", "dataThroughMs", "endMs", "factsThroughMs", "hasFacts", "startMs", "updatedAt", "version"]);
-  const checks = JSON.parse(gunzipSync(doc.checksGz as Buffer).toString()) as Record<string, { spans: unknown[][] }>;
-  assert.deepEqual(Object.keys(checks), ["c1"]);
-  assert.deepEqual(Object.keys(checks.c1), ["spans"]);
+  assert.deepEqual(Object.keys(doc).sort(), ["closedEndMs", "closedGz", "dataThroughMs", "endMs", "factsThroughMs", "hasFacts", "openGz", "startMs", "updatedAt", "version"]);
+  const stored = [...storedRows(doc.closedGz), ...storedRows(doc.openGz)];
+  assert.deepEqual(stored.map((r) => r.id), ["c1"]);
+  assert.deepEqual(Object.keys(stored[0]).sort(), ["days", "first", "held", "id", "last", "outages", "partial", "segments", "speed"]);
 });
 
 test("deleting the account removes both documents, and an open tab does not bring them back", async () => {
@@ -407,7 +409,7 @@ test("a report stored while the deletion runs is removed too", async () => {
     const batch = (realBatch as unknown as () => { delete: unknown; commit: () => Promise<void> })();
     if (!first) return batch;
     first = false;
-    return { ...batch, commit: async () => { await call(owner); await batch.commit(); } };
+    return { ...batch, commit: async () => { await call(owner); put(`stats_cache/${owner}_report_metrics`, {}); await batch.commit(); } };
   }) as unknown as typeof firestore.batch;
   try {
     await deleteAllUserData(owner);
@@ -416,6 +418,118 @@ test("a report stored while the deletion runs is removed too", async () => {
   }
   assert.deepEqual(writes, [`stats_cache/${owner}_report_short`]);
   assert.deepEqual([...store.keys()].filter((p) => p.includes(owner)), []);
+});
+
+// ── Closed days ─────────────────────────────────────────────────────────────
+
+/** Answers like BigQuery: only the days asked for, and the closed ones apart from the open ones. */
+const answerByDay = (days: Record<string, Doc>) => {
+  const inner = BigQuery.prototype.query;
+  BigQuery.prototype.query = (async (q: (typeof queries)[number]) => {
+    await inner.call(new BigQuery({ projectId: "offline-test" }), q as never);
+    const [first, last, open] = [q.params.firstDay, q.params.lastDay, q.params.openDay].map((d) => Date.parse(d.value) / DAY);
+    const groups = new Map<boolean, Array<[number, Doc]>>();
+    for (const [key, doc] of Object.entries(days)) {
+      const d = Date.parse(key) / DAY;
+      if (d >= first && d <= last) groups.set(d >= open, [...(groups.get(d >= open) ?? []), [d, doc]]);
+    }
+    return [[...groups].map(([isOpen, list]) => ({
+      website_id: "c1", is_open: isOpen, first_day: Math.min(...list.map(([d]) => d)), last_day: Math.max(...list.map(([d]) => d)),
+      days_with_rows: list.map(([d]) => d), partial_days: [], segments: list.flatMap(([, doc]) => (doc.segments as Doc[] | undefined) ?? []),
+      ...(q.query.includes("check_report_daily") ? { speed: list.map(([d]) => `${d},${100 + (d % 7)},,`).join(";") } : {}),
+    }))];
+  }) as unknown as typeof BigQuery.prototype.query;
+  return () => { BigQuery.prototype.query = inner; };
+};
+const daysAsked = (i: number) => [queries[i].params.firstDay.value, queries[i].params.lastDay.value];
+const closeThrough = (day: string, throughMs: number) => {
+  put(ROLLUP, { dataThrough: throughMs, completeThrough: day });
+  put("system_settings/report_rollup", { factsThrough: throughMs, completeThrough: day });
+};
+
+test("after the next rollup only the open days are read, and the answer equals a full read", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2027, 0, 20, 9) });
+  put(`users/${owner}`, { tier: "pro", tierUpdatedAt: Date.now() });
+  const down = (a: number, b: number): Doc => ({ state: "down", start_ms: a, end_ms: b });
+  const midnight = Date.UTC(2027, 0, 20);
+  const days: Record<string, Doc> = {};
+  for (let d = midnight - 70 * DAY; d <= midnight; d += DAY) days[new Date(d).toISOString().slice(0, 10)] = {};
+  delete days["2026-12-25"];
+  // An outage that runs over the seam between closed and open days.
+  days["2027-01-19"] = { segments: [down(midnight - HOUR, midnight)] };
+  days["2027-01-20"] = { segments: [down(midnight, midnight + HOUR)] };
+  const restore = answerByDay(days);
+  try {
+    closeThrough("2027-01-19", midnight + 8 * HOUR);
+    await call(owner);
+    assert.deepEqual(daysAsked(0), ["2026-11-19", "2027-01-20"]);
+
+    closeThrough("2027-01-19", midnight + 9 * HOUR);
+    for (const freshInstance of [false, true]) {
+      if (freshInstance) resetReportMemoryForTests();
+      await call(owner);
+    }
+    assert.equal(queries.length, 2);
+    assert.deepEqual(daysAsked(1), ["2027-01-20", "2027-01-20"]);
+    const joined = await call(owner, { timeZone: "Europe/Copenhagen" });
+    assert.equal(queries.length, 2);
+
+    store.delete(`stats_cache/${owner}_report_short`);
+    resetReportMemoryForTests();
+    const full = await call(owner, { timeZone: "Europe/Copenhagen" });
+    assert.equal(queries.length, 3);
+    assert.deepEqual(joined, full);
+    const spans = full.checks.c1.spans.filter(([s]) => s === "d").map(([, a, b]) => [a + full.historyStartMs, b + full.historyStartMs]);
+    assert.deepEqual(spans, [[midnight - HOUR, midnight + HOUR]]);
+  } finally {
+    restore();
+  }
+});
+
+test("a new closed day, a longer plan or facts that came or went read all days again", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2027, 0, 20, 9) });
+  const midnight = Date.UTC(2027, 0, 20);
+  const all = (i: number) => daysAsked(i)[0] < "2026-12-20";
+  const free = account("free");
+  closeThrough("2027-01-18", midnight + HOUR);
+  await call(free, { history: "long" });
+  closeThrough("2027-01-18", midnight + 2 * HOUR);
+  await call(free, { history: "long" });
+  // Both days a rollup still writes.
+  assert.deepEqual(daysAsked(1), ["2027-01-19", "2027-01-20"]);
+
+  // One of the two rollups closed the day, the other did not yet.
+  put(ROLLUP, { dataThrough: midnight + 2.2 * HOUR, completeThrough: "2027-01-19" });
+  await call(free, { history: "long" });
+  assert.deepEqual(daysAsked(2), ["2027-01-19", "2027-01-20"]);
+  closeThrough("2027-01-19", midnight + 2.5 * HOUR);
+  await call(free, { history: "long" });
+  assert.ok(all(3));
+
+  put(`users/${free}`, { tier: "pro", tierUpdatedAt: Date.now() });
+  closeThrough("2027-01-19", midnight + 3 * HOUR);
+  await call(free, { history: "long" });
+  assert.ok(all(4));
+
+  store.delete("system_settings/report_rollup");
+  put(ROLLUP, { dataThrough: midnight + 4 * HOUR, completeThrough: "2027-01-19" });
+  await call(free, { history: "long" });
+  assert.ok(all(5));
+  assert.equal(queries.length, 6);
+});
+
+test("when the facts are refused for the open days, all days are read without them", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2027, 0, 20, 9) });
+  const midnight = Date.UTC(2027, 0, 20);
+  put(`users/${owner}`, { tier: "pro", tierUpdatedAt: Date.now() });
+  closeThrough("2027-01-19", midnight + 7 * HOUR);
+  await call(owner);
+  closeThrough("2027-01-19", midnight + 8 * HOUR);
+  failFacts = Object.assign(new Error("Not found"), { errors: [{ reason: "notFound" }] });
+  const r = await call(owner);
+  assert.ok(!("factsThroughMs" in r));
+  assert.equal(queries.length, 3);
+  assert.deepEqual([daysAsked(1)[0], daysAsked(2)[0]], ["2027-01-20", "2026-11-19"]);
 });
 
 // ── Errors ──────────────────────────────────────────────────────────────────
@@ -491,7 +605,10 @@ test("with the job's state one query brings both, and the cache keeps them", asy
   assert.equal(r.checks.c1.outages![0].start + r.historyStartMs, startMs);
   assert.equal(r.checks.c1.held![0] + r.historyStartMs, startMs - 5 * HOUR);
   assert.doesNotMatch(JSON.stringify(r), /ECONNREFUSED/);
-  assert.doesNotMatch(gunzipSync(store.get(`stats_cache/${owner}_report_short`)!.checksGz as Buffer).toString(), /ECONNREFUSED/);
+  const { closedGz, openGz } = store.get(`stats_cache/${owner}_report_short`)!;
+  const stored = JSON.stringify([...storedRows(closedGz), ...storedRows(openGz)]);
+  assert.match(stored, /refused/);
+  assert.doesNotMatch(stored, /ECONNREFUSED/);
 
   resetReportMemoryForTests();
   assert.deepEqual(await call(owner), r);
