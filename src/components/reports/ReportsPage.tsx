@@ -17,10 +17,11 @@ import { dataStartsText } from '@/lib/report-notes';
 import { fitToPlan, historyFor, shouldUpdate, wantedHistory, type LoadedReport } from '@/lib/report-request';
 import { rollingDates, rollingSummary, rollingWords } from '@/lib/report-rolling';
 import { countedUpTo, periodDates, reportSummary } from '@/lib/report-summary';
-import { addDays, hasScope, isFullAddress, MAX_REPORT_DAYS, readReportChoice, writeReportChoice, type ReportChoice, type ReportPeriod } from '@/lib/report-url';
+import { addDays, hasPeriod, hasScope, MAX_REPORT_DAYS, readReportChoice, writeReportChoice, type ReportChoice, type ReportPeriod } from '@/lib/report-url';
 import { dayKeyAt, formatDate, formatDateTime } from '@/lib/reports/format';
 import { buildReportModel } from '@/lib/reports/model';
 import type { PeriodChoice, ReportAction, ReportModel, Scope, SheetKey } from '@/lib/reports/model-types';
+import { troubledIn } from '@/lib/reports/setup';
 import { nameOf } from '@/lib/reports/spans';
 import { cn } from '@/lib/utils';
 import type { Website } from '@/types';
@@ -33,6 +34,7 @@ import { ReportFilters } from './ReportFilters';
 import { ReportSheet } from './ReportSheet';
 import { ReportSkeleton } from './ReportSkeleton';
 import { RollingReport } from './RollingReport';
+import { SetupCard, SetupSkeleton } from './SetupCard';
 import { SpeedCard } from './SpeedCard';
 import { TrendChart } from './TrendChart';
 import { VerdictCard } from './VerdictCard';
@@ -42,6 +44,7 @@ const LATE_MS = 3 * 60 * 60 * 1000;
 /** How often a visible tab looks at the clock. Only an answer over half an hour old makes a call. */
 const CLOCK_MS = 60 * 1000;
 const noLog = () => {};
+const ALL: Scope = { kind: 'all' };
 
 /** A range is always saved with it, so the page opens next time as it looks now. */
 function rememberScope(scope: Scope, shown: ReportPeriod) {
@@ -84,28 +87,38 @@ function Reports({ onReload }: { onReload: () => void }) {
 
   const [memory, setMemory] = useState(rememberedChoice);
   const choice = useMemo(() => readReportChoice(params, today, memory), [params, today, memory]);
-  const gone = checks.length > 0 && !checks.some((c) => isInScope(c, choice.scope));
-  // A remembered monitor or folder that no longer exists gives way without a word.
-  const missing = gone && choice.scope.kind === 'check' && hasScope(params);
-  const scope = useMemo<Scope>(() => (gone && (missing || !hasScope(params)) ? { kind: 'all' } : choice.scope), [gone, missing, params, choice]);
+  const wanted = choice.scope;
+  const gone = wanted !== null && checks.length > 0 && !checks.some((c) => isInScope(c, wanted));
+  const missing = gone && wanted.kind === 'check' && hasScope(params);
+  // A remembered monitor or folder that no longer exists is no choice.
+  const picked = gone && (missing || !hasScope(params)) ? null : wanted;
+  // Without a choice the page asks for one. A single monitor needs no question.
+  const asking = picked === null && checks.length !== 1;
+  const scope = picked ?? ALL;
   const inScope = useMemo(() => checks.filter((c) => isInScope(c, scope)), [checks, scope]);
 
   // The tier says what the account keeps until the report does. A member works in an account on Pro.
   const tierDays = plan.isLoading && !isMember ? null : plan.retentionDays;
-  const solo = scope.kind === 'check' ? true : checksLoading ? null : inScope.length === 1;
+  // While the page asks it loads what one monitor needs, which answers for every choice. The same after
+  // the answer, so a choice made before the numbers are there does not start a second call.
+  const [asked, setAsked] = useState(false);
+  const solo = asking || asked || scope.kind === 'check' ? true : checksLoading ? null : inScope.length === 1;
   // The last hour and 24 hours come from one monitor's own history, without the account's report.
   const hourly = useMemo(() => hourlyCheck(checks, scope), [checks, scope]);
-  const hours = 'hours' in choice.period && (checksLoading || hourly) ? choice.period.hours : null;
+  const hours = 'hours' in choice.period && !asking && (checksLoading || hourly) ? choice.period.hours : null;
+  // It can still turn out to be the only monitor, and then its hours need no account report.
+  const mayBeHours = asking && checksLoading && 'hours' in choice.period;
   const dayChoice = useMemo<PeriodChoice>(() => ('hours' in choice.period ? { days: 30 } : choice.period), [choice]);
   const { find, planDays, loading, waitSeconds, error, retry, reload } = useAccountReport(timeZone, (days) =>
-    (hours ? null : wantedHistory(fitToPlan(dayChoice, days, today).period, today, solo, days ?? tierDays)));
+    (hours || mayBeHours ? null : wantedHistory(fitToPlan(dayChoice, days, today).period, today, solo, days ?? tierDays)));
   const { period, limited } = useMemo(() => fitToPlan(dayChoice, planDays, today), [dayChoice, planDays, today]);
 
   const loaded = find(historyFor(period, today));
   const current = useMemo<Shown | null>(() => {
-    if (!loaded || inScope.length === 0 || loaded.report.days.length === 0) return null;
+    if (asking || !loaded || inScope.length === 0 || loaded.report.days.length === 0) return null;
     return { loaded, model: buildReportModel({ report: loaded.report, checks, period, scope, nowMs: Math.max(now, loaded.atMs) }) };
-  }, [loaded, inScope, checks, period, scope, now]);
+  }, [asking, loaded, inScope, checks, period, scope, now]);
+  const troubled = useMemo(() => (asking && loaded ? troubledIn(loaded.report, checks, period) : null), [asking, loaded, checks, period]);
 
   // Once per choice. On days only the response time comes from it, so a heartbeat does not need it.
   // They are the days on the page: just after midnight those end yesterday.
@@ -165,16 +178,16 @@ function Reports({ onReload }: { onReload: () => void }) {
     };
   }, []);
 
-  // The address says all of it, so Back and a shared link show exactly this.
+  // The address says all that is chosen, so Back and a shared link show exactly this.
   useEffect(() => {
     if (checksLoading || checks.length === 0) return;
-    if (!isFullAddress(params, today)) {
-      setParams((p) => writeReportChoice(p, { scope: missing ? choice.scope : scope, period: hours ? { hours } : dayChoice }), { replace: true });
+    if (!hasPeriod(params, today) || (picked && !hasScope(params))) {
+      setParams((p) => writeReportChoice(p, { scope: missing ? wanted : picked, period: hours ? { hours } : asking ? choice.period : dayChoice }), { replace: true });
     }
-  }, [checksLoading, checks, params, today, missing, choice, scope, hours, dayChoice, setParams]);
+  }, [checksLoading, checks, params, today, missing, wanted, picked, asking, choice, hours, dayChoice, setParams]);
 
   // A link to one monitor, as from a client report, is a choice of that monitor.
-  const opened = checks.length > 0 && !gone && hasScope(params) && choice.scope.kind === 'check' ? choice.scope.id : null;
+  const opened = checks.length > 0 && !gone && hasScope(params) && wanted?.kind === 'check' ? wanted.id : null;
   useEffect(() => {
     if (opened) rememberScope({ kind: 'check', id: opened }, choice.period);
     // Only on arrival: a later choice saves itself.
@@ -219,7 +232,7 @@ function Reports({ onReload }: { onReload: () => void }) {
   /** `remember`: what the reader picked in the filters is where the page opens next time. */
   const choose = (next: ReportChoice, remember?: 'scope' | 'period') => {
     const range = remember === 'period' ? storedRange(next.period) : null;
-    if (remember === 'scope') rememberScope(next.scope, next.period);
+    if (remember === 'scope' && next.scope) rememberScope(next.scope, next.period);
     if (range) localStorage.setItem(RANGE_KEY, range);
     if (remember) setMemory(rememberedChoice());
     closeSheet();
@@ -227,7 +240,9 @@ function Reports({ onReload }: { onReload: () => void }) {
     setOpenEvent(null);
     setSpeedPick(null);
     setLockedAsked(false);
-    setParams((now) => writeReportChoice(now, next));
+    if (asking) setAsked(true);
+    // An answer to the question takes its place, so Back leaves the page.
+    setParams((now) => writeReportChoice(now, next), { replace: asking });
   };
 
   const openOutage = (id: string) => {
@@ -317,6 +332,11 @@ function Reports({ onReload }: { onReload: () => void }) {
   // Only ever with the days they belong to.
   const figures = { metrics: current && exact.answer ? exact.answer.metrics : null, metricsState: current ? exact.state : 'off', live: false } as const;
 
+  const shownPeriod = hours ? { hours } : asking ? choice.period : period;
+  const chooseScope = (next: Scope) => {
+    choose({ scope: next, period: periodFor(shownPeriod, memory, asking || hourly !== null, hourlyCheck(checks, next) !== null) }, 'scope');
+  };
+
   return (
     <PageContainer>
       {header}
@@ -324,11 +344,11 @@ function Reports({ onReload }: { onReload: () => void }) {
         {!checksError && (
           <ReportFilters
             checks={checks}
-            choice={{ scope, period: hours ? { hours } : period }}
-            onPeriod={(next) => choose({ scope, period: next }, 'period')}
-            onScope={(next) => choose({ scope: next, period: periodFor(hours ? { hours } : period, memory, hourly !== null, hourlyCheck(checks, next) !== null) }, 'scope')}
-            onClearDates={() => choose({ scope, period: lastPreset(memory, hourly !== null) })}
-            oneMonitor={hourly !== null}
+            choice={{ scope: asking ? null : scope, period: shownPeriod }}
+            onPeriod={(next) => choose({ scope: picked, period: next }, 'period')}
+            onScope={chooseScope}
+            onClearDates={() => choose({ scope: picked, period: lastPreset(memory, asking || hourly !== null) })}
+            oneMonitor={asking || hourly !== null}
             planDays={knownPlanDays}
             onLocked={() => setLockedAsked(true)}
             today={today}
@@ -339,7 +359,7 @@ function Reports({ onReload }: { onReload: () => void }) {
         )}
         {((limited && !hours) || lockedAsked) && knownPlanDays !== null && <HistoryLimit planDays={knownPlanDays} canUpgrade={!isMember} tier={plan.tier} />}
         {missing && <Notice>That monitor is not in this account.</Notice>}
-        {wait !== null && <Notice icon={<Clock />}>Many reports at once. Trying again in {wait} seconds.</Notice>}
+        {wait !== null && !asking && <Notice icon={<Clock />}>Many reports at once. Trying again in {wait} seconds.</Notice>}
         {shown && late && !updating && !updateFailed && (
           <Notice icon={<Clock />}>
             Our numbers are delayed. Counted up to {formatDateTime(shown.loaded.report.dataThroughMs, shown.loaded.report.timeZone)}.
@@ -361,7 +381,18 @@ function Reports({ onReload }: { onReload: () => void }) {
           <Notice action={!exact.error.reason && <RetryButton onClick={exact.reload} />}>We could not load the average response. {exact.error.message}</Notice>
         )}
 
-        {failed ? (
+        {asking && !checksError ? (
+          checks.length === 0 ? <SetupSkeleton /> : (
+            <SetupCard
+              checks={checks}
+              troubled={troubled}
+              onScope={(next) => {
+                chooseScope(next);
+                scrollToElement(top.current);
+              }}
+            />
+          )
+        ) : failed ? (
           <Panel action={!failure?.reason && <RetryButton onClick={checksError ? onReload : hours ? exact.reload : retry} />}>{failureText}</Panel>
         ) : !checksLoading && inScope.length === 0 ? (
           <Panel>No monitors in this folder.</Panel>

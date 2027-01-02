@@ -20,7 +20,7 @@ test("nothing chosen, or nothing we can read, is no choice", () => {
 });
 
 test("every choice but own dates survives the round trip", () => {
-  const scopes: ReportChoice["scope"][] = [{ kind: "all" }, { kind: "check", id: "x" }, { kind: "folder", path: "Kunder/Æbler: 1" }];
+  const scopes: NonNullable<ReportChoice["scope"]>[] = [{ kind: "all" }, { kind: "check", id: "x" }, { kind: "folder", path: "Kunder/Æbler: 1" }];
   for (const scope of scopes) assert.deepEqual(readMemory(storedScope(scope), null).scope, scope);
   const periods: ReportChoice["period"][] = [{ hours: 1 }, { hours: 24 }, { days: 7 }, { days: 30 }, { days: 60 }, { days: 90 }];
   for (const period of periods) assert.deepEqual(readMemory(null, storedRange(period)).period, period);

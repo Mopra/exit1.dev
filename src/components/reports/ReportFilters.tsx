@@ -18,7 +18,7 @@ interface ReportFiltersProps {
   onScope: (scope: Scope) => void;
   /** Back from own dates to the last preset. */
   onClearDates: () => void;
-  /** The last hour and 24 hours are only there for one monitor. */
+  /** The last hour and 24 hours are only there for one monitor, or while none is chosen. */
   oneMonitor: boolean;
   /** Days of history the account keeps, or null while unknown. */
   planDays: number | null;
@@ -53,7 +53,7 @@ export function ReportFilters({ checks, choice, onPeriod, onScope, onClearDates,
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-3">
         {checks.length > 1 && <ScopePicker checks={checks} scope={scope} onScope={onScope} />}
-        {checks.length > 1 && scope.kind !== 'all' && (
+        {checks.length > 1 && scope && scope.kind !== 'all' && (
           <Button variant="outline" size="sm" className="gap-2" onClick={() => onScope({ kind: 'all' })}>
             <X className="size-4" />
             Show all
@@ -97,7 +97,7 @@ export function ReportFilters({ checks, choice, onPeriod, onScope, onClearDates,
         />
       </div>
       <p className="text-sm text-muted-foreground tabular-nums empty:hidden">
-        {[own ? null : dates && `${dates}.`, note, oneMonitor || scope.kind === 'check' || checks.length < 2 ? null : 'Pick one monitor to also see its last hour or 24 hours.'].filter(Boolean).join(' ')}
+        {[own ? null : dates && `${dates}.`, note, oneMonitor || scope?.kind === 'check' || checks.length < 2 ? null : 'Pick one monitor to also see its last hour or 24 hours.'].filter(Boolean).join(' ')}
       </p>
     </div>
   );

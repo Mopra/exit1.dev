@@ -2,7 +2,11 @@
 
 import type { Website } from "../types";
 import { getAncestorPaths, normalizeFolder } from "./folder-utils.ts";
+import type { Noun } from "./reports/words.ts";
 import { addressOf, nameOf } from "./reports/spans.ts";
+
+/** "site" when every monitor is a website. */
+export const nounOf = (checks: readonly Website[]): Noun => (checks.every((c) => !c.type || c.type === "website") ? "site" : "monitor");
 
 export interface FolderGroup {
   /** Null for the monitors without a folder, which come last. */

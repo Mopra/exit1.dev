@@ -8,7 +8,8 @@ import type { PeriodChoice, Scope } from "./reports/model-types";
 export type ReportPeriod = PeriodChoice | { hours: 1 | 24 };
 
 export interface ReportChoice {
-  scope: Scope;
+  /** Null: nothing chosen yet. */
+  scope: Scope | null;
   period: ReportPeriod;
 }
 
@@ -49,16 +50,15 @@ function readPeriod(params: URLSearchParams, today: string): ReportPeriod | null
   return days ? { days } : null;
 }
 
-/** True when the address says everything itself. */
-export const isFullAddress = (params: URLSearchParams, today: string): boolean => hasScope(params) && readPeriod(params, today) !== null;
+export const hasPeriod = (params: URLSearchParams, today: string): boolean => readPeriod(params, today) !== null;
 export const hasScope = (params: URLSearchParams): boolean => !!params.get("check") || !!params.get("folder");
 
-/** The address wins over the last choice, and without either it is all monitors and 30 days. */
+/** The address wins over the last choice. Without either no monitor is chosen, and it is 30 days. */
 export function readReportChoice(params: URLSearchParams, today: string, last: { scope: Scope | null; period: ReportPeriod | null }): ReportChoice {
   const check = params.get("check");
   const folder = params.get("folder");
-  const scope: Scope = check === ALL ? { kind: "all" } : check ? { kind: "check", id: check }
-    : folder ? { kind: "folder", path: folder } : last.scope ?? { kind: "all" };
+  const scope: Scope | null = check === ALL ? { kind: "all" } : check ? { kind: "check", id: check }
+    : folder ? { kind: "folder", path: folder } : last.scope;
   return { scope, period: readPeriod(params, today) ?? last.period ?? { days: 30 } };
 }
 
@@ -66,8 +66,8 @@ export function readReportChoice(params: URLSearchParams, today: string, last: {
 export function writeReportChoice(current: URLSearchParams, { scope, period }: ReportChoice): URLSearchParams {
   const next = new URLSearchParams(current);
   for (const key of KEYS) next.delete(key);
-  if (scope.kind === "folder") next.set("folder", scope.path);
-  else next.set("check", scope.kind === "check" ? scope.id : ALL);
+  if (scope?.kind === "folder") next.set("folder", scope.path);
+  else if (scope) next.set("check", scope.kind === "check" ? scope.id : ALL);
   for (const [key, value] of Object.entries(period)) next.set(key, String(value));
   return next;
 }

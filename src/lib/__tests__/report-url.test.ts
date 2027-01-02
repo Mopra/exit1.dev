@@ -1,14 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { addDays, countDays, isFullAddress, readReportChoice, writeReportChoice, type ReportChoice } from "../report-url.ts";
+import { addDays, countDays, hasPeriod, hasScope, readReportChoice, writeReportChoice, type ReportChoice } from "../report-url.ts";
 
 const TODAY = "2026-12-31";
 const FIRST_VISIT = { scope: null, period: null };
 const read = (search: string, last: Parameters<typeof readReportChoice>[2] = FIRST_VISIT) => readReportChoice(new URLSearchParams(search), TODAY, last);
 const write = (search: string, choice: ReportChoice) => writeReportChoice(new URLSearchParams(search), choice).toString();
 
-test("an empty address is all monitors and 30 days", () => {
-  assert.deepEqual(read(""), { scope: { kind: "all" }, period: { days: 30 } });
+test("an empty address on a first visit chooses no monitor, and 30 days", () => {
+  assert.deepEqual(read(""), { scope: null, period: { days: 30 } });
+  assert.equal(write("check=a&days=30&utm=x", { scope: null, period: { days: 7 } }), "utm=x&days=7", "a range can be chosen before a monitor");
 });
 
 test("every choice survives the round trip", () => {
@@ -17,7 +18,7 @@ test("every choice survives the round trip", () => {
   for (const scope of scopes) for (const period of periods) {
     const address = write("", { scope, period });
     assert.deepEqual(read(address, { scope: { kind: "check", id: "other" }, period: { days: 7 } }), { scope, period }, address);
-    assert.ok(isFullAddress(new URLSearchParams(address), TODAY));
+    assert.ok(hasScope(new URLSearchParams(address)) && hasPeriod(new URLSearchParams(address), TODAY));
   }
 });
 
@@ -58,5 +59,6 @@ test("the address wins over the last choice, part by part", () => {
   assert.deepEqual(read("check=c", last), { scope: { kind: "check", id: "c" }, period: last.period });
   assert.deepEqual(read("check=all&days=60", last), { scope: { kind: "all" }, period: { days: 60 } });
   assert.deepEqual(read("days=7", last), { scope: last.scope, period: { days: 7 } });
-  for (const search of ["", "check=c", "days=7", "check=c&days=x"]) assert.ok(!isFullAddress(new URLSearchParams(search), TODAY), search);
+  for (const search of ["", "check=c", "check=c&days=x"]) assert.ok(!hasPeriod(new URLSearchParams(search), TODAY), search);
+  assert.ok(!hasScope(new URLSearchParams("days=7")));
 });
