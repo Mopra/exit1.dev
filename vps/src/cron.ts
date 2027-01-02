@@ -140,6 +140,13 @@ export const JOBS: readonly JobSpec[] = [
     run: async () => (await import('../../functions/lib/report-rollup.js')).runReportRollup(),
   },
   {
+    // Reports page: both tables above up to now, in every hour slaRollup does
+    // not run. Moves nothing that SLA reports or their mail look at.
+    name: 'hourlyRollup', hours: [0, 1, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 21, 22, 23], minute: 10, leaseMs: 30 * MIN,
+    // @ts-expect-error: functions/lib has no .d.ts
+    run: async () => (await import('../../functions/lib/hourly-rollup.js')).runHourlyRollup(),
+  },
+  {
     // Sends each SLA report's monthly email once its month is final. Runs 30
     // min after every rollup so every zone (UTC-12 to UTC+14) gets it on the
     // local 1st. Needs SLA_UNSUBSCRIBE_SECRET in the VPS .env.

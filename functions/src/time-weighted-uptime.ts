@@ -3,8 +3,8 @@
 //
 // The uptime % behind badges, status pages and the public API's uptime30d, and
 // the durations of its /stats?ranges=.
-// Reads check_sla_daily, which the VPS cron (sla-rollup.ts) fills for every
-// check at 02:10, 08:10, 14:10 and 20:10 UTC. See time-weighted-uptime-sql.ts
+// Reads check_sla_daily, which the VPS cron (sla-rollup.ts, hourly-rollup.ts)
+// fills for every check at 10 past each hour. See time-weighted-uptime-sql.ts
 // for the rules.
 // ============================================================================
 

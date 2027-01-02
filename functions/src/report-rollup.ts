@@ -6,6 +6,9 @@
 // today up to the run's cut. One MERGE per day. Then records the cut as
 // `factsThrough` in system_settings/report_rollup.
 //
+// In the other hours hourly-rollup.ts writes the same table and moves
+// `factsThrough`, never `completeThrough`.
+//
 // Its own job, table and settings doc, so a failure here cannot reach the SLA
 // rollup, SLA mail, alerts or the checks.
 //
@@ -65,9 +68,9 @@ export async function readReportRollupSettings(): Promise<ReportRollupSettings |
 
 /**
  * The message alone. A Google API error carries the whole request, access token
- * included, and both callers print what they catch.
+ * included, and every caller prints what it catches.
  */
-const messageOnly = (error: unknown): Error => new Error((error as Error)?.message ?? String(error));
+export const messageOnly = (error: unknown): Error => new Error((error as Error)?.message ?? String(error));
 
 let tableReady = false;
 
@@ -93,11 +96,11 @@ async function ensureReportTable(): Promise<void> {
 }
 
 /** Writes one UTC day, covering [dayStart, cut). dryRun only asks what the SELECT would read. */
-async function rollupReportDay(
+export async function rollupReportDay(
   dayStartMs: number,
   cutMs: number,
   carry: CarryEntry[],
-  opts: { dryRun?: boolean; rawIsWhole?: boolean } = {},
+  opts: { dryRun?: boolean; rawIsWhole?: boolean; jobTimeoutMs?: number } = {},
 ): Promise<RollupDayResult> {
   const { params, types } = reportRollupParams(dayStartMs, cutMs, carry, { rawIsWhole: opts.rawIsWhole });
   const day = utcDay(dayStartMs);
@@ -106,7 +109,7 @@ async function rollupReportDay(
     return { day, cutMs, bytesBilled: 0, bytesProcessed: Number(job.metadata?.statistics?.totalBytesProcessed ?? 0), rows: null };
   }
   await ensureReportTable();
-  const [job] = await bigquery.createQueryJob({ query: buildReportRollupMergeSql(), params, types });
+  const [job] = await bigquery.createQueryJob({ query: buildReportRollupMergeSql(), params, types, jobTimeoutMs: opts.jobTimeoutMs });
   await job.getQueryResults();
   const [meta] = await job.getMetadata();
   const stats = meta?.statistics?.query ?? {};

@@ -8,6 +8,9 @@
 // 3. Refreshes every Pro report's open month (and finalizes the month that
 //    just ended) in its own time zone, from one read of check_sla_daily.
 //
+// In the other hours hourly-rollup.ts writes the same table for the Reports
+// page, without moving `dataThrough`.
+//
 // Imported by the VPS runner (vps/src/cron.ts), so no Cloud Function
 // definitions here. See docs/plans/sla-reporting.md, section 4.
 //
@@ -100,7 +103,7 @@ export async function rollupSlaDay(
   dayStartMs: number,
   cutMs: number,
   carry: CarryEntry[],
-  opts: { dryRun?: boolean } = {},
+  opts: { dryRun?: boolean; jobTimeoutMs?: number } = {},
 ): Promise<RollupDayResult> {
   const { params, types } = rollupParams(dayStartMs, cutMs, carry);
   const day = utcDay(dayStartMs);
@@ -110,7 +113,7 @@ export async function rollupSlaDay(
     return { day, cutMs, bytesBilled: 0, bytesProcessed: processed, rows: null };
   }
   await ensureSlaDailyTableSchema();
-  const [job] = await bigquery.createQueryJob({ query: buildRollupMergeSql(), params, types });
+  const [job] = await bigquery.createQueryJob({ query: buildRollupMergeSql(), params, types, jobTimeoutMs: opts.jobTimeoutMs });
   await job.getQueryResults();
   const [meta] = await job.getMetadata();
   const stats = meta?.statistics?.query ?? {};

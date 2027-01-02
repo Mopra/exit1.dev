@@ -89,6 +89,12 @@ export interface SlaPeriodDoc extends SlaPeriodComputation {
 export interface SlaRollupSettings {
   /** Cut of the latest successful rollup: data is complete up to here. */
   dataThrough: number;
+  /**
+   * Cut of the latest hourly run (hourly-rollup.ts), for the Reports page only.
+   * SLA reports, their mail and the API must use `dataThrough`: a month becomes
+   * final by it. Absent until the first hourly run.
+   */
+  countedThrough?: number;
   ranAt: number;
   /** Latest UTC day ('YYYY-MM-DD') written as a complete day. */
   completeThrough?: string | null;

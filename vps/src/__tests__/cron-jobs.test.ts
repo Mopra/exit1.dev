@@ -38,6 +38,24 @@ test('the SLA jobs are where they were', () => {
   }
 });
 
+test('hourlyRollup runs at 10 past in exactly the hours slaRollup does not', () => {
+  const hourly = job('hourlyRollup');
+  const big = job('slaRollup').hours ?? [];
+  assert.equal(hourly.minute, 10);
+  assert.equal(hourly.perHost, undefined);
+  assert.equal(hourly.hours?.length, 20);
+  assert.deepEqual([...hourly.hours!, ...big].sort((a, b) => a - b), Array.from({ length: 24 }, (_, h) => h));
+  assert.equal(new Date(latestSlot(hourly, Date.parse('2027-01-02T08:30:00Z'))).toISOString(), '2027-01-02T07:10:00.000Z');
+  assert.equal(new Date(latestSlot(hourly, Date.parse('2027-01-02T00:10:00Z'))).toISOString(), '2027-01-02T00:10:00.000Z');
+});
+
+test('the hourly run looks for the big run at the times the cron starts it', async () => {
+  // @ts-expect-error: functions/lib has no .d.ts
+  const plan = await import('../../../functions/lib/sla-rollup-plan.js');
+  assert.deepEqual(job('slaRollup').hours, plan.SLA_BIG_RUN_HOURS);
+  assert.equal(job('slaRollup').minute, plan.SLA_BIG_RUN_MINUTE);
+});
+
 test('the purge of deleted accounts never overlaps the nightly history purge', () => {
   const nightly = job('bigQueryHistoryPurge');
   const deleted = job('deletedAccountPurge');

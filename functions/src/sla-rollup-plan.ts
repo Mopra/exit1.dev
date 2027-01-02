@@ -13,6 +13,17 @@ export const SLA_DAY_COMPLETE_MARGIN_MS = 2 * HOUR_MS;
 /** How far back a missed complete day heals itself. */
 export const SLA_HEAL_DAYS = 3;
 
+/** When the big run (cron job slaRollup) starts, UTC. A cron test keeps the two the same. */
+export const SLA_BIG_RUN_HOURS: readonly number[] = [2, 8, 14, 20];
+export const SLA_BIG_RUN_MINUTE = 10;
+
+/** True when the latest big run has not finished: it failed, or is about to start or running. */
+export function isBigRunMissing(nowMs: number, dataThroughMs: number): boolean {
+  const today = utcDayStart(utcDay(nowMs));
+  const slots = [today - DAY_MS, today].flatMap((day) => SLA_BIG_RUN_HOURS.map((h) => day + h * HOUR_MS + SLA_BIG_RUN_MINUTE * 60_000));
+  return dataThroughMs < Math.max(...slots.filter((slot) => slot <= nowMs));
+}
+
 export interface PlannedDay {
   dayStartMs: number;
   cutMs: number;

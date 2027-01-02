@@ -239,6 +239,34 @@ test("the second call runs no query, in this instance or the next; a new rollup 
   assert.deepEqual([...new Set(writes)], [`stats_cache/${owner}_report_short`]);
 });
 
+test("the hourly run's countedThrough is used when it is ahead, and dataThrough when it is missing or behind", async () => {
+  const through = Date.now() - 5 * HOUR;
+  setThrough(through);
+  assert.equal((await call(owner)).dataThroughMs, through);
+  // The open outage goes on to where the hourly run got.
+  rows = [row("c1", 62, [through - HOUR, through + 3 * HOUR])];
+  put(ROLLUP, { ...store.get(ROLLUP), countedThrough: through + 3 * HOUR });
+  assert.equal((await call(owner)).dataThroughMs, through + 3 * HOUR);
+  assert.equal(queries.length, 2);
+  await call(owner);
+  assert.equal(queries.length, 2);
+  // The next big run passes the last hourly one.
+  put(ROLLUP, { dataThrough: through + 4 * HOUR, countedThrough: through + 3 * HOUR });
+  assert.equal((await call(owner)).dataThroughMs, through + 4 * HOUR);
+});
+
+test("both cuts moved in one go cost one query", async () => {
+  const through = Date.now() - 5 * HOUR;
+  setThrough(through);
+  setFacts(through);
+  await call(owner);
+  put(ROLLUP, { ...store.get(ROLLUP), countedThrough: through + HOUR });
+  setFacts(through + HOUR);
+  await call(owner);
+  await call(owner);
+  assert.equal(queries.length, 2);
+});
+
 test("colleagues in two zones share one query and each get their own days", async () => {
   const through = Date.now() - 2 * HOUR;
   const down: [number, number] = [through - 30 * HOUR, through - 29 * HOUR];

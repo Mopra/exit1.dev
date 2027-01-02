@@ -101,16 +101,18 @@ async function readFactsThrough(): Promise<number | null> {
 async function loadReport(accountId: string, input: ReportInput, nowMs: number): Promise<AccountReport> {
   const [rollup, plan, factsThroughMs] = await Promise.all([readRollupSettings(), getUserTierDetailed(accountId), readFactsThrough()]);
   if (!rollup) throw new Error("The rollup has no state");
+  // The hourly run is ahead of the big one in most hours, and absent before its first run.
+  const dataThroughMs = Math.max(rollup.dataThrough, rollup.countedThrough ?? 0);
 
   const planDays = Math.round((nowMs - planHistoryFloorMs(plan, nowMs)) / DAY_MS);
-  const scope: ReportScope = { history: input.history, endDay: input.endDay, dataThroughMs: rollup.dataThrough, nowMs, planDays };
+  const scope: ReportScope = { history: input.history, endDay: input.endDay, dataThroughMs, nowMs, planDays };
   const range = readRange(scope);
   const history = range && await readReportHistory({
     ...range,
     accountId,
     history: input.history,
     memoryOnly: input.endDay !== null || plan.failedOpen,
-    dataThroughMs: rollup.dataThrough,
+    dataThroughMs,
     factsThroughMs,
     beforeQuery: () => enforceQueryLimit(accountId),
   });

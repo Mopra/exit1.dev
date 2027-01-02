@@ -13,9 +13,10 @@
 //   short (62 days)   51 MB, or 23 MB without the facts
 //   long (181 days)   98 MB, or 49 MB without, growing to about 150 MB as the
 //                     older days, which have fewer checks, leave the range
-// Answers are kept until a rollup moves its table. There are 4 slots a day, and
-// in each the two rollups run 15 minutes apart. So an account causes at most 4
-// queries per slot (2 ranges, 2 rollups), 16 a day, plus its custom ranges.
+// Answers are kept until a rollup moves its table. The hourly run moves both at
+// once, 20 times a day; the 4 big runs move them 15 minutes apart. So an account
+// that is looked at all day causes at most 56 queries (2 ranges, 28 moves), plus
+// its custom ranges.
 // ============================================================================
 
 import { BigQuery } from "@google-cloud/bigquery";

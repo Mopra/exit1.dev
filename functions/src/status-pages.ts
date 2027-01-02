@@ -15,9 +15,9 @@ const HEARTBEAT_URL_MASK = 'heartbeat://(hidden)';
 const MAX_CHECKS = 50;
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Firestore-based cache TTLs (survives across Cloud Function instances)
-// 1 hour: uptime % is read from check_sla_daily, which the VPS cron only
-// rebuilds four times a day, so a shorter TTL just re-runs the same BigQuery
-// query for the same answer.
+// 1 hour: uptime % is read from check_sla_daily, which the VPS cron rebuilds
+// once an hour, so a shorter TTL just re-runs the same BigQuery query for the
+// same answer.
 const UPTIME_CACHE_TTL_MS = 60 * 60 * 1000;
 const HEARTBEAT_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour: daily summaries change once a day
 // The oldest bar is 60 days before today, on every plan. The daily tables hold
