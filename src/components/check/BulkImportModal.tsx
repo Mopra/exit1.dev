@@ -25,6 +25,7 @@ import { apiClient } from '../../api/client';
 import type { AddWebsiteRequest } from '../../api/types';
 import { trackEvent } from '../../lib/analytics';
 import { addInBatches, type BulkAddResult } from '../../lib/bulk-add';
+import { importSpeedLine, slowedLine, withDefaultInterval, withSlowerTry } from '../../lib/default-interval';
 import { ImportedAlerts, type ImportAlerts } from './ImportedAlerts';
 import { UptimeRobotImport, type ImportPlan } from './UptimeRobotImport';
 import {
@@ -128,6 +129,8 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
   const [progress, setProgress] = useState(0);
   const [results, setResults] = useState<BulkAddResult[]>([]);
   const [showResults, setShowResults] = useState(false);
+  // Set when the server only took Free's speed for some rows.
+  const [slowed, setSlowed] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleClose = useCallback(() => {
@@ -176,6 +179,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
     }
   }, []);
 
+  const { minIntervalSeconds, inFreeWeek } = plan;
   const runImport = useCallback(async (items: AddWebsiteRequest[]) => {
     if (items.length === 0) return;
 
@@ -183,11 +187,17 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
     setShowResults(true);
     setProgress(0);
     setResults([]);
+    setSlowed(null);
 
+    const send = withSlowerTry(
+      (batch) => apiClient.bulkAddChecks(batch),
+      minIntervalSeconds,
+      () => setSlowed(slowedLine(items.length === 1, inFreeWeek)),
+    );
     // In small calls, so the bar advances and results stream in instead of
     // sitting at 0% until one large request resolves. Each call is independent on
     // the backend, so later calls see what earlier ones added.
-    const allResults = await addInBatches(items, (batch) => apiClient.bulkAddChecks(batch), (soFar, done) => {
+    const allResults = await addInBatches(items, send, (soFar, done) => {
       setResults(soFar);
       setProgress((done / items.length) * 100);
     });
@@ -199,7 +209,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
     setProgress(100);
     setIsImporting(false);
     return allResults.filter((r) => r.success).length;
-  }, [onSuccess]);
+  }, [onSuccess, minIntervalSeconds, inFreeWeek]);
 
   const importFromUptimeRobot = async (items: AddWebsiteRequest[]) => {
     const imported = await runImport(items);
@@ -207,6 +217,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
   };
 
   const { checks: parsedItems, leftOut } = content ? parseContent() : { checks: [], leftOut: [] };
+  const speed = importSpeedLine(parsedItems, plan.tier, plan.inFreeWeek);
   const importedIds = results.flatMap(r => (r.success && r.id ? [r.id] : []));
   const successCount = results.filter(r => r.success).length;
   const failureCount = results.filter(r => !r.success).length;
@@ -386,6 +397,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
                     </li>
                   )}
                 </ul>
+                {speed && <p className="mt-2 text-xs text-muted-foreground">{speed}</p>}
               </div>
             )}
             {leftOut.length > 0 && (
@@ -406,7 +418,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
                 Cancel
               </Button>
               <Button
-                onClick={() => { void runImport(parsedItems); }}
+                onClick={() => { void runImport(withDefaultInterval(parsedItems, plan.tier)); }}
                 disabled={parsedItems.length === 0 || isImporting}
                 className="gap-2"
               >
@@ -449,6 +461,7 @@ export function BulkImportModal({ open, onOpenChange, onSuccess, plan, alerts }:
                     <p className="text-sm text-muted-foreground">
                       {successCount} succeeded, {failureCount} failed
                     </p>
+                    {slowed && <p className="text-sm text-muted-foreground">{slowed}</p>}
                   </div>
                 </div>
               )}

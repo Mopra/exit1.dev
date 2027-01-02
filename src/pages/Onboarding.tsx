@@ -1,5 +1,6 @@
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { usePlan } from '@/hooks/usePlan';
+import { usePlanSettled } from '@/hooks/usePlanSettled';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { markOnboardingCompleteLocally, useOnboardingStatus } from '@/hooks/useOnboardingStatus';
 import {
@@ -63,6 +64,14 @@ import {
 } from '@/components/billing/plan-matrix-data';
 import { DEFAULT_NOTIFICATION_EVENTS } from '@/lib/notification-shared';
 import { getMinCheckIntervalSecondsForTier, getTierLimits } from '@/lib/subscription';
+import {
+  DEFAULT_MINUTES,
+  defaultIntervalSeconds,
+  fastestIntervalSeconds,
+  slowerAfterRefusal,
+  speedLine,
+  withSlowerTry,
+} from '@/lib/default-interval';
 import { addInBatches, settleLostReplies } from '@/lib/bulk-add';
 import { nameFromUrl, readAddress, type LeftOutRow } from '@/lib/bulk-import';
 import { MAX_IMPORT_PER_DAY } from '@/lib/uptimerobot-import';
@@ -93,12 +102,6 @@ import { Logo } from "@/components/ui/Logo"
 import { type Answers, STEP_SOURCES, STEP_USE_CASES, STEP_TEAM_SIZE, STEP_FIRST_CHECK, STEP_ALERTS, STEP_PLAN, ALL_STEPS, readProgress, writeProgress, clearProgress } from '@/lib/onboarding-progress';
 
 const PREFILL_WEBSITE_URL_KEY = 'exit1_website_url';
-
-// The interval step 4 creates the first check at: the best the free tier allows.
-// Read from the tier table rather than hardcoded so the copy and the post-checkout
-// speed-up cannot drift from what the backend actually enforces.
-const FREE_FLOOR_SECONDS = getMinCheckIntervalSecondsForTier('free');
-const FREE_FLOOR_MINUTES = Math.round(FREE_FLOOR_SECONDS / 60);
 
 const SOURCE_OPTIONS: { value: string; label: string; icon: React.ReactNode }[] = [
   { value: 'google', label: 'Google search', icon: <Search className="h-4 w-4" /> },
@@ -246,6 +249,10 @@ export default function Onboarding() {
   // see the picker, or nobody new ever gets offered a plan.
   const { tier, paid, onReverseTrial, reverseTrial, trialEligible, maxChecks, isLoading } = usePlan();
   const alreadySubscribed = paid && !onReverseTrial;
+  const planSettled = usePlanSettled();
+  // What we say about a check's speed. Free's own limit wins once the week is over.
+  const speedText = (seconds: number) =>
+    speedLine(Math.max(seconds, fastestIntervalSeconds(tier, onReverseTrial)), onReverseTrial);
   const { data: plans } = usePlans();
   // Only labels a checkout that gave no trial, in the analytics below. Whether
   // one is given comes from Clerk (`trialEligible`).
@@ -351,7 +358,7 @@ export default function Onboarding() {
   const [firstCheckPhase, setFirstCheckPhase] = useState<'adding' | 'running'>('adding');
   const [firstCheckError, setFirstCheckError] = useState<string | null>(null);
   const [firstCheckResult, setFirstCheckResult] = useState<
-    | { id: string; status: string; url: string; name: string; responseTime?: number; detailedStatus?: string }
+    | { id: string; status: string; url: string; name: string; seconds: number; responseTime?: number; detailedStatus?: string }
     | null
   >(null);
   const prefillHandledRef = useRef(false);
@@ -365,7 +372,7 @@ export default function Onboarding() {
   const pastedList = isList(siteList) || (retryingList && firstCheckUrl.trim() !== '');
   // Read while typing, before React has drawn the last letter.
   const fieldRef = useRef<FieldState>({ value: firstCheckUrl, added: false });
-  const [addedSites, setAddedSites] = useState<{ id?: string; url: string; name: string }[]>([]);
+  const [addedSites, setAddedSites] = useState<{ id?: string; url: string; name: string; seconds: number }[]>([]);
   // Sites a list had no room for, and sites that were sent but not added.
   const [missing, setMissing] = useState(NONE_MISSING);
   const [listProgress, setListProgress] = useState(0);
@@ -392,7 +399,7 @@ export default function Onboarding() {
   // lost has no id here, and keeps the interval it has.
   const addedNow = useMemo(
     () => [...(firstCheckResult ? [firstCheckResult] : []), ...addedSites]
-      .flatMap(({ id, url, name }) => (id ? [{ id, url, name }] : [])),
+      .flatMap(({ id, url, name, seconds }) => (id ? [{ id, url, name, checkFrequency: seconds / 60 }] : [])),
     [firstCheckResult, addedSites],
   );
   const addedIds = useMemo(() => [...idsBefore, ...addedNow.map((site) => site.id)], [idsBefore, addedNow]);
@@ -470,16 +477,23 @@ export default function Onboarding() {
 
     try {
       const friendlyName = generateFriendlyName(url);
-      const addRes = await apiClient.addWebsite({
+      const add = (checkFrequency: number) => apiClient.addWebsite({
         url,
         name: friendlyName,
         type: 'website',
-        checkFrequency: FREE_FLOOR_MINUTES, // the best interval the free tier allows
+        checkFrequency,
         httpMethod: 'GET',
         expectedStatusCodes: getDefaultExpectedStatusCodes('website'),
         requestHeaders: {},
         runImmediately: true,
       });
+      let minutes = defaultIntervalSeconds(tier) / 60;
+      let addRes = await add(minutes);
+      const slower = addRes.success ? null : slowerAfterRefusal(addRes.error, minutes);
+      if (slower !== null) {
+        minutes = slower;
+        addRes = await add(minutes);
+      }
 
       if (!addRes.success || !addRes.data?.id) {
         setFirstCheckError(addRes.error || 'Failed to add check');
@@ -492,6 +506,7 @@ export default function Onboarding() {
         status: addRes.data.status ?? 'unknown',
         url,
         name: friendlyName,
+        seconds: minutes * 60,
         responseTime: addRes.data.responseTime,
         detailedStatus: addRes.data.detailedStatus,
       });
@@ -502,7 +517,7 @@ export default function Onboarding() {
       window.clearTimeout(phaseTimer);
       setFirstCheckLoading(false);
     }
-  }, [firstCheckUrl]);
+  }, [firstCheckUrl, tier]);
 
   const addSiteList = async () => {
     const sites = siteList.sites.slice(0, sitesThatFit);
@@ -512,19 +527,24 @@ export default function Onboarding() {
     setFirstCheckLoading(true);
     setFirstCheckError(null);
     setListProgress(0);
+    let seconds = defaultIntervalSeconds(tier);
     const results = settleLostReplies(await addInBatches(
       // The settings a single address gets in runFirstCheck.
       sites.map((site) => ({
         ...site,
-        checkFrequency: FREE_FLOOR_MINUTES,
+        checkFrequency: defaultIntervalSeconds(tier, site.type) / 60,
         ...(site.type === 'website'
           ? { httpMethod: 'GET' as const, expectedStatusCodes: getDefaultExpectedStatusCodes('website') }
           : {}),
       })),
-      (batch) => apiClient.bulkAddChecks(batch),
+      withSlowerTry(
+        (batch) => apiClient.bulkAddChecks(batch),
+        fastestIntervalSeconds(tier, onReverseTrial),
+        () => { seconds = defaultIntervalSeconds('free'); },
+      ),
       (_results, done) => setListProgress(done),
     ), noAnswerRef.current);
-    const added = results.flatMap((r) => (r.success ? [{ id: r.id, url: r.url, name: r.name ?? nameFromUrl(r.url) }] : []));
+    const added = results.flatMap((r) => (r.success ? [{ id: r.id, url: r.url, name: r.name ?? nameFromUrl(r.url), seconds }] : []));
     const failed = results.filter((r) => !r.success);
 
     setAddedSites((before) => [...before, ...added]);
@@ -585,6 +605,7 @@ export default function Onboarding() {
   useEffect(() => {
     if (!prefilledWebsiteUrl || prefillHandledRef.current) return;
     if (hasExistingChecks === null) return; // still probing, wait for the answer
+    if (!planSettled) return; // or the check starts at Free's speed
     prefillHandledRef.current = true;
     try {
       localStorage.removeItem(PREFILL_WEBSITE_URL_KEY);
@@ -594,7 +615,7 @@ export default function Onboarding() {
     if (hasExistingChecks === false) {
       void runFirstCheck(prefilledWebsiteUrl);
     }
-  }, [prefilledWebsiteUrl, hasExistingChecks, runFirstCheck]);
+  }, [prefilledWebsiteUrl, hasExistingChecks, planSettled, runFirstCheck]);
 
   // Turn on email alerts for every check, now and in future.
   //
@@ -690,32 +711,31 @@ export default function Onboarding() {
   /**
    * Speed the onboarding checks up to what the new plan actually allows.
    *
-   * Step 4 creates the check at 5 minutes, the best the free tier permits, and
+   * Step 4 creates the checks at the app's default, a minute or 5, and
    * `enforceTierCeiling` on the backend only ever clamps intervals DOWN on a tier
    * change. Correct in general, wrong here: someone who buys Pro for 15-second
-   * checks otherwise walks away with a single monitor still polling every five
-   * minutes and nothing telling them to change it. Best-effort, and deliberately
-   * not blocking: a failure here must never strand a user who has just paid.
+   * checks otherwise walks away without them and nothing telling them to change it.
+   * Best-effort, and deliberately not blocking: a failure here must never strand a
+   * user who has just paid.
    *
    * The checks are read first, because they can be days old: onboarding survives a
    * reload, and somebody may have set an interval on the Checks page in between.
    */
   const upgradeFirstCheckInterval = useCallback(
     async (choice: Exclude<PlanKey, 'free'>) => {
-      const minSeconds = getMinCheckIntervalSecondsForTier(choice);
-      // No improvement over what step 4 created at the free floor.
-      if (!userId || addedIds.length === 0 || minSeconds >= FREE_FLOOR_SECONDS) return;
+      if (!userId || addedIds.length === 0) return;
+      const minutes = getMinCheckIntervalSecondsForTier(choice) / 60;
       // Without an answer only this visit's sites are known well enough.
       const sites = await readInTime(
-        async () => sitesToSpeedUp(addedIds, await getCheckSpeeds(userId), FREE_FLOOR_MINUTES),
-        addedNow,
+        async () => sitesToSpeedUp(addedIds, await getCheckSpeeds(userId), DEFAULT_MINUTES, minutes),
+        sitesToSpeedUp(addedIds, addedNow, DEFAULT_MINUTES, minutes),
       );
       // `updateCheck` re-validates and rewrites url and name, so both have to be
       // sent, as they are on the check. It re-reads the tier from Clerk and refuses a
       // speed that plan does not allow, and Clerk can briefly still report the old
       // plan, hence the second try each site gets. Only the first is waited for.
       await speedUpSites(sites, async (site) =>
-        (await apiClient.updateWebsite({ ...site, checkFrequency: minSeconds / 60 })).success);
+        (await apiClient.updateWebsite({ ...site, checkFrequency: minutes })).success);
     },
     [userId, addedIds, addedNow],
   );
@@ -1010,7 +1030,7 @@ export default function Onboarding() {
               <SiteListAdded
                 added={listOutcome.added}
                 problems={listOutcome.problems}
-                nextLine={`We check each one every ${FREE_FLOOR_MINUTES} minutes. ${
+                nextLine={`${speedText(addedSites.at(-1)?.seconds ?? defaultIntervalSeconds(tier))} ${
                   steps.includes(STEP_ALERTS)
                     ? 'Alerts are the next step.'
                     : "We'll alert you the moment one goes down."
@@ -1165,7 +1185,7 @@ export default function Onboarding() {
                           <p className="text-sm text-muted-foreground">
                             {steps.includes(STEP_ALERTS)
                               ? isUp
-                                ? `We're checking it every ${FREE_FLOOR_MINUTES} minutes. Alerts are the next step.`
+                                ? `${speedText(firstCheckResult.seconds)} Alerts are the next step.`
                                 : "We're on it. Set up alerts next and we'll tell you when it's back."
                               : isUp
                                 ? "We'll alert you the moment anything changes."

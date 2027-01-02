@@ -15,23 +15,30 @@ export interface CheckSpeed extends SpeedUpSite {
   /** Minutes between checks. */
   checkFrequency?: number;
   /** Set when the end of the free week slowed it down (functions/src/plan-cut-policy.ts). */
-  planCut?: { speed?: unknown };
+  planCut?: { speed?: { from?: unknown; to?: unknown } };
 }
 
+/** The interval a check had before the end of the free week slowed it down, if it did. */
+const givenMinutes = ({ checkFrequency, planCut }: CheckSpeed): unknown =>
+  planCut?.speed && planCut.speed.to === checkFrequency ? planCut.speed.from : checkFrequency;
+
 /**
- * The checks a new plan may speed up: the ones onboarding added that still have
- * the interval it gave them. Any other interval was set by the person. So was the
- * one before a plan cut, also when the cut landed on our default, and the server
- * puts that one back itself.
+ * The checks a new plan may speed up to `targetMinutes`: the ones onboarding added
+ * that still have an interval it gave them (`defaultMinutes`) and are slower than
+ * the plan. Any other interval was set by the person, also when a plan cut slowed
+ * it down to one of ours. The server puts that one back itself.
  */
 export function sitesToSpeedUp(
   addedIds: string[],
   checks: CheckSpeed[],
-  defaultMinutes: number,
+  defaultMinutes: readonly number[],
+  targetMinutes: number,
 ): SpeedUpSite[] {
   const ours = new Set(addedIds);
   return checks
-    .filter((check) => ours.has(check.id) && check.checkFrequency === defaultMinutes && !check.planCut?.speed)
+    .filter((check) => ours.has(check.id)
+      && defaultMinutes.some((minutes) => minutes === givenMinutes(check))
+      && (check.checkFrequency ?? 0) > targetMinutes)
     .map(({ id, url, name }) => ({ id, url, name }));
 }
 

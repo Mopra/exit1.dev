@@ -23,7 +23,7 @@ export interface BulkAddResult {
 /** Codes the client gives when our handler never answered. A refusal has another code. */
 const NO_ANSWER_CODES = new Set(['internal', 'deadline-exceeded', 'unavailable', 'unknown', 'cancelled']);
 
-type SendBatch = (batch: AddWebsiteRequest[]) => Promise<{
+export type SendBatch = (batch: AddWebsiteRequest[]) => Promise<{
   success: boolean;
   data?: { results?: BulkAddResult[] } | null;
   error?: string;

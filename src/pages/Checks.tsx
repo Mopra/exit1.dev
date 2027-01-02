@@ -4,6 +4,8 @@ import { lazyWithRetry as lazy } from '../utils/lazyWithRetry';
 import { useAuth } from '@clerk/clerk-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import CheckForm from '../components/check/CheckForm';
+import { defaultIntervalSeconds, fastestIntervalSeconds, slowedLine, slowerAfterRefusal } from '../lib/default-interval';
+import { usePlanSettled } from '../hooks/usePlanSettled';
 import CheckTable from '../components/check/CheckTable';
 import { StatusScreen } from '../components/check/StatusScreen';
 import LoadingSkeleton from '../components/layout/LoadingSkeleton';
@@ -30,7 +32,6 @@ import type { ResponseValidation, Website } from '../types';
 import { usePlan } from "@/hooks/usePlan";
 import {
   TIER_DISPLAY_NAME,
-  getMinCheckIntervalSecondsForTier,
   nextTierWithMore,
 } from "@/lib/subscription";
 import { useLocalStorage } from "../hooks/useLocalStorage";
@@ -61,7 +62,9 @@ const Checks: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const hasAutoCreatedRef = React.useRef(false);
   const [pendingCheck, setPendingCheck] = useState<{ name: string; url: string } | null>(null);
-  const { nano, pro, tier, maxChecks } = usePlan();
+  const { nano, pro, tier, maxChecks, onReverseTrial } = usePlan();
+  const planSettled = usePlanSettled();
+  const minIntervalSeconds = fastestIntervalSeconds(tier, onReverseTrial);
   const [silentOnly, setSilentOnly] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const { preferences, loading: preferencesLoading, updateSorting } = useUserPreferences(userId);
@@ -197,9 +200,10 @@ const Checks: React.FC = () => {
   const importPlan = useMemo(() => ({
     tier,
     maxChecks,
-    minIntervalSeconds: getMinCheckIntervalSecondsForTier(tier),
+    minIntervalSeconds,
+    inFreeWeek: onReverseTrial,
     existingUrls: checkUrls ? checkUrls.split('\n') : [],
-  }), [tier, maxChecks, checkUrls]);
+  }), [tier, maxChecks, minIntervalSeconds, onReverseTrial, checkUrls]);
   const hasDowngradedChecks = React.useMemo(() =>
     checks.some((c) => c.disabledReason === 'plan_downgrade'),
   [checks]);
@@ -517,6 +521,7 @@ const Checks: React.FC = () => {
       };
 
       let newCheckId: string | null = null;
+      let slowed = '';
       if (data.id) {
         await updateCheck({
           id: data.id,
@@ -539,7 +544,14 @@ const Checks: React.FC = () => {
         });
       } else {
         const fn = httpsCallable<unknown, { id: string }>(functions, "addCheck");
-        newCheckId = (await fn(checkData)).data.id;
+        try {
+          newCheckId = (await fn(checkData)).data.id;
+        } catch (error) {
+          const slower = slowerAfterRefusal((error as Error | null)?.message, checkData.checkFrequency);
+          if (slower === null) throw error;
+          newCheckId = (await fn({ ...checkData, checkFrequency: slower })).data.id;
+          slowed = slowedLine(true, onReverseTrial);
+        }
         trackCheckCreated({ surface: 'checks', check_type: data.type ?? 'website' });
       }
 
@@ -548,12 +560,15 @@ const Checks: React.FC = () => {
       const noOneTold = newCheck !== null && data.type !== 'domain' && !data.emailAlerts
         && alerts.ready && !tellsSomeone(alerts.newCheck);
       toast.success(`Check ${data.id ? 'updated' : 'added'} successfully!`, {
-        description: data.id
-          ? `${data.name} settings saved.`
-          : noOneTold
-            ? `${data.name} is now being monitored, but no one is told if it goes down.`
-            : `${data.name} is now being monitored.`,
-        duration: noOneTold ? 10000 : 4000,
+        description: [
+          data.id
+            ? `${data.name} settings saved.`
+            : noOneTold
+              ? `${data.name} is now being monitored, but no one is told if it goes down.`
+              : `${data.name} is now being monitored.`,
+          slowed,
+        ].filter(Boolean).join(' '),
+        duration: noOneTold || slowed ? 10000 : 4000,
         ...(noOneTold && alerts.canTurnOn
           ? { action: { label: 'Turn on email', onClick: () => { void alerts.turnOnEmail([newCheck]); } } }
           : {}),
@@ -589,7 +604,8 @@ const Checks: React.FC = () => {
 
   // Auto-create check if website URL is provided from marketing site
   React.useEffect(() => {
-    if (websiteUrl && isValidUrl && hasProcessed && authReady && !hasAutoCreatedRef.current) {
+    // Before the plan is known the check would start at Free's speed.
+    if (websiteUrl && isValidUrl && hasProcessed && authReady && planSettled && !hasAutoCreatedRef.current) {
       const currentWebsiteUrl = websiteUrl; // Store the URL before clearing
       hasAutoCreatedRef.current = true;
 
@@ -600,7 +616,7 @@ const Checks: React.FC = () => {
         name: friendlyName,
         url: fullUrl,
         type: 'website' as const,
-        checkFrequency: 5, // 5 min: the best interval the free tier allows
+        checkFrequency: defaultIntervalSeconds(tier) / 60,
         httpMethod: 'GET' as const,
         expectedStatusCodes: getDefaultExpectedStatusCodes('website'),
         requestHeaders: {},
@@ -621,7 +637,7 @@ const Checks: React.FC = () => {
 
       // Note: handleAdd will show its own success toast, so we don't need this one
     }
-  }, [websiteUrl, isValidUrl, hasProcessed, authReady, clearWebsiteUrl, upsertLatest]);
+  }, [websiteUrl, isValidUrl, hasProcessed, authReady, planSettled, clearWebsiteUrl, upsertLatest, tier]);
 
   // Pro+ CSV export. The modal collects columns / date-range / include-history,
   // then we call the backend and either download a single CSV (checks only) or
@@ -888,7 +904,7 @@ const Checks: React.FC = () => {
                 }}
                 onDuplicate={handleDuplicate}
                 isNano={nano}
-                minIntervalSeconds={getMinCheckIntervalSecondsForTier(tier)}
+                minIntervalSeconds={minIntervalSeconds}
                 groupBy={effectiveGroupBy}
                 onGroupByChange={(next) => setGroupBy(next)}
                 onSetFolder={handleSetFolderDebounced}

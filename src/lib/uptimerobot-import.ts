@@ -42,7 +42,8 @@ export interface ImportContext {
 /** RATE_LIMIT_CHECKS_PER_DAY in functions/src/config.ts. The server decides. */
 export const MAX_IMPORT_PER_DAY = 500
 
-const DEFAULT_SECONDS = 300
+/** When they did not say: the app's own default (default-interval.ts), or the plan's fastest when that is slower. */
+const DEFAULT_SECONDS = 60
 const SLOWEST_SECONDS = 24 * 60 * 60
 
 export const TYPE_LABELS: Record<string, string> = {

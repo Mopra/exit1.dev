@@ -15,12 +15,15 @@ import {
   selectedRequests,
   type ImportRow,
 } from '../../lib/uptimerobot-import';
+import { importSpeedLine } from '../../lib/default-interval';
 import { nextTierWithMore, TIER_DISPLAY_NAME, type TierKey } from '../../lib/subscription';
 
 export interface ImportPlan {
   tier: TierKey;
   maxChecks: number;
   minIntervalSeconds: number;
+  /** On Nano through the free week with no card. */
+  inFreeWeek: boolean;
   /** Addresses of the checks the account has now. */
   existingUrls: string[];
 }
@@ -132,7 +135,7 @@ function Notice({ role, children }: { role?: string; children: React.ReactNode }
 }
 
 function Preview({ monitors, plan, onImport, onCancel }: UptimeRobotImportProps & { monitors: unknown[] }) {
-  const { tier, maxChecks, minIntervalSeconds, existingUrls } = plan;
+  const { tier, maxChecks, minIntervalSeconds, inFreeWeek, existingUrls } = plan;
   const rows = useMemo(
     () => planUptimeRobotImport(monitors, { minIntervalSeconds, existingUrls }),
     [monitors, minIntervalSeconds, existingUrls],
@@ -148,6 +151,7 @@ function Preview({ monitors, plan, onImport, onCancel }: UptimeRobotImportProps 
   const possible = rows.filter((r) => r.request);
   const blocked = rows.filter((r) => !r.request);
   const chosen = selectedRequests(rows, selected);
+  const speed = importSpeedLine(chosen, tier, inFreeWeek);
   const full = chosen.length >= room;
   const next = nextTierWithMore(tier, 'maxChecks', maxChecks);
   const planIsTheLimit = maxChecks - existingUrls.length <= MAX_IMPORT_PER_DAY;
@@ -221,6 +225,7 @@ function Preview({ monitors, plan, onImport, onCancel }: UptimeRobotImportProps 
         ))}
       </ul>
 
+      {speed && <p className="text-xs text-muted-foreground">{speed}</p>}
       <p className="text-xs text-muted-foreground">
         Not brought over: history, alert contacts, tags, groups, status pages and maintenance windows.
         We judge the first answer from an address and do not follow redirects. A certificate that is not valid

@@ -2,6 +2,8 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
+import { DEFAULT_MINUTES } from "../default-interval.ts"
+import { getMinCheckIntervalSecondsForTier } from "../subscription.ts"
 import { readInTime, sitesToSpeedUp, speedUpSites } from "../speed-up.ts"
 
 const sites = Array.from({ length: 12 }, (_, i) => `site${i}`)
@@ -46,22 +48,30 @@ test("only checks onboarding added, still at our interval, get the plan's speed"
   const checks = [
     check("before-reload", 5),
     check("this-visit", 5),
-    check("set-to-1", 1),
+    check("minute", 1),
+    check("set-to-2", 2),
+    check("set-to-30s", 0.5),
     check("set-to-60", 60),
     check("no-interval"),
-    check("added-elsewhere", 5),
-    // Was at 1 minute, and the end of the free week put it at 5. The server puts it back.
+    check("added-elsewhere", 1),
+    // The end of the free week put these at 5. The first was at our minute, the others at the person's own.
     { ...check("cut", 5), planCut: { speed: { from: 1, to: 5 } } },
+    { ...check("cut-own", 5), planCut: { speed: { from: 0.5, to: 5 } } },
+    { ...check("cut-then-set", 10), planCut: { speed: { from: 1, to: 5 } } },
     // Paused by the same cut, at our interval all along.
     { ...check("paused", 5), planCut: { pausedAt: 1 } },
   ]
   const ours = checks.map((c) => c.id).filter((id) => id !== "added-elsewhere")
-  assert.deepEqual(sitesToSpeedUp([...ours, "deleted"], checks, 5), [
-    { id: "before-reload", url: "https://before-reload.com", name: "before-reload" },
-    { id: "this-visit", url: "https://this-visit.com", name: "this-visit" },
-    { id: "paused", url: "https://paused.com", name: "paused" },
+  const ids = (plan: "indie" | "nano" | "pro", added = [...ours, "deleted"]) =>
+    sitesToSpeedUp(added, checks, DEFAULT_MINUTES, getMinCheckIntervalSecondsForTier(plan) / 60).map((site) => site.id)
+  assert.deepEqual(ids("nano"), ["before-reload", "this-visit", "minute", "cut", "paused"])
+  assert.deepEqual(ids("pro"), ids("nano"))
+  // Indie's fastest is the minute they have: no write for those.
+  assert.deepEqual(ids("indie"), ["before-reload", "this-visit", "cut", "paused"])
+  assert.deepEqual(ids("nano", []), [])
+  assert.deepEqual(sitesToSpeedUp(["minute"], checks, DEFAULT_MINUTES, 0.5), [
+    { id: "minute", url: "https://minute.com", name: "minute" },
   ])
-  assert.deepEqual(sitesToSpeedUp([], checks, 5), [])
 })
 
 test("a read that fails gives the fallback, and one that answers does not", async () => {

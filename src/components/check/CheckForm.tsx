@@ -72,6 +72,7 @@ import { copyToClipboard } from '../../utils/clipboard';
 import { toast } from 'sonner';
 import { getDefaultExpectedStatusCodesValue, getDefaultHttpMethod } from '../../lib/check-defaults';
 import { fillCheckForm } from '../../lib/check-form-prefill';
+import { defaultIntervalSeconds, fastestIntervalSeconds, speedLine } from '../../lib/default-interval';
 import { canFollowRedirects, isHttpCheckType } from '../../lib/check-http-settings';
 import { formatRequestHeaders, parseRequestHeaders } from '../../lib/request-headers';
 import { SEVERITY_LABELS } from '../../lib/severity';
@@ -79,7 +80,7 @@ import { LLM_PRESETS, getLlmPreset } from '../../lib/llm-presets';
 import { CHECK_INTERVALS, heartbeatAlertText } from '../../lib/check-intervals';
 import { usePlan } from '../../hooks/usePlan';
 import { useAdmin } from '@/hooks/useAdmin';
-import { cheapestDnsTier, getMinCheckIntervalSecondsForTier } from '../../lib/subscription';
+import { cheapestDnsTier } from '../../lib/subscription';
 import { billingPlansHref } from '../../lib/billing-links';
 import {
   EMPTY_JSON_ASSERTION,
@@ -234,9 +235,9 @@ export default function CheckForm({
   const userEditedName = useRef(false);
 
   // Get user's subscription tier for check interval limits
-  const { tier, limits, paid, regionChoice, isLoading: planLoading } = usePlan();
+  const { tier, limits, paid, regionChoice, onReverseTrial, isLoading: planLoading } = usePlan();
   const { isAdmin } = useAdmin();
-  const minCheckIntervalSeconds = getMinCheckIntervalSecondsForTier(tier);
+  const minCheckIntervalSeconds = fastestIntervalSeconds(tier, onReverseTrial);
   // New DNS checks need a plan with DNS monitoring, and DNS has its own, slower
   // interval floor. A check that already is DNS stays editable on every plan.
   const dnsMinSeconds = limits.minDnsIntervalSeconds;
@@ -257,7 +258,7 @@ export default function CheckForm({
       name: '',
       url: prefillWebsiteUrl ? splitUrlProtocol(prefillWebsiteUrl).rest : '',
       type: 'website',
-      checkFrequency: 300, // Default to 5 minutes (seconds)
+      checkFrequency: 300, // Seconds. The plan's own default is set when the form opens.
       httpMethod: getDefaultHttpMethod('website'),
       expectedStatusCodes: getDefaultExpectedStatusCodesValue('website'),
       requestHeaders: '',
@@ -307,6 +308,29 @@ export default function CheckForm({
   const heartbeatPingUrl = effectiveCheck?.heartbeatToken
     ? `https://vps.exit1.dev/heartbeat/${effectiveCheck.heartbeatToken}`
     : null;
+
+  // A new check starts on the plan's default for its type until somebody picks an
+  // interval. A copy keeps the interval of the check it was made from.
+  const intervalChosen = useRef(false);
+  useEffect(() => {
+    if (!isOpen) {
+      intervalChosen.current = false;
+      return;
+    }
+    if (mode !== 'create') return;
+    if (!duplicateFrom && !intervalChosen.current) {
+      form.setValue('checkFrequency', defaultIntervalSeconds(tier, watchType));
+    } else if (form.getValues('checkFrequency') < minCheckIntervalSeconds) {
+      // The free week ended with the form open.
+      form.setValue('checkFrequency', minCheckIntervalSeconds as CheckFormData['checkFrequency']);
+    }
+  }, [isOpen, mode, duplicateFrom, tier, minCheckIntervalSeconds, watchType, form]);
+
+  // In the free week: the speed ends with it, so say so before the check is made.
+  const interval = form.watch('checkFrequency');
+  const weekSpeed = onReverseTrial && !isHeartbeatType && !isDomainType && interval < defaultIntervalSeconds('free')
+    ? speedLine(interval, true)
+    : undefined;
 
   // Ensure form closes when isOpen becomes false
   useEffect(() => {
@@ -1396,6 +1420,9 @@ export default function CheckForm({
                     </span>
                     <div className="h-px flex-1 bg-border/60" />
                   </CollapsibleTrigger>
+                  {weekSpeed && !settingsOpen && (
+                    <p className="text-center text-xs text-muted-foreground">{weekSpeed}</p>
+                  )}
 
                   <CollapsibleContent className="space-y-5 pt-2">
                     {/* Schedule & Region */}
@@ -1426,10 +1453,13 @@ export default function CheckForm({
                             <FormControl>
                               <CheckIntervalSelector
                                 value={field.value}
-                                onChange={field.onChange}
+                                onChange={(seconds) => {
+                                  intervalChosen.current = true;
+                                  field.onChange(seconds);
+                                }}
                                 helperText={isHeartbeatType
                                   ? heartbeatAlertText(field.value, form.watch('downConfirmationAttempts') || undefined, form.watch('immediateRecheckEnabled') !== false)
-                                  : undefined}
+                                  : weekSpeed}
                                 label=""
                                 minSeconds={isDnsType ? dnsFormFloor : minCheckIntervalSeconds}
                                 tierForInterval={isDnsType ? cheapestDnsTier : undefined}
