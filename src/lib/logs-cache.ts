@@ -1,5 +1,5 @@
 // What the Logs page keeps in memory, so the same BigQuery read is not paid for
-// twice. It lives outside the components: leaving the page and coming back is free.
+// twice. Opening Logs always reads page 1 again, so a new outage is never missing.
 import type { CheckHistory } from '../api/types';
 import { RANGE_DAYS, getCacheDuration, type TimeRange } from './logs-view.ts';
 
@@ -18,6 +18,7 @@ const createStore = <T>(maxEntries: number) => {
   return {
     get: (key: string) => entries.get(key),
     delete: (key: string) => { entries.delete(key); },
+    keys: () => [...entries.keys()],
     set: (key: string, value: T) => {
       entries.delete(key);
       entries.set(key, value);
@@ -27,17 +28,35 @@ const createStore = <T>(maxEntries: number) => {
 };
 
 const pages = createStore<LogPage>(100);
+const viewPrefix = (view: string) => `${view}|page `;
+const pageKey = (view: string, page: number) => `${viewPrefix(view)}${page}`;
 
-/** A page that is still fresh, or undefined. Older pages stay fresh longer. */
-export const getCachedLogPage = (key: string, now: number): LogPage | undefined => {
-  const page = pages.get(key);
-  if (page && now - page.timestamp >= getCacheDuration(page.page)) {
+/**
+ * A page that is still fresh, or undefined. `view` is the check and its filters.
+ * Older pages stay fresh longer. A page 1 read before `openedAt`, the moment
+ * this visit to Logs began, does not count.
+ */
+export const getCachedLogPage = (view: string, page: number, now: number, openedAt: number): LogPage | undefined => {
+  const key = pageKey(view, page);
+  const cached = pages.get(key);
+  if (!cached) return undefined;
+  if (now - cached.timestamp >= getCacheDuration(page) || (page === 1 && cached.timestamp < openedAt)) {
     pages.delete(key);
     return undefined;
   }
-  return page;
+  return cached;
 };
-export const cacheLogPage = (key: string, page: LogPage) => pages.set(key, page);
+
+/**
+ * Keeps a page that was just read. New results push rows on to later pages, so a
+ * new page 1 drops the other pages of its view: rows would be missing between them.
+ */
+export const cacheLogPage = (view: string, page: LogPage) => {
+  if (page.page === 1) {
+    for (const key of pages.keys()) if (key.startsWith(viewPrefix(view))) pages.delete(key);
+  }
+  pages.set(pageKey(view, page.page), page);
+};
 
 // A recorded check result never changes, so its details have no expiry.
 const details = createStore<CheckHistory>(200);

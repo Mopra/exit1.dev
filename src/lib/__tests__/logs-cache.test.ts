@@ -12,12 +12,35 @@ const row = (id: string) => ({ id, websiteId: "c", timestamp: 1, status: "online
 const page = (number: number, timestamp: number) => ({ rows: [row("a")], timestamp, page: number, totalPages: 1, totalLogs: -1 })
 
 test("a page is reused while it is fresh, and older pages stay fresh longer", () => {
-  cacheLogPage("first", page(1, 1000))
-  cacheLogPage("fifth", page(5, 1000))
-  assert.equal(getCachedLogPage("first", 1000 + 2 * MIN - 1)?.rows[0].id, "a")
-  assert.equal(getCachedLogPage("first", 1000 + 2 * MIN), undefined)
-  assert.equal(getCachedLogPage("fifth", 1000 + 14 * MIN)?.page, 5)
-  assert.equal(getCachedLogPage("other", 1000), undefined)
+  cacheLogPage("fresh", page(1, 1000))
+  cacheLogPage("fresh", page(5, 1000))
+  assert.equal(getCachedLogPage("fresh", 1, 1000 + 2 * MIN - 1, 0)?.rows[0].id, "a")
+  assert.equal(getCachedLogPage("fresh", 1, 1000 + 2 * MIN, 0), undefined)
+  assert.equal(getCachedLogPage("fresh", 5, 1000 + 14 * MIN, 0)?.page, 5)
+  assert.equal(getCachedLogPage("other", 1, 1000, 0), undefined)
+})
+
+test("a new page 1 drops the later pages of the same check and filters only", () => {
+  cacheLogPage("check-a", page(1, 1000))
+  cacheLogPage("check-a", page(2, 1000))
+  cacheLogPage("check-a", page(12, 1000))
+  cacheLogPage("check-a-offline", page(2, 1000))
+  assert.equal(getCachedLogPage("check-a", 1, 2000, 0)?.page, 1, "reading a later page keeps page 1")
+  cacheLogPage("check-a", page(1, 2000))
+  assert.equal(getCachedLogPage("check-a", 1, 2000, 0)?.timestamp, 2000)
+  assert.equal(getCachedLogPage("check-a", 2, 2000, 0), undefined)
+  assert.equal(getCachedLogPage("check-a", 12, 2000, 0), undefined)
+  assert.equal(getCachedLogPage("check-a-offline", 2, 2000, 0)?.page, 2)
+})
+
+test("opening Logs again reads page 1 again, and paging within a visit stays cached", () => {
+  cacheLogPage("visit", page(1, 1000))
+  assert.equal(getCachedLogPage("visit", 1, 1500, 1000)?.page, 1, "same visit")
+  assert.equal(getCachedLogPage("visit", 1, 1500, 1400), undefined, "next visit")
+  cacheLogPage("visit", page(1, 1500))
+  cacheLogPage("visit", page(2, 1600))
+  assert.equal(getCachedLogPage("visit", 1, 1700, 1400)?.timestamp, 1500)
+  assert.equal(getCachedLogPage("visit", 2, 1700, 1400)?.timestamp, 1600)
 })
 
 test("details are kept per check and row, and the oldest go first", () => {

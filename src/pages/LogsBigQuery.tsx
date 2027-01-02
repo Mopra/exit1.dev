@@ -485,6 +485,8 @@ const LogsBigQuery: React.FC = () => {
   const [totalPages, setTotalPages] = useState<number>(0);
   const [totalLogs, setTotalLogs] = useState<number>(0);
   
+  /** When this visit to Logs began. */
+  const [openedAt] = useState(() => Date.now());
   /** Counts the fetches, so only the newest one may fill the page. */
   const latestFetchRef = React.useRef(0);
 
@@ -657,9 +659,9 @@ const LogsBigQuery: React.FC = () => {
     try {
       const now = Date.now();
       const dateRangeObj = getDateRange();
-      const cacheKey = `${websiteFilter}-${currentPage}-${statusFilter}-${debouncedSearchTerm.trim()}-${dateRange}-${customStartDate}-${customEndDate}`;
+      const cacheView = `${websiteFilter}-${statusFilter}-${debouncedSearchTerm.trim()}-${dateRange}-${customStartDate}-${customEndDate}`;
 
-      const cached = forceRefresh ? undefined : getCachedLogPage(cacheKey, now);
+      const cached = forceRefresh ? undefined : getCachedLogPage(cacheView, currentPage, now, openedAt);
       if (cached) {
         setLogEntries(cached.rows.map((entry) => toLogEntry(entry, website)));
         setLoadedViewKey(viewKey);
@@ -671,7 +673,7 @@ const LogsBigQuery: React.FC = () => {
       }
       
       // Only the columns the table shows. Opening a row reads the rest (useLogDetails).
-      const response = await shareRequest(`page|${cacheKey}`, () => apiClient.getCheckHistoryTablePage(
+      const response = await shareRequest(`page|${cacheView}|${currentPage}`, () => apiClient.getCheckHistoryTablePage(
         websiteFilter,
         currentPage,
         itemsPerPage,
@@ -694,7 +696,7 @@ const LogsBigQuery: React.FC = () => {
         setTotalLogs(total);
 
         // Update cache for this page with filters
-        cacheLogPage(cacheKey, {
+        cacheLogPage(cacheView, {
           rows: response.data.data,
           timestamp: now,
           page: currentPage,
