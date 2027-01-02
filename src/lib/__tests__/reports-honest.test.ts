@@ -3,9 +3,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { Website } from "../../types";
-import { eventLength, jointTimeline, outageLength, replayTimeline } from "../replay-timeline.ts";
+import { beganBefore, eventLength, jointTimeline, outageLength, outageUntil, partNote, replayTimeline } from "../replay-timeline.ts";
 import { reportSummary } from "../report-summary.ts";
-import { downTimeWords, lastOutage, ribbonSummary, streakWords } from "../reports-ribbon.ts";
+import { daySegments, downTimeWords, lastOutage, outageTimes, ribbonSummary, streakWords } from "../reports-ribbon.ts";
+import { formatExact } from "../reports/format.ts";
+import { atLeast } from "../reports/words.ts";
 import { noneComingUpText, unknownExpiryText } from "../reports/coming-up.ts";
 import { buildReportModel } from "../reports/model.ts";
 import { nameOf } from "../reports/spans.ts";
@@ -35,7 +37,7 @@ test("1. down at the last count, up again since: a lower limit everywhere", () =
   assert.equal(lastOutage(row("a"), m.period, report).text, "31 Dec, at least 10 min");
   const [outage] = row("a").outages;
   assert.equal(outageLength(outage, report), "at least 10 min");
-  assert.equal(eventLength(m.events[0], report), "at least 10 min");
+  assert.equal(eventLength(m.events[0], report, m.period), "at least 10 min");
   assert.equal(jointTimeline(m.events[0], new Map(checks.map((c) => [c.id, c])), report).lanes[0].when, "14:00, still down at 14:10");
   const joint = look({ spans: { a: spans.a, b: [down("2026-12-31 14:01", THROUGH)], c: [] } });
   assert.match(joint.headline, /Acme and Shop went down together on 31 Dec, for at least 10 min\.$/);
@@ -74,14 +76,14 @@ test("2. checks that failed after the last count are named, but not called an ou
 test("3. an outage that ran in counts for the days it lasted", () => {
   const { headline, sub, row } = look({ spans: { a: [down("2026-11-20", "2026-12-13")], b: [down("2026-12-20 08:00", "2026-12-20 09:00")], c: [] } });
   assert.equal(headline, "1 of 3 sites had a clean month. Acme was down longest, about 11 days.");
-  assert.equal(sub, "All down time added up is about 11 days 1 h, 13 h 10 min less than in the 30 days before. Acme was still down on 2 Dec, from an outage that began earlier.");
+  assert.equal(sub, "All down time added up is about 11 days 1 h, 13 h 10 min less than in the 30 days before. Acme was already down when these 30 days began, since 20 Nov.");
   assert.equal(downTimeWords(row("a")).text, "about 11 days");
   assert.equal(row("a").previousDownMs, 11 * DAY + 14 * HOUR + 10 * MIN, "the other part is in the period before, up to the same time of day");
-  assert.deepEqual([row("a").outages.length, row("a").noOutageBefore, row("b").noOutageBefore], [0, false, true]);
-  assert.equal(row("a").attention[0].text, "Down about 11 days, in an outage that began earlier");
+  assert.deepEqual([row("a").outages.length - 1, row("a").noOutageBefore, row("b").noOutageBefore], [0, false, true]);
+  assert.equal(row("a").attention[0].text, "Down about 11 days, in an outage that began on 20 Nov");
   const solo = look({ spans: { a: [down("2026-11-20", "2026-12-13"), down("2026-12-20 08:00", "2026-12-20 09:00")] } });
-  assert.equal(solo.headline, "Acme was down for about 11 days 1 h, in 1 outage and one that began earlier.");
-  assert.equal(solo.sub, "That is 13 h 10 min less than in the 30 days before.");
+  assert.equal(solo.headline, "Acme was down for about 11 days 1 h, in 2 outages.");
+  assert.equal(solo.sub, "The first of them began on 20 Nov, before these days. That is 13 h 10 min less than in the 30 days before.");
 });
 
 test("3b. a joint outage that runs out of the days is cut where they end", () => {
@@ -143,7 +145,7 @@ test("12. an outage next to time we did not measure has no exact length", () => 
     assert.equal(start.headline, "Acme was down for at least 1 h on 13 Dec.");
     assert.equal(outageLength(start.row("a").outages[0], start.report), "at least 1 h");
     const ranIn = look({ spans: { a: [down("2026-11-20", "2026-12-13"), [state, utc("2026-12-13"), utc("2026-12-14")]] } });
-    assert.equal(ranIn.headline, "Acme was down for at least 11 days, in an outage that began earlier.");
+    assert.equal(ranIn.headline, "Acme was down for at least 11 days, in an outage that began on 20 Nov.");
     assert.doesNotMatch(ranIn.sub, /ended on/);
   }
   const seen = look({ spans: { a: [down("2026-11-20", "2026-12-13")] } });
@@ -156,7 +158,7 @@ test("14. today, chosen just after midnight, is not yesterday", () => {
   const { m, report, headline, sub } = look({ spans: { a: [], b: [] }, through, nowMs: utc("2026-12-31 00:20"), period: today });
   assert.deepEqual([m.period.n, headline, sub], [0, "Nothing is counted for this day yet.", "We have counted up to 30 Dec, 20:10."]);
   assert.equal(m.rows[0].cells.length, 0);
-  assert.equal(reportSummary(m, report).split("\n").slice(0, 2).join(" "), `${headline} ${sub}`);
+  assert.equal(reportSummary(m, report, { days: 30 }).split("\n").slice(0, 2).join(" "), `${headline} ${sub}`);
   assert.match(look({ spans: { a: [] }, through, period: today, more: { a: { status: "offline" } } }).sub, /Acme is down right now\.$/);
   assert.equal(look({ spans: { a: [] }, period: { from: "2020-01-01", to: "2020-01-02" } }).headline, "We have no history for these days.");
 });
@@ -187,7 +189,7 @@ test("8. the address of a heartbeat is a secret, also when it was saved as its n
     assert.equal(nameOf(makeCheck("a", more)), "Heartbeat");
     const { m, report, row, checks } = look({ spans: { a: [down("2026-12-20 08:00", "2026-12-20 12:00")], b: [] }, more: { a: more } });
     const o = row("a").outages[0];
-    const all = [reportSummary(m, report), ribbonSummary(row("a")), JSON.stringify(jointTimeline(m.events[0], new Map(checks.map((c) => [c.id, c])), report)), JSON.stringify(replayTimeline(o, checks[0], report)),
+    const all = [reportSummary(m, report, { days: 30 }), ribbonSummary(row("a")), JSON.stringify(jointTimeline(m.events[0], new Map(checks.map((c) => [c.id, c])), report)), JSON.stringify(replayTimeline(o, checks[0], report)),
       JSON.stringify([m.headline, m.sub, m.worthKnowing, m.comingUp, m.attention.map((r) => r.attention)])].join();
     assert.doesNotMatch(all, /s3cr3t/);
   }
@@ -209,4 +211,74 @@ test("the replay does not say that checks were fine before a confirmed outage", 
   const { row, report, checks } = look({ spans: { a: [down("2026-12-20 08:00", "2026-12-20 09:00")] } });
   const t = replayTimeline(row("a").outages[0], checks[0], report);
   assert.equal(t.before?.text, "No outage was confirmed up to here.");
+});
+
+// ------------------------------------------------------------------ found on real data
+
+test("an outage that was on when the days began is counted and listed", () => {
+  const spans = { a: [down("2026-12-20 20:41", "2026-12-30 09:00"), down("2026-12-31 08:00", "2026-12-31 09:00")], b: [] };
+  const week = look({ spans, period: { days: 7 } });
+  assert.deepEqual([week.row("a").outages.length, week.m.events.length], [2, 2]);
+  const [event] = week.m.events;
+  assert.equal(eventLength(event, week.report, week.m.period), "about 5 days 9 h", "only the time in these days");
+  assert.equal(event.longestMs, 5 * DAY + 9 * HOUR);
+  assert.equal(beganBefore(event, week.report, week.m.period), "Began 20 Dec, before these days.");
+  assert.equal(beganBefore(week.m.events[1], week.report, week.m.period), null);
+  assert.equal(partNote(event, week.report, week.m.period), "This shows the whole outage. Only the time in these days counts here: about 5 days 9 h.");
+  assert.equal(partNote(week.m.events[1], week.report, week.m.period), null);
+  const solo = look({ spans: { a: spans.a }, period: { days: 7 } });
+  assert.equal(solo.headline, "Acme was down for about 5 days 10 h, in 2 outages.");
+  assert.equal(solo.sub.split(". ")[0], "The first of them began on 20 Dec, before these days");
+});
+
+test("outages that began together before these days, and one from before the history", () => {
+  const two = look({ spans: { a: [down("2026-12-20 20:41", "2026-12-26 09:00")], b: [down("2026-12-20 20:42", "2026-12-26 09:00")], c: [] }, period: { days: 7 } });
+  assert.match(two.headline, /Acme and Shop went down together on 20 Dec, before these days, and were down in them for up to 33 h\.$/);
+  const old = look({ spans: { a: [["d", 0, utc("2026-12-26 09:00")]], b: [["d", 0, utc("2026-12-26 09:00")]] }, loaded: 7, period: { days: 7 } });
+  assert.deepEqual(old.m.events.map((e) => e.outages.length), [1, 1], "nobody knows that these went down together");
+  assert.equal(beganBefore(old.m.events[0], old.report, old.m.period), "Began before these days.");
+});
+
+test("just after midnight the last counted day is not today", () => {
+  const at = (nowMs: number, period?: ModelOptions["period"]) => look({ spans: { a: [] }, nowMs, period }).m.partDay;
+  assert.equal(at(THROUGH + HOUR), "Today, so far");
+  assert.equal(at(utc("2027-01-01 00:20")), "31 Dec, so far");
+  assert.equal(at(THROUGH + HOUR, { from: "2026-12-01", to: "2026-12-10" }), null);
+});
+
+test("the day panel gives both dates, and short ones get seconds", () => {
+  const { report, checks } = look({ spans: { a: [down("2026-11-30 20:41", "2026-12-30 20:41"), ["n", utc("2026-12-30 20:41"), THROUGH]], b: [["d", utc("2026-12-09 12:11") + 5_000, utc("2026-12-09 12:11") + 43_000]] } });
+  const on = (i: number, day: string): string => {
+    const index = report.days.indexOf(day);
+    return outageTimes(daySegments(report, checks[i], index)[0], report, index);
+  };
+  assert.equal(on(0, "2026-12-30"), "30 Nov, 20:41 to 30 Dec, 20:41, at least 30 days");
+  assert.equal(on(1, "2026-12-09"), "12:11:05 to 12:11:43, under 1 min");
+  const short = look({ spans: { b: [["d", utc("2026-12-09 12:11") + 5_000, utc("2026-12-09 12:11") + 43_000]] } });
+  assert.equal(outageUntil(short.row("b").outages[0], short.report), "Down until 12:11:43");
+  assert.equal(jointTimeline(short.m.events[0], new Map(), short.report).lanes[0].when, "12:11:05 to 12:11:43");
+});
+
+test("lengths read naturally and stay true", () => {
+  assert.equal(atLeast(30 * DAY - 3_000), "at least 30 days");
+  assert.equal(atLeast(30 * DAY - 5 * MIN), "at least 29 days 23 h");
+  assert.equal(atLeast(10 * MIN - 1_000), "at least 9 min");
+  assert.equal(formatExact(2 * DAY + 3 * MIN), "2 days 3 min");
+  assert.equal(formatExact(DAY + 2 * HOUR), "1 day 2 h");
+  assert.equal(atLeast(2 * DAY + 33 * MIN, formatExact), "at least 2 days 33 min");
+  const long = look({ spans: { a: [down("2026-12-05 08:00", "2026-12-09 08:00")] } });
+  assert.equal(long.headline, "Acme was down for about 4 days from 5 Dec.");
+  assert.equal(long.row("a").attention[0].text, "Down about 4 days from 5 Dec");
+});
+
+test("a monitor that is switched off is called that", () => {
+  const off: AbsoluteSpan = ["n", utc("2026-12-10"), THROUGH];
+  assert.match(look({ spans: { a: [off], b: [] }, more: { a: { disabled: true } } }).sub, /1 site is switched off and could not be measured all the time\.$/);
+  assert.match(look({ spans: { a: [off] }, more: { a: { disabled: true } } }).sub, /It is switched off now\.$/);
+  assert.match(look({ spans: { a: [off], b: [] } }).sub, /1 site could not be measured all the time\.$/);
+});
+
+test("the copied text names those without an uptime", () => {
+  const { m, report } = look({ spans: { a: [], b: [] }, more: { b: { type: "dns" } } });
+  assert.match(reportSummary(m, report, { days: 30 }), /\* No uptime for Shop\n/);
 });

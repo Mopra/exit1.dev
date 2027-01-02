@@ -147,6 +147,7 @@ export function speedSentences({ row, view }: SpeedEntry, model: ReportModel, re
     return [
       `${nameOf(row.check)} got ${change.kind} around ${formatDate(change.sinceMs, report.timeZone)}.`,
       `A typical answer took ${formatResponseTime(change.nowMs)} ${recentDays(period, report)}, and ${formatResponseTime(change.wasMs)} ${inDaysBefore(period.n)}.`,
+      MOVE_NOTE,
     ];
   }
   const out = [`A typical answer took ${formatResponseTime(typicalMs)}.`];
@@ -160,5 +161,8 @@ export function firstByteSentence(view: SpeedView): string | null {
   const percent = view.firstByte && Math.round(view.firstByte.share * 100);
   return percent ? `In the last ${view.firstByte!.days} days, ${percent}% of the wait was for the first byte.` : null;
 }
+
+/** We do not know why it changed, and a move looks the same as a slower site. */
+export const MOVE_NOTE = "A new address or another region also shows up here.";
 
 export const SPEED_NOTE = "Speed is measured per UTC day. Failed checks are left out.";

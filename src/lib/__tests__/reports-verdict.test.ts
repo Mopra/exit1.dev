@@ -64,7 +64,7 @@ grid("all blocked", () => ({ spans: [["b", 0, THROUGH]], more: { status: "offlin
   (c) => [c === 1 ? "Acme blocks our checks, so we cannot say if it was up." : `${all(c)} block our checks, so we cannot say if they were up.`, ""]);
 
 grid("all paused", () => ({ spans: null, more: { disabled: true, status: "unknown" } }),
-  (c) => [c === 1 ? "Acme is paused, so there is nothing to report." : `${all(c)} are paused, so there is nothing to report.`, ""]);
+  (c) => [c === 1 ? "Acme is switched off, so there is nothing to report." : `${all(c)} are switched off, so there is nothing to report.`, ""]);
 
 grid("no data", (i) => ({ spans: null, more: i === 0 ? {} : { disabled: true } }),
   (c) => [`We have no data for ${c === 1 ? "Acme" : `these ${n(c)} sites`} in these 30 days.`, ""]);
@@ -123,19 +123,19 @@ grid("everybody down, equally long, at other times", (i) => ({ spans: [down(STAR
   });
 
 grid("an outage that began before the period", (i) => (i === 0 ? { spans: [["d", START - HOUR, START + 3 * HOUR]] } : null),
-  (c) => [c === 1 ? "Acme was down for about 3 h, in an outage that began earlier." : `${some(c - 1, c)} had a clean month. Acme was down for about 3 h.`,
-    c === 1 ? "It ended on 2 Dec." : `Acme was still down on 2 Dec, from an outage that began earlier.`]);
+  (c, before) => [c === 1 ? `Acme was down for about 3 h, in an outage that began ${before ? "on 1 Dec" : "earlier"}.` : `${some(c - 1, c)} had a clean month. Acme was down for about 3 h.`,
+    c === 1 ? "It ended on 2 Dec." : `Acme was already down when these 30 days began${before ? ", since 1 Dec" : ""}.`]);
 
 // ------------------------------------------------------------------ no outage
 
 grid("one not measured fully", (i) => (i === 0 ? { spans: [["n", utc("2026-12-05"), utc("2026-12-14")]] } : null),
   (c, before) => [c === 1 ? "We could not measure Acme on 9 of 30 days." : `${some(c - 1, c)} had a clean month.`,
-    c === 1 ? "We saw no outage in the rest of the time." : `${before && c > 2 ? "There was no outage in the 30 days before either. " : ""}1 site could not be measured fully.`]);
+    c === 1 ? "We saw no outage in the rest of the time." : `${before && c > 2 ? "There was no outage in the 30 days before either. " : ""}1 site could not be measured all the time.`]);
 
 grid("nobody measured fully", () => ({ spans: [["n", utc("2026-12-05"), utc("2026-12-14")]] }),
   (c) => (c === 1 ? ["We could not measure Acme on 9 of 30 days.", "We saw no outage in the rest of the time."]
     : [`We saw no outage in these 30 days, but we have too little data to call ${c === 2 ? "either" : "any"} of these ${n(c)} sites clean.`,
-      `${n(c)} sites could not be measured fully.`]));
+      `${n(c)} sites could not be measured all the time.`]));
 
 const BORN = utc("2026-12-26 10:00");
 grid("everything added five days ago", () => ({ spans: [["n", 0, BORN]], more: { createdAt: BORN } }),
@@ -214,7 +214,7 @@ test("one monitor: gaps, blocks and earlier outages are told", () => {
   assert.equal(sub([["b", utc("2026-12-22"), THROUGH]], { status: "offline", lastError: FIREWALL }).sub,
     "We saw no outage in the rest of the time. It blocks our checks. Once it lets our addresses through, we can measure it again.");
   assert.equal(sub([["n", utc("2026-12-05"), utc("2026-12-14")], down("2026-12-20", 15)]).sub, "We could not measure it all the time.");
-  assert.equal(sub([["d", START - HOUR, START + HOUR], down("2026-12-20", 15)]).headline, "Acme was down for about 1 h 15 min, in 1 outage and one that began earlier.");
+  assert.equal(sub([["d", START - HOUR, START + HOUR], down("2026-12-20", 15)]).headline, "Acme was down for about 1 h 15 min, in 2 outages.");
   assert.equal(sub([["d", 0, THROUGH]]).headline, "Acme was down for all of these 30 days, in an outage that began earlier.");
   const nights = Array.from({ length: 30 }, (_, d): AbsoluteSpan => ["n", START + d * DAY, START + d * DAY + 6 * HOUR]);
   assert.equal(sub(nights).headline, "We could measure Acme only part of the time in these 30 days.");

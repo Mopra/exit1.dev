@@ -38,10 +38,11 @@ export function RecordCard({ model, report, onAction }: RecordCardProps) {
   const [quietShown, setQuietShown] = useState(QUIET_STEP);
 
   const { period, rows, attention, middle, quiet, noun } = model;
-  if (!rows.length) return null;
+  // None of them existed in these days: the line at the top has said so.
+  if (rows.every((r) => r.status === "later")) return null;
   if (model.solo) {
     return (
-      <Card title="Day by day" text={HOW} legend={<Legend rows={rows} calendar />}>
+      <Card title="Day by day" text={HOW} legend={<Legend rows={rows} partDay={model.partDay} calendar />}>
         <MonthCalendar model={model} report={report} onAction={act} onOpenDay={openDay} />
       </Card>
     );
@@ -52,7 +53,7 @@ export function RecordCard({ model, report, onAction }: RecordCardProps) {
     <RibbonRow key={row.check.id} row={row} period={period} report={report} onAction={act} onOpenDay={openDay} />
   ));
   if (rows.length <= PLAIN_LIST) {
-    return <Card title="Day by day" text={HOW} legend={<Legend rows={rows} />}>{axis}{ribbons(rows)}</Card>;
+    return <Card title="Day by day" text={HOW} legend={<Legend rows={rows} partDay={model.partDay} />}>{axis}{ribbons(rows)}</Card>;
   }
 
   const inView = [...attention, ...(open.middle ? middle.slice(0, middleShown) : []), ...(open.quiet || !attention.length ? quiet : [])];
@@ -65,7 +66,7 @@ export function RecordCard({ model, report, onAction }: RecordCardProps) {
         ? `${attention.length === 1 ? "This one" : `These ${attention.length}`} of ${formatCount(rows.length, noun)} ${attention.length === 1 ? "stands" : "stand"} out${
           attention.length === 1 ? "" : ", most urgent first"}. Click a day to see what happened.`
         : HOW}
-      legend={<Legend rows={inView} />}
+      legend={<Legend rows={inView} partDay={model.partDay} />}
     >
       {attention.length > 0 && <>{axis}{ribbons(attention)}</>}
       {middle.length > 0 && (

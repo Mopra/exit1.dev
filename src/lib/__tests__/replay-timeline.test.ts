@@ -93,6 +93,9 @@ test("still running: no end, nothing drawn after the last count", () => {
 /** A range in the past: the same, but the server answered only up to the end of day 10. */
 const past = (checks: Record<string, ReportSpan[]>): AccountReport => ({ ...report(checks), dataThroughMs: START + 60 * DAY, dayStartsMs: [START, START + 10 * DAY] });
 
+/** All the loaded days as the period. */
+const whole = (r: AccountReport) => ({ n: 20, from: 0, to: 20, fromMs: r.historyStartMs, toMs: Math.min(r.dataThroughMs, r.dayStartsMs[r.dayStartsMs.length - 1]) });
+
 test("still down when a past range ends: never back up, and at least that long", () => {
   const r = past({ a: [["d", 10 * DAY - 2 * HOUR, 10 * DAY]], b: [["d", 10 * DAY - 2 * HOUR, 10 * DAY - HOUR]] });
   const o = outage("a", 10 * DAY - 2 * HOUR, 10 * DAY);
@@ -104,7 +107,7 @@ test("still down when a past range ends: never back up, and at least that long",
   assert.equal(outageLength(o, r), "at least 2 h");
   assert.equal(outageUntil(o, r), "Still down when this period ends");
   const other = outage("b", 10 * DAY - 2 * HOUR, 10 * DAY - HOUR);
-  assert.equal(eventLength(event(o, other), r), "at least 2 h");
+  assert.equal(eventLength(event(o, other), r, whole(r)), "at least 2 h");
   const j = jointTimeline(event(o, other), new Map(), r);
   assert.equal(j.lanes[0].when, "22:00, still down when this period ends");
   for (const lane of j.lanes) assert.equal(lane.segments.at(-1)?.kind, "none", "nothing is known after the range");
@@ -201,7 +204,7 @@ test("several on one axis: longest first, and a band where all were surely down"
   assert.deepEqual(j.band, { fromMs: START + DAY + MIN, toMs: START + DAY + 37 * MIN, label: "All three down" });
   for (const lane of j.lanes) assertWhole(lane.segments, j);
   assert.equal(j.lanes[0].when, "00:00 to 00:42");
-  assert.equal(eventLength(event(...list), r), "up to 42 min");
+  assert.equal(eventLength(event(...list), r, whole(r)), "up to 42 min");
   assert.equal(jointTimeline(event(...list.slice(0, 2)), checks, r).band?.label, "Both down");
 });
 
@@ -219,7 +222,7 @@ test("one of several still running", () => {
   const list = Object.entries(spans).map(([id, [[, from, to]]]) => outage(id, from, to));
   const j = jointTimeline(event(...list), new Map(), report(spans));
   assert.equal(j.lanes[0].when, "23:00, still down at 21 Dec, 00:00");
-  assert.equal(eventLength(event(...list), report(spans)), "at least 1 h");
+  assert.equal(eventLength(event(...list), report(spans), whole(report(spans))), "at least 1 h");
 });
 
 test("count words", () => {

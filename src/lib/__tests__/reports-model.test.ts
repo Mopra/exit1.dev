@@ -84,7 +84,7 @@ test("random accounts: rows, events, day cells and the headline agree", () => {
         assert.equal(new Set(e.outages.map((o) => o.checkId)).size, e.outages.length, where);
         const starts = e.outages.map((o) => o.startMs);
         assert.ok(Math.max(...starts) - Math.min(...starts) <= 5 * MIN, where);
-        assert.equal(e.longestMs, Math.max(...e.outages.map((o) => o.endMs - o.startMs)), where);
+        assert.equal(e.longestMs, Math.max(...e.outages.map((o) => Math.min(o.endMs, toMs) - Math.max(o.startMs, fromMs))), where);
         if (e.outages.length > 1) joint++;
         // A filter never changes what belongs together, as long as the period stays the same.
         if (e.hidden && all.period.from === m.period.from) {
@@ -103,6 +103,8 @@ test("random accounts: rows, events, day cells and the headline agree", () => {
         const inside = sum(spans.map(([a, b]) => Math.max(0, Math.min(b, toMs) - Math.max(a, fromMs))));
         assert.equal(sum(r.cells.map((c) => c.downMs)), inside, where);
         assert.equal(r.downMs, inside, where);
+        // Every outage it was down in, no matter where it began. The same rule as in the client reports.
+        assert.equal(r.outages.length, spans.filter(([a, b]) => a < toMs && b > fromMs).length, where);
         if (r.uptime !== null) assert.equal(r.uptime < 1, r.downMs > 0, where);
         assert.equal(r.noOutage, r.status !== "down", where);
         if (r.noOutage) assert.equal(r.downMs, 0, where);
@@ -122,7 +124,7 @@ test("random accounts: rows, events, day cells and the headline agree", () => {
       if (m.solo && m.rows[0].outages.length && !/down for all of/.test(line)) assert.ok(inMenu(parts, roughly(rowMs, m.rows[0].downAtLeast)), `${where}: ${line}`);
       const cleanCount = m.rows.filter((r) => r.status === "clean").length;
       if (!m.solo && cleanCount) assert.match(line, cleanCount === m.rows.length ? /\b(All|Both) / : new RegExp(`\\b${cleanCount} of ${m.rows.length} `), where);
-      if (/before/.test(line)) assert.ok(m.previous, `${where}: ${line}`);
+      if (/before(?! (this|these))/.test(line)) assert.ok(m.previous, `${where}: ${line}`);
     }
   }
   assert.ok(joint > 100 && hidden > 50 && days23or25 > 100 && compared > 50, `too few cases: ${[joint, hidden, days23or25, compared].join(", ")}`);

@@ -1,5 +1,6 @@
 import { Skeleton } from '@/components/ui/skeleton';
 import './reports.css';
+import './trend.css';
 
 /** The page before its numbers, in the shape they will have. */
 export function ReportSkeleton({ solo, rows }: { solo: boolean; rows: number }) {
@@ -9,6 +10,21 @@ export function ReportSkeleton({ solo, rows }: { solo: boolean; rows: number }) 
         <Skeleton className="h-8 w-full max-w-2xl sm:h-9" />
         {!solo && <Skeleton className="h-8 w-2/3 max-w-md sm:h-9" />}
         <Skeleton className="h-5 w-4/5 max-w-lg" />
+      </div>
+      <div className="rp-card">
+        <div className="kp">
+          {Array.from({ length: 5 }, (_, i) => (
+            <div key={i} className="kp-one space-y-2">
+              <Skeleton className="h-4 w-20" />
+              <Skeleton className="h-7 w-24" />
+              <Skeleton className="h-8 w-full" />
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="rp-card">
+        <Skeleton className="mb-6 h-6 w-32" />
+        <Skeleton className="h-96 w-full" />
       </div>
       <div className="rp-card">
         <Skeleton className="mb-6 h-6 w-32" />

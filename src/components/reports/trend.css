@@ -1,0 +1,71 @@
+/* The five numbers and the chart under them. Cards are in reports.css, the
+   tooltip box (sp-tip) is in speed.css. */
+
+.kp { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1.5rem; }
+.kp-one + .kp-one { padding-left: 1.5rem; border-left: 1px solid var(--border); }
+.kp dt { font-size: 0.8125rem; font-weight: 500; color: var(--muted-foreground); }
+.kp-value { margin-top: 0.25rem; font-size: 1.5rem; line-height: 1.25; font-weight: 600; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.kp-value span { white-space: nowrap; }
+.kp-value small { font-size: 0.8125rem; font-weight: 400; letter-spacing: 0; color: var(--muted-foreground); }
+.kp-change { display: flex; align-items: center; gap: 0.25rem; margin-top: 0.25rem; font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
+.kp-change svg { flex: none; width: 0.875rem; height: 0.875rem; }
+.kp-change.is-good svg { color: var(--success); }
+.kp-change.is-bad svg { color: var(--warning); }
+.kp-change.is-none { color: var(--muted-foreground); }
+.kp-help { margin-top: 0.375rem; font-size: 0.75rem; line-height: 1.45; color: var(--muted-foreground); text-wrap: pretty; }
+
+@container rp-card (max-width: 860px) {
+  .kp { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .kp-one { grid-column: span 2; }
+  .kp-one:nth-child(n + 4) { grid-column: span 3; padding-top: 1.25rem; border-top: 1px solid var(--border); }
+  .kp-one:nth-child(4) { padding-left: 0; border-left: 0; }
+}
+@container rp-card (max-width: 560px) {
+  .kp { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem 1rem; }
+  .kp-one:nth-child(n) { grid-column: auto; padding: 0; border: 0; }
+  .kp-one:nth-child(n + 3) { padding-top: 1.25rem; border-top: 1px solid var(--border); }
+  .kp-one:nth-child(5) { grid-column: 1 / -1; }
+  .kp-value { font-size: 1.25rem; }
+}
+
+.tr-legend { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.tr-legend button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2rem;
+  padding: 0.25rem 0.625rem;
+  border: 1px solid var(--input);
+  border-radius: calc(var(--radius) - 2px);
+  font-size: 0.8125rem;
+}
+.tr-legend button:hover { background: var(--muted); }
+.tr-legend button[aria-pressed="false"] { color: var(--muted-foreground); text-decoration: line-through; }
+.tr-legend button[aria-pressed="false"] .tr-key { opacity: 0.35; }
+.tr-legend button[aria-disabled="true"] { cursor: default; }
+
+.tr .is-incidents, .tr-key.is-incidents { --tr: var(--muted-foreground); }
+.tr .is-downtime, .tr-key.is-downtime { --tr: var(--destructive); }
+.tr .is-uptime, .tr-key.is-uptime { --tr: var(--success); }
+.tr .is-response, .tr-key.is-response { --tr: var(--chart-1); }
+.tr-key { width: 10px; height: 10px; border-radius: 2px; background: var(--tr); }
+.tr-key.is-line { width: 14px; height: 2px; }
+
+.tr { position: relative; touch-action: pan-y; }
+.tr svg { display: block; overflow: visible; }
+.tr text { font-size: 12px; fill: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.tr .tr-name { fill: var(--foreground); font-weight: 500; }
+.tr-rule { stroke: var(--border); }
+.tr-gap { fill: var(--muted-foreground); fill-opacity: 0.1; }
+.tr-at { fill: var(--foreground); fill-opacity: 0.08; }
+.tr-bar { fill: var(--tr); }
+.tr-line { fill: none; stroke: var(--tr); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.tr-dot { fill: var(--tr); }
+.tr-dot.is-read { stroke: var(--card); stroke-width: 2; }
+.tr .tr-tip { bottom: calc(100% - 12px); }
+.tr-tip span { display: block; font-variant-numeric: tabular-nums; }
+.tr-note { margin-top: 0.75rem; max-width: 62em; font-size: 0.78rem; color: var(--muted-foreground); text-wrap: pretty; }
+@media (forced-colors: active) {
+  .tr path, .tr circle, .tr-key { forced-color-adjust: none; }
+}
+.kp-note { margin-top: 1.25rem; }

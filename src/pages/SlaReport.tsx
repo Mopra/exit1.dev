@@ -62,6 +62,15 @@ export default function SlaReport() {
   // Key of the last month this view asked the server to compute.
   const [triedKey, setTriedKey] = React.useState<string | null>(null);
 
+  // Preview and test mail wait for the month on screen: the server previews the
+  // running month when the asked one has no numbers yet. A month seen once stays
+  // ready while it is read again after a refresh.
+  const computeKey = report ? `${report.id}/${period}/${report.timezone}` : '';
+  const view = doc && !stale ? doc : null;
+  const [seenKey, setSeenKey] = React.useState('');
+  if (view && seenKey !== computeKey) setSeenKey(computeKey);
+  const monthReady = !!view || (doc === undefined && !!computeKey && seenKey === computeKey);
+
   const [editOpen, setEditOpen] = React.useState(false);
   const [confirmDelete, setConfirmDelete] = React.useState(false);
   const [sending, setSending] = React.useState(false);
@@ -170,9 +179,7 @@ export default function SlaReport() {
   }
 
   const canWrite = account.canWrite;
-  const computeKey = report ? `${report.id}/${period}/${report.timezone}` : '';
   const loading = report === undefined || doc === undefined;
-  const view = doc && !stale ? doc : null;
   const isClient = !!report && reportKind(report) === 'client';
 
   const note = report && isClient ? (
@@ -183,6 +190,7 @@ export default function SlaReport() {
       sentAt={doc === undefined ? undefined : doc?.sentRecord?.sentAt ?? null}
       canEdit={canWrite && slaReporting}
       sends={slaReporting}
+      ready={monthReady}
       drafts={noteDrafts}
     />
   ) : null;
@@ -207,7 +215,7 @@ export default function SlaReport() {
       {canWrite && (
         <div className="flex items-center gap-2">
           {slaReporting && (
-            <Button size="sm" variant="outline" className="h-8 gap-2 cursor-pointer" onClick={sendTest} disabled={sending || !view} aria-label="Send test email">
+            <Button size="sm" variant="outline" className="h-8 gap-2 cursor-pointer" onClick={sendTest} disabled={sending || !monthReady} aria-label="Send test email">
               {sending ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
               <span className="hidden sm:inline">Send test email</span>
             </Button>
@@ -315,7 +323,13 @@ export default function SlaReport() {
       </div>
 
       {report && canWrite && slaReporting && (
-        <SlaReportSheet open={editOpen} onOpenChange={setEditOpen} report={report} />
+        <SlaReportSheet
+          open={editOpen}
+          onOpenChange={setEditOpen}
+          report={report}
+          previewPeriod={period}
+          previewReady={monthReady || period === current}
+        />
       )}
       <ConfirmationModal
         isOpen={confirmDelete}

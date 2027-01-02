@@ -19,6 +19,7 @@ export function ClientNoteCard({
   sentAt,
   canEdit,
   sends,
+  ready,
   drafts,
 }: {
   report: SlaReport;
@@ -28,6 +29,8 @@ export function ClientNoteCard({
   canEdit: boolean;
   /** False off Pro: no emails go out, so nothing is said about when. */
   sends: boolean;
+  /** True once the month has numbers. The preview waits for that, or it would show another month. */
+  ready: boolean;
   drafts: NoteDrafts;
 }) {
   const saved = report.notes?.[period] ?? '';
@@ -93,7 +96,7 @@ export function ClientNoteCard({
                 {value.length} / {SLA_NOTE_MAX_LENGTH}
               </span>
               <div className="flex items-center gap-2">
-                <Button type="button" size="sm" variant="outline" className="gap-2 cursor-pointer" onClick={openPreview} disabled={previewing}>
+                <Button type="button" size="sm" variant="outline" className="gap-2 cursor-pointer" onClick={openPreview} disabled={previewing || !ready}>
                   {previewing ? <Loader2 className="size-4 animate-spin" /> : <Eye className="size-4" />}
                   Preview email
                 </Button>

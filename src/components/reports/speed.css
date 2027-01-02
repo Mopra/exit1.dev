@@ -1,0 +1,82 @@
+/* R2 on the Reports page: the speed card, and the lines about alarms held back.
+   Cards, buttons, tables and the side panel are in reports.css. */
+
+.sp { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+.sp-list { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.sp-list button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.625rem;
+  max-width: 100%;
+  min-height: 2.25rem;
+  padding: 0.375rem 0.75rem;
+  border: 1px solid var(--input);
+  border-radius: calc(var(--radius) - 2px);
+  font-size: 0.8125rem;
+}
+.sp-list button:hover { background: var(--muted); }
+.sp-list button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); }
+.sp-list svg { flex: none; width: 1rem; height: 1rem; }
+.sp-name { min-width: 0; max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-ms { flex: none; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.sp-list [aria-pressed="true"] .sp-ms { color: inherit; }
+.sp-list .sp-more { color: var(--muted-foreground); }
+
+.sp-say { max-width: 36em; font-size: 1.0625rem; line-height: 1.4; font-weight: 500; text-wrap: pretty; overflow-wrap: anywhere; }
+.sp-say button,
+.sp-held button { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--rp-hatch); }
+.sp-say button:hover,
+.sp-held button:hover { text-decoration-color: currentColor; }
+
+.sp-chart { position: relative; touch-action: pan-y; }
+.sp-chart svg { display: block; overflow: visible; }
+.sp-chart text { font-size: 12px; fill: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.sp-chart .sp-strong { fill: var(--foreground); font-weight: 500; }
+.sp-chart path { fill: none; stroke: var(--chart-1); stroke-linejoin: round; stroke-linecap: round; }
+.sp-chart .sp-area { fill: var(--chart-1); fill-opacity: 0.13; stroke: none; }
+.sp-chart .sp-slow { stroke-width: 1.5; stroke-opacity: 0.5; }
+.sp-chart .sp-typical { stroke-width: 2; }
+.sp-grid { stroke: var(--border); }
+.sp-hand { stroke: var(--foreground); stroke-opacity: 0.5; }
+.sp-change { stroke: var(--muted-foreground); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.sp-dot { fill: var(--chart-1); }
+.sp-dot.is-read { stroke: var(--card); stroke-width: 2; }
+.sp-lone-slow { fill: var(--chart-1); fill-opacity: 0.5; }
+.sp-tip {
+  position: absolute;
+  z-index: 2;
+  bottom: calc(100% - 20px);
+  width: max-content;
+  max-width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--input);
+  border-radius: calc(var(--radius) - 2px);
+  background: var(--popover);
+  box-shadow: var(--shadow-lg);
+  font-size: 0.78rem;
+  line-height: 1.4;
+  pointer-events: none;
+}
+.sp-tip b { display: block; font-weight: 600; }
+.sp-note { margin-top: 0.75rem; max-width: 62em; font-size: 0.78rem; color: var(--muted-foreground); text-wrap: pretty; }
+
+.sp-first { padding-top: 1.125rem; border-top: 1px solid var(--border); }
+.sp-first h4 { font-weight: 500; }
+.sp-first p { font-size: 0.8125rem; color: var(--muted-foreground); text-wrap: pretty; }
+.sp-share { display: flex; gap: 2px; height: 8px; margin: 0.625rem 0 0.5rem; }
+.sp-share i { min-width: 2px; border-radius: 4px; background: var(--chart-1); }
+.sp-share i:last-child { flex: 1; background: var(--accent); }
+
+.sp-held { display: flex; align-items: flex-start; gap: 0.75rem; padding-top: 1.125rem; border-top: 1px solid var(--border); }
+.sp-held svg { flex: none; width: 1rem; height: 1rem; margin-top: 3px; color: var(--muted-foreground); }
+.sp-held p { max-width: 56em; text-wrap: pretty; }
+
+/* Speed beside what is coming up. Alone, or without room for both, a card takes the full width. */
+.sp-two { display: flex; flex-wrap: wrap; gap: 1.5rem; align-items: flex-start; }
+.sp-two > * { flex: 1 1 20rem; min-width: 0; }
+.sp-two > :first-child { flex: 1.9 1 35rem; }
+@media (forced-colors: active) {
+  .sp-chart path,
+  .sp-chart circle,
+  .sp-share i { forced-color-adjust: none; }
+}

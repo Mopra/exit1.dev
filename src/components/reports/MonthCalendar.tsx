@@ -6,6 +6,7 @@ import { formatDay, formatDuration, monthName, weekdayShort } from "@/lib/report
 import { DAY } from "@/lib/reports/spans";
 import { countedShare, lastOutage, monthBlocks, ribbonSummary, runsInFromBefore, shortDown, streakWords, uptimeText, weekdayLead } from "@/lib/reports-ribbon";
 import { Day, DayGroup } from "./DayGroup";
+import { HeldFact } from "./HeldAlarms";
 
 interface MonthCalendarProps {
   model: ReportModel;
@@ -42,7 +43,7 @@ export function MonthCalendar({ model, report, onAction, onOpenDay }: MonthCalen
           <div key={block[0].day}>
             {many && <h4>{monthName(block[0].day)}</h4>}
             <div className="rp-month">
-              {(week ? block.map((c) => weekdayShort(c.day)) : WEEK).map((w) => <span key={w} className="rp-weekday" aria-hidden="true">{w}</span>)}
+              {(week ? block.map((c) => weekdayShort(c.day)) : WEEK).map((w) => <span key={w} className="rp-weekday" aria-hidden="true">{many ? w[0] : w}</span>)}
               {block.map((cell, i) => {
                 const place = cell.index - period.from;
                 return (
@@ -100,8 +101,8 @@ function Streak({ row, period, report }: { row: MonitorRow; period: Period; repo
  * The page can only go back from today, as far as its longest period. Two days
  * less, so the link never leads to days that do not hold the outage.
  */
-function canShow(startMs: number, period: Period, report: AccountReport): boolean {
-  if (startMs >= period.fromMs && startMs < period.toMs) return true;
+function canShow(startMs: number, row: MonitorRow, report: AccountReport): boolean {
+  if (row.outages.some((o) => o.startMs === startMs)) return true;
   return startMs >= report.dataThroughMs - (Math.min(MAX_REPORT_DAYS, report.planDays) - 2) * DAY;
 }
 
@@ -112,9 +113,10 @@ function Facts({ model, row, report, onAction }: { model: ReportModel; row: Moni
   return (
     <div className="rp-facts">
       {uptime && <div className="rp-uptime"><span>Uptime, {period.n === 1 ? "1 day" : `${period.n} days`}</span><span>{uptime}</span></div>}
-      {startMs !== null && canShow(startMs, period, report)
+      {startMs !== null && canShow(startMs, row, report)
         ? <button type="button" onClick={() => onAction({ type: "event", id: `${row.check.id}:${startMs}` })}><span>{label}</span><span>{text}</span></button>
         : <div><span>{label}</span><span>{text}</span></div>}
+      <HeldFact model={model} report={report} onAction={onAction} />
       {row.measuredDays < period.n && <div><span>Days measured</span><span>{row.measuredDays} of {period.n}</span></div>}
     </div>
   );

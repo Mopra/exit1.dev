@@ -135,6 +135,6 @@ test("the copied text says it per monitor, never for all together", () => {
 
   const through = THROUGH;
   const mixed = model({ through, spans: { a: null, b: [], c: [at("2026-12-02", 20 * DAY, "b")] } });
-  assert.deepEqual(uptimeLines(mixed).sort(), ["* No uptime for 1 site", "* b: 100%", "* c: 100%, 10 of 30 days measured", "Uptime per site:"]);
+  assert.deepEqual(uptimeLines(mixed).sort(), ["* No uptime for a", "* b: 100%", "* c: 100%, 10 of 30 days measured", "Uptime per site:"]);
   assert.deepEqual(uptimeLines(model({ through, spans: { a: null, b: null } })), []);
 });

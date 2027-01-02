@@ -2,7 +2,7 @@
 // filter never changes what went down together, only what is shown of it.
 
 import type { Outage, OutageEvent } from "./model-types";
-import { DAY, lengthOf, MINUTE, totalMs } from "./spans.ts";
+import { DAY, lengthOf, MINUTE } from "./spans.ts";
 
 export const JOINT_WINDOW_MS = 5 * MINUTE;
 export const CALM_MAX_OUTAGES = 10;
@@ -15,6 +15,9 @@ export function isCalm(outages: readonly Outage[], periodEndMs: number): boolean
 
 const byStart = (a: Outage, b: Outage): number => a.startMs - b.startMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
+/** When each of these was already down as the history begins, that says nothing about when they went down. */
+type Known = (o: Outage) => boolean;
+
 /** `o` starts at or after the group's first outage. */
 const fits = (o: Outage, group: readonly Outage[]): boolean =>
   o.startMs - group[0].startMs <= JOINT_WINDOW_MS
@@ -22,11 +25,11 @@ const fits = (o: Outage, group: readonly Outage[]): boolean =>
   && group.every((g) => g.checkId !== o.checkId);
 
 /** Every outage in exactly one group, the first outage of each group first. */
-export function groupOutages(outages: readonly Outage[], calm: (checkId: string) => boolean): Outage[][] {
-  const sorted = [...outages].sort(byStart);
+export function groupOutages(outages: readonly Outage[], calm: (checkId: string) => boolean, startKnown: Known = () => true): Outage[][] {
+  const sorted = outages.filter(startKnown).sort(byStart);
   const quiet = sorted.filter((o) => calm(o.checkId));
   const taken = new Set<Outage>();
-  const groups: Outage[][] = [];
+  const groups: Outage[][] = outages.filter((o) => !startKnown(o)).map((o) => [o]);
   quiet.forEach((anchor, i) => {
     if (taken.has(anchor)) return;
     const group = [anchor];
@@ -50,16 +53,17 @@ export function groupOutages(outages: readonly Outage[], calm: (checkId: string)
   return groups;
 }
 
-/** What the filter leaves of the groups. Most down time first, then newest. */
-export function toEvents(groups: readonly Outage[][], inScope: (checkId: string) => boolean): OutageEvent[] {
+/** What the filter leaves of the groups. Most down time first, then newest. `inside`: the time of an outage inside the period, the only part that counts. */
+export function toEvents(groups: readonly Outage[][], inScope: (checkId: string) => boolean, inside: (o: Outage) => number = lengthOf): OutageEvent[] {
+  const total = (e: OutageEvent): number => e.outages.reduce((sum, o) => sum + inside(o), 0);
   return groups
     .map((group): OutageEvent => {
-      const outages = group.filter((o) => inScope(o.checkId)).sort((a, b) => lengthOf(b) - lengthOf(a) || byStart(a, b));
+      const outages = group.filter((o) => inScope(o.checkId)).sort((a, b) => inside(b) - inside(a) || byStart(a, b));
       return {
         id: group[0].id, startMs: Math.min(...outages.map((o) => o.startMs)), outages,
-        hidden: group.length - outages.length, longestMs: outages.length ? lengthOf(outages[0]) : 0,
+        hidden: group.length - outages.length, longestMs: outages.length ? inside(outages[0]) : 0,
       };
     })
     .filter((e) => e.outages.length > 0)
-    .sort((a, b) => totalMs(b.outages) - totalMs(a.outages) || b.startMs - a.startMs || (a.id < b.id ? -1 : 1));
+    .sort((a, b) => total(b) - total(a) || b.startMs - a.startMs || (a.id < b.id ? -1 : 1));
 }

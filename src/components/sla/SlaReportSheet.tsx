@@ -58,6 +58,10 @@ interface SlaReportSheetProps {
   /** null creates a new report. */
   report: SlaReport | null;
   onSaved?: (reportId: string) => void;
+  /** The month on screen, which the email preview shows. */
+  previewPeriod?: string;
+  /** False while that month has no numbers yet. */
+  previewReady?: boolean;
 }
 
 interface FormState {
@@ -152,7 +156,7 @@ function validate(f: FormState, storedTarget: number | null | undefined): { inpu
   };
 }
 
-export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaReportSheetProps) {
+export function SlaReportSheet({ open, onOpenChange, report, previewPeriod, previewReady = true, onSaved }: SlaReportSheetProps) {
   const accountId = useAccountId();
   const [form, setForm] = React.useState<FormState>(() => initialState(report));
   const [showErrors, setShowErrors] = React.useState(false);
@@ -250,7 +254,7 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
       return;
     }
     setPreviewing(true);
-    const res = await apiClient.previewSlaReportEmail(report?.id ?? null, input);
+    const res = await apiClient.previewSlaReportEmail(report?.id ?? null, input, previewPeriod);
     setPreviewing(false);
     if (!res.success || !res.data?.html) {
       toast.error(res.error ?? 'Could not build the preview');
@@ -588,7 +592,7 @@ export function SlaReportSheet({ open, onOpenChange, report, onSaved }: SlaRepor
                     </div>
                   </div>
 
-                  <Button type="button" variant="outline" size="sm" className="cursor-pointer gap-2" onClick={openPreview} disabled={previewing}>
+                  <Button type="button" variant="outline" size="sm" className="cursor-pointer gap-2" onClick={openPreview} disabled={previewing || !previewReady}>
                     {previewing ? <Loader2 className="size-4 animate-spin" /> : <Eye className="size-4" />}
                     Preview email
                   </Button>

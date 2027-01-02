@@ -19,7 +19,7 @@ import {
   DrawerTrigger,
 } from "@/components/ui/drawer"
 import { cn } from "@/lib/utils"
-import { calendarToday, endDayLimits, pickDay, rangeShortcuts, type DayZone } from "@/lib/date-range-pick"
+import { calendarToday, endDayLimits, openingMonth, pickDay, rangeShortcuts, type DayZone } from "@/lib/date-range-pick"
 import { useMobile } from "@/hooks/useMobile"
 
 interface DateRangeCalendarProps {
@@ -37,6 +37,8 @@ interface DateRangeCalendarProps {
   trigger?: React.ReactElement
   /** The last day that can be picked. */
   lastDay?: Date
+  /** The newest day with data, when that can be before today. The "Last N days" shortcuts end on it. */
+  newestDay?: Date
 }
 
 export function DateRangeCalendar({
@@ -47,13 +49,14 @@ export function DateRangeCalendar({
   maxRangeDays,
   dayZone = "local",
   trigger,
-  lastDay = dayZone === "utc" ? calendarToday(dayZone) : undefined
+  lastDay = dayZone === "utc" ? calendarToday(dayZone) : undefined,
+  newestDay
 }: DateRangeCalendarProps) {
   const isMobile = useMobile(768)
   const [open, setOpen] = React.useState(false)
   // Read on every render, so a tab left open over midnight moves on.
   const today = calendarToday(dayZone)
-  const presets = rangeShortcuts(today, maxRangeDays)
+  const presets = rangeShortcuts(today, maxRangeDays, newestDay)
   
   const formatDateRange = (range: DateRange | undefined) => {
     if (!range?.from) return placeholder
@@ -172,7 +175,8 @@ export function DateRangeCalendar({
               {hintUI}
               <Calendar
                 mode="range"
-                defaultMonth={dateRange?.from}
+                defaultMonth={openingMonth(dateRange?.from, lastDay ?? today, isMobile ? 1 : 2)}
+                weekStartsOn={1}
                 selected={draft}
                 onSelect={handleDayClick}
                 disabled={disabledDays}
@@ -210,7 +214,8 @@ export function DateRangeCalendar({
             {hintUI}
             <Calendar
               mode="range"
-              defaultMonth={dateRange?.from}
+              defaultMonth={openingMonth(dateRange?.from, lastDay ?? today, isMobile ? 1 : 2)}
+                weekStartsOn={1}
               selected={draft}
               onSelect={handleDayClick}
               disabled={disabledDays}

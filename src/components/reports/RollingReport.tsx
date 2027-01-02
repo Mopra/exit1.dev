@@ -1,0 +1,31 @@
+import type { ReportMetrics } from '@/api/types';
+import { rollingWords } from '@/lib/report-rolling';
+import { formatTime } from '@/lib/reports/format';
+import { KpiRow } from './KpiRow';
+import { TrendChart } from './TrendChart';
+
+interface RollingReportProps {
+  name: string;
+  hours: 1 | 24;
+  metrics: ReportMetrics;
+}
+
+/** The last hour or 24 hours of one monitor, up to this moment. Days and comparisons do not fit in it. */
+export function RollingReport({ name, hours, metrics }: RollingReportProps) {
+  const { report } = metrics;
+  const { headline, sub } = rollingWords(name, hours, report);
+  const figures = { model: null, report: null, metrics, metricsState: 'ready', live: true } as const;
+  return (
+    <div className="space-y-6">
+      <section aria-label="Summary" className="py-3 sm:py-5">
+        <h2 className="max-w-[25em] text-2xl leading-tight font-semibold tracking-tight text-pretty break-words sm:text-[2rem]">{headline}</h2>
+        {sub && <p className="mt-3.5 max-w-[38em] text-[15px] text-pretty text-muted-foreground sm:text-base">{sub}</p>}
+      </section>
+      <KpiRow {...figures} />
+      <TrendChart {...figures} />
+      <p className="max-w-[70em] text-xs text-pretty text-muted-foreground">
+        Counted from the checks we ran up to {formatTime(report.endMs, report.timeZone)}. Maintenance, blocked time and time without data never count as up or down.
+      </p>
+    </div>
+  );
+}

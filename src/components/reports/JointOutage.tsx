@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react';
 import type { AccountReport } from '@/api/account-report';
 import { jointTimeline, outageLength, percentAt, replayTimeline } from '@/lib/replay-timeline';
+import { withFacts } from '@/lib/replay-facts';
 import { formatCount, formatDateTime } from '@/lib/reports/format';
 import type { OutageEvent, ReportModel } from '@/lib/reports/model-types';
 import type { Website } from '@/types';
 import { OutageReplay, TimelineAxis, TimelineBar } from './OutageReplay';
+import { SharedCause } from './SharedCause';
 import './replay.css';
 
 const FIRST_LANES = 10;
@@ -33,7 +35,11 @@ export function JointOutage({ event, checks, report, noun, selectedId, onSelect,
   const left = joint.lanes.length - shown.length;
   const selected = joint.lanes.find((l) => l.outage.id === selectedId);
   const timeline = useMemo(
-    () => selected && replayTimeline(selected.outage, checks.get(selected.outage.checkId), report),
+    () => {
+      if (!selected) return undefined;
+      const check = checks.get(selected.outage.checkId);
+      return withFacts(replayTimeline(selected.outage, check, report), selected.outage, report, check);
+    },
     [selected, checks, report],
   );
 
@@ -75,7 +81,7 @@ export function JointOutage({ event, checks, report, noun, selectedId, onSelect,
           Show {Math.min(left, MORE_LANES)} more of {formatCount(joint.lanes.length, noun)}
         </button>
       )}
-      <p className="ot-share">These went down within 5 minutes of each other.</p>
+      <SharedCause event={event} checks={checks} />
       {!selected && <p className="ot-note ot-note-close">Pick a {noun} above to replay its own outage.</p>}
       {selected && timeline && (
         <>

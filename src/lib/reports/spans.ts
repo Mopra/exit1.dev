@@ -13,6 +13,9 @@ export const lengthOf = (o: { startMs: number; endMs: number }): number => o.end
 
 export const totalMs = (list: readonly { startMs: number; endMs: number }[]): number => list.reduce((sum, o) => sum + lengthOf(o), 0);
 
+/** Down at some moment of the period. The one rule for which outages count in it, also in the client reports: where it began does not matter. */
+export const runsIn = (o: { startMs: number; endMs: number }, p: { fromMs: number; toMs: number }): boolean => o.startMs < p.toMs && o.endMs > p.fromMs;
+
 export const startedIn = (o: { startMs: number }, p: { fromMs: number; toMs: number }): boolean => o.startMs >= p.fromMs && o.startMs < p.toMs;
 
 /**
@@ -62,8 +65,8 @@ export interface DownTime {
   ms: number;
   /** Part of an outage in it was not seen, so the real time may be longer. */
   atLeast: boolean;
-  /** An outage from before these days ran in. `untilMs` is null when we did not see it end in them. */
-  carried: { untilMs: number | null } | null;
+  /** An outage from before these days ran in. Null inside: we did not see it begin, or did not see it end in these days. */
+  carried: { sinceMs: number | null; untilMs: number | null } | null;
 }
 
 /**
@@ -76,18 +79,33 @@ export function downIn(report: AccountReport, checkId: string, p: { fromMs: numb
   const out: DownTime = { ms: 0, atLeast: false, carried: null };
   const spans = report.checks[checkId]?.spans ?? [];
   spans.forEach((span, i) => {
-    if (span[0] !== "d") return;
-    const startMs = span[1] + report.historyStartMs;
-    const endMs = span[2] + report.historyStartMs;
-    const ms = overlap(startMs, endMs, p.fromMs, p.toMs);
-    if (!ms || skip?.(startMs)) return;
-    out.ms += ms;
-    const { start, end } = touching(report, checkId, span, spans[i - 1], spans[i + 1]);
-    if (startMs < p.fromMs || span[1] === 0) out.carried = { untilMs: endUnknown(end) || endMs >= p.toMs ? null : endMs };
-    else if (start === "unknown") out.atLeast = true;
-    if (endMs >= p.toMs ? openEnd : endUnknown(end)) out.atLeast = true;
+    if (span[0] !== "d" || skip?.(span[1] + report.historyStartMs)) return;
+    const part = partIn(report, checkId, span, spans[i - 1], spans[i + 1], p, openEnd);
+    if (!part.ms) return;
+    out.ms += part.ms;
+    out.atLeast ||= part.atLeast;
+    out.carried ??= part.carried;
   });
   return out;
+}
+
+function partIn(report: AccountReport, checkId: string, span: ReportSpan, before: ReportSpan | undefined, after: ReportSpan | undefined, p: { fromMs: number; toMs: number }, openEnd: boolean): DownTime {
+  const startMs = span[1] + report.historyStartMs;
+  const endMs = span[2] + report.historyStartMs;
+  const { start, end } = touching(report, checkId, span, before, after);
+  const early = startMs < p.fromMs || span[1] === 0;
+  return {
+    ms: overlap(startMs, endMs, p.fromMs, p.toMs),
+    atLeast: (!early && start === "unknown") || (endMs >= p.toMs ? openEnd : endUnknown(end)),
+    carried: early ? { sinceMs: start === "unknown" ? null : startMs, untilMs: endUnknown(end) || endMs >= p.toMs ? null : endMs } : null,
+  };
+}
+
+/** What one outage adds to a period. */
+export function insideOf(report: AccountReport, { checkId, startMs }: Pick<Outage, "checkId" | "startMs">, p: { fromMs: number; toMs: number }): DownTime {
+  const spans = report.checks[checkId]?.spans ?? [];
+  const i = spans.findIndex((s) => s[0] === "d" && s[1] + report.historyStartMs === startMs);
+  return i < 0 ? { ms: 0, atLeast: false, carried: null } : partIn(report, checkId, spans[i], spans[i - 1], spans[i + 1], p, true);
 }
 
 /** The start of a heartbeat's url. What follows is its secret ping token. */
@@ -141,17 +159,13 @@ export function uptimeIn(report: AccountReport, checkId: string, fromMs: number,
   return measuredMs > 0 ? (measuredMs - downMs) / measuredMs : null;
 }
 
-/**
- * Every loaded outage that we saw begin, oldest first. One that is already
- * running when the history begins was cut there, so its start is unknown: its
- * time counts, but it is no outage of these days.
- */
+/** Every loaded outage, oldest first. One that was already running when the history begins starts there, and its real start is unknown. */
 export function outagesOf(report: AccountReport, checkId: string): Outage[] {
   const data = report.checks[checkId];
   if (!data) return [];
   const out: Outage[] = [];
   for (const [state, from, to] of data.spans) {
-    if (state !== "d" || from <= 0) continue;
+    if (state !== "d") continue;
     const startMs = report.historyStartMs + from;
     const endMs = report.historyStartMs + to;
     const facts = data.outages?.find((f) => f.start === from);

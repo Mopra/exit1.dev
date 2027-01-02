@@ -26,7 +26,7 @@ export interface ReportFixture {
 
 export interface FixtureOptions {
   days?: 7 | 30 | 90;
-  /** Fill the R2 fields: causes, false alarms and speed. */
+  /** Fill the R2 fields: causes, alarms held back and speed. */
   r2?: boolean;
   scope?: Scope;
   timeZone?: string;

@@ -1,12 +1,19 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { AccountReport } from "@/api/account-report";
 import type { MonitorRow, ReportAction, ReportModel, SheetKey } from "@/lib/reports/model-types";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
-import { formatCount, formatDay, formatDayLong, formatDuration, formatNumber } from "@/lib/reports/format";
+import { formatCount, formatDay, formatDayLong, formatExact, formatNumber } from "@/lib/reports/format";
 import { nameOf } from "@/lib/reports/spans";
 import { atLeast, good } from "@/lib/reports/words";
 import { daySegments, dayWords, downTimeWords, hourMarks, outageTimes, partOfDay, uptimeText, type DaySegment } from "@/lib/reports-ribbon";
+import { outageCause } from "@/lib/replay-facts";
+import { heldHead, slowerHead } from "@/lib/report-facts";
+import { heldIn, heldOnDay } from "@/lib/reports/held";
+import { HeldBody, HeldOnDay } from "./HeldAlarms";
+import { SlowerBody } from "./SlowerBody";
+import { DaySpeed } from "./SpeedCard";
+import { useSteps } from "./useSteps";
 import "./reports.css";
 
 interface ReportSheetProps {
@@ -18,7 +25,7 @@ interface ReportSheetProps {
   onClose: () => void;
 }
 
-/** The side panel: one day, down time against the period before, or who was clean. */
+/** The side panel: one day, down time against the period before, who was clean, alarms held back, or a change in speed. */
 export function ReportSheet({ model, report, onAction, sheet, onClose }: ReportSheetProps) {
   // The last content stays while the panel slides out.
   const [shown, setShown] = useState(sheet);
@@ -69,23 +76,19 @@ function pageFor(sheet: SheetKey, model: ReportModel, report: AccountReport, act
     case "day": return dayPage(sheet.checkId, sheet.index, model, report, act);
     case "compare": return comparePage(model, report);
     case "clean": return cleanPage(model, report);
-    default: return null;
+    case "held": {
+      const head = heldHead(model, report);
+      return head && { ...head, body: <HeldBody model={model} report={report} /> };
+    }
+    case "slower": {
+      const head = slowerHead(sheet.checkId, model, report);
+      return head && { ...head, body: <SlowerBody checkId={sheet.checkId} model={model} report={report} /> };
+    }
   }
 }
 
 const Rule = ({ children }: { children: ReactNode }) => <div className="rp-rule"><b>The rule behind this</b>{children}</div>;
 const capital = (text: string): string => text[0].toUpperCase() + text.slice(1);
-
-const STEP = 50;
-/** A long list in steps, so 1,000 monitors do not land in the page at once. */
-function useSteps<T>(all: T[]): { shown: T[]; more: ReactNode } {
-  const [n, setN] = useState(STEP);
-  const left = all.length - n;
-  return {
-    shown: all.slice(0, n),
-    more: left > 0 && <p className="rp-sheet-more"><button type="button" className="rp-button" onClick={() => setN(n + STEP)}>Show {Math.min(STEP, left)} more</button></p>,
-  };
-}
 
 // ------------------------------------------------------------- one day
 
@@ -115,6 +118,10 @@ function DayBody({ row, index, words, model, report, act }: { row: MonitorRow; i
   const end = report.dayStartsMs[index + 1];
   const segments = daySegments(report, row.check, index);
   const told = segments.filter((s) => s.state !== "later");
+  const held = useMemo(
+    () => heldOnDay(heldIn(report, [row.check], model.period), row.check.id, row.cells[index - model.period.from], report),
+    [report, row, model, index],
+  );
   const share = (ms: number): number => ((ms - start) / (end - start)) * 100;
   return (
     <>
@@ -124,8 +131,10 @@ function DayBody({ row, index, words, model, report, act }: { row: MonitorRow; i
       <div className="rp-hour-marks" aria-hidden="true">
         {hourMarks(start, end, report.timeZone).map((m) => <span key={m.label} style={{ left: `${m.share * 100}%` }}>{m.label}</span>)}
       </div>
-      {told.length > 0 && <h4>What happened</h4>}
+      {(told.length > 0 || held.length > 0) && <h4>What happened</h4>}
       {told.map((s) => <Happened key={`${s.state}${s.startMs}`} segment={s} row={row} index={index} model={model} report={report} act={act} />)}
+      <HeldOnDay held={held} timeZone={report.timeZone} />
+      <DaySpeed model={model} report={report} checkId={row.check.id} index={index} />
       {!model.solo && <SameDay row={row} index={index} model={model} act={act} />}
     </>
   );
@@ -145,10 +154,13 @@ function Happened({ segment, row, index, model, report, act }: { segment: DaySeg
     return <div className="rp-item"><div>{title}<p>{partOfDay(segment, report, index)}. {text}</p></div></div>;
   }
   const event = model.events.find((e) => e.outages.some((o) => o.checkId === row.check.id && o.startMs === segment.spanStartMs));
+  const outage = event?.outages.find((o) => o.checkId === row.check.id && o.startMs === segment.spanStartMs);
+  // What we saw when it went down says nothing about the days after.
+  const cause = outage && outage.startMs >= report.dayStartsMs[index] ? outageCause(outage) : null;
   const others = event ? event.outages.length + event.hidden - 1 : 0;
   return (
     <div className="rp-item">
-      <div>Down<p>{outageTimes(segment, report, index)}{others > 0 && `. ${formatCount(others, "other")} went down with it`}</p></div>
+      <div>{cause ?? "Down"}<p>{outageTimes(segment, report, index)}{others > 0 && `. ${formatCount(others, "other")} went down with it`}</p></div>
       {event && <button type="button" className="rp-link" onClick={() => act({ type: "event", id: event.id })}>Replay it</button>}
     </div>
   );
@@ -190,20 +202,20 @@ function comparePage(model: ReportModel, report: AccountReport): SheetPage {
   return {
     title: "Down time, added up",
     text: `${daysOf(report, period.from, period.to)}${previous ? `, against ${daysOf(report, previous.from, previous.to)}` : ""}`,
-    body: <CompareBody model={model} report={report} />,
+    body: <CompareBody model={model} />,
   };
 }
 
-function CompareBody({ model, report }: { model: ReportModel; report: AccountReport }) {
+function CompareBody({ model }: { model: ReportModel }) {
   const before = !!model.previous;
   const list = model.rows.filter((r) => !r.noOutage || r.noOutageBefore === false)
     .sort((a, b) => b.downMs - a.downMs || (b.previousDownMs ?? 0) - (a.previousDownMs ?? 0));
   const { shown, more } = useSteps(list);
-  const time = (ms: number, cut: boolean, zero = "none"): ReactNode => (ms ? (cut ? atLeast(ms) : formatDuration(ms)) : <span className="rp-muted">{zero}</span>);
+  const time = (ms: number, cut: boolean, zero = "none"): ReactNode => (ms ? (cut ? atLeast(ms, formatExact) : formatExact(ms)) : <span className="rp-muted">{zero}</span>);
   const now = (r: MonitorRow): ReactNode => time(r.downMs, r.downAtLeast, r.noOutage ? undefined : downTimeWords(r).text);
   const sum = (of: (r: MonitorRow) => number): number => list.reduce((total, r) => total + of(r), 0);
   const rest = model.rows.length - list.length;
-  const today = report.dayStartsMs[model.period.to] > report.dataThroughMs;
+  const lastDayOpen = model.partDay !== null;
   return (
     <>
       {list.length > 0 && (
@@ -221,7 +233,7 @@ function CompareBody({ model, report }: { model: ReportModel; report: AccountRep
       {rest > 0 && <p className="rp-rest">We saw no outage on {list.length ? `the other ${rest === 1 ? "one" : formatNumber(rest)}` : model.solo ? `this ${model.noun}` : `any of the ${formatCount(rest, model.noun)}`} in {before ? "either" : "this"} period.</p>}
       <Rule>
         An outage runs from the check that confirmed it was down to the first good one. When two go down at the same time, both count. Only the time within each period counts.
-        {before && today && " The period before is cut at the same time of day as today, so both are equally long."}
+        {before && lastDayOpen && " The last day is not over, so the period before is cut at the same time of day."}
         {list.some((r) => r.downAtLeast || r.previousAtLeast) && " At least means that we did not see the whole outage."}
         {list.some((r) => r.uptime !== null) && " Uptime is the time up divided by the time measured within these days. Maintenance, blocked time and missing data are left out of both."}
       </Rule>
@@ -238,7 +250,7 @@ function cleanPage(model: ReportModel, report: AccountReport): SheetPage {
 
 function CleanBody({ model }: { model: ReportModel }) {
   const { rows, period, addedLater } = model;
-  const measured = (r: MonitorRow): string => `${r.measuredDays} of ${period.n} days measured`;
+  const measured = (r: MonitorRow): string => `${r.measuredDays} of ${period.n} days measured${r.status === "unmeasured" && r.check.disabled ? ", switched off now" : ""}`;
   const of = (status: MonitorRow["status"]): MonitorRow[] => rows.filter((r) => r.status === status);
   return (
     <>

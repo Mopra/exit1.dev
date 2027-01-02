@@ -69,12 +69,12 @@ test("down time from before createdAt is not lost", () => {
 
 const one = (spans: AbsoluteSpan[] | null, more = {}) => model({ through: THROUGH, spans: { a: spans }, more: { a: more } }).rows[0];
 
-test("an outage is counted where it began, and its down time where it was down", () => {
+test("an outage counts in every period it was down in, and its down time where it was down", () => {
   const first = utc("2026-12-02");
   const inside = one([["d", first, first + 2 * HOUR]]);
   assert.deepEqual([inside.outages.length, inside.downMs, inside.outages[0].id], [1, 2 * HOUR, `a:${first}`]);
   const early = one([["d", first - 1, first + 2 * HOUR]]);
-  assert.deepEqual([early.outages.length, early.downMs, early.status, early.cells[0].state], [0, 2 * HOUR, "down", "x"]);
+  assert.deepEqual([early.outages.length, early.downMs, early.status, early.cells[0].state], [1, 2 * HOUR, "down", "x"]);
   assert.equal(early.previousDownMs, 0, "the days before are cut at 14:10 on their last day");
   const counted = one([["d", utc("2026-12-01 14:09"), first + 2 * HOUR]]);
   assert.equal(counted.previousDownMs, MIN, "only the minute before the cut");
@@ -87,9 +87,9 @@ test("ongoing means it runs to the end of the data", () => {
   assert.equal(one([["d", THROUGH - HOUR, THROUGH - 1]]).outages[0].ongoing, false);
 });
 
-test("an outage cut by the start of the history colours, but is not counted", () => {
+test("an outage cut by the start of the history counts too", () => {
   const r = model({ through: THROUGH, loaded: 10, spans: { a: [["d", 0, utc("2026-12-22 03:00")]] } });
-  assert.deepEqual([r.rows[0].outages.length, r.rows[0].status, r.events.length, r.rows[0].cells[0].state], [0, "down", 0, "x"]);
+  assert.deepEqual([r.rows[0].outages.length, r.rows[0].status, r.events.length, r.rows[0].cells[0].state], [1, "down", 1, "x"]);
 });
 
 test("clean: 90.0% measured is enough, 89.9% is not", () => {

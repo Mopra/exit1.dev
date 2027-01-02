@@ -89,10 +89,11 @@ test("the last column never calls an unmeasured monitor clean", () => {
   const justBlocked = { ...rowOf(model.rows, "partner"), status: "clean" } as MonitorRow; // under 10% of a long period
   assert.equal(downTimeWords(justBlocked).text, "Partly measured");
   const store = rowOf(model.rows, "store");
-  const carried: MonitorRow = { ...store, outages: [], carried: { untilMs: null }, downAtLeast: true };
+  const carried: MonitorRow = { ...store, carried: { sinceMs: Date.UTC(2026, 10, 30, 20, 41), untilMs: null }, downAtLeast: true };
   assert.equal(downTimeWords(carried).text, "at least 55 min", "the same time the days show");
-  assert.equal(outageWords(carried), "An outage that began earlier");
-  assert.equal(outageWords({ ...store, carried: { untilMs: null } }), "1 outage and one that began earlier");
+  assert.equal(outageWords(carried), "1 outage");
+  assert.equal(outageWords(carried, "UTC"), "1 outage, began on 30 Nov");
+  assert.equal(outageWords({ ...carried, outages: [...store.outages, ...store.outages], carried: { sinceMs: null, untilMs: null } }, "UTC"), "2 outages, the first began earlier");
   assert.equal(outageWords({ ...store, outages: [] }), null);
   assert.equal(downTimeWords({ ...store, downMs: 0, outages: [], uncounted: "down" }).text, "Not counted yet");
 });
@@ -144,9 +145,9 @@ test("one day is cut out of the spans", () => {
   // Over midnight: cut to the day, but told in full.
   const [late] = daySegments(report, check("store"), dayOf("2026-12-12"));
   assert.equal(partOfDay(late, report, dayOf("2026-12-12")), "23:40 to 24:00");
-  assert.equal(outageTimes(late, report, dayOf("2026-12-12")), "23:40 to 13 Dec, 00:35, about 55 min");
+  assert.equal(outageTimes(late, report, dayOf("2026-12-12")), "12 Dec, 23:40 to 13 Dec, 00:35, about 55 min");
   const [early] = daySegments(report, check("store"), dayOf("2026-12-13"));
-  assert.equal(outageTimes(early, report, dayOf("2026-12-13")), "12 Dec, 23:40 to 00:35, about 55 min");
+  assert.equal(outageTimes(early, report, dayOf("2026-12-13")), "12 Dec, 23:40 to 13 Dec, 00:35, about 55 min");
 
   const today = report.days.length - 1;
   const now = daySegments(report, check("checkout"), today);

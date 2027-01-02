@@ -3,10 +3,9 @@
 import type { AccountReport, SpanState } from "../api/account-report";
 import type { Website } from "../types";
 import type { DayCell, MonitorRow, Period, Streak } from "./reports/model-types";
-import { dayKeyAt, formatAbout, formatCount, formatDate, formatDay, formatDuration, formatNumber, formatTime } from "./reports/format.ts";
+import { dayKeyAt, formatAbout, formatCount, formatDate, formatDay, formatDuration, formatNumber, formatTime, formatTimeNear } from "./reports/format.ts";
 import { bornMs, edgesOf, isLowerLimit, lengthOf, nameOf, outagesOf } from "./reports/spans.ts";
-import { lowerFirst } from "./reports/cause-words.ts";
-import { atLeast, roughly } from "./reports/words.ts";
+import { atLeast, began, roughly } from "./reports/words.ts";
 import { formatClientPercent } from "./sla.ts";
 
 const MINUTE = 60_000;
@@ -115,11 +114,11 @@ export function downTimeWords(row: MonitorRow): { text: string; quiet: boolean }
   return { text: row.uncounted ? "None counted" : "None", quiet: true };
 }
 
-/** "2 outages", "1 outage and one that began earlier". Null when there is none to count. */
-export function outageWords(row: MonitorRow): string | null {
-  const own = row.outages.length ? formatCount(row.outages.length, "outage") : null;
-  if (!row.carried) return own;
-  return own ? `${own} and one that began earlier` : "An outage that began earlier";
+/** "2 outages". With a time zone also "3 outages, the first began on 30 Nov" when that was before the period. Null when there is none. */
+export function outageWords({ outages, carried }: MonitorRow, timeZone?: string): string | null {
+  if (!outages.length) return null;
+  const count = formatCount(outages.length, "outage");
+  return carried && timeZone ? `${count}, ${outages.length > 1 ? "the first " : ""}${began(carried.sinceMs, timeZone)}` : count;
 }
 
 /** "99.98%", cut as in the client reports, so "100%" is only said when there was no down time. Null when there is nothing to say. */
@@ -129,7 +128,7 @@ export const uptimeText = (row: MonitorRow): string | null => (row.uptime === nu
 export function ribbonSummary(row: MonitorRow): string {
   const count = (state: DayCell["state"]): number => row.cells.filter((c) => c.state === state && !c.fresh).length;
   const parts = [
-    row.downMs ? `${lowerFirst(outageWords(row) ?? "")}, down ${roughly(row.downMs, row.downAtLeast)}` : row.uncounted === "down" ? "an outage that is not counted yet" : row.uncounted ? "no outage counted" : "no outage",
+    row.downMs ? `${outageWords(row)}, down ${roughly(row.downMs, row.downAtLeast)}` : row.uncounted === "down" ? "an outage that is not counted yet" : row.uncounted ? "no outage counted" : "no outage",
     count("b") ? `blocked on ${formatCount(count("b"), "day")}` : "",
     count("o") ? `no data on ${formatCount(count("o"), "day")}` : "",
   ].filter(Boolean);
@@ -241,15 +240,17 @@ export function partOfDay(s: DaySegment, report: AccountReport, index: number): 
   const whole = s.startMs === report.dayStartsMs[index];
   if (whole && s.endMs === dayEnd) return "All day";
   if (whole && s.endMs === report.dataThroughMs) return "All day so far";
-  return `${formatTime(s.startMs, report.timeZone)} to ${s.endMs === dayEnd ? "24:00" : formatTime(s.endMs, report.timeZone)}`;
+  const say = (ms: number): string => formatTimeNear(ms, report.timeZone, s.endMs - s.startMs);
+  return `${say(s.startMs)} to ${s.endMs === dayEnd ? "24:00" : say(s.endMs)}`;
 }
 
-/** An outage seen from one day: the date is only said when it is another day. */
+/** An outage seen from one day. The dates are only said when it was not all on that day, and then for both ends that are shown. */
 export function outageTimes(s: DaySegment, report: AccountReport, index: number): string {
   const tz = report.timeZone;
-  const say = (ms: number): string => (dayKeyAt(ms, tz) === report.days[index] ? formatTime(ms, tz) : `${formatDate(ms, tz)}, ${formatTime(ms, tz)}`);
   const length = s.spanEndMs - s.spanStartMs;
   const { start, end } = edgesOf(report, { checkId: s.checkId, startMs: s.spanStartMs, endMs: s.spanEndMs });
+  const allToday = (end === "cut" ? [s.spanStartMs] : [s.spanStartMs, s.spanEndMs]).every((ms) => dayKeyAt(ms, tz) === report.days[index]);
+  const say = (ms: number): string => `${allToday ? "" : `${formatDate(ms, tz)}, `}${formatTimeNear(ms, tz, length)}`;
   const open = end === "ongoing" || end === "cut";
   // Begun before the first day we have: say what is known, not a length.
   if (s.spanStartMs === report.historyStartMs) return open ? "Since before the first day we have" : `Until ${say(s.spanEndMs)}. It began before the first day we have`;
@@ -274,10 +275,9 @@ export function lastOutage(row: MonitorRow, period: Period, report: AccountRepor
   const label = live ? (row.uncounted === "failed" ? `Last outage up to ${formatTime(period.toMs, tz)}` : "Last outage") : `Last outage up to ${formatDate(period.toMs - 1, tz)}`;
   if (row.uncounted === "down") return { startMs: null, label, text: "Down now, not counted yet" };
   const last = outagesOf(report, row.check.id).filter((o) => o.startMs < period.toMs).pop();
-  if (last) return { startMs: last.startMs, label, text: `${formatDate(last.startMs, tz)}, ${roughly(lengthOf(last), isLowerLimit(report, last))}` };
   // One from before the history has no start, so the page cannot open it.
-  const first = report.checks[row.check.id]?.spans[0];
-  if (first?.[0] === "d" && first[1] === 0) return { startMs: null, label, text: `Began before ${formatDate(report.historyStartMs, tz)}` };
+  if (last && last.startMs === report.historyStartMs) return { startMs: null, label, text: `Began before ${formatDate(report.historyStartMs, tz)}` };
+  if (last) return { startMs: last.startMs, label, text: `${formatDate(last.startMs, tz)}, ${roughly(lengthOf(last), isLowerLimit(report, last))}` };
   const since = Math.max(bornMs(report, row.check), report.historyStartMs);
   const seen = report.days.filter((_, i) => i < period.to && report.dayStartsMs[i + 1] > since).length;
   return { startMs: null, label, text: live ? `None seen in the last ${formatCount(seen, "day")}` : `None seen since ${formatDate(since, tz)}` };

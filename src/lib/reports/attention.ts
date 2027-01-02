@@ -4,8 +4,8 @@ import type { Website } from "../../types";
 import { expiryText, type Expiring } from "./coming-up.ts";
 import { dayKeyAt, formatCount, formatDate, formatDateTime, formatTime } from "./format.ts";
 import type { AttentionReason, ComingUpItem, MonitorRow, Outage } from "./model-types";
-import { MINUTE, nameOf, type DownTime } from "./spans.ts";
-import { roughly } from "./words.ts";
+import { DAY, MINUTE, nameOf, type DownTime } from "./spans.ts";
+import { began, roughly } from "./words.ts";
 
 export const MAX_ATTENTION = 5;
 
@@ -52,12 +52,12 @@ function blockedText(b: BlockedSpan, timeZone: string): string {
 /** Many outages, or much down time, for the length of the period. */
 function outageText(own: readonly Outage[], down: DownTime, n: number, cause: string | undefined, timeZone: string): string | null {
   const tail = cause ? `: ${cause.charAt(0).toLowerCase()}${cause.slice(1)}` : "";
-  if (own.length >= Math.max(3, Math.ceil(n / 15))) return `Went down ${own.length} times${tail}`;
+  if (own.length >= Math.max(3, Math.ceil(n / 15))) return `${down.carried ? "Was" : "Went"} down ${own.length} times${tail}`;
   if (!down.ms || down.ms < Math.max(60, 2 * n) * MINUTE) return null;
   const time = `Down ${roughly(down.ms, down.atLeast)}`;
-  // The cause is known for the outages of these days only.
-  if (down.carried) return `${time}, ${own.length ? `in ${formatCount(own.length, "outage")} and one that began earlier` : "in an outage that began earlier"}`;
-  return `${time} ${own.length === 1 ? `on ${formatDate(own[0].startMs, timeZone)}` : `in ${formatCount(own.length, "outage")}`}${tail}`;
+  if (own.length > 1) return `${time} in ${formatCount(own.length, "outage")}${tail}`;
+  if (down.carried) return `${time}, in an outage that ${began(down.carried.sinceMs, timeZone)}${tail}`;
+  return `${time} ${down.ms > DAY ? "from" : "on"} ${formatDate(own[0].startMs, timeZone)}${tail}`;
 }
 
 export interface AttentionInput {

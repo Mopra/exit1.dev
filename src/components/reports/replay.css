@@ -250,6 +250,9 @@ button.ot-lane[aria-pressed="true"]::after {
   background: var(--destructive);
   box-shadow: 0 0 0 2px var(--screen);
 }
+.ot-mark-ok {
+  background: var(--success);
+}
 .ot-mark-label {
   position: absolute;
   top: -1px;
@@ -301,6 +304,12 @@ button.ot-lane[aria-pressed="true"]::after {
   position: absolute;
   top: -26px;
   bottom: 0;
+}
+/* Starts below the words: a short band is narrower than they are, and its lines would cross them. */
+.ot-band::before {
+  content: "";
+  position: absolute;
+  inset: 20px 0 0;
   border: solid color-mix(in oklab, var(--destructive) 75%, transparent);
   border-width: 0 1px;
   background: color-mix(in oklab, var(--destructive) 17%, transparent);
@@ -480,7 +489,10 @@ button.ot-lane[aria-pressed="true"]::after {
   .ot-hand {
     top: 18px;
   }
-  .ot-band {
+  .ot-lanes:not(.ot-joint) .ot-name {
+    background: var(--screen);
+  }
+  .ot-band::before {
     border-color: transparent;
   }
   button.ot-lane[aria-pressed="true"]::after {

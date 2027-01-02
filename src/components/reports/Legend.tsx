@@ -8,14 +8,10 @@ const WORDS: { state: DayCell["state"]; text: string; shape: string }[] = [
   { state: "o", text: "No data", shape: "" },
 ];
 
-/** Only the shapes that are on screen. */
-export function Legend({ rows, calendar = false }: { rows: MonitorRow[]; calendar?: boolean }) {
+/** Only the shapes that are on screen. `partDay`: what to call the day that is not over. */
+export function Legend({ rows, partDay, calendar = false }: { rows: MonitorRow[]; partDay: string | null; calendar?: boolean }) {
   const seen = new Set<DayCell["state"]>(["c"]);
-  let today = false;
-  for (const row of rows) {
-    for (const cell of row.cells) seen.add(cell.state);
-    today ||= !!row.cells[row.cells.length - 1]?.partial;
-  }
+  for (const row of rows) for (const cell of row.cells) seen.add(cell.state);
   return (
     <ul className={calendar ? "rp-legend rp-month" : "rp-legend"} aria-label="What the shapes mean">
       {WORDS.filter((w) => seen.has(w.state)).map((w) => (
@@ -24,7 +20,7 @@ export function Legend({ rows, calendar = false }: { rows: MonitorRow[]; calenda
           {w.state === "x" && calendar ? "Down" : w.text}
         </li>
       ))}
-      {today && <li><span className="rp-key"><i className="rp-day is-c is-first is-last is-today" /></span>Today, so far</li>}
+      {partDay && rows.length > 0 && <li><span className="rp-key"><i className="rp-day is-c is-first is-last is-today" /></span>{partDay}</li>}
     </ul>
   );
 }

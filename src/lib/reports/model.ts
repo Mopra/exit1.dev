@@ -10,12 +10,12 @@ import { commonCause } from "./cause-words.ts";
 import { expiringOf, mergeShared, unknownExpiries, type Expiring } from "./coming-up.ts";
 import { dayCells, isMeasured } from "./days.ts";
 import { groupOutages, isCalm, toEvents } from "./events.ts";
-import { dayKeyAt, formatDateTime, formatTime } from "./format.ts";
+import { dayKeyAt, formatDateTime, formatDay, formatTime } from "./format.ts";
 import { heldIn, heldItem } from "./held.ts";
 import type { BuildReportModelInput, DayCell, MonitorRow, Outage, Period, ReportModel, Scope } from "./model-types";
 import { choosePeriod, isComparable, periodBefore } from "./period.ts";
 import { speedOf } from "./speed.ts";
-import { bornMs, DAY, downIn, isCutShort, isLowerLimit, outagesOf, startedIn, timeIn, uptimeIn } from "./spans.ts";
+import { bornMs, DAY, downIn, insideOf, isCutShort, isLowerLimit, outagesOf, runsIn, timeIn, uptimeIn } from "./spans.ts";
 import { bestStreak, currentStreak } from "./streak.ts";
 import { buildVerdict, type VerdictRow } from "./verdict.ts";
 import { worthKnowing } from "./worth-knowing.ts";
@@ -90,7 +90,7 @@ function buildRow({ check, bornMs: born, outages: loaded }: Loaded, c: RowContex
   const { report, period, previous, live } = c;
   const loadedCells = dayCells(report, check.id, born);
   const cells = loadedCells.slice(period.from, period.to);
-  const outages = loaded.filter((o) => startedIn(o, period));
+  const outages = loaded.filter((o) => runsIn(o, period));
   const sinceMs = Math.max(period.fromMs, born);
   const livedMs = Math.max(0, period.toMs - sinceMs);
   const blockedMs = timeIn(report, check.id, ["b"], sinceMs, period.toMs);
@@ -163,6 +163,13 @@ function countedTo(report: AccountReport, nowMs: number): string {
   return dayKeyAt(ms, timeZone) === dayKeyAt(nowMs, timeZone) ? formatTime(ms, timeZone) : formatDateTime(ms, timeZone);
 }
 
+/** The days end where we last counted. Just after midnight that is yesterday, so the clock decides what is today. */
+function partDay(report: AccountReport, period: Period, nowMs: number): string | null {
+  if (!period.n || report.dayStartsMs[period.to] <= report.dataThroughMs) return null;
+  const day = report.days[period.to - 1];
+  return `${day === dayKeyAt(nowMs, report.timeZone) ? "Today" : formatDay(day)}, so far`;
+}
+
 export function buildReportModel({ report, checks, period: choice, scope, nowMs }: BuildReportModelInput): ReportModel {
   const scoped = checks.filter((c) => inScope(c, scope));
   // A domain monitor only knows when the domain expires. It is never up or down.
@@ -179,9 +186,9 @@ export function buildReportModel({ report, checks, period: choice, scope, nowMs 
   const counted = countedTo(report, nowMs);
 
   const calm = new Set([...outagesById].filter(([, list]) => isCalm(list, period.toMs)).map(([id]) => id));
-  const groups = groupOutages([...outagesById.values()].flat().filter((o) => startedIn(o, period)), (id) => calm.has(id));
+  const groups = groupOutages([...outagesById.values()].flat().filter((o) => runsIn(o, period)), (id) => calm.has(id), (o) => o.startMs > report.historyStartMs);
   const shown = new Set(monitors.map((m) => m.check.id));
-  const events = toEvents(groups, (id) => shown.has(id));
+  const events = toEvents(groups, (id) => shown.has(id), (o) => insideOf(report, o, period).ms);
   const joint = new Set(groups.filter((g) => g.length > 1).flat().map((o) => o.id));
 
   const each = expiringOf(scoped, nowMs, report.timeZone);
@@ -196,7 +203,7 @@ export function buildReportModel({ report, checks, period: choice, scope, nowMs 
   const noun = watched.every((c) => (c.type ?? "website") === "website") ? "site" : "monitor";
   const addedLater = loaded.length - monitors.length;
   return {
-    period, addedLater, expiryUnknown: unknownExpiries(scoped, nowMs), previous, solo, noun, rows, ...splitRows(rows, folded), events, comingUp: soon,
+    period, partDay: partDay(report, period, nowMs), addedLater, expiryUnknown: unknownExpiries(scoped, nowMs), previous, solo, noun, rows, ...splitRows(rows, folded), events, comingUp: soon,
     ...buildVerdict({ rows: sorted, noun, period, previous, live, events, isLowerLimit: (o) => isLowerLimit(report, o), timeZone: report.timeZone, countedTo: counted, addedLater, domainOnly: scoped.length - watched.length }),
     worthKnowing: worthKnowing({ solo, nowMs, timeZone: report.timeZone, comingUp: soon, rows: sorted, held: heldItem(heldIn(report, monitors.map((m) => m.check), period).length) }),
   };

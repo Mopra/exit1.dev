@@ -1,4 +1,4 @@
-import { Ban, ChevronRight, ShieldAlert, ShieldCheck, TrendingUp, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { Ban, BellOff, ChevronRight, ShieldAlert, ShieldCheck, TrendingUp, TriangleAlert, type LucideIcon } from 'lucide-react';
 import type { ReportAction, ReportModel, VerdictPart } from '@/lib/reports/model-types';
 import { cn } from '@/lib/utils';
 
@@ -7,6 +7,7 @@ const ICONS: Record<string, LucideIcon> = {
   'shield-check': ShieldCheck,
   'trending-up': TrendingUp,
   ban: Ban,
+  'bell-off': BellOff,
 };
 
 const TONES: Record<string, string> = {

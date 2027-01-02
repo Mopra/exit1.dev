@@ -1,16 +1,16 @@
 // What an outage looks like on a time axis, and how its replay moves. Pure: no
 // React, no clock. The Reports page draws exactly what these functions return.
 //
-// A replay is a list of lanes and a list of steps. Today that is one lane and
-// two steps. When an outage has facts, more lanes and steps can be added here
-// without touching the drawing or the motion.
+// A replay is a list of lanes and a list of steps: here one lane and two steps.
+// When an outage has facts, replay-facts.ts adds the second region and the steps
+// in between.
 
 import type { AccountReport } from "../api/account-report";
 import type { Website } from "../types";
-import type { Outage, OutageEvent } from "./reports/model-types";
+import type { Outage, OutageEvent, Period } from "./reports/model-types";
 import { formatIntervalLabel } from "./check-intervals.ts";
-import { dayKeyAt, formatDate, formatDateTime, formatDuration, formatTime } from "./reports/format.ts";
-import { edgesOf as endsOf, isLowerLimit, lengthOf, MINUTE, nameOf, type OutageEnd, type OutageStart } from "./reports/spans.ts";
+import { dayKeyAt, formatDate, formatDuration, formatTime, formatTimeNear } from "./reports/format.ts";
+import { edgesOf as endsOf, insideOf, isLowerLimit, lengthOf, MINUTE, nameOf, type OutageEnd, type OutageStart } from "./reports/spans.ts";
 import { atLeast, roughly, upTo } from "./reports/words.ts";
 
 const DAY_MINUTES = 1440;
@@ -27,7 +27,7 @@ export interface ReplayLane {
   detail: string;
   segments: Segment[];
   /** One moment on the lane, such as the answer of a second region. */
-  mark?: { atMs: number; label: string };
+  mark?: { atMs: number; label: string; tone: Tone };
 }
 export interface ReplayTimeline extends View {
   /** What the screen says before the first step. Absent when we do not know. */
@@ -38,6 +38,8 @@ export interface ReplayTimeline extends View {
   hasGap: boolean;
   /** Times alone are not enough: the outage runs over more than one local day. */
   showDate: boolean;
+  /** So short that its steps would all read the same minute. */
+  showSeconds: boolean;
 }
 
 // ----------------------------------------------------- where an outage begins and ends
@@ -147,19 +149,36 @@ export function axisTicks(view: View, timeZone: string, max: number): { atMs: nu
 
 const sameDay = (a: number, b: number, timeZone: string): boolean => dayKeyAt(a, timeZone) === dayKeyAt(b, timeZone);
 
-/** A time, with its date when that is not the day of `besideMs`. */
+/** The end of something that began at `besideMs`: with its date when that is another day, and with seconds when it was short. */
 function timeBeside(ms: number, besideMs: number, timeZone: string): string {
-  return sameDay(ms, besideMs, timeZone) ? formatTime(ms, timeZone) : formatDateTime(ms, timeZone);
+  return `${sameDay(ms, besideMs, timeZone) ? "" : `${formatDate(ms, timeZone)}, `}${formatTimeNear(ms, timeZone, ms - besideMs)}`;
 }
 
 /** "about 42 min", and "at least 2 h" when we did not see all of it. */
 export const outageLength = (outage: Outage, report: AccountReport): string => roughly(lengthOf(outage), isLowerLimit(report, outage));
 
-/** The length of its one outage. For several "up to 42 min", or "at least" when we did not see all of one. */
-export function eventLength(event: OutageEvent, report: AccountReport): string {
-  const longest = byLength(event.outages)[0];
-  if (event.outages.length === 1) return outageLength(longest, report);
-  return (event.outages.some((o) => isLowerLimit(report, o)) ? atLeast : upTo)(lengthOf(longest));
+/** Down time inside the period, the part that counts. For several "up to 42 min", or "at least" when we did not see all of one. */
+export function eventLength(event: OutageEvent, report: AccountReport, period: Period): string {
+  const parts = event.outages.map((o) => insideOf(report, o, period));
+  const longest = Math.max(...parts.map((p) => p.ms));
+  const cut = parts.some((p) => p.atLeast);
+  return parts.length === 1 ? roughly(longest, cut) : (cut ? atLeast : upTo)(longest);
+}
+
+const theseDays = (n: number): string => (n === 1 ? "this day" : "these days");
+
+/** "Began 30 Nov, before these days." Null when it began in them. */
+export function beganBefore(event: OutageEvent, report: AccountReport, period: Period): string | null {
+  const early = event.outages.find((o) => insideOf(report, o, period).carried);
+  if (!early) return null;
+  const { sinceMs } = insideOf(report, early, period).carried!;
+  return `Began ${sinceMs === null ? "" : `${formatDate(sinceMs, report.timeZone)}, `}before ${theseDays(period.n)}.`;
+}
+
+/** The replay draws whole outages. Says so when only a part of one counts here. */
+export function partNote(event: OutageEvent, report: AccountReport, period: Period): string | null {
+  if (event.outages.every((o) => o.startMs >= period.fromMs && o.endMs <= period.toMs)) return null;
+  return `This shows the whole ${event.outages.length === 1 ? "outage" : "of each outage"}. Only the time in ${theseDays(period.n)} counts here: ${eventLength(event, report, period)}.`;
 }
 
 /** "Down until 06:55", for the line under an outage's name. */
@@ -213,6 +232,7 @@ export function replayTimeline(outage: Outage, check: Website | undefined, repor
     }],
     hasGap: isVisible(Math.max(edges.startGapMs, edges.endGapMs), view),
     showDate: !sameDay(outage.startMs, outage.endMs, report.timeZone),
+    showSeconds: lengthOf(outage) < 2 * MINUTE,
   };
 }
 
@@ -276,7 +296,7 @@ export function jointTimeline(event: OutageEvent, checks: ReadonlyMap<string, We
     return {
       outage,
       name: nameIn(checks, outage),
-      when: `${formatTime(outage.startMs, tz)}${LANE_END[edges.end]?.(at) ?? ` to ${at}`}`,
+      when: `${formatTimeNear(outage.startMs, tz, length)}${LANE_END[edges.end]?.(at) ?? ` to ${at}`}`,
       length: isLowerLimit(report, outage) ? atLeast(length) : formatDuration(length),
       segments: segmentsOf(outage, edges, view, report),
       solid: { fromMs: outage.startMs, toMs: outage.endMs - edges.endGapMs },

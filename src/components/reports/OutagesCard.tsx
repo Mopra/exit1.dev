@@ -1,10 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import type { AccountReport } from '@/api/account-report';
-import { byLength, countWord, eventLength, nameIn, outageUntil, replayTimeline } from '@/lib/replay-timeline';
+import { beganBefore, byLength, countWord, eventLength, nameIn, outageUntil, partNote, replayTimeline } from '@/lib/replay-timeline';
+import { outageCause, withFacts } from '@/lib/replay-facts';
+import { factsNote } from '@/lib/report-facts';
 import { formatCount, formatDate, formatDateTime, formatTime, joinNames } from '@/lib/reports/format';
-import type { OutageEvent, ReportAction, ReportModel } from '@/lib/reports/model-types';
+import { heldOf } from '@/lib/reports/held';
+import type { OutageEvent, Period, ReportAction, ReportModel } from '@/lib/reports/model-types';
+import { inThese } from '@/lib/reports/words';
 import type { Website } from '@/types';
+import { HeldLine } from './HeldAlarms';
 import { GapNote, JointOutage } from './JointOutage';
 import { OutageReplay } from './OutageReplay';
 import './reports.css';
@@ -33,6 +38,7 @@ export function OutagesCard({ model, report, onAction, openEvent = null }: Outag
   const [handled, setHandled] = useState<OutagesCardProps['openEvent']>(null);
   const [focus, setFocus] = useState<{ eventId: string; scroll: boolean } | null>(null);
   const list = useRef<HTMLUListElement>(null);
+  const held = useMemo(() => (solo ? [] : heldOf(model, report)), [solo, model, report]);
 
   // A request waits until its event is in the model: the page may still be changing period.
   if (openEvent && openEvent !== handled) {
@@ -57,12 +63,24 @@ export function OutagesCard({ model, report, onAction, openEvent = null }: Outag
     row?.querySelector('button')?.focus({ preventScroll: focus.scroll });
   }, [focus]);
 
-  if (!events.length) return null;
+  if (!events.length) {
+    if (!held.length) return null;
+    return (
+      <section className="rp-card" aria-labelledby="outages-title">
+        <div className="rp-card-head"><div>
+          <h3 id="outages-title">Outages</h3>
+          <p>{rows.every((r) => r.noOutage) ? 'We saw no outage' : 'No outage counted'} {inThese(model.period.n)}.</p>
+        </div></div>
+        <HeldLine held={held} days={model.period.n} onAction={onAction} />
+      </section>
+    );
+  }
 
   const openId = open && (open.eventId === null || events.some((e) => e.id === open.eventId)) ? open.eventId : events[0].id;
   const shown = events.slice(0, limit);
   const left = events.length - shown.length;
   const count = events.reduce((sum, e) => sum + e.outages.length, 0);
+  const behind = factsNote(model, report);
   const zone = report.timeZone === 'UTC' ? 'Times are UTC.' : `Times are in your time zone, ${report.timeZone.replace(/_/g, ' ')}.`;
 
   return (
@@ -74,12 +92,13 @@ export function OutagesCard({ model, report, onAction, openEvent = null }: Outag
           {count !== events.length && ` in ${formatCount(events.length, 'event')}`}
           {events.length > 1 ? ', most down time first. Open one to replay it. ' : '. '}
           {zone}
+          {behind && ` ${behind}`}
         </p>
       </div></div>
         <ul ref={list}>
           {shown.map((event) => (
             <EventRow
-              key={event.id} event={event} checks={checks} report={report} solo={solo} noun={noun}
+              key={event.id} event={event} checks={checks} report={report} period={model.period} solo={solo} noun={noun}
               open={event.id === openId} outageId={open?.outageId ?? null} playKey={open?.eventId === event.id ? open.playKey : 0}
               onToggle={() => setOpen({ eventId: event.id === openId ? null : event.id, outageId: null, playKey: (open?.playKey ?? 0) + 1 })}
               onSelect={(outageId) => setOpen({ eventId: event.id, outageId, playKey: (open?.playKey ?? 0) + 1 })}
@@ -101,6 +120,7 @@ export function OutagesCard({ model, report, onAction, openEvent = null }: Outag
             {left > MORE && <span>{formatCount(left, 'event')} not shown</span>}
           </div>
         )}
+        <HeldLine held={held} days={model.period.n} onAction={onAction} />
     </section>
   );
 }
@@ -109,6 +129,7 @@ interface EventRowProps {
   event: OutageEvent;
   checks: ReadonlyMap<string, Website>;
   report: AccountReport;
+  period: Period;
   solo: boolean;
   noun: ReportModel['noun'];
   open: boolean;
@@ -119,15 +140,18 @@ interface EventRowProps {
   onShowAll: () => void;
 }
 
-function EventRow({ event, checks, report, solo, noun, open, outageId, playKey, onToggle, onSelect, onShowAll }: EventRowProps) {
+function EventRow({ event, checks, report, period, solo, noun, open, outageId, playKey, onToggle, onSelect, onShowAll }: EventRowProps) {
   const tz = report.timeZone;
   const joint = event.outages.length > 1;
   const first = event.outages[0];
   const names = byLength(event.outages).map((o) => nameIn(checks, o));
   const ongoing = event.outages.filter((o) => o.ongoing).length;
   const until = outageUntil(first, report);
-  const title = joint ? `${countWord(event.outages.length)} went down together` : solo ? until : names[0];
-  const detail = joint ? joinNames(names, 3) : solo ? null : until;
+  const cause = joint ? null : outageCause(first);
+  const title = joint ? `${countWord(event.outages.length)} went down together` : solo ? cause ?? until : names[0];
+  const end = joint || title === until ? null : until;
+  const early = beganBefore(event, report, period);
+  const part = partNote(event, report, period);
 
   return (
     <li className="ev" data-event={event.id}>
@@ -135,10 +159,12 @@ function EventRow({ event, checks, report, solo, noun, open, outageId, playKey, 
         <span className="ev-when">{formatDate(event.startMs, tz)}<span>, {formatTime(event.startMs, tz)}</span></span>
         <span className="ev-what">
           <span className="ev-title">{title}</span>
-          {detail && <span className={`ev-detail${!joint && ongoing ? ' ev-ongoing' : ''}`}>{detail}</span>}
+          {joint && <span className="ev-detail">{joinNames(names, 3)}</span>}
+          {early && <span className="ev-detail">{early}</span>}
+          {end && <span className="ev-detail">{cause && !solo && `${cause}. `}<span className={ongoing ? 'ev-ongoing' : undefined}>{end}</span></span>}
           {joint && ongoing > 0 && <span className="ev-detail ev-ongoing">{ongoing === event.outages.length ? 'Still down' : `${ongoing} still down`}</span>}
         </span>
-        <span className="ev-length">{eventLength(event, report)}</span>
+        <span className="ev-length">{eventLength(event, report, period)}</span>
         <ChevronDown className="ev-chevron size-4" aria-hidden="true" />
       </button>
       {open && (
@@ -146,6 +172,7 @@ function EventRow({ event, checks, report, solo, noun, open, outageId, playKey, 
           {joint
             ? <JointOutage event={event} checks={checks} report={report} noun={noun} selectedId={outageId} onSelect={onSelect} playKey={playKey} />
             : <SingleOutage event={event} check={checks.get(first.checkId)} name={names[0]} report={report} playKey={playKey} />}
+          {part && <p className="ot-note">{part}</p>}
           {event.hidden > 0 && (
             <p className="ot-hidden">
               {formatCount(event.hidden, 'more monitor')} outside this filter went down within the same 5 minutes.{' '}
@@ -162,7 +189,7 @@ function SingleOutage({ event, check, name, report, playKey }: {
   event: OutageEvent; check: Website | undefined; name: string; report: AccountReport; playKey: number;
 }) {
   const outage = event.outages[0];
-  const timeline = useMemo(() => replayTimeline(outage, check, report), [outage, check, report]);
+  const timeline = useMemo(() => withFacts(replayTimeline(outage, check, report), outage, report, check), [outage, check, report]);
   return (
     <OutageReplay
       timeline={timeline} timeZone={report.timeZone} playKey={playKey}

@@ -59,7 +59,7 @@ test("what the fixtures promise the cards", () => {
   assert.deepEqual([look(oneR2), know(oneR2)], [[], []]);
   assert.deepEqual(look(sixR2), ["Customer portal: Certificate expires in 9 days, on 9 Jan, Slower since about 14 Dec"]);
   assert.deepEqual(know(sixR2), [
-    "Customer portal: certificate expires in 9 days", "Customer portal got slower: 765 ms, was 419 ms", "4 false alarms held back. No alert was sent for them.",
+    "Customer portal: certificate expires in 9 days", "Customer portal got slower: 765 ms, was 419 ms", "4 alarms held back. The second region got a good answer, so no alert was sent.",
   ]);
   assert.deepEqual(look(fiftyR2), [
     "Ridge Outdoor: Certificate expires in 6 days, on 6 Jan",

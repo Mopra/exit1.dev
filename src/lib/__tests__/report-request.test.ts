@@ -133,3 +133,8 @@ test("a used up limit keeps the server's words, any other failure has none", () 
   assert.equal(failureOf(new Error("offline")).reason, null);
   assert.equal(failureOf(null).reason, null);
 });
+
+test("60 days back: on every plan, and with the days before it in one answer", () => {
+  assert.deepEqual(fitToPlan({ days: 60 }, 60, TODAY), { period: { days: 60 }, limited: false });
+  assert.deepEqual(historyFor({ days: 60 }, TODAY), { history: "long" });
+});

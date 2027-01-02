@@ -28,7 +28,7 @@ export interface ReportCheckData {
   truncatedBefore?: number;        // ms offset; everything before it is one "n" span
   // R2, all optional
   outages?: OutageFacts[];
-  held?: number[];                 // ms offsets of false alarms held back
+  held?: number[];                 // ms offsets of alarms held back
   speed?: {
     firstUtcDay: string;
     typicalMs: (number | null)[];  // one per UTC day; null = fewer than 12 answers

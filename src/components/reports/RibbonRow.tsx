@@ -27,7 +27,7 @@ export const RibbonRow = memo(function RibbonRow({ row, period, report, onAction
             ? attention.slice(0, 2).map((reason, i) => (
               <Fragment key={reason.text}>{i > 0 && ". "}<span className={`rp-${reason.tone}`}>{reason.text}</span></Fragment>
             ))
-            : outageWords(row) ?? <span className="rp-host">{addressOf(check) ?? "Heartbeat"}</span>}
+            : outageWords(row, report.timeZone) ?? <span className="rp-host">{addressOf(check) ?? "Heartbeat"}</span>}
         </p>
       </div>
       <Ribbon key={`${period.from}-${period.to}`} row={row} period={period} report={report} onOpenDay={onOpenDay} />

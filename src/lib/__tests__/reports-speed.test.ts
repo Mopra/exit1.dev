@@ -103,7 +103,7 @@ test("the card: order, title line and sentences", () => {
   const list = speedList(m, report);
   assert.deepEqual(list.map((e) => e.row.check.id), ["worse", "slow", "quick"]);
   assert.equal(speedSubtitle(m, list), "Those that got slower come first.");
-  assert.deepEqual(speedSentences(list[0], m, report), ["worse got slower around 14 Dec.", "A typical answer took 760 ms in the last 7 days, and 420 ms in the 30 days before."]);
+  assert.deepEqual(speedSentences(list[0], m, report), ["worse got slower around 14 Dec.", "A typical answer took 760 ms in the last 7 days, and 420 ms in the 30 days before.", "A new address or another region also shows up here."]);
   assert.deepEqual(speedSentences(list[1], m, report), ["A typical answer took 800 ms.", "On a typical day about 1 in 10 took longer than 1.6 s.", "No clear change from the 30 days before."]);
   assert.deepEqual(m.attention.map((r) => [r.check.id, r.attention[0].text]), [["worse", "Slower since about 14 Dec"]]);
   assert.deepEqual(m.worthKnowing.map((w) => w.text), ["worse got slower: 760 ms, was 420 ms"]);

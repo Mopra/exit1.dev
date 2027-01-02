@@ -15,6 +15,15 @@ export function formatDuration(ms: number): string {
   return twoUnits(`${Math.floor(hours / 24)} days`, hours % 24, "h");
 }
 
+/** Nothing rounded away above a minute: "2 days 3 min", "27 days 20 h 5 min". For a table, where the rows must add up. */
+export function formatExact(ms: number): string {
+  if (ms < MINUTE) return formatDuration(ms);
+  const minutes = Math.round(ms / MINUTE);
+  const days = Math.floor(minutes / 1440);
+  const parts = [[days, days === 1 ? "day" : "days"], [Math.floor(minutes / 60) % 24, "h"], [minutes % 60, "min"]] as const;
+  return parts.filter(([n]) => n).map(([n, unit]) => `${n} ${unit}`).join(" ");
+}
+
 function twoUnits(whole: string, rest: number, unit: string): string {
   return rest ? `${whole} ${rest} ${unit}` : whole;
 }
@@ -78,6 +87,12 @@ export function dayKeyAt(ms: number, timeZone: string): string {
 export function formatTime(ms: number, timeZone: string): string {
   const p = partsIn(ms, timeZone);
   return `${p.hour}:${p.minute}`;
+}
+
+/** A time beside the other end of something that took `lengthMs`. Under 2 minutes it has seconds: "12:11:05", or both ends would read the same. */
+export function formatTimeNear(ms: number, timeZone: string, lengthMs: number): string {
+  const time = formatTime(ms, timeZone);
+  return lengthMs < 2 * MINUTE ? `${time}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}` : time;
 }
 
 /** "17 Dec" */

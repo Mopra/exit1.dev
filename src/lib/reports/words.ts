@@ -1,7 +1,7 @@
 // The small phrases the verdict is built from. `n` is always the number of days in the period.
 
 import type { SheetKey, VerdictPart } from "./model-types";
-import { formatAbout, formatDuration, formatNumber } from "./format.ts";
+import { formatDate, formatAbout, formatDuration, formatNumber } from "./format.ts";
 import { MINUTE } from "./spans.ts";
 
 export type Noun = "site" | "monitor";
@@ -38,12 +38,19 @@ export function someOf(some: number, count: number, noun: Noun): string {
   return `${formatNumber(some)} of ${formatNumber(count)} ${noun}s`;
 }
 
-/** A time that may have been longer. Rounded down, or it would claim too much. */
-export function atLeast(ms: number): string {
+/**
+ * A time that may have been longer. Rounded down, or it would claim too much.
+ * Three seconds short of 30 days is 30 days: a thousandth is less than we can
+ * measure, and never more than half a minute.
+ */
+export function atLeast(ms: number, say: (ms: number) => string = formatDuration): string {
   if (ms < MINUTE) return "an unknown time";
-  const unit = ms < 48 * 60 * MINUTE ? MINUTE : 60 * MINUTE;
-  return `at least ${formatDuration(Math.floor(ms / unit) * unit)}`;
+  const unit = say !== formatDuration || ms < 48 * 60 * MINUTE ? MINUTE : 60 * MINUTE;
+  return `at least ${say(Math.floor((ms + Math.min(MINUTE / 2, ms / 1000)) / unit) * unit)}`;
 }
+
+/** "began on 30 Nov". Null: we did not see it begin. */
+export const began = (sinceMs: number | null, timeZone: string): string => (sinceMs === null ? "began earlier" : `began on ${formatDate(sinceMs, timeZone)}`);
 
 /** "about 15 min", or "at least 15 min" when an outage in it was cut short. */
 export const roughly = (ms: number, cut: boolean): string => (cut ? atLeast(ms) : formatAbout(ms));

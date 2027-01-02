@@ -4,7 +4,7 @@ import { formatAbout, formatCount, formatDate, formatDuration, formatNumber, joi
 import type { MonitorRow, OutageEvent, Period, VerdictPart } from "./model-types";
 import { DAY, nameOf } from "./spans.ts";
 import {
-  allOf, atLeast, canCompare, compared, daysBefore, good, goodAfterNone, inDaysBefore, inThese, joinSentences, openSheet, roughly, someOf, theseMonitors, upTo, type Noun, type Sentence,
+  allOf, atLeast, began, canCompare, compared, daysBefore, good, goodAfterNone, inDaysBefore, inThese, joinSentences, openSheet, roughly, someOf, theseMonitors, upTo, type Noun, type Sentence,
 } from "./words.ts";
 
 const MAX_NAMES = 3;
@@ -111,7 +111,7 @@ function nothing({ rows, noun, period, live }: VerdictInput): Lines {
     return say(`${who} ${block} our checks, so we cannot say if ${solo ? "it was" : "they were"} up.`);
   }
   if (rows.every((r) => measuredMs(r) <= 0)) {
-    if (rows.every((r) => r.paused)) return say(`${who} ${solo ? "is" : "are"} paused, so there is nothing to report.`);
+    if (rows.every((r) => r.paused)) return say(`${who} ${solo ? "is" : "are"} switched off, so there is nothing to report.`);
     return say(`We have no data for ${them} ${inThese(n)}.`);
   }
   return say(`We could measure ${them} only part of the time ${inThese(n)}.`, "We saw no outage in that time.");
@@ -119,27 +119,30 @@ function nothing({ rows, noun, period, live }: VerdictInput): Lines {
 
 // ---------------------------------------------------------------- one monitor
 
-/** ", in 2 outages." One that ran in is told apart, because the list of outages does not have it. */
-function inOutages(row: MonitorRow, timeZone: string): string {
-  const own = row.outages.length;
-  if (row.carried) return own ? `, in ${formatCount(own, "outage")} and one that began earlier.` : ", in an outage that began earlier.";
-  return own > 1 ? `, in ${formatCount(own, "outage")}.` : ` on ${formatDate(row.outages[0].startMs, timeZone)}.`;
+/** ", in 2 outages.", " on 13 Dec.", " from 5 Dec." */
+function inOutages({ outages, carried, downMs }: MonitorRow, timeZone: string): string {
+  if (outages.length > 1) return `, in ${formatCount(outages.length, "outage")}.`;
+  if (carried) return `, in an outage that ${began(carried.sinceMs, timeZone)}.`;
+  return ` ${downMs > DAY ? "from" : "on"} ${formatDate(outages[0].startMs, timeZone)}.`;
 }
+
+/** One of several that began before these days. A single one is named with its time. */
+const earlyNote = ({ carried, outages }: MonitorRow, { period: { n }, timeZone }: VerdictInput): Sentence =>
+  carried && outages.length > 1 ? plain(`The first of them ${carried.sinceMs === null ? "began" : `${began(carried.sinceMs, timeZone)},`} before ${n === 1 ? "this day" : "these days"}.`) : [];
 
 /** How the last outage ended, when that leaves something open. */
 function endNote(i: VerdictInput, r: VerdictRow): Sentence {
   const { row } = r;
   if (r.onAtEnd) return plain(i.live ? `It was still down at ${i.countedTo}, when we last counted.` : `It was still down when ${i.period.n === 1 ? "this day" : "these days"} ended.`);
   if (row.downAtLeast) return plain("We did not see all of it, so it may have been longer.");
-  return row.carried?.untilMs && !row.outages.length ? plain(`It ended on ${formatDate(row.carried.untilMs, i.timeZone)}.`) : [];
+  return row.carried?.untilMs && row.outages.length === 1 ? plain(`It ended on ${formatDate(row.carried.untilMs, i.timeZone)}.`) : [];
 }
 
 function one(i: VerdictInput, r: VerdictRow): Lines {
   const { period: { n, toMs }, timeZone } = i;
   const { row } = r;
   const name = nameOf(row.check);
-  // An outage that only ran in is not in the list of outages.
-  const total: VerdictPart = { text: roughly(row.downMs, row.downAtLeast), action: { type: "goto", card: row.outages.length ? "outages" : "record" } };
+  const total: VerdictPart = { text: roughly(row.downMs, row.downAtLeast), action: { type: "goto", card: "outages" } };
   const before = row.previousDownMs;
   const comparison = (): Sentence[] => {
     if (before === null || row.noOutageBefore === null) return [];
@@ -156,22 +159,22 @@ function one(i: VerdictInput, r: VerdictRow): Lines {
     if (r.wholePeriod) return { headline, sub: [plain(`It was down for all of ${n === 1 ? "this day" : `these ${n} days`}.`)] };
     if (row.downMs) {
       const counted: Sentence = [{ text: `Down time counted so far ${inThese(n)} is ` }, total, { text: row.carried || row.outages.length > 1 ? inOutages(row, timeZone) : "." }];
-      return { headline, sub: [counted, ...comparison(), gaps] };
+      return { headline, sub: [counted, earlyNote(row, i), ...comparison(), gaps] };
     }
     return { headline, sub: [plain(`We saw no other outage ${inThese(n)}.`), gaps] };
   }
 
   if (r.wholePeriod) {
-    const began = row.carried ? ", in an outage that began earlier" : "";
-    return { headline: [plain(`${name} was down for all of ${n === 1 ? "this day" : `these ${n} days`}${began}.`)], sub: [endNote(i, r), again] };
+    const since = row.carried ? `, in an outage that ${began(row.carried.sinceMs, timeZone)}` : "";
+    return { headline: [plain(`${name} was down for all of ${n === 1 ? "this day" : `these ${n} days`}${since}.`)], sub: [endNote(i, r), again] };
   }
   if (row.downMs) {
-    return { headline: [[{ text: `${name} was down for ` }, total, { text: inOutages(row, timeZone) }]], sub: [endNote(i, r), again, ...comparison(), gaps] };
+    return { headline: [[{ text: `${name} was down for ` }, total, { text: inOutages(row, timeZone) }]], sub: [earlyNote(row, i), endNote(i, r), again, ...comparison(), gaps] };
   }
 
   if (row.status === "unmeasured") {
     const missed = n - row.measuredDays;
-    const blocks = r.blocksNow ? plain("It blocks our checks. Once it lets our addresses through, we can measure it again.") : [];
+    const blocks = r.blocksNow ? plain("It blocks our checks. Once it lets our addresses through, we can measure it again.") : r.paused ? plain("It is switched off now.") : [];
     const headline: Sentence = missed > 0
       ? [{ text: `We could not measure ${name} on ` }, { text: `${missed} of ${n} days`, action: { type: "goto", card: "record" } }, { text: "." }]
       : plain(`We could measure ${name} only part of the time ${inThese(n)}.`);
@@ -244,15 +247,16 @@ function cleanLine({ rows, noun, period: { n }, countedTo }: VerdictInput): Sent
 function jointLine(i: VerdictInput, worst: VerdictRow): Sentence | null {
   const event = i.events.find((e) => e.outages.length > 1);
   if (!event) return null;
+  const early = event.startMs < i.period.fromMs;
   // Only the part inside these days, like every other time in these lines.
-  const { toMs } = i.period;
-  const longestMs = Math.max(...event.outages.map((o) => Math.min(o.endMs, toMs) - o.startMs));
+  const { fromMs, toMs } = i.period;
+  const longestMs = Math.max(...event.outages.map((o) => Math.min(o.endMs, toMs) - Math.max(o.startMs, fromMs)));
   if (longestMs < worst.row.downMs * JOINT_SHARE) return null;
   const nameById = new Map(i.rows.map((r) => [r.row.check.id, nameOf(r.row.check)]));
   const cut = event.outages.some((o) => o.endMs > toMs || i.isLowerLimit(o));
   const names = event.outages.map((o) => nameById.get(o.checkId) ?? "");
   return [
-    { text: `${joinNames(names, MAX_NAMES)} went down together on ${formatDate(event.startMs, i.timeZone)}, for ` },
+    { text: `${joinNames(names, MAX_NAMES)} went down together on ${formatDate(event.startMs, i.timeZone)}, ${early ? `before ${i.period.n === 1 ? "this day" : "these days"}, and were down ${i.period.n === 1 ? "on it" : "in them"} ` : ""}for ` },
     { text: cut ? atLeast(longestMs) : upTo(longestMs), action: { type: "event", id: event.id } }, { text: "." },
   ];
 }
@@ -303,14 +307,19 @@ function footnotes(i: VerdictInput): Sentence[] {
   const { rows, noun, period, timeZone } = i;
   const out: Sentence[] = [failedNote(i)];
   const clean = openSheet("clean");
-  const ranIn = rows.filter((r) => r.row.carried && !r.row.outages.length && !r.downNow);
+  const ranIn = rows.filter((r) => r.row.carried && !r.downNow);
   if (ranIn.length) {
+    const { sinceMs } = ranIn[0].row.carried!;
+    const when = `already down when ${period.n === 1 ? "this day" : `these ${period.n} days`} began`;
     out.push(plain(ranIn.length === 1
-      ? `${nameOf(ranIn[0].row.check)} was still down on ${formatDate(period.fromMs, timeZone)}, from an outage that began earlier.`
-      : `${formatCount(ranIn.length, noun)} were still down on ${formatDate(period.fromMs, timeZone)}, from outages that began earlier.`));
+      ? `${nameOf(ranIn[0].row.check)} was ${when}${sinceMs === null ? "" : `, since ${formatDate(sinceMs, timeZone)}`}.`
+      : `${formatCount(ranIn.length, noun)} were ${when}.`));
   }
-  const unmeasured = rows.filter((r) => r.row.status === "unmeasured").length;
-  if (unmeasured) out.push([{ text: formatCount(unmeasured, noun), action: clean }, { text: " could not be measured fully." }]);
+  const unmeasured = rows.filter((r) => r.row.status === "unmeasured");
+  const off = unmeasured.filter((r) => r.paused && r.noDataMs >= r.blockedMs).length;
+  const partly = unmeasured.length - off;
+  if (off) out.push([{ text: formatCount(off, noun), action: clean }, { text: ` ${off === 1 ? "is" : "are"} switched off and could not be measured all the time.` }]);
+  if (partly) out.push([{ text: formatCount(partly, noun), action: clean }, { text: " could not be measured all the time." }]);
   const fresh = rows.filter((r) => r.row.status === "new").length;
   if (fresh && fresh < rows.length) out.push([{ text: formatCount(fresh, noun), action: clean }, { text: ` ${fresh === 1 ? "is" : "are"} less than a day old, too new to judge.` }]);
   const young = rows.filter((r) => r.row.status === "clean" && r.row.cells[0]?.fresh).length;

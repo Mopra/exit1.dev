@@ -64,15 +64,25 @@ export interface RangeShortcut {
   range: { from: Date; to: Date };
 }
 
-/** The calendar's shortcuts, counted back from `today`. Ones longer than `maxDays` are left out. */
-export const rangeShortcuts = (today: Date, maxDays?: number): RangeShortcut[] => {
+/** The first month to show, so that the picked start is in view and no month after `lastDay` takes up room. */
+export const openingMonth = (from: Date | undefined, lastDay: Date, months: number): Date => {
+  const latest = new Date(lastDay.getFullYear(), lastDay.getMonth() - (months - 1), 1);
+  return from && from < latest ? from : latest;
+};
+
+/**
+ * The calendar's shortcuts. Ones longer than `maxDays` are left out. "Last N days"
+ * end on `newestDay`: just after midnight that is yesterday for a page that has
+ * nothing of today yet.
+ */
+export const rangeShortcuts = (today: Date, maxDays?: number, newestDay: Date = today): RangeShortcut[] => {
+  const back = (days: number): Date => new Date(newestDay.getFullYear(), newestDay.getMonth(), newestDay.getDate() - days);
   const y = today.getFullYear();
   const m = today.getMonth();
-  const d = today.getDate();
   const shortcuts: RangeShortcut[] = [
-    { label: 'Last 7 days', range: { from: new Date(y, m, d - 6), to: today } },
-    { label: 'Last 14 days', range: { from: new Date(y, m, d - 13), to: today } },
-    { label: 'Last 30 days', range: { from: new Date(y, m, d - 29), to: today } },
+    { label: 'Last 7 days', range: { from: back(6), to: newestDay } },
+    { label: 'Last 14 days', range: { from: back(13), to: newestDay } },
+    { label: 'Last 30 days', range: { from: back(29), to: newestDay } },
     { label: 'This month', range: { from: new Date(y, m, 1), to: today } },
     { label: 'Last month', range: { from: new Date(y, m - 1, 1), to: new Date(y, m, 0) } },
   ];

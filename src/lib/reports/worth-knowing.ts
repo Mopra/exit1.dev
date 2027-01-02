@@ -15,7 +15,7 @@ export interface WorthKnowingInput {
   timeZone: string;
   comingUp: readonly ComingUpItem[];
   rows: readonly { row: MonitorRow; blocksNow: boolean; extras: RowExtras }[];
-  /** R2: the line about false alarms. */
+  /** R2: the line about alarms held back. */
   held?: Item;
 }
 

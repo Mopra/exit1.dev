@@ -1,10 +1,11 @@
-// R2: false alarms we held back. One region saw a failure, the other got a good
-// answer, so nobody got an alert. No data is never the same as none: every text
-// here is null then, and no text ever says "no false alarms".
+// R2: alarms we held back. One region saw a failure, the other got a good
+// answer, so nobody got an alert. Never call them false: visitors near the first
+// region can really have been cut off. No data is never the same as none: every
+// text here is null then, and no text ever says that there were none.
 
 import type { AccountReport } from "../../api/account-report";
 import type { Website } from "../../types";
-import { formatCount } from "./format.ts";
+import { formatCount, formatNumber } from "./format.ts";
 import type { DayCell, Period, ReportModel } from "./model-types";
 import { nameOf, startedIn } from "./spans.ts";
 
@@ -29,19 +30,36 @@ export const heldOf = (model: ReportModel, report: AccountReport): HeldAlarm[] =
 export const heldOnDay = (held: readonly HeldAlarm[], checkId: string, cell: DayCell, report: AccountReport): HeldAlarm[] =>
   held.filter((h) => h.checkId === checkId && startedIn({ startMs: h.atMs }, { fromMs: report.dayStartsMs[cell.index], toMs: report.dayStartsMs[cell.index + 1] }));
 
+/** "214 alarms held back" */
+export const heldTitle = (count: number): string => `${formatCount(count, "alarm")} held back`;
+
+/** From here on it is a pattern, not bad luck: 10 on one monitor, and one every third day. */
+const manyIn = (days: number): number => Math.max(10, Math.ceil(days / 3));
+
+/** What many on one monitor can mean. Null when no monitor has that many. */
+export function hardToReach(held: readonly HeldAlarm[], days: number, solo: boolean): string | null {
+  const counts = new Map<string, { name: string; count: number }>();
+  for (const { checkId, name } of held) counts.set(checkId, { name, count: (counts.get(checkId)?.count ?? 0) + 1 });
+  const many = [...counts.values()].filter((c) => c.count >= manyIn(days));
+  if (!many.length) return null;
+  if (solo) return "It may be hard to reach from one region.";
+  if (many.length === 1) return `${many[0].name} had ${many[0].count === held.length ? "all" : formatNumber(many[0].count)} of them. It may be hard to reach from one region.`;
+  return `${formatNumber(many.length)} monitors had ${formatNumber(manyIn(days))} or more each. They may be hard to reach from one region.`;
+}
+
 /** The line beside the verdict. */
 export function heldItem(count: number): ReportModel["worthKnowing"][number] | undefined {
   if (!count) return undefined;
   return {
-    icon: "shield-check", tone: "green", action: { type: "sheet", sheet: { kind: "held" } },
-    text: `${formatCount(count, "false alarm")} held back. No alert was sent for ${count === 1 ? "it" : "them"}.`,
+    icon: "bell-off", tone: "muted", action: { type: "sheet", sheet: { kind: "held" } },
+    text: `${heldTitle(count)}. The second region got a good answer, so no alert was sent.`,
   };
 }
 
-/** The line under the outages. `link` opens the list. */
-export function heldLine(count: number): { link: string; rest: string } | null {
-  if (!count) return null;
-  return count === 1
-    ? { link: "1 false alarm", rest: " held back. One region saw a failure, the second got a good answer, so no alert was sent." }
-    : { link: formatCount(count, "false alarm"), rest: " held back. Each time one region saw a failure and the second got a good answer, so no alert was sent." };
+/** The line under the outages of several monitors. `link` opens the list. */
+export function heldLine(held: readonly HeldAlarm[], days: number): { link: string; rest: string } | null {
+  if (!held.length) return null;
+  const each = held.length === 1 ? "One" : "Each time one";
+  const hard = hardToReach(held, days, false);
+  return { link: formatCount(held.length, "alarm"), rest: ` held back. ${each} region saw a failure and the second got a good answer, so no alert was sent.${hard ? ` ${hard}` : ""}` };
 }

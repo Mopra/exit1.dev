@@ -4,7 +4,7 @@ import {
   axisTicks, frameAt, lastFrame, percentAt, toneAt,
   type Frame, type ReplayTimeline, type Segment, type View,
 } from '@/lib/replay-timeline';
-import { formatDate, formatTime } from '@/lib/reports/format';
+import { formatDate, formatTime, formatTimeNear } from '@/lib/reports/format';
 import './replay.css';
 
 const WIDE_TICKS = 8;
@@ -99,7 +99,7 @@ export function OutageReplay({ timeline, timeZone, label, playKey, note }: Outag
                 <TimelineBar segments={lane.segments} view={timeline} />
                 {lane.mark && (
                   <>
-                    <i className="ot-mark" style={{ left: `${percentAt(timeline, lane.mark.atMs)}%` }} />
+                    <i className={`ot-mark ot-mark-${lane.mark.tone}`} style={{ left: `${percentAt(timeline, lane.mark.atMs)}%` }} />
                     <span className="ot-mark-label" style={{ left: `${percentAt(timeline, lane.mark.atMs)}%` }}>{lane.mark.label}</span>
                   </>
                 )}
@@ -118,7 +118,7 @@ export function OutageReplay({ timeline, timeZone, label, playKey, note }: Outag
           <li key={step.key}>
             <button type="button" aria-current={frame.step === i ? 'step' : undefined} onClick={() => showStep(i)}>
               <span className="ot-time">
-                about {timeline.showDate && `${formatDate(step.atMs, timeZone)}, `}{formatTime(step.atMs, timeZone)}
+                {!timeline.showSeconds && 'about '}{timeline.showDate && `${formatDate(step.atMs, timeZone)}, `}{formatTimeNear(step.atMs, timeZone, timeline.showSeconds ? 0 : Infinity)}
               </span>
               <b>{step.title}</b>
               <span className="ot-text">{step.text}</span>

@@ -2,7 +2,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { calendarDayKey, calendarToday, daysInRange, endDayLimits, pickDay, rangeShortcuts } from "../date-range-pick.ts"
+import { calendarDayKey, calendarToday, daysInRange, endDayLimits, openingMonth, pickDay, rangeShortcuts } from "../date-range-pick.ts"
 import { utcDayRange } from "../logs-view.ts"
 
 process.env.TZ = "Europe/Copenhagen"
@@ -93,4 +93,19 @@ test("the shortcuts and their dates", () => {
     ["Last month", "2026-12-01", "2026-12-31"],
   ])
   assert.deepEqual(keys(7).map(([label]) => label), ["Last 7 days", "This month"])
+})
+
+test("just after midnight the last N days end on the newest day with data", () => {
+  const [week, , month, thisMonth] = rangeShortcuts(new Date(2027, 0, 2), 90, new Date(2027, 0, 1)).map((s) => [calendarDayKey(s.range.from), calendarDayKey(s.range.to)])
+  assert.deepEqual(week, ["2026-12-26", "2027-01-01"])
+  assert.deepEqual(month, ["2026-12-03", "2027-01-01"])
+  assert.deepEqual(thisMonth, ["2027-01-01", "2027-01-02"])
+})
+
+test("the calendar opens on the months up to the last day", () => {
+  const open = (from: Date | undefined, months: number) => calendarDayKey(openingMonth(from, new Date(2027, 0, 2), months)).slice(0, 7)
+  assert.equal(open(undefined, 2), "2026-12")
+  assert.equal(open(undefined, 1), "2027-01")
+  assert.equal(open(new Date(2027, 0, 1), 2), "2026-12")
+  assert.equal(open(new Date(2026, 9, 31), 2), "2026-10")
 })

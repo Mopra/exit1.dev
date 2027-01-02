@@ -1,8 +1,10 @@
 import { httpsCallable } from "@/lib/callable";
-import { getErrorMessage, type CallableError, type ErrorWording } from "@/lib/callable-error";
+import { getErrorMessage, serverReason, type CallableError, type ErrorWording } from "@/lib/callable-error";
 import type { MapLocation } from '@/lib/public-status-view';
 import { functions } from '../firebase';
-import { statsCache, historyCache, cacheKeys } from '../utils/cache';
+import { statsCache, historyCache, reportMetricsCache, cacheKeys } from '../utils/cache';
+import { failureOf } from '../lib/report-request';
+import { reportCacheKey } from '../lib/report-rolling';
 import type {
   ApiResponse,
   AddWebsiteRequest,
@@ -493,6 +495,41 @@ export class Exit1ApiClient {
     return this.call<{ html: string; subject?: string }>(
       'previewSlaReportEmail', { sample: true }, 'Failed to load the example',
     );
+  }
+
+  // ---- Report Metrics (with caching) ----
+
+  async getReportMetrics(
+    websiteId: string,
+    startDate: number,
+    endDate: number,
+  ): Promise<ApiResponse<ReportMetrics> & { retryAfterSeconds?: number; reason?: string | null }> {
+    try {
+      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const cacheKey = cacheKeys.reportMetrics(websiteId, reportCacheKey(startDate, endDate, timeZone));
+      const cachedData = reportMetricsCache.get(cacheKey);
+      if (cachedData) return { success: true, data: cachedData as ReportMetrics };
+
+      const fn = httpsCallable(this.functions, "getCheckReportMetrics");
+      const result = await fn({ websiteId, startDate, endDate, timeZone });
+      const wrapped = result.data as { data?: ReportMetrics } | undefined;
+      // Without `report` the answer is from a backend that still counts wrong.
+      if (wrapped?.data?.report) {
+        reportMetricsCache.set(cacheKey, wrapped.data);
+        return { success: true, data: wrapped.data };
+      }
+      return { success: false, error: 'No data received' };
+    } catch (error: unknown) {
+      return {
+        success: false,
+        error: getErrorMessage(error, 'Failed to get report metrics', {
+          'functions/deadline-exceeded': 'The report took too long to load. Please try again',
+          'functions/resource-exhausted': serverReason(error) ?? 'Too many reports at once. Please try again in a moment',
+        }),
+        retryAfterSeconds: (error as CallableError | null)?.details?.retryAfterSeconds,
+        reason: failureOf(error).reason,
+      };
+    }
   }
 
   async getCheckHistoryForStats(

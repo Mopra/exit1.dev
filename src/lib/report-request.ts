@@ -76,7 +76,7 @@ const FRESH_MS = 30 * 60_000;
  * that ended before the newest numbers do not change, so they stay as they are.
  */
 export function shouldUpdate({ loaded, visible, updating, lastTryMs, nowMs }: {
-  loaded: LoadedReport | null; visible: boolean; updating: boolean; lastTryMs: number; nowMs: number;
+  loaded: Pick<LoadedReport, "need" | "atMs"> | null; visible: boolean; updating: boolean; lastTryMs: number; nowMs: number;
 }): boolean {
   if (!loaded || loaded.need.endDay || !visible || updating) return false;
   return nowMs - Math.max(loaded.atMs, lastTryMs) > FRESH_MS;

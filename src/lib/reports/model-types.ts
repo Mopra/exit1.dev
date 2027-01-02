@@ -12,21 +12,21 @@ export interface BuildReportModelInput {
 }
 
 export type Scope = { kind: "all" } | { kind: "folder"; path: string } | { kind: "check"; id: string };
-export type PeriodChoice = { days: 7 | 30 | 90 } | { from: string; to: string };
+export type PeriodChoice = { days: 7 | 30 | 60 | 90 } | { from: string; to: string };
 export interface Period { n: number; from: number; to: number; fromMs: number; toMs: number } // from, to: day indexes, to exclusive
 // index is a day index into AccountReport.days, like from, to and fromIndex.
 export interface DayCell { index: number; day: string; state: "c"|"m"|"b"|"o"|"x"; downMs: number; fresh: boolean; partial: boolean }
 export interface Outage { id: string; checkId: string; startMs: number; endMs: number; ongoing: boolean; facts?: OutageFacts }
 export interface OutageEvent { id: string; startMs: number; outages: Outage[]; hidden: number; longestMs: number }
 export interface MonitorRow { check: Website; cells: DayCell[];
-  /** Those that began in the period. Only the count goes by that. */
+  /** Those it was down in during the period, oldest first. One can have begun before it, and then its `startMs` is earlier. */
   outages: Outage[];
   /** Down time inside the period: always the sum of the days. */
   downMs: number;
   /** We did not see all of it, so `downMs` is a lower limit. */
   downAtLeast: boolean;
-  /** An outage from before the period ran in. `untilMs` is null when we did not see it end in the period. */
-  carried: { untilMs: number | null } | null;
+  /** The first of `outages` began before the period. Null inside: we did not see it begin, or did not see it end in the period. */
+  carried: { sinceMs: number | null; untilMs: number | null } | null;
   /**
    * After the last count, so nothing of it is in `downMs`. "down": it is down now. "failed": our checks
    * failed and it is fine again. That can have been a block by a firewall, so it is not called an outage.
@@ -54,6 +54,8 @@ export type SheetKey = { kind: "compare"|"clean"|"held" } | { kind: "day"; check
 export interface ReportModel {
   /** `n` is 0 when nothing of the chosen days is counted. Then there are no cells, and no day to show. */
   period: Period;
+  /** Words for the last day when it is not over: "Today, so far", or "1 Jan, so far" when the clock has passed midnight. */
+  partDay: string | null;
   /** Monitors left out because they were added after the period. */
   addedLater: number;
   /** Monitors with an expiry date too old to trust. */
