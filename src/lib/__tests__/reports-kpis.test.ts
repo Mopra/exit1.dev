@@ -163,6 +163,17 @@ test("a day without data is a gap, and a single day is told by the hour", () => 
   assert.equal(buildTrend(today.model, today.report).points.filter((p) => p.when === "later" && p.incidents === null).length, 10);
 });
 
+test("a day that only carries an outage, and a DNS check that was down, explain themselves", () => {
+  const long = build({ spans: { a: [down("2026-12-20 12:00", 48 * HOUR)] } });
+  const words = buildTrend(long.model, long.report).points.filter((p) => p.downMs).map((p) => trendWords(p)[0]);
+  assert.deepEqual(words, ["1 incident", "no new incident, still down from before", "no new incident, still down from before"]);
+  const mixed = build({ spans: { a: [], b: [down("2026-12-20 12:00", HOUR)] }, more: { b: { type: "dns" } } });
+  const trend = buildTrend(mixed.model, mixed.report);
+  assert.equal(trend.dnsLeftOut, 1);
+  assert.deepEqual(trendWords(trend.points.find((p) => p.downMs)!), ["1 incident", "down 1 h", "100% up without DNS checks"]);
+  assert.ok(trendWords(trend.points[0]).includes("100% up"));
+});
+
 test("response time only with facts", () => {
   for (const make of [oneMonitor, sixMonitors, fiftyMonitors, oddMonitors]) {
     const plain = make();
@@ -189,6 +200,8 @@ test("the last hours of one monitor, from the older answer", () => {
   assert.equal(unit, "hour");
   assert.deepEqual(points.map((p) => [p.incidents, p.downMs, p.uptime, p.responseMs]), [[0, 0, 1, 200], [null, null, null, null], [1, 15 * MIN, 0.75, 200]]);
   assert.equal(liveNote(answer()), "Not counted in uptime: 1 h without data.");
+  const added = { limitedBy: "created" as const, startMs: THROUGH - 2 * HOUR, dataStartMs: THROUGH - 2 * HOUR, totals: { upMs: 2 * HOUR, downMs: 0, maintenanceMs: 0, blockedMs: 0, noDataMs: 0 } };
+  assert.match(liveNote(answer(added))!, /^Data starts \d+ \w{3}, \d\d:\d\d\.$/);
   const nothing = liveKpis(answer({ uptimePercentage: null, dataStartMs: null, mtbiMs: null, outages: [], response: { avgMs: null, minMs: null, maxMs: null, samples: 0, skippedDays: 0 } }));
   assert.ok(nothing.every((k) => k.value === "-"));
 });

@@ -31,12 +31,12 @@ function parse(stored: string | null): string | null {
 
 export function readMemory(storedScope: string | null, storedRange: string | null): ReportMemory {
   const scope = parse(storedScope);
-  return {
-    scope: !scope ? null
+  const saved: Scope | null = !scope ? null
       : scope === "all" ? { kind: "all" }
-        : scope.startsWith(FOLDER) ? { kind: "folder", path: scope.slice(FOLDER.length) } : { kind: "check", id: scope },
-    period: RANGES.get(parse(storedRange)) ?? null,
-  };
+        : scope.startsWith(FOLDER) ? { kind: "folder", path: scope.slice(FOLDER.length) } : { kind: "check", id: scope };
+  // The page before this one opened on 24 hours. Who saved a monitor there and never a range still gets that.
+  const unsaved = saved?.kind === "check" ? { hours: 24 } as const : null;
+  return { scope: saved, period: RANGES.get(parse(storedRange)) ?? unsaved };
 }
 
 export const storedScope = (scope: Scope): string =>

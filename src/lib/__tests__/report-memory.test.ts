@@ -9,6 +9,11 @@ test("choices saved by the page before this one still work", () => {
   assert.deepEqual(readMemory('""', '"90d"'), { scope: null, period: { days: 90 } }, "the old page wrote an empty text for nothing picked");
 });
 
+test("a saved monitor without a saved range opens on 24 hours, as before", () => {
+  assert.deepEqual(readMemory('"abc"', null).period, { hours: 24 });
+  for (const other of [null, '"all"', '"folder:Shop"', '""']) assert.equal(readMemory(other, null).period, null, String(other));
+});
+
 test("nothing chosen, or nothing we can read, is no choice", () => {
   for (const bad of [null, "", "{", "7", "null", '{"a":1}']) assert.deepEqual(readMemory(bad, bad), { scope: null, period: null }, String(bad));
   for (const bad of ['"constructor"', '"all"', '"5d"']) assert.equal(readMemory(null, bad).period, null, bad);

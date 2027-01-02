@@ -2,20 +2,24 @@ import { useCallback, useEffect, useState } from 'react';
 import { apiClient } from '../api/client';
 import type { ReportMetrics } from '../api/types';
 import { retryWaitSeconds, type ReportFailure } from '../lib/report-request';
-import { metricsRange } from '../lib/report-rolling';
-import type { ReportPeriod } from '../lib/report-url';
+import { metricsRange, type MetricsPeriod } from '../lib/report-rolling';
 
 export interface MetricsAsk {
   checkId: string;
-  period: ReportPeriod;
-  today: string;
+  period: MetricsPeriod;
+  /** End of what the page counts. A later one asks again, and the old answer stays until the new one is there. */
+  throughMs?: number;
 }
 
 interface Answer {
   key: string;
   metrics: ReportMetrics;
-  askedStartMs: number;
   atMs: number;
+}
+
+interface MetricsFailure extends ReportFailure {
+  /** In words, whatever went wrong. */
+  message: string;
 }
 
 interface CheckMetrics {
@@ -23,7 +27,7 @@ interface CheckMetrics {
   answer: Answer | null;
   state: 'off' | 'loading' | 'ready' | 'failed';
   waitSeconds: number | null;
-  error: ReportFailure | null;
+  error: MetricsFailure | null;
   reload: () => void;
 }
 
@@ -33,30 +37,31 @@ interface CheckMetrics {
  */
 export function useCheckMetrics(ask: MetricsAsk | null): CheckMetrics {
   const [answer, setAnswer] = useState<Answer | null>(null);
-  const [failure, setFailure] = useState<{ key: string; error: ReportFailure } | null>(null);
+  const [failure, setFailure] = useState<{ key: string; error: MetricsFailure } | null>(null);
   const [waitSeconds, setWaitSeconds] = useState<number | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const key = ask && JSON.stringify(ask);
+  const key = ask && JSON.stringify({ checkId: ask.checkId, period: ask.period });
+  const throughMs = ask?.throughMs;
 
   useEffect(() => {
     if (!key) return;
-    const { checkId, period, today } = JSON.parse(key) as MetricsAsk;
+    const { checkId, period } = JSON.parse(key) as MetricsAsk;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = async (retried: boolean) => {
       setWaitSeconds(null);
-      const { start, end } = metricsRange(period, today, Date.now());
+      const { start, end } = metricsRange(period, Date.now());
       const result = await apiClient.getReportMetrics(checkId, start, end);
       if (stopped) return;
       const seconds = retryWaitSeconds(result.retryAfterSeconds, retried);
       if (result.success && result.data) {
         setFailure(null);
-        setAnswer({ key, metrics: result.data, askedStartMs: start, atMs: Date.now() });
+        setAnswer({ key, metrics: result.data, atMs: Date.now() });
       } else if (seconds !== null) {
         setWaitSeconds(seconds);
         timer = setTimeout(() => void load(true), seconds * 1000);
       } else {
-        setFailure({ key, error: { reason: result.reason ?? null } });
+        setFailure({ key, error: { reason: result.reason ?? null, message: `${result.error ?? 'The report did not load'}.`.replace(/\.\.$/, '.') } });
       }
     };
     // A tab in the background asks when it is shown.
@@ -73,7 +78,7 @@ export function useCheckMetrics(ask: MetricsAsk | null): CheckMetrics {
       setWaitSeconds(null);
       document.removeEventListener('visibilitychange', loadWhenVisible);
     };
-  }, [key, attempt]);
+  }, [key, throughMs, attempt]);
 
   const own = answer?.key === key ? answer : null;
   const error = failure?.key === key ? failure.error : null;

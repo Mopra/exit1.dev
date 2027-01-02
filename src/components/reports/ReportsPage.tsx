@@ -17,7 +17,7 @@ import { dataStartsText } from '@/lib/report-notes';
 import { fitToPlan, historyFor, shouldUpdate, wantedHistory, type LoadedReport } from '@/lib/report-request';
 import { rollingDates, rollingSummary, rollingWords } from '@/lib/report-rolling';
 import { countedUpTo, periodDates, reportSummary } from '@/lib/report-summary';
-import { addDays, hasScope, isFullAddress, MAX_REPORT_DAYS, readReportChoice, writeReportChoice, type ReportChoice } from '@/lib/report-url';
+import { addDays, hasScope, isFullAddress, MAX_REPORT_DAYS, readReportChoice, writeReportChoice, type ReportChoice, type ReportPeriod } from '@/lib/report-url';
 import { dayKeyAt, formatDate, formatDateTime } from '@/lib/reports/format';
 import { buildReportModel } from '@/lib/reports/model';
 import type { PeriodChoice, ReportAction, ReportModel, Scope, SheetKey } from '@/lib/reports/model-types';
@@ -42,6 +42,12 @@ const LATE_MS = 12 * 60 * 60 * 1000;
 /** How often a visible tab looks at the clock. Only an answer over half an hour old makes a call. */
 const CLOCK_MS = 60 * 1000;
 const noLog = () => {};
+
+/** A range is always saved with it, so the page opens next time as it looks now. */
+function rememberScope(scope: Scope, shown: ReportPeriod) {
+  if (!localStorage.getItem(RANGE_KEY)) localStorage.setItem(RANGE_KEY, storedRange(shown) ?? storedRange({ days: 30 })!);
+  localStorage.setItem(SCOPE_KEY, storedScope(scope));
+}
 
 const rememberedChoice = () => readMemory(localStorage.getItem(SCOPE_KEY), localStorage.getItem(RANGE_KEY));
 
@@ -102,9 +108,13 @@ function Reports({ onReload }: { onReload: () => void }) {
   }, [loaded, inScope, checks, period, scope, now]);
 
   // Once per choice. On days only the response time comes from it, so a heartbeat does not need it.
+  // They are the days on the page: just after midnight those end yesterday.
+  const counted = current?.model.period;
   const exact = useCheckMetrics(
-    hours ? hourly && { checkId: hourly.id, period: { hours }, today: '' }
-      : current && hourly && hourly.type !== 'heartbeat' ? { checkId: hourly.id, period, today } : null,
+    hours ? hourly && { checkId: hourly.id, period: { hours } }
+      : counted?.n && hourly && hourly.type !== 'heartbeat'
+        ? { checkId: hourly.id, period: { from: current!.loaded.report.days[counted.from], to: current!.loaded.report.days[counted.to - 1] }, throughMs: counted.toMs }
+        : null,
   );
 
   // An update loads the monitors, then the report. Both are shown at once when both are there.
@@ -166,7 +176,9 @@ function Reports({ onReload }: { onReload: () => void }) {
   // A link to one monitor, as from a client report, is a choice of that monitor.
   const opened = checks.length > 0 && !gone && hasScope(params) && choice.scope.kind === 'check' ? choice.scope.id : null;
   useEffect(() => {
-    if (opened) localStorage.setItem(SCOPE_KEY, storedScope({ kind: 'check', id: opened }));
+    if (opened) rememberScope({ kind: 'check', id: opened }, choice.period);
+    // Only on arrival: a later choice saves itself.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opened]);
 
   // A choice made in another tab is followed here, as far as this tab does not show own dates.
@@ -207,7 +219,7 @@ function Reports({ onReload }: { onReload: () => void }) {
   /** `remember`: what the reader picked in the filters is where the page opens next time. */
   const choose = (next: ReportChoice, remember?: 'scope' | 'period') => {
     const range = remember === 'period' ? storedRange(next.period) : null;
-    if (remember === 'scope') localStorage.setItem(SCOPE_KEY, storedScope(next.scope));
+    if (remember === 'scope') rememberScope(next.scope, next.period);
     if (range) localStorage.setItem(RANGE_KEY, range);
     if (remember) setMemory(rememberedChoice());
     closeSheet();
@@ -255,7 +267,7 @@ function Reports({ onReload }: { onReload: () => void }) {
 
   const rolling = hours && hourly && exact.answer ? exact.answer.metrics.report : null;
   const copy = async () => {
-    const text = rolling ? rollingSummary(rollingWords(nameOf(hourly!), hours!, rolling), rolling)
+    const text = rolling ? rollingSummary(rollingWords(nameOf(hourly!), hours!, rolling, Date.now()), rolling)
       : shown && !hours ? reportSummary(shown.model, shown.loaded.report, period) : null;
     if (!text) return;
     try {
@@ -298,7 +310,8 @@ function Reports({ onReload }: { onReload: () => void }) {
   const knownPlanDays = planDays ?? (isMember ? null : tierDays);
   const failure = hours ? exact.error : error;
   const failed = checksError || (failure !== null && (hours ? !exact.answer : !current));
-  const wait = hours ? exact.waitSeconds : waitSeconds;
+  const wait = hours ? exact.waitSeconds : waitSeconds ?? exact.waitSeconds;
+  const failureText = failure?.reason ?? (hours ? exact.error?.message : null) ?? 'We could not load your report.';
   const late = !hours && shown !== null && endsNow(shown) && Math.max(now, shown.loaded.atMs) - shown.loaded.report.dataThroughMs > LATE_MS;
 
   // Only ever with the days they belong to.
@@ -325,7 +338,7 @@ function Reports({ onReload }: { onReload: () => void }) {
           />
         )}
         {((limited && !hours) || lockedAsked) && knownPlanDays !== null && <HistoryLimit planDays={knownPlanDays} canUpgrade={!isMember} tier={plan.tier} />}
-        {missing && <Notice>That monitor is no longer in this account.</Notice>}
+        {missing && <Notice>That monitor is not in this account.</Notice>}
         {wait !== null && <Notice icon={<Clock />}>Many reports at once. Trying again in {wait} seconds.</Notice>}
         {shown && late && !updating && !updateFailed && (
           <Notice icon={<Clock />}>
@@ -344,8 +357,12 @@ function Reports({ onReload }: { onReload: () => void }) {
           <Notice action={!error.reason && <RetryButton onClick={retry} />}>We could not load the older history, so this shows less of it. {error.reason}</Notice>
         )}
 
+        {!hours && current && exact.error && (
+          <Notice action={!exact.error.reason && <RetryButton onClick={exact.reload} />}>We could not load the average response. {exact.error.message}</Notice>
+        )}
+
         {failed ? (
-          <Panel action={!failure?.reason && <RetryButton onClick={checksError ? onReload : hours ? exact.reload : retry} />}>{failure?.reason ?? 'We could not load your report.'}</Panel>
+          <Panel action={!failure?.reason && <RetryButton onClick={checksError ? onReload : hours ? exact.reload : retry} />}>{failureText}</Panel>
         ) : !checksLoading && inScope.length === 0 ? (
           <Panel>No monitors in this folder.</Panel>
         ) : hours ? (

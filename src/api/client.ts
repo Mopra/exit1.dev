@@ -518,11 +518,12 @@ export class Exit1ApiClient {
         reportMetricsCache.set(cacheKey, wrapped.data);
         return { success: true, data: wrapped.data };
       }
-      return { success: false, error: 'No data received' };
+      return { success: false, error: 'The report did not load. Please try again' };
     } catch (error: unknown) {
       return {
         success: false,
-        error: getErrorMessage(error, 'Failed to get report metrics', {
+        error: getErrorMessage(error, 'The report did not load. Please try again', {
+          'functions/internal': 'The report did not load. Please try again',
           'functions/deadline-exceeded': 'The report took too long to load. Please try again',
           'functions/resource-exhausted': serverReason(error) ?? 'Too many reports at once. Please try again in a moment',
         }),

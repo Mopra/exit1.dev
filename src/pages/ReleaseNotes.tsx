@@ -11,25 +11,23 @@ interface ReleaseNote {
 // Newest first. Edit here when shipping.
 const releaseNotes: ReleaseNote[] = [
   {
-    date: '2027-01-01',
+    date: '2027-01-02',
     title: 'New Reports Page',
     summary:
       'Reports now opens with an answer: which monitors had a clean month, which did not, and for how long they were down.',
     items: [
-      'All monitors on one page, or one folder, or one monitor',
+      'See all monitors on one page, one folder, or one monitor',
       'Uptime, incidents, total downtime, MTBI and response time at the top, now for all monitors together too',
-      'The chart over time, with incidents, downtime, uptime and response time. Switch each one on or off',
-      '7, 30 or 90 days, or your own dates, compared with the same number of days before when there is enough history',
-      'Every day of every monitor: no outage, down, maintenance, blocked or no data. Click a day to see what happened',
-      'Outages that started within 5 minutes of each other are shown together, and each one can be replayed',
-      'Certificates and domains that expire soon',
-      'Days follow your own time zone, and a link to the page keeps the monitor and the period',
-      'Copy summary puts the answer on your clipboard as plain text',
-      'Uptime in percent for each monitor, next to its down time. Maintenance, blocked time and missing data are left out',
+      'A chart over time of incidents, downtime, uptime and response time. Switch each one on or off',
+      'Pick 7, 30, 60 or 90 days or your own dates, and the last hour or 24 hours for one monitor',
+      'See what changed since the days before',
+      'Every day of every monitor, with its uptime. Click a day to see what happened',
+      'Replay an outage: what we saw, and what our second region said',
+      'Monitors that went down together are shown together, with what they have in common, such as the same server address',
       'Speed of each monitor day by day, and since when it got slower or faster',
-      'What we saw when a monitor went down, and what our second region said',
-      'What monitors that went down together have in common, such as the same server address',
       'Alarms we held back because the second region got a good answer, with the time of each',
+      'Certificates and domains that expire soon',
+      'Copy the summary as text, or share the link with your team: it keeps the monitor and the period',
     ],
   },
   {

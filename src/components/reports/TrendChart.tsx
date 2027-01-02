@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { axisTicks, nextDay } from "@/lib/reports-ribbon";
-import { formatDate, formatTime } from "@/lib/reports/format";
+import { formatCount, formatDate, formatTime } from "@/lib/reports/format";
 import { buildTrend, liveTrend, trendWords, type Trend } from "@/lib/reports/kpis";
 import { speedList } from "@/lib/reports/speed";
 import { axisOf, panelOf, placeOf, runsOf, valueOf, xOf, type Measure } from "@/lib/trend-chart";
@@ -39,7 +39,7 @@ export function TrendChart({ model, report, metrics, metricsState, live }: Numbe
 }
 
 /** `waiting`: the response times are on their way, so their panel keeps its place. */
-function Chart({ trend: { points, unit, response }, timeZone, of, noun, waiting }: { trend: Trend; timeZone: string; of: string; noun: string; waiting: boolean }) {
+function Chart({ trend: { points, unit, response, dnsLeftOut }, timeZone, of, noun, waiting }: { trend: Trend; timeZone: string; of: string; noun: string; waiting: boolean }) {
   const [off, setOff] = useState<ReadonlySet<Measure>>(new Set());
   const [place, setPlace] = useState<number | null>(null);
   const [width, setWidth] = useState(0);
@@ -164,14 +164,15 @@ function Chart({ trend: { points, unit, response }, timeZone, of, noun, waiting 
           </div>
         )}
       </div>
-      <TrendNote gaps={gaps.length > 0} response={visible.some((m) => m.key === "response") && !waiting ? response : null} group={!!of} noun={noun} />
+      <TrendNote gaps={gaps.length > 0} response={visible.some((m) => m.key === "response") && !waiting ? response : null} dns={visible.some((m) => m.key === "uptime") ? dnsLeftOut : 0} group={!!of} noun={noun} />
     </section>
   );
 }
 
-function TrendNote({ gaps, response, group, noun }: { gaps: boolean; response: Trend["response"] | null; group: boolean; noun: string }) {
+function TrendNote({ gaps, dns, response, group, noun }: { gaps: boolean; dns: number; response: Trend["response"] | null; group: boolean; noun: string }) {
   const words = [
     gaps && "Shaded: not measured.",
+    dns > 0 && `Uptime is without ${formatCount(dns, "DNS check")}.`,
     response === "average" && "Response time is the average of the successful checks.",
     response === "typical" && `Response time is the typical good answer${group ? ` of the middle ${noun}` : ""} on each UTC day.`,
   ].filter(Boolean);

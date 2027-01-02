@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import type { ReportMetrics } from '@/api/types';
 import { rollingWords } from '@/lib/report-rolling';
 import { formatTime } from '@/lib/reports/format';
@@ -13,7 +14,13 @@ interface RollingReportProps {
 /** The last hour or 24 hours of one monitor, up to this moment. Days and comparisons do not fit in it. */
 export function RollingReport({ name, hours, metrics }: RollingReportProps) {
   const { report } = metrics;
-  const { headline, sub } = rollingWords(name, hours, report);
+  // "Down right now" is only said of a fresh answer.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  const { headline, sub } = rollingWords(name, hours, report, nowMs);
   const figures = { model: null, report: null, metrics, metricsState: 'ready', live: true } as const;
   return (
     <div className="space-y-6">

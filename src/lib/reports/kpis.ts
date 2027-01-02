@@ -173,10 +173,11 @@ function notCountedText({ maintenanceMs, blockedMs, noDataMs }: Pick<Counts, "ma
 }
 
 /** The line under the numbers of one monitor. */
-export function liveNote({ dataStartMs, startMs, totals, timeZone }: CheckReport): string | null {
+export function liveNote({ dataStartMs, startMs, limitedBy, totals, timeZone }: CheckReport): string | null {
   if (dataStartMs === null) return null;
   const late = dataStartMs - startMs;
-  const begins = late >= MINUTE ? `Data starts ${formatDate(dataStartMs, timeZone)}, ${formatTime(dataStartMs, timeZone)}.` : null;
+  // `limitedBy`: the server already moved the start up, to when the monitor was added.
+  const begins = late >= MINUTE || limitedBy ? `Data starts ${formatDate(dataStartMs, timeZone)}, ${formatTime(dataStartMs, timeZone)}.` : null;
   return [begins, notCountedText({ ...totals, noDataMs: totals.noDataMs - late })].filter(Boolean).join(" ") || null;
 }
 
@@ -289,6 +290,8 @@ export interface TrendPoint extends Slice {
   incidents: number | null;
   downMs: number | null;
   uptime: number | null;
+  /** A DNS check was down: that is in the down time, and not in the uptime. */
+  dnsDown?: boolean;
   responseMs: number | null;
   /** The slow answer of that day. Only for one monitor. */
   slowMs: number | null;
@@ -299,6 +302,8 @@ export interface Trend {
   unit: "day" | "hour";
   points: TrendPoint[];
   hasResponse: boolean;
+  /** How many DNS checks the uptime of a group leaves out. */
+  dnsLeftOut: number;
   /** What the response line is: an average needs the older answer. */
   response: "average" | "typical";
 }
@@ -326,7 +331,7 @@ export function liveTrend(live: CheckReport): Trend {
       responseMs: s.responseSamples > 0 ? s.avgResponseMs : null, slowMs: null,
     };
   });
-  return { unit: "hour", points, hasResponse: points.some((p) => p.responseMs !== null), response: "average" };
+  return { unit: "hour", points, hasResponse: points.some((p) => p.responseMs !== null), dnsLeftOut: 0, response: "average" };
 }
 
 /** One point a day, and a single day hour by hour. There is a typical response per day only, so the hours have just the average. */
@@ -352,11 +357,12 @@ export function buildTrend(model: ReportModel, report: AccountReport, speeds: re
     return {
       startMs, endMs, when: startMs >= report.dataThroughMs ? "later" : endMs > report.dataThroughMs ? "now" : "past",
       title: hourly ? hourTitle(slices[i], report.timeZone) : formatDayLong(report.days[period.from + i]),
-      incidents: measured ? c.incidents : null, downMs: measured ? c.downMs : null, uptime: uptimeOf(c),
+      incidents: measured ? c.incidents : null, downMs: measured ? c.downMs : null, uptime: uptimeOf(c), dnsDown: c.downMs > c.uptimeDownMs,
       responseMs: average ? averageIn(slices[i], average) : hourly ? null : typicalOn(i), slowMs: average || hourly || !solo ? null : speeds[0]?.view.days[i]?.slowMs ?? null,
     };
   });
-  return { unit: hourly ? "hour" : "day", points, hasResponse: points.some((p) => p.responseMs !== null), response: average ? "average" : "typical" };
+  const dnsLeftOut = rows.filter((r) => !hasUptime(r, rows.length === 1)).length;
+  return { unit: hourly ? "hour" : "day", points, hasResponse: points.some((p) => p.responseMs !== null), dnsLeftOut, response: average ? "average" : "typical" };
 }
 
 /** "1 incident, down 42 min, 97.08% up, typical answer 480 ms". For the tooltip and a screen reader. */
@@ -364,8 +370,9 @@ export function trendWords(p: TrendPoint, response: Trend["response"] = "typical
   const out: string[] = [];
   if (p.incidents === null || p.downMs === null) out.push(p.when === "later" ? "Not counted yet" : "Not measured");
   else {
-    out.push(`${formatCount(p.incidents, "incident")}${p.when === "now" ? " so far" : ""}`, p.downMs ? `down ${formatDuration(p.downMs)}` : "no down time");
-    if (p.uptime !== null) out.push(`${formatClientPercent(p.uptime)} up`);
+    const carried = p.incidents === 0 && p.downMs > 0;
+    out.push(carried ? "no new incident, still down from before" : `${formatCount(p.incidents, "incident")}${p.when === "now" ? " so far" : ""}`, p.downMs ? `down ${formatDuration(p.downMs)}` : "no down time");
+    if (p.uptime !== null) out.push(`${formatClientPercent(p.uptime)} up${p.dnsDown ? " without DNS checks" : ""}`);
   }
   if (p.responseMs !== null) out.push(`${response === "average" ? "average answer" : "typical answer"} ${formatResponseTime(p.responseMs)}${p.slowMs === null ? "" : `, slow ${formatResponseTime(p.slowMs)}`}`);
   return out;
