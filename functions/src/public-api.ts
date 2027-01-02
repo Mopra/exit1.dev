@@ -3,7 +3,7 @@ import * as logger from "firebase-functions/logger";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { Website, ApiKeyDoc, EmailSettings, WebhookSettings } from "./types";
 import { addsDnsEvents, DNS_EVENTS_NEED_PAID_PLAN, normalizeEventList } from "./webhook-events";
-import { BigQueryCheckHistoryRow, CheckStatsResult } from './bigquery';
+import type { CheckStatsResult } from './bigquery';
 import { FixedWindowRateLimiter, applyRateLimitHeaders, getClientIp } from "./rate-limit";
 import { CONFIG, TIER_LIMITS } from "./config";
 import { getUserTier, getUserTierDetailed, getMaxChecksForUser } from "./init";
@@ -2634,18 +2634,13 @@ export const publicApi = onRequest({
         return;
       }
 
-      const { getCheckHistory } = await import('./bigquery.js');
-
-      const history = await getCheckHistory(
-        checkId,
-        userId,
-        limit + 1,
-        (page - 1) * limit,
-        startDate,
-        endDate,
-        statusFilter,
-        searchTerm
-      );
+      const offset = (page - 1) * limit;
+      // Same rows either way. Asking for offline rows only skips the days that have none.
+      const history = statusFilter === 'offline'
+        ? await (await import('./bigquery-quiet-days.js'))
+          .getOfflineHistory(checkId, userId, limit + 1, offset, startDate, endDate, searchTerm)
+        : await (await import('./bigquery.js'))
+          .getCheckHistory(checkId, userId, limit + 1, offset, startDate, endDate, statusFilter, searchTerm);
 
       const historyArray = Array.isArray(history) ? history : [];
       if (!Array.isArray(history)) {
@@ -2656,7 +2651,7 @@ export const publicApi = onRequest({
       const trimmedHistory = hasNext ? historyArray.slice(0, limit) : historyArray;
 
       res.json({
-        data: trimmedHistory.map((entry: BigQueryCheckHistoryRow) => {
+        data: trimmedHistory.map((entry) => {
           const timestampValue = parseBigQueryTimestamp(entry.timestamp, entry.id || 'unknown');
           return historyEntryView(entry, checkId, timestampValue);
         }),
@@ -2754,8 +2749,8 @@ export const publicApi = onRequest({
       // a later `to` would count time that has not happened yet.
       const endDate = req.query.to ? Math.min(parseDateParam(String(req.query.to)), Date.now()) : undefined;
 
-      const { getCheckStats } = await import('./bigquery.js');
-      const stats = await getCheckStats(checkId, userId, startDate, endDate);
+      const { getCheckStatsSkippingQuietDays } = await import('./bigquery-quiet-days.js');
+      const stats = await getCheckStatsSkippingQuietDays(checkId, userId, startDate, endDate);
 
       res.json({ data: stats });
       return;
